@@ -1157,6 +1157,8 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
         note_work(false);
         return;
     }
+    if (__builtin_expect(zc_fd_fire_, 0)) // gate 42: an armed first-draw position's prologue, after prepare_work_op
+        zc_first_draw_prologue();
     // perf-frametime: split geometry (GFX_SPLIT_GEOMETRY): cut the segment before the stretch's first draw binds.
     const bool zerocut = __builtin_expect(info_.split != nullptr, 0) && split_zerocut_mode();
     bool split_draw = zerocut ? zc_draw(c, stride)

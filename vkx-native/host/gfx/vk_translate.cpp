@@ -504,6 +504,9 @@ void Translator::reset_for_begin() {
     zc_sig_ = (uint64_t(reinterpret_cast<uintptr_t>(this)) * 0x9e3779b97f4a7c15ull) | 1u;
     zc_last_disp_sig_ = zc_run_key_ = zc_pending_sig_ = 0;
     zc_pending_ = zc_img_written_ = false;
+    zc_first_op_ = true;
+    zc_fd_key_ = 0;
+    zc_fd_fire_ = false;
     zc_keys_.clear();
     zc_sf_pso_ = nullptr;
     split_pre_ = VK_NULL_HANDLE;

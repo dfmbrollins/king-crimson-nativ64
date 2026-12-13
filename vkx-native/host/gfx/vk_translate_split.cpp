@@ -337,16 +337,150 @@ void acc_sample(uint32_t frame) {
 constexpr uint32_t kZcMaxSlots = 24;
 // Per position: prologues that took draws / took none; a position whose prologues never take a draw is retired.
 std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> g_pos_use;
+// First-draw positions (gate 42): keyed by the list's first draw's pipeline and pass, so a list the game does not reuse
+// still finds its position next frame. Held to a stricter use rate; a retired one is never learned again.
+std::unordered_set<uint64_t> g_fd_pos, g_fd_banned;
+uint64_t g_fd_prologues = 0, g_fd_used = 0;
 // Per split mesh program: draws split / left whole (coverage).
 std::mutex g_cov_mu;
-std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> g_cov;
+std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> g_cov, g_cov_ph[2]; // [phase]: gate 47, per A/B phase
 // Per split mesh program, why a draw stayed whole: [0] no prologue in the list, [1] the window was dirty, [2] the draw's
 // graphics block differs from the prologue's, [3] no slot of its phase-1 layout, [4] its layout's slots were full.
 std::unordered_map<uint64_t, std::array<uint64_t, 5>> g_whole_why;
-void cov_note(uint64_t ms, bool split) {
+void cov_note(uint64_t ms, bool split, bool phase_b) {
     std::lock_guard<std::mutex> lock(g_cov_mu);
     auto& c = g_cov[ms];
     (split ? c.first : c.second)++;
+    auto& p = g_cov_ph[phase_b ? 1 : 0][ms];
+    (split ? p.first : p.second)++;
+}
+std::string cov_phase_text(int ph) {
+    std::lock_guard<std::mutex> lock(g_cov_mu);
+    std::string out;
+    char b[96];
+    for (const auto& [ms, c] : g_cov_ph[ph]) {
+        std::snprintf(b, sizeof b, " %08llx %.1f%% (%llu/%llu)", static_cast<unsigned long long>(ms >> 32),
+                      100.0 * c.first / std::max<uint64_t>(1, c.first + c.second), static_cast<unsigned long long>(c.first),
+                      static_cast<unsigned long long>(c.first + c.second));
+        out += b;
+    }
+    return out;
+}
+// Gate 47: per-position pool size classes. Each prologue's phase 1 counts into its own 64-byte block at the end of its
+// jobs chunk (kZcCtrOff; batch prep's words 0-3, phase 1's 4-8); when the recording resets (GPU done) the block is
+// folded into the global counters and the position's class set from the exact end its prologues reached (+1/16), as
+// the larger of its last two windows of 32 prologues (a single larger one raises it at once). An overflow (its end is
+// truncated, so not measured) raises the class one step and makes that class the position's floor, so each boundary
+// overflows at most once. A position not measured yet: 16 MiB (gate 47b).
+constexpr size_t kZcCtrOff = RootTableArena::kChunkBytes - 64u, kZcMetaOff = RootTableArena::kChunkBytes - 128u;
+struct ZcMeta {
+    uint64_t pos;
+    uint32_t cls, phase_b;
+    uint32_t frame; // gate 47c (passive): the recording frame it was lent in
+};
+// Gate 47c passive histogram (no behavior change). Steady state = recorded at least kZcSteadyAfter frames after the first
+// prologue. Bytes written per used prologue (non-overflowing; bins <4, 4-8, 8-16, 16-24, 24-32, 32-40, 40-48, 48-64
+// MiB) warm-up / steady; prologues that overflowed; frames a used prologue's slab is held (recording frame at reset less
+// the frame it was lent: 0..5+); per position its steady-state peak.
+constexpr uint32_t kZcSteadyAfter = 1500;
+std::atomic<uint64_t> g_hb[2][8], g_hb_ovf[2], g_hold[6];
+std::atomic<uint32_t> g_zc_first_frame{0};
+std::unordered_map<uint64_t, uint32_t> g_pos_steady_peak; // under g_size_mu
+std::atomic<uint32_t> g_steady_max_words{0}; // the largest steady-state end (words) any used prologue reached
+int zc_mib_bin(uint64_t bytes) {
+    const uint64_t m = bytes >> 20;
+    return m < 4 ? 0 : m < 8 ? 1 : m < 16 ? 2 : m < 24 ? 3 : m < 32 ? 4 : m < 40 ? 5 : m < 48 ? 6 : 7;
+}
+std::mutex g_size_mu;
+struct ZcPosSize {
+    uint8_t cls = 2, floor = 0;
+    uint16_t n = 0;
+    uint32_t win_peak = 0, prev_peak = 0;
+};
+std::unordered_map<uint64_t, ZcPosSize> g_pos_class;
+uint64_t g_size_promotions = 0, g_size_demotions = 0, g_size_overflow_steps = 0;
+constexpr uint32_t kZcDefaultClass = 2;
+// per phase: [0] prologues recorded, [1] used, [2] refused (cap), [3] overflow index runs, [4] overflow pool groups,
+// [5] pool bytes lent, [6] prologues folded
+std::atomic<uint64_t> g_ph[2][7];
+uint32_t zc_class_of(uint64_t bytes) {
+    uint32_t c = 0;
+    while (c + 1u < VkDeviceContext::kPersistentClasses && VkDeviceContext::persistent_class_bytes(c) < bytes)
+        ++c;
+    return c;
+}
+void zc_fold(const uint8_t* chunk) {
+    uint32_t w[16];
+    for (int i = 0; i < 16; ++i)
+        w[i] = reinterpret_cast<const volatile uint32_t*>(chunk + kZcCtrOff)[i];
+    ZcMeta m;
+    std::memcpy(&m, chunk + kZcMetaOff, sizeof m);
+    if (g_split_ctr.cpu) {
+        auto* g = const_cast<uint32_t*>(reinterpret_cast<const volatile uint32_t*>(g_split_ctr.cpu));
+        for (int i : {0, 2, 3, 4, 6, 7, 8})
+            if (w[i])
+                __atomic_fetch_add(&g[i], w[i], __ATOMIC_RELAXED);
+        for (int i : {1, 5}) {
+            uint32_t cur = __atomic_load_n(&g[i], __ATOMIC_RELAXED);
+            while (w[i] > cur && !__atomic_compare_exchange_n(&g[i], &cur, w[i], true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            }
+        }
+    }
+    const int ph = m.phase_b ? 1 : 0;
+    {   // gate 47c passive histogram
+        const uint32_t first = g_zc_first_frame.load(std::memory_order_relaxed);
+        const int st = (first && m.frame >= first + kZcSteadyAfter) ? 1 : 0;
+        if (w[3]) { // a used prologue (groups emitted)
+            if (w[4])
+                g_hb_ovf[st].fetch_add(1, std::memory_order_relaxed);
+            else
+                g_hb[st][zc_mib_bin(uint64_t(w[5]) * 4u)].fetch_add(1, std::memory_order_relaxed);
+            const uint32_t now = g_acc_frame;
+            g_hold[std::min<uint32_t>(now > m.frame ? now - m.frame : 0u, 5u)].fetch_add(1, std::memory_order_relaxed);
+            if (st && !w[4] && m.pos) {
+                std::lock_guard<std::mutex> lock(g_size_mu);
+                uint32_t& pk = g_pos_steady_peak[m.pos];
+                pk = std::max(pk, w[5]);
+                if (w[5] > g_steady_max_words.load(std::memory_order_relaxed))
+                    g_steady_max_words.store(w[5], std::memory_order_relaxed);
+            }
+        }
+    }
+    g_ph[ph][3].fetch_add(w[0], std::memory_order_relaxed);
+    g_ph[ph][4].fetch_add(w[4], std::memory_order_relaxed);
+    g_ph[ph][6].fetch_add(1, std::memory_order_relaxed);
+    if (!m.pos || m.cls >= VkDeviceContext::kPersistentClasses)
+        return;
+    auto class_for = [](uint32_t words) {
+        return zc_class_of(std::min<uint64_t>(64u + uint64_t(words) * 4u + uint64_t(words) / 4u, // +1/16
+                                              VkDeviceContext::kPersistentSlabBytes));
+    };
+    std::lock_guard<std::mutex> lock(g_size_mu);
+    ZcPosSize& p = g_pos_class[m.pos];
+    if (w[4]) { // overflowed at class m.cls: one step up, and never below that again
+        const uint8_t up = uint8_t(std::min(VkDeviceContext::kPersistentClasses - 1u, m.cls + 1u));
+        p.floor = std::max(p.floor, up);
+        if (up > p.cls) {
+            p.cls = up;
+            ++g_size_overflow_steps;
+        }
+        return;
+    }
+    p.win_peak = std::max(p.win_peak, w[5]);
+    uint8_t c;
+    if (++p.n >= 32u) {
+        const uint32_t pk = std::max(p.win_peak, p.prev_peak);
+        p.prev_peak = p.win_peak;
+        p.win_peak = 0;
+        p.n = 0;
+        c = uint8_t(std::max<uint32_t>(class_for(pk), p.floor));
+    } else
+        c = uint8_t(std::max<uint32_t>(std::max<uint32_t>(class_for(w[5]), p.cls), p.floor)); // within a window: only up
+    if (c > p.cls)
+        ++g_size_promotions;
+    else if (c < p.cls)
+        ++g_size_demotions;
+    p.cls = c;
 }
 std::string cov_text() {
     std::lock_guard<std::mutex> lock(g_cov_mu);
@@ -381,11 +515,25 @@ void Translator::zc_retire() {
         for (const auto& [k, v] : n)
             g_layout_peak[k] = std::max(g_layout_peak[k], v);
     }
+    if (zc_.used_draws)
+        g_ph[zc_.phase_b ? 1 : 0][1].fetch_add(1, std::memory_order_relaxed);
     if (!zc_.pos)
         return;
     std::lock_guard<std::mutex> lock(g_pos_mu);
     auto& u = g_pos_use[zc_.pos];
     (zc_.used_draws ? u.first : u.second)++;
+    const bool fd = g_fd_pos.count(zc_.pos) != 0;
+    if (fd) {
+        ++g_fd_prologues;
+        g_fd_used += zc_.used_draws ? 1u : 0u;
+    }
+    if (fd && u.first + u.second >= 16 && u.first * 2 < u.second) { // a first-draw position used under half the time
+        g_pos.erase(zc_.pos);
+        g_fd_pos.erase(zc_.pos);
+        g_fd_banned.insert(zc_.pos);
+        g_pos_use.erase(zc_.pos);
+        return;
+    }
     if (u.first == 0 && u.second >= 16) { // never used: stop recording prologues there
         g_pos.erase(zc_.pos);
         std::fprintf(stderr, "[gfx] split geometry (zero-cut): retired prologue position %016llx (16 prologues, no draw)\n",
@@ -426,7 +574,7 @@ int Translator::zc_store_free(const void* pso) {
 
 // Right after a dispatch, at a position that preceded a stretch: phase 1 for the stretch to come,
 // pre-recorded in line (no new segment) with its jobs filled as the stretch's draws are recorded.
-void Translator::zc_record_prologue() {
+void Translator::zc_record_prologue(uint64_t pos) {
     if (!binder_ || !rec_) // gate 39: a list-start prologue before the list bound any root state
         return;
     flush_cs_run_if_active(); // the writer dispatch itself in the buffer first (a held / batched dispatch)
@@ -451,25 +599,71 @@ void Translator::zc_record_prologue() {
             g_split_ctr.chunk.store(ch, std::memory_order_release);
         }
     }
+    {   // gate 45: phase 1 dereferences the block's global words (range word at 120, zero span at 128); a graphics block
+        // not yet prepared in this recording has them zero (the first-draw fault, Xid 31 reading 0x0): no prologue
+        alignas(8) uint8_t ref[kPushDataBytes];
+        std::memcpy(ref, binder_->push_block_data(false), sizeof ref);
+        uint64_t bases[2];
+        std::memcpy(bases, ref, 16);
+        if (!bases[0] && !bases[1])
+            std::memcpy(ref + 120, static_cast<const uint8_t*>(binder_->push_block_data(true)) + 120, kPushDataBytes - 120);
+        uint64_t words[2];
+        std::memcpy(words, ref + 120, 16);
+        if (!words[0] || !words[1]) {
+            static std::atomic<uint64_t> refused{0};
+            const uint64_t n = refused.fetch_add(1, std::memory_order_relaxed);
+            if (n < 4 || (n & (n - 1)) == 0)
+                std::fprintf(stderr, "[gfx] split geometry (zero-cut): no prologue, the push block's global words are not "
+                                     "set yet (%llu so far)\n", static_cast<unsigned long long>(n + 1));
+            return;
+        }
+    }
     acc_sample(rec_->closed_frame);
     ensure_cb_open();
     RootTableArena& arena = ctx_.root_tables();
     zc_retire();
     zc_ = {};
     zc_img_written_ = false;
-    // the pool: one persistent fixed-size slab (no slab under the cap: no prologue, the draws stay whole)
-    const uint32_t pool_words = std::min<uint32_t>(split_pool_words(), uint32_t((VkDeviceContext::kPersistentSlabBytes - 64u) / 4u));
-    uint64_t pool_off = 0;
-    const VkBuffer pool_buf = ctx_.recording_persistent_scratch(*rec_, 64u + uint64_t(pool_words) * 4u, pool_off, zc_.pool_bda);
+    zc_.pos = pos;
+    zc_.phase_b = ab_phase_b(rec_->closed_frame);
+    const int ph = zc_.phase_b ? 1 : 0;
+    // the pool: one persistent slab of the position's size class (gate 47; a position not yet measured: the class of the
+    // global high-water mark); no slab under the cap: no prologue, the draws stay whole
+    (void)split_pool_words(); // the global high-water mark (log, the cut path)
+    uint32_t cls = kZcDefaultClass;
+    if (pos) {
+        std::lock_guard<std::mutex> lock(g_size_mu);
+        const auto it = g_pos_class.find(pos);
+        if (it != g_pos_class.end())
+            cls = it->second.cls;
+    }
+    uint64_t pool_off = 0, pool_cap = 0;
+    const VkBuffer pool_buf = ctx_.recording_persistent_scratch(*rec_, VkDeviceContext::persistent_class_bytes(cls),
+                                                                pool_off, zc_.pool_bda, &pool_cap);
     if (!pool_buf) {
         zc_ = {};
+        g_ph[ph][2].fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(g_acc_mu);
         ++g_acc_pool_refused;
         return;
     }
+    const uint32_t pool_words = uint32_t((pool_cap - 64u) / 4u);
+    g_ph[ph][0].fetch_add(1, std::memory_order_relaxed);
+    g_ph[ph][5].fetch_add(pool_cap, std::memory_order_relaxed);
     const uint32_t jobs_chunk = arena.take();
-    rec_->on_reset.push_back([&arena, jobs_chunk] { arena.give_back(jobs_chunk); });
     zc_.jobs_cpu = arena.cpu(jobs_chunk);
+    {   // gate 47: the prologue's own counter block and its position (folded when the recording resets)
+        std::memset(zc_.jobs_cpu + kZcMetaOff, 0, 128);
+        const uint32_t fr = rec_->closed_frame;
+        uint32_t expect = 0;
+        g_zc_first_frame.compare_exchange_strong(expect, fr ? fr : 1u, std::memory_order_relaxed);
+        const ZcMeta m{pos, zc_class_of(pool_cap), zc_.phase_b ? 1u : 0u, fr};
+        std::memcpy(zc_.jobs_cpu + kZcMetaOff, &m, sizeof m);
+    }
+    rec_->on_reset.push_back([&arena, jobs_chunk] {
+        zc_fold(arena.cpu(jobs_chunk));
+        arena.give_back(jobs_chunk);
+    });
     const uint64_t jobs_bda = arena.gpu(jobs_chunk);
     const uint32_t max_wg = split_index_entries(256);
     struct SlotCmd {
@@ -503,7 +697,7 @@ void Translator::zc_record_prologue() {
             const VkBuffer map_buf = ctx_.recording_indirect_scratch(*rec_, 256u + uint64_t(max_wg) * 8u, map_off, s.map_bda);
             if (!map_buf || !s.idx_bda || !pool_buf)
                 stop_close("split geometry (zero-cut): no scratch for a slot");
-            const BatchPrepJob job{s.args_bda, s.inst_bda, s.map_bda + 256u, s.map_bda, g_split_ctr.gpu, 0u, 1u,
+            const BatchPrepJob job{s.args_bda, s.inst_bda, s.map_bda + 256u, s.map_bda, jobs_bda + kZcCtrOff, 0u, 1u,
                                    max_wg, 2u, pool_words, 0u};
             std::memcpy(zc_.jobs_cpu + size_t(i) * sizeof(BatchPrepJob), &job, sizeof job);
             cmds.push_back({map_buf, map_off});
@@ -638,8 +832,67 @@ void Translator::zc_record_prologue() {
                      static_cast<unsigned long long>(p_early), g_acc_prologues / frames);
         std::fprintf(stderr, "[gfx] split geometry: async blockers by first mark:%s\n", top_culprits().c_str());
         std::lock_guard<std::mutex> l(g_pos_mu);
-        std::fprintf(stderr, "[gfx] split geometry (zero-cut): coverage by mesh program:%s; positions known %zu\n",
-                     cov_text().c_str(), g_pos.size());
+        std::fprintf(stderr, "[gfx] split geometry (zero-cut): coverage by mesh program:%s; positions known %zu "
+                     "(first-draw %zu, retired %zu; first-draw prologues %llu, used %llu)\n",
+                     cov_text().c_str(), g_pos.size(), g_fd_pos.size(), g_fd_banned.size(),
+                     static_cast<unsigned long long>(g_fd_prologues), static_cast<unsigned long long>(g_fd_used));
+        if (g_acc_prologues % 3000u != 0u) // the per-phase, slab and histogram lines (cumulative): every 3000 prologues
+            return;
+        uint32_t cc[6], cu[6];
+        uint64_t trims = 0;
+        ctx_.persistent_scratch_classes(cc, cu, &trims);
+        size_t sized;
+        uint64_t promos, demos, ovsteps;
+        uint32_t pc[6] = {};
+        {
+            std::lock_guard<std::mutex> l2(g_size_mu);
+            sized = g_pos_class.size();
+            promos = g_size_promotions;
+            demos = g_size_demotions;
+            ovsteps = g_size_overflow_steps;
+            for (const auto& [k, v] : g_pos_class)
+                ++pc[std::min<uint32_t>(v.cls, 5u)];
+        }
+        auto L = [](int p, int i) { return static_cast<unsigned long long>(g_ph[p][i].load(std::memory_order_relaxed)); };
+        std::fprintf(stderr, "[gfx] split geometry (zero-cut) by phase: frame %u; A: prologues %llu used %llu refused (cap) "
+                             "%llu folded %llu overflow index %llu groups %llu lent %.0f MiB; B: prologues %llu used %llu "
+                             "refused (cap) %llu folded %llu overflow index %llu groups %llu lent %.0f MiB; slabs by class "
+                             "4/8/16/32/44/64 MiB: %u(%u) %u(%u) %u(%u) %u(%u) %u(%u) %u(%u); positions sized %zu (by class %u "
+                             "%u %u %u %u %u), promotions %llu demotions %llu overflow steps %llu; slabs trimmed under cap pressure %llu\n",
+                     g_acc_frame, L(0, 0), L(0, 1), L(0, 2), L(0, 6), L(0, 3), L(0, 4), L(0, 5) / 1048576.0, L(1, 0), L(1, 1),
+                     L(1, 2), L(1, 6), L(1, 3), L(1, 4), L(1, 5) / 1048576.0, cc[0], cu[0], cc[1], cu[1], cc[2], cu[2],
+                     cc[3], cu[3], cc[4], cu[4], cc[5], cu[5], sized, pc[0], pc[1], pc[2], pc[3], pc[4], pc[5],
+                     static_cast<unsigned long long>(promos), static_cast<unsigned long long>(demos),
+                     static_cast<unsigned long long>(ovsteps), static_cast<unsigned long long>(trims));
+        {   // gate 47c passive histogram
+            auto H = [](int st, int b) { return static_cast<unsigned long long>(g_hb[st][b].load(std::memory_order_relaxed)); };
+            auto D = [](int b) { return static_cast<unsigned long long>(g_hold[b].load(std::memory_order_relaxed)); };
+            uint32_t pp[8] = {}, pinned = 0, steady_pos = 0;
+            {
+                std::lock_guard<std::mutex> l3(g_size_mu);
+                for (const auto& [k, pk] : g_pos_steady_peak) {
+                    ++steady_pos;
+                    ++pp[zc_mib_bin(uint64_t(pk) * 4u)];
+                    const auto it = g_pos_class.find(k);
+                    const uint32_t need = zc_class_of(64u + uint64_t(pk) * 4u);
+                    if (it != g_pos_class.end() && it->second.cls > need && it->second.floor >= it->second.cls)
+                        ++pinned; // held above its steady need by an overflow floor
+                }
+            }
+            std::fprintf(stderr, "[gfx] split geometry (zero-cut) peak histogram: frame %u (steady from %u); bytes per used "
+                                 "prologue <4/4-8/8-16/16-24/24-32/32-40/40-48/48-64 MiB: warm-up %llu %llu %llu %llu %llu "
+                                 "%llu %llu %llu ovf %llu; steady %llu %llu %llu %llu %llu %llu %llu %llu ovf %llu; slab held "
+                                 "frames 0/1/2/3/4/5+: %llu %llu %llu %llu %llu %llu; positions' steady peaks (%u): %u %u %u "
+                                 "%u %u %u %u %u; floor-pinned above steady need %u; steady raw max %.2f MiB\n",
+                         g_acc_frame, g_zc_first_frame.load() + kZcSteadyAfter, H(0, 0), H(0, 1), H(0, 2), H(0, 3),
+                         H(0, 4), H(0, 5), H(0, 6), H(0, 7), static_cast<unsigned long long>(g_hb_ovf[0].load()), H(1, 0),
+                         H(1, 1), H(1, 2), H(1, 3), H(1, 4), H(1, 5), H(1, 6), H(1, 7),
+                         static_cast<unsigned long long>(g_hb_ovf[1].load()), D(0), D(1), D(2), D(3), D(4), D(5),
+                         steady_pos, pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], pp[7], pinned,
+                         g_steady_max_words.load() * 4.0 / 1048576.0);
+        }
+        std::fprintf(stderr, "[gfx] split geometry (zero-cut) coverage phase A:%s\n", cov_phase_text(0).c_str());
+        std::fprintf(stderr, "[gfx] split geometry (zero-cut) coverage phase B:%s\n", cov_phase_text(1).c_str());
     }
 }
 
@@ -683,7 +936,7 @@ void Translator::zc_add_draw(const SplitTwin& twin, uint64_t ind_bda, uint64_t o
         }
         out_push[0] = s.inst_bda + uint64_t(s.n - 1) * sizeof r;
         out_push[1] = 0;
-        cov_note(twin.ms_hash, true);
+        cov_note(twin.ms_hash, true, zc_.phase_b);
         if (zc_.used_draws++ == 0) {
             std::lock_guard<std::mutex> lock(g_acc_mu);
             ++g_acc_used_prologues;
@@ -703,9 +956,27 @@ void Translator::split_before_op(int kind, const char* what) {
     if (zc_pending_) { // an armed cluster of dispatches: the prologue goes in at the first command that is not one
         if (kind != 1 && binder_) { // (at a list's start the root binder may not exist yet: stay pending until it does)
             zc_pending_ = false;
-            zc_record_prologue();
-            zc_.pos = zc_pending_sig_;
+            zc_record_prologue(zc_pending_sig_);
         }
+    }
+    if (kind == 0 && zc_first_op_) { // the list's first draw: a first-draw position if no dispatch came before it
+        zc_first_op_ = false;
+        // on by default (GFX_SPLIT_FIRSTDRAW=0: off). Gate 42's MMU fault (Xid 31 reading 0x0) was a graphics block not
+        // yet prepared; gate 45 fixed it (bind_arguments before the prologue, and the prologue's fail-closed guard)
+        static const bool firstdraw = [] {
+            const char* e = std::getenv("GFX_SPLIT_FIRSTDRAW");
+            return !(e && *e == '0');
+        }();
+        if (firstdraw && split_zerocut_mode() && rec_ && st_.pso && binder_ && !compute_family_ && !rendering_ && zc_keys_.empty() &&
+            !zc_.active && !zc_pending_) {
+            zc_fd_key_ = ((uint64_t(reinterpret_cast<uintptr_t>(st_.pso)) * 0x9e3779b97f4a7c15ull) ^
+                          (uint64_t(cur_pass_id_) * 0xbf58476d1ce4e5b9ull) ^ 0xfd00000000000000ull) | 1u;
+            // armed: the prologue goes in inside the draw's own handling, after prepare_work_op settled the segment
+            // (a split owed after DLSS, an RT op or a signal; deferred barriers): zc_first_draw_prologue
+            zc_fd_fire_ = ab_phase_b(rec_->closed_frame) && pos_armed(zc_fd_key_);
+        }
+    } else if (zc_fd_fire_) {
+        zc_fd_fire_ = false; // the first draw was not a mesh ExecuteIndirect: no first-draw prologue in this list
     }
     if (split_cull_seg_ == UINT32_MAX || split_cull_dirty_)
         return;
@@ -817,6 +1088,16 @@ void Translator::split_cull_cut() {
 
 // Zero-cut: whether this split-eligible draw takes a slot; if not, it stays whole and the position of the last learned
 // writer before it is learned (a prologue goes there from the next frames).
+// The list's first draw, a mesh ExecuteIndirect at an armed first-draw position: its prologue, recorded after the draw's
+// prepare_work_op and before the draw opens a render pass (gate 42).
+void Translator::zc_first_draw_prologue() {
+    zc_fd_fire_ = false;
+    if (rendering_ || zc_.active || compute_family_ || !rec_)
+        return;
+    bind_arguments(false); // gate 45: the graphics block prepared (global words, heap bases) before the prologue reads it
+    zc_record_prologue(zc_fd_key_);
+}
+
 bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
     if (!(info_.split && info_.mesh && c->max_count == 1u && !c->count_address && stride >= 12u && !capturing_ &&
           !sentinel_on_ && statistics_queries_ == 0 && !compute_family_ && rec_ != nullptr))
@@ -826,7 +1107,7 @@ bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
     note_twin(info_.split);
     if (zc_take(*info_.split))
         return true;
-    cov_note(info_.split->ms_hash, false);
+    cov_note(info_.split->ms_hash, false, ab_phase_b(rec_->closed_frame));
     {
         int why = 0;
         if (zc_.active) {
@@ -850,6 +1131,17 @@ bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
     }
     if (zc_last_disp_sig_ && (!zc_.active || split_cull_dirty_)) // no clean prologue: one after the last dispatch next time
         pos_learn(zc_last_disp_sig_, cur_pass_id_);
+    else if (!zc_last_disp_sig_ && zc_fd_key_ && !zc_.active) { // no dispatch in the list: one at its first draw
+        bool learn;
+        {
+            std::lock_guard<std::mutex> lock(g_pos_mu);
+            learn = !g_fd_banned.count(zc_fd_key_);
+            if (learn)
+                g_fd_pos.insert(zc_fd_key_);
+        }
+        if (learn)
+            pos_learn(zc_fd_key_, cur_pass_id_);
+    }
     std::lock_guard<std::mutex> lock(g_acc_mu);
     ++g_acc_whole;
     return false;

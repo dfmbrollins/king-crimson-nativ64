@@ -38,6 +38,7 @@ struct DeviceScratchSlab {
     uint32_t in_flight = 0;
     VkMemoryPropertyFlags memory_props = 0;
     uint64_t generation = 0; // perf-frametime: persistent slabs: bumped on every return (a stale return is ignored)
+    uint32_t lent_refs = 0;  // gate 47b: recordings still holding a return callback for it (no trim while > 0)
 };
 
 struct DepthCopyPipeEntry {

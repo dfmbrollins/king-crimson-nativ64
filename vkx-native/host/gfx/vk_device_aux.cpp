@@ -54,7 +54,7 @@ struct VkDeviceContext::DeviceAuxState {
     // clears every fresh allocation with a copy engine).
     std::mutex persist_mutex;
     std::vector<vk_detail::DeviceScratchSlab*> persist_slabs;
-    std::atomic<uint64_t> persist_allocs{0}, persist_bytes{0}, persist_refusals{0}, persist_early{0};
+    std::atomic<uint64_t> persist_allocs{0}, persist_bytes{0}, persist_refusals{0}, persist_early{0}, persist_trims{0};
 
     std::mutex depth_copy_mutex;
     std::vector<vk_detail::DepthCopyPipeEntry> depth_copy_pipelines;
@@ -247,31 +247,77 @@ void VkDeviceContext::release_device_scratch(DeviceScratchSlab* slab) {
 }
 
 VkBuffer VkDeviceContext::recording_persistent_scratch(Recording& rec, uint64_t bytes, uint64_t& offset,
-                                                       uint64_t& device_address) {
+                                                       uint64_t& device_address, uint64_t* capacity) {
+    // gate 47/48: size classes (4, 8, 16, 32, 44, 64 MiB), freed only under cap pressure (a steady demand allocates nothing)
+    uint32_t cls = 0;
+    while (cls + 1u < kPersistentClasses && persistent_class_bytes(cls) < bytes)
+        ++cls;
+    const uint64_t cap = persistent_class_bytes(cls);
+    // a hard cap on the slabs' VRAM (GFX_SPLIT_POOL_CAP_MB, default 1536)
+    static const uint64_t cap_bytes = [] {
+        const char* e = std::getenv("GFX_SPLIT_POOL_CAP_MB");
+        const long n = e ? std::strtol(e, nullptr, 10) : 0;
+        return uint64_t(n >= 64 && n <= 4096 ? n : 1536) << 20;
+    }();
     DeviceScratchSlab* slab = nullptr;
-    {
+    bool make = false;
+    std::vector<DeviceScratchSlab*> trimmed;
+    if (bytes <= kPersistentSlabBytes) {
         std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
+        // a free slab of the class, or up to two classes larger (best fit)
         for (DeviceScratchSlab* s : device_aux_->persist_slabs)
-            if (!s->in_flight && s->capacity >= bytes && (!slab || s->capacity < slab->capacity))
+            if (!s->in_flight && s->capacity >= cap && s->capacity <= cap * 4u && (!slab || s->capacity < slab->capacity))
                 slab = s;
+        // none: a new one of the class under the cap; past the cap, any larger free slab
+        if (!slab && device_aux_->persist_bytes.load(std::memory_order_relaxed) + cap <= cap_bytes) {
+            make = true;
+            device_aux_->persist_bytes.fetch_add(cap, std::memory_order_relaxed); // reserved under the lock
+        }
+        if (!slab && !make)
+            for (DeviceScratchSlab* s : device_aux_->persist_slabs)
+                if (!s->in_flight && s->capacity >= bytes && (!slab || s->capacity < slab->capacity))
+                    slab = s;
+        if (!slab && !make) {
+            // gate 47b, cap pressure and no idle slab big enough: free idle smaller slabs no recording still holds
+            // (smallest first) if that makes room for one of the class
+            std::vector<DeviceScratchSlab*> idle;
+            for (DeviceScratchSlab* s : device_aux_->persist_slabs)
+                if (!s->in_flight && !s->lent_refs && s->capacity < cap)
+                    idle.push_back(s);
+            std::sort(idle.begin(), idle.end(), [](auto* a, auto* b) { return a->capacity < b->capacity; });
+            const uint64_t have = device_aux_->persist_bytes.load(std::memory_order_relaxed);
+            uint64_t freed = 0;
+            size_t n = 0;
+            while (n < idle.size() && have - freed + cap > cap_bytes)
+                freed += idle[n++]->capacity;
+            if (have - freed + cap <= cap_bytes) {
+                trimmed.assign(idle.begin(), idle.begin() + ptrdiff_t(n));
+                auto& v = device_aux_->persist_slabs;
+                for (DeviceScratchSlab* s : trimmed)
+                    v.erase(std::remove(v.begin(), v.end(), s), v.end());
+                device_aux_->persist_bytes.fetch_sub(freed, std::memory_order_relaxed);
+                device_aux_->persist_bytes.fetch_add(cap, std::memory_order_relaxed);
+                device_aux_->persist_trims.fetch_add(n, std::memory_order_relaxed);
+                make = true;
+            }
+        }
         if (slab)
             slab->in_flight = 1;
     }
+    for (DeviceScratchSlab* s : trimmed) { // idle and released by every recording that held it: the GPU is done with it
+        vkDestroyBuffer(device_, s->buffer, nullptr);
+        gpu_memory_.card().free(s->memory);
+        delete s;
+    }
+    if (!slab && !make) { // none free and the cap reached: the caller goes without (the stretch's draws stay whole)
+        device_aux_->persist_refusals.fetch_add(1, std::memory_order_relaxed);
+        offset = 0;
+        device_address = 0;
+        if (capacity)
+            *capacity = 0;
+        return VK_NULL_HANDLE;
+    }
     if (!slab) {
-        // fixed-size slabs under a hard cap on the list's VRAM (GFX_SPLIT_POOL_CAP_MB, default 1536): none free and the
-        // cap reached, the caller goes without (split geometry: the stretch's draws stay whole)
-        static const uint64_t cap_bytes = [] {
-            const char* e = std::getenv("GFX_SPLIT_POOL_CAP_MB");
-            const long n = e ? std::strtol(e, nullptr, 10) : 0;
-            return uint64_t(n >= 64 && n <= 4096 ? n : 1536) << 20;
-        }();
-        const uint64_t cap = kPersistentSlabBytes;
-        if (bytes > cap || device_aux_->persist_bytes.load(std::memory_order_relaxed) + cap > cap_bytes) {
-            device_aux_->persist_refusals.fetch_add(1, std::memory_order_relaxed);
-            offset = 0;
-            device_address = 0;
-            return VK_NULL_HANDLE;
-        }
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = cap;
         bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -311,15 +357,16 @@ VkBuffer VkDeviceContext::recording_persistent_scratch(Recording& rec, uint64_t 
         std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
         device_aux_->persist_slabs.push_back(s);
         device_aux_->persist_allocs.fetch_add(1, std::memory_order_relaxed);
-        device_aux_->persist_bytes.fetch_add(cap, std::memory_order_relaxed);
     }
     uint64_t gen;
     {
         std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
         gen = slab->generation;
+        ++slab->lent_refs;
     }
     rec.on_reset.push_back([this, slab, gen] {
         std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
+        --slab->lent_refs;
         if (slab->generation == gen) { // not already returned early (and lent again)
             slab->in_flight = 0;
             ++slab->generation;
@@ -327,7 +374,24 @@ VkBuffer VkDeviceContext::recording_persistent_scratch(Recording& rec, uint64_t 
     });
     offset = 0;
     device_address = slab->device_address;
+    if (capacity)
+        *capacity = slab->capacity;
     return slab->buffer;
+}
+
+void VkDeviceContext::persistent_scratch_classes(uint32_t count[6], uint32_t in_use[6], uint64_t* trims) const {
+    for (uint32_t i = 0; i < kPersistentClasses; ++i)
+        count[i] = in_use[i] = 0;
+    if (trims)
+        *trims = device_aux_->persist_trims.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
+    for (const DeviceScratchSlab* s : device_aux_->persist_slabs) {
+        uint32_t c = 0;
+        while (c + 1u < kPersistentClasses && persistent_class_bytes(c) < s->capacity)
+            ++c;
+        ++count[c];
+        in_use[c] += s->in_flight ? 1u : 0u;
+    }
 }
 
 void VkDeviceContext::persistent_scratch_return_early(VkBuffer buffer) {

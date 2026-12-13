@@ -977,6 +977,7 @@ class Translator final : public NativeRootViewResolver {
         uint64_t pos = 0; // the position (dispatch-history signature) it was recorded at
         VkBuffer pool_buf = VK_NULL_HANDLE;
         bool reset_flagged = false; // a slot's job carries the pool-header reset (its first draw)
+        bool phase_b = false;       // gate 47: the A/B phase it was recorded in (per-phase telemetry)
         std::vector<ZcSlot> slots;
         alignas(8) uint8_t push_ref[kPushDataBytes];
     };
@@ -988,6 +989,12 @@ class Translator final : public NativeRootViewResolver {
     bool zc_pending_ = false;       // an armed position's run is open: the prologue goes in when the run ends
     uint64_t zc_pending_sig_ = 0;
     bool zc_img_written_ = false;   // a draw writing images (no buffers) ran since the prologue
+    bool zc_first_op_ = true;       // the recording's first draw is still to come (first-draw positions)
+    uint64_t zc_fd_key_ = 0;        // this list's first-draw position (no dispatch before it, no render pass open), or 0
+    bool zc_fd_fire_ = false;       // that position is armed: the first draw's handler records the prologue
+  public:
+    void zc_first_draw_prologue();
+  private:
     void zc_retire();               // the current prologue's use counts toward its position
   public:
     void split_note_barrier();
@@ -1002,7 +1009,7 @@ class Translator final : public NativeRootViewResolver {
     void nvp_dispatch_end();
   private:
     VkCommandBuffer nvp_cb_ = VK_NULL_HANDLE;
-    void zc_record_prologue();
+    void zc_record_prologue(uint64_t pos);
     bool zc_take(const SplitTwin& twin);
     bool zc_draw(const CmdExecuteIndirect* c, uint32_t stride);
     void zc_add_draw(const SplitTwin& twin, uint64_t ind_bda, uint64_t out_push[2]);

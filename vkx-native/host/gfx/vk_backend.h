@@ -104,13 +104,25 @@ class VkDeviceContext {
     // Pooled GPU-only scratch buffer usable for indirect dispatch arguments (STORAGE | INDIRECT | BDA), kept until
     // `rec` is reset: the dense argument copy `indirect_args_prep_pipeline` writes (vk_translate_draws.cpp).
     VkBuffer recording_indirect_scratch(Recording& rec, uint64_t bytes, uint64_t& offset, uint64_t& device_address);
-    // perf-frametime: a whole persistent slab lent to `rec` until it resets (split geometry's record pools)
-    VkBuffer recording_persistent_scratch(Recording& rec, uint64_t bytes, uint64_t& offset, uint64_t& device_address);
+    // perf-frametime: a whole persistent slab lent to `rec` until it resets (split geometry's record pools). Slabs come
+    // in size classes (persistent_class_bytes: 4, 8, 16, 32, 44, 64 MiB); a request takes a free slab of its
+    // class (up to two classes larger) or a new one of its class under the cap. `capacity` (optional): the slab's size.
+    VkBuffer recording_persistent_scratch(Recording& rec, uint64_t bytes, uint64_t& offset, uint64_t& device_address,
+                                          uint64_t* capacity = nullptr);
     void persistent_scratch_stats(uint64_t& allocs, uint64_t& bytes, uint32_t& in_use, uint64_t& refusals,
                                   uint64_t& early) const;
+    // Slabs by size class (4, 8, 16, 32, 44, 64 MiB): count and in use; `trims`: idle smaller slabs freed under cap pressure.
+    void persistent_scratch_classes(uint32_t count[6], uint32_t in_use[6], uint64_t* trims = nullptr) const;
     // A slab whose prologue took no draw (so never writes it) goes back before the recording resets.
     void persistent_scratch_return_early(VkBuffer buffer);
-    static constexpr uint64_t kPersistentSlabBytes = 64ull << 20; // split pools: one fixed size, so slabs always fit
+    static constexpr uint64_t kPersistentSlabBytes = 64ull << 20;   // split pools: the largest size class
+    static constexpr uint64_t kPersistentMinSlabBytes = 4ull << 20; // the smallest
+    // gate 48: 44 MiB between 32 and 64 (g47c: every steady position peaked under 40 MiB; +1/16 headroom fits 44)
+    static constexpr uint32_t kPersistentClasses = 6;
+    static constexpr uint64_t persistent_class_bytes(uint32_t c) noexcept {
+        constexpr uint64_t kMiB[kPersistentClasses] = {4, 8, 16, 32, 44, 64};
+        return kMiB[c < kPersistentClasses ? c : kPersistentClasses - 1] << 20;
+    }
     VkPipeline indirect_args_prep_pipeline();
     VkPipeline indirect_batch_prep_pipeline();
     using DeviceScratchStats = vk_detail::DeviceScratchStats;
