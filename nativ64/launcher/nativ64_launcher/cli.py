@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import WINDOW_TITLE, compose, desktop, history, paths, ziplogs
+from . import WINDOW_TITLE, compose, dependencies, desktop, history, paths, ziplogs
 from .core import Core, PAD_PREFERENCE, larp_binary, picker_rows, use_larp
 from .larp_saves import Importer
 from .paths import mask_user
@@ -63,6 +63,7 @@ def follow_prepare(core: Core, out, poll: float = 0.2) -> int:
     progress = Progress()
     offset, rest = 0, b""
     stopping = gone = False
+    missing = None
     while True:
         try:
             try:
@@ -77,9 +78,13 @@ def follow_prepare(core: Core, out, poll: float = 0.2) -> int:
             for raw in lines:
                 line = raw.decode("utf-8", "replace")
                 progress.feed(line)
+                if "cannot open shared object file" in line:
+                    missing = dependencies.detect(line) or missing
                 if not line.startswith("exit "):
                     print(mask_user(line), file=out, flush=True)
             if progress.exit is not None:
+                if progress.exit and missing:
+                    print(missing.message, file=out)
                 core.preparer.finish()  # the card record of a prepare that did everything
                 return progress.exit
             if not core.preparer.running():
@@ -147,6 +152,9 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         try:
             from .gui import run_gui
         except ImportError as e:
+            if missing := dependencies.detect(str(e)):
+                print(missing.message, file=err)
+                return 1
             if e.name != "PySide6" and not (e.name or "").startswith("PySide6."):
                 raise
             print("The launcher window needs PySide6 and Python 3.11 or newer.\n"
@@ -284,6 +292,8 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         code, text = core.list_pads(picker=True)
         if code:
             print(mask_user(text), file=err)
+            if missing := dependencies.detect(text):
+                print(missing.message, file=err)
             return 1
         rows = picker_rows(text, a.show_all_devices)
         for pad in rows:
@@ -291,13 +301,12 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         if not rows:
             print("No controllers found.", file=out)
         return 0
-    if a.list_pads:
-        code, text = core.list_pads()
+    if a.list_pads or a.check:
+        code, text = core.list_pads() if a.list_pads else core.check()
         print(mask_user(text.rstrip()), file=out)
-        return 0 if code == 0 else 1
-    if a.check:
-        code, text = core.check()
-        out.write(mask_user(text))
-        print(f"check: exit {code}", file=out)
+        if code and (missing := dependencies.detect(text)):
+            print(missing.message, file=out)
+        if a.check:
+            print(f"check: exit {code}", file=out)
         return 0 if code == 0 else 1
     return 0

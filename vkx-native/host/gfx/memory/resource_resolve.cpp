@@ -352,14 +352,14 @@ GpuMemory::CommittedBufferInfo GpuMemory::create_committed_buffer(uint64_t bytes
         sc = StorageClass::DeviceOnly;
     } else {
         // Upload: mapped device-local BAR memory when available on discrete GPUs, else host-visible coherent.
-        if (!m.unified_memory && m.rebar_type != UINT32_MAX && (req.memoryTypeBits & (1u << m.rebar_type))) {
+        if (!m.small_bar_host && !m.unified_memory && m.rebar_type != UINT32_MAX && (req.memoryTypeBits & (1u << m.rebar_type))) {
             mem_type = m.rebar_type;
             mem_class = MemClass::Shared;
         } else {
             mem_type = m.host_cached_type;
             mem_class = MemClass::Internal;
         }
-        sc = StorageClass::MappedCard;
+        sc = m.small_bar_host ? StorageClass::HostHeap : StorageClass::MappedCard;
     }
     if (mem_type == UINT32_MAX || !(req.memoryTypeBits & (1u << mem_type))) {
         const VkMemoryPropertyFlags want =
@@ -1121,16 +1121,18 @@ void GpuMemory::set_async_unmap_pending_count(uint32_t count) noexcept {
 }
 
 bool GpuMemory::gpu_pages_mapped(uint64_t alias_va, const uint64_t* frame_ids, size_t count, uint64_t unmap_seq,
-                                 std::vector<std::pair<uint64_t, uint64_t>>* out_changed_mapped_runs) {
+                                 std::vector<std::pair<uint64_t, uint64_t>>* out_changed_mapped_runs,
+                                 uint64_t submit_seq) {
     std::vector<uint64_t> vas(count);
     for (size_t i = 0; i < count; ++i)
         vas[i] = alias_va + i * kPage;
-    return gpu_pages_mapped_scatter(vas.data(), frame_ids, count, unmap_seq, out_changed_mapped_runs);
+    return gpu_pages_mapped_scatter(vas.data(), frame_ids, count, unmap_seq, out_changed_mapped_runs, submit_seq);
 }
 
 bool GpuMemory::gpu_pages_mapped_scatter(const uint64_t* alias_vas, const uint64_t* frame_ids, size_t count,
                                          uint64_t unmap_seq,
-                                         std::vector<std::pair<uint64_t, uint64_t>>* out_changed_mapped_runs) {
+                                         std::vector<std::pair<uint64_t, uint64_t>>* out_changed_mapped_runs,
+                                         uint64_t submit_seq) {
     if (out_changed_mapped_runs)
         out_changed_mapped_runs->clear();
     Impl& m = *impl_;
@@ -1228,7 +1230,7 @@ bool GpuMemory::gpu_pages_mapped_scatter(const uint64_t* alias_vas, const uint64
                 if (old && f)
                     any_replaced = true;
                 ++rs->mirror_bind_gen;
-                m.set_bound_locked(rs, page, f);
+                m.set_bound_locked(rs, page, f, submit_seq);
             }
             if (!f && m.unmap_listener) {
                 if (!seq)
@@ -1313,7 +1315,7 @@ bool GpuMemory::gpu_pages_mapped_scatter(const uint64_t* alias_vas, const uint64
                     m.note_arena_page_released_locked(page * kPage, f);
                 }
                 ++rs->mirror_bind_gen;
-                m.set_bound_locked(rs, page, 0);
+                m.set_bound_locked(rs, page, 0, submit_seq, AliasPageHistory::Event::Rollback);
             }
         }
     }

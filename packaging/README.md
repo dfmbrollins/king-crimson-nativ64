@@ -23,10 +23,11 @@ You do not need `build.sh`. From this unpacked folder:
 1. Run `./run.sh` to open the launcher. On **Play**, click **Choose game folder…** and select
    the folder containing `MicrosoftGame.config`.
 2. Choose a profile for your card and screen, then **Load**. The default engine is **vkx** on
-   GeForce RTX 50-series cards and **larp** elsewhere. A saved engine choice takes precedence.
+   AMD and NVIDIA cards. Choose **larp** on Play as a fallback. A saved engine choice takes precedence.
    - **Prepare** (Settings > Advanced) builds the shader cache — optional, less first-run stutter.
    - **Saves** (Settings > Advanced) imports saves from a Wine prefix.
    - Graphics card, upscaler, render scale and frame cap are under **Settings**.
+   - The optional **Owned products** page starts empty. Enter only IDs for add-ons you own.
    - Press **Play**.
 
    Optionally run `./run.sh --self-check` first: it checks the package without reading game
@@ -43,8 +44,13 @@ The launcher keeps settings in `~/.config/nativ64-launcher/`, run logs and cache
 
 ## Reporting a problem
 
-For vkx, load `vkx diagnostics` to enable GPU memory checks, full breadcrumbs, frame timing
-and the hang watcher. For larp, load `NVIDIA diagnostics` or `AMD diagnostics`.
+**RTX 30 and 40 series support is alpha. Please send logs from `vkx RTX 30/40 diagnostics`.**
+Load that profile, run Prepare and try the same scene. On Play, click **Zip logs for a report**
+and review the ZIP before attaching it to your issue. Successful runs help too. Only use the
+shader diagnostics profile for a second pass. Return to a normal play profile afterwards.
+
+For other vkx reports use `vkx diagnostics` on NVIDIA or `vkx AMD diagnostics` on Radeon.
+For larp, load `NVIDIA diagnostics` or `AMD diagnostics`.
 See [Reporting a problem](GUIDE.md#reporting-a-problem).
 `./run.sh --zip-logs` packs the newest run's logs for a bug report. `./run.sh --help` lists
 every option.
@@ -60,6 +66,7 @@ every option.
   it by default and fall back to FSR 3.1. Choose FSR 3.1 directly to skip the sidecar.
 - `nativ64/target/shader-replace/`: larp's replacement shaders, compiled
 - `lib/vkx-shaders/`: the donated renderer's custom shader pack (vkx **Shaders = Custom**)
+- `nativ64/target/larp/release/lib/`: Intel XeSS, XeFG, Radeon preset M and Radeon frame generation runtimes
 - `lib/dlss-nr/`: drop-in folder for your own `nvngx_dlssnr.dll` (DLSS 5 neural rendering; not
   bundled — NVIDIA's binary, no redistribution licence). See GUIDE.md.
 - `nativ64/launcher/`: the launcher; `scripts/run-title.sh`: what it starts

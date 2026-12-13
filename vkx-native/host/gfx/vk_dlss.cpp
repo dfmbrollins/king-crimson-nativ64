@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "gfx/vk_backend.h"
+#include "gfx/vk_fsr.h"
 #include "gfx/vk_dlss_internal.h"
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_state.h"
@@ -419,7 +420,7 @@ bool VkDeviceContext::init_ngx_dlss() {
 bool VkDeviceContext::dlss_probe_features(uint32_t width, uint32_t height, uint32_t& created_mask, std::string& why) {
     created_mask = 0;
     why.clear();
-    const bool sr = dlss_sr_active_, fg = dlss_fg_active_, rr = dlss_rr_active(), nr = dlss_nr_active_;
+    const bool sr = dlss_sr_active_, fg = dlss_fg_active_ && !config_.motion_fg, rr = dlss_rr_active(), nr = dlss_nr_active_;
     if (!sr && !fg && !rr && !nr)
         return false;
     NgxDlss& ngx = dlss_->ngx_dlss;
@@ -497,6 +498,11 @@ bool VkDeviceContext::dlss_sr_query_optimal(uint32_t output_w, uint32_t output_h
     out_render_w = output_w;
     out_render_h = output_h;
     out_sharpness = 0.0f;
+    if (fsr_) {
+        out_render_w = uint32_t(output_w * config_.fsr_scale + 0.5f);
+        out_render_h = uint32_t(output_h * config_.fsr_scale + 0.5f);
+        return out_render_w && out_render_h;
+    }
     std::lock_guard<std::mutex> evl(dlss_->eval_mutex);
     if (!dlss_sr_active_ || !dlss_->ngx_dlss.initialized() || output_w == 0 || output_h == 0)
         return false;
@@ -654,6 +660,10 @@ void VkDeviceContext::destroy_dlss_sr_rr_features_eval_locked() {
 void VkDeviceContext::dlss_sr_destroy_context(uint64_t ctx_id) {
     std::lock_guard<std::mutex> dl(dlss_->mutex);
     std::lock_guard<std::mutex> evl(dlss_->eval_mutex);
+    if (fsr_) {
+        fsr_forget(*fsr_, ctx_id);
+        return;
+    }
     if (!dlss_sr_active_ || (!dlss_ngx_sr_created() && !dlss_ngx_rr_created()) ||
         (dlss_->sr_ctx_id != ctx_id && dlss_->rr_ctx_id != ctx_id))
         return;
@@ -924,6 +934,8 @@ bool VkDeviceContext::dlss_sr_create_context(const DlssContextCreateDesc& desc) 
     if (desc.max_render_width == 0 || desc.max_render_height == 0 || desc.output_width == 0 || desc.output_height == 0)
         return false;
     std::unique_lock<std::mutex> dl(dlss_->mutex);
+    if (fsr_)
+        return true; // wait for the real active render rectangle at Close
     // Pass 0x0 for the current frame's render size so caps and output_width/output_height clamps remain authoritative.
     return dlss_sr_ensure_features_locked(desc, 0, 0);
 }
@@ -931,7 +943,12 @@ bool VkDeviceContext::dlss_sr_create_context(const DlssContextCreateDesc& desc) 
 bool VkDeviceContext::dlss_sr_prepare_evaluate(const DlssEvaluateDesc& op, const DlssSrEvalParams& eval_params,
                                                Recording* rec, Recording::DlssEvalOp& out_op) {
     std::unique_lock<std::mutex> dl(dlss_->mutex);
-    if (!dlss_sr_active_ || !dlss_ngx_initialized())
+    out_op = {}; // Clear before retaining the provider, not after.
+    if (fsr_) {
+        out_op.fsr = fsr_prepare(*fsr_, op);
+        if (!out_op.fsr) return false;
+    }
+    if (!dlss_sr_active_ || (!fsr_ && !dlss_ngx_initialized()))
         return false;
 
     const uint32_t cur_rw = op.render_width ? op.render_width : eval_params.color.width;
@@ -952,14 +969,14 @@ bool VkDeviceContext::dlss_sr_prepare_evaluate(const DlssEvaluateDesc& op, const
     ctx_desc.auto_exposure = op.auto_exposure;
     uint32_t max_rw = ctx_desc.max_render_width;
     uint32_t max_rh = ctx_desc.max_render_height;
-    if (!dlss_sr_ensure_features_locked(ctx_desc, cur_rw, cur_rh, &max_rw, &max_rh))
+    if (!fsr_ && !dlss_sr_ensure_features_locked(ctx_desc, cur_rw, cur_rh, &max_rw, &max_rh))
         return false;
 
     const bool want_rr_feature = config_.dlss_rr && dlss_rr_available_;
 
     // Prepare the in-place RGBA16F HDR color sanitizer on the recording thread (zero overhead when DLSS is off, zero
     // Vulkan allocations on gfx_submit).
-    if (!dlss_->test_ops && device_ != VK_NULL_HANDLE && op.color &&
+    if (!fsr_ && !dlss_->test_ops && device_ != VK_NULL_HANDLE && op.color &&
         op.color->format == VK_FORMAT_R16G16B16A16_SFLOAT && (op.color->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
         (void)dlss_detail::ensure_color_sanitize_pipeline(this, device_, pipeline_cache_);
     }
@@ -1019,7 +1036,8 @@ bool VkDeviceContext::dlss_sr_prepare_evaluate(const DlssEvaluateDesc& op, const
             }
         }
         const VkColorSpaceKHR fg_cs = VkColorSpaceKHR(display_target_color_space_.load(std::memory_order_acquire));
-        (void)ensure_fg_bundle_locked(fg_tw, fg_th, fg_cs, max_rw, max_rh, op.depth, op.motion_vectors);
+        (void)ensure_fg_bundle_locked(fg_tw, fg_th, fg_cs, config_.intel_fg ? cur_rw : max_rw,
+                                      config_.intel_fg ? cur_rh : max_rh, op.depth, op.motion_vectors);
     } else if (dlss_nr_active_ && op.depth && op.motion_vectors &&
                (op.depth->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
                (op.motion_vectors->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
@@ -1041,7 +1059,6 @@ bool VkDeviceContext::dlss_sr_prepare_evaluate(const DlssEvaluateDesc& op, const
         }
     }
 
-    out_op = {};
     out_op.op = op;
     out_op.eval_params = eval_params;
     out_op.rec = rec;
@@ -1077,6 +1094,17 @@ bool VkDeviceContext::dlss_sr_submit_record_evaluate(VkCommandBuffer cmd, const 
     // Every op here is one game upscaler dispatch: the chance SR (and RR) had this frame (feature_check.h).
     feature_use_.upscaler_dispatches.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> evl(dlss_->eval_mutex);
+    if (eval_op.fsr) {
+        bool four = false, external = false;
+        auto slot = fsr_record(eval_op.fsr, cmd, eval_op.op, eval_op.eval_params, four, &external);
+        if (!slot) return false;
+        entry.callbacks.emplace_back([slot = std::move(slot)]() mutable { slot.reset(); });
+        if (config_.motion_fg) capture_fg_inputs_submit_locked(cmd, eval_op.op, enqueue_frame, entry);
+        recorded_sr_.store(external ? config_.fsr : four ? 4u : 3u, std::memory_order_relaxed);
+        dlss_sr_render_w_.store(eval_op.op.render_width, std::memory_order_relaxed);
+        dlss_sr_render_h_.store(eval_op.op.render_height, std::memory_order_relaxed);
+        return true;
+    }
     if (!dlss_sr_active_ || !dlss_ngx_initialized())
         return false;
 
@@ -1303,6 +1331,7 @@ VkDeviceContext::PimplPtr<VkDeviceContext::DlssState> VkDeviceContext::make_dlss
 }
 
 void VkDeviceContext::shutdown_dlss() {
+    fsr_.reset();
     if (!dlss_)
         return;
     std::lock_guard<std::mutex> dl(dlss_->mutex);

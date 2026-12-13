@@ -1419,6 +1419,14 @@ Translator::IndirectArgsPrep Translator::prep_indirect_args(IndirectSentinel::Ki
         }
     }
 
+    if (kind == IndirectSentinel::Kind::Dispatch && ctx_.config().diag.indirect_guard) {
+        // Match the folded path's 16-bit axes, even when the device allows more. Preserve the sentinel's
+        // additional product limit and writer attribution if both switches are requested.
+        for (auto& cap : push.cap)
+            cap = std::min(cap, 65535u);
+        push.work_words = 3;
+    }
+
     // Guest barriers before ExecuteIndirect only target DRAW_INDIRECT / INDIRECT_COMMAND_READ; make any prior
     // producer writes visible to the prep pass's reads.
     VkMemoryBarrier2 pre_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -1506,7 +1514,7 @@ void Translator::dispatch_indirect(const CmdExecuteIndirect* c, uint32_t stride,
     // `console_gx * wave_groups` groups. Direct Dispatch scales groups[0] on the CPU; ExecuteIndirect scales the
     // GPU-written gx into a dense copy, which the indirect-argument sentinel also checks. Run before
     // select_effective_pipeline() so the indirect argument preparation can restore the root push data.
-    if (__builtin_expect(compute_info_.wave_groups > 1u || sentinel_on_, 0)) {
+    if (__builtin_expect(compute_info_.wave_groups > 1u || sentinel_on_ || ctx_.config().diag.indirect_guard, 0)) {
         const IndirectArgsPrep p = prep_indirect_args(IndirectSentinel::Kind::Dispatch, c, stride, args, nullptr,
                                                       std::max(1u, compute_info_.wave_groups));
         bind_flags_ |= kBindNoInitial;

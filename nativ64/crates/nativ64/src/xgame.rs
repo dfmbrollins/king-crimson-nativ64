@@ -107,6 +107,8 @@ pub struct TitleConfig {
     pub store_id: Option<String>,
     /// `<Identity Name=...>`: the package name.
     pub identity_name: Option<String>,
+    /// First executable listed by the package, as selected by the launcher.
+    pub executable: Option<String>,
     /// `<PersistentLocalStorage><SizeMB>`.
     pub persistent_local_storage_mb: Option<u64>,
     /// `<VirtualMachine><XboxAnacondaTitleMemory>`: the memory mode on Series X
@@ -193,6 +195,7 @@ pub fn parse_config(text: &str) -> TitleConfig {
     let mut stack: Vec<String> = Vec::new();
     let mut texts: HashMap<String, String> = HashMap::new();
     let mut identity_name = None;
+    let mut executable = None;
     let mut add_text = |stack: &[String], t: &str| {
         if !stack.is_empty() {
             texts.entry(stack.join("/")).or_default().push_str(t);
@@ -228,6 +231,9 @@ pub fn parse_config(text: &str) -> TitleConfig {
             } else {
                 format!("{}/{name}", stack.join("/"))
             };
+            if path == "Game/ExecutableList/Executable" && executable.is_none() {
+                executable = attributes(attrs).into_iter().find(|(n, _)| n == "Name").map(|(_, v)| v);
+            }
             if path == "Game/Identity" {
                 identity_name = attributes(attrs)
                     .into_iter()
@@ -255,6 +261,7 @@ pub fn parse_config(text: &str) -> TitleConfig {
             u32::from_str_radix(hex, 16).ok()
         }),
         store_id: field("Game/StoreId"),
+        executable,
         identity_name: identity_name.filter(|n| !n.is_empty()),
         persistent_local_storage_mb: field("Game/PersistentLocalStorage/SizeMB")
             .and_then(|t| t.parse().ok()),
@@ -467,7 +474,7 @@ pub(crate) mod tests {
         <TitleId>7952987A</TitleId>\r\n  <StoreId>9NL3WWNZLZZN</StoreId>\r\n  \
         <Identity Name=\"ContosoGames.ExampleTitle\" \
         Publisher=\"CN=3164F9C2-2C28-4832-BBE3-A642A4EF0054\" Version=\"1.0.2.1\" />\r\n  \
-        <ExecutableList>\r\n    <Executable Name=\"title.exe\" Id=\"Game\" />\r\n  \
+        <ExecutableList>\r\n    <Executable Name=\"sample.exe\" Id=\"Game\" />\r\n  \
         </ExecutableList>\r\n  <PersistentLocalStorage>\r\n    <SizeMB>2048</SizeMB>\r\n  \
         </PersistentLocalStorage>\r\n  <VirtualMachine>\r\n    <SMTEnabled>true</SMTEnabled>\r\n    \
         <XboxLockhartTitleMemory>Advanced</XboxLockhartTitleMemory>\r\n    \
@@ -479,6 +486,7 @@ pub(crate) mod tests {
         assert_eq!(
             parse_config(SHIPPED),
             TitleConfig {
+                executable: Some("sample.exe".into()),
                 title_id: Some(0x7952_987A),
                 store_id: Some("9NL3WWNZLZZN".into()),
                 identity_name: Some("ContosoGames.ExampleTitle".into()),

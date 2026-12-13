@@ -66,6 +66,8 @@ class SimpleWindow(TempHome):
 
     def test_profile_description_and_extra_line_errors_are_visible_without_diff(self):
         page = self.w.settings
+        self.core_.store.set("card", "amd")
+        page.refresh()
         page.preset.setCurrentIndex(page.preset.findData("AMD 1440p FSR"))
         self.assertIn("FSR 4 (experimental)", page.profile_about.text())
         self.assertNotIn("never run", page.preset.currentData(gui.Qt.ItemDataRole.ToolTipRole))
@@ -80,7 +82,8 @@ class SimpleWindow(TempHome):
             return [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]
 
         self.assertEqual(entries(row.preset), entries(page.preset))
-        self.assertIn(("AMD diagnostics (built-in)", "AMD diagnostics"), entries(row.preset))
+        self.assertIn(("NVIDIA diagnostics (built-in)", "NVIDIA diagnostics"), entries(row.preset))
+        self.assertEqual(row.preset.findData("AMD diagnostics"), -1)
         with patch.object(QtWidgets.QInputDialog, "getText", return_value=("My preset", True)):
             page.save_btn.click()
         self.assertEqual(entries(row.preset), entries(page.preset))
@@ -110,12 +113,15 @@ class SimpleWindow(TempHome):
     def test_play_load_applies_settings_load_environment(self):
         row, page = self.w.run_page.profiles, self.w.settings
         name = "AMD 1440p FSR"
+        self.core_.store.set("card", "amd")
+        page.refresh()
         page.preset.setCurrentIndex(page.preset.findData(name))
         self.assertEqual(row.preset.currentData(), name)
         page.load_btn.click()
         expected = self.core_.compose().environ({})
         self.assertEqual(expected["LARP_UPSCALER"], "fsr4")
         self.core_.store.defaults()
+        self.core_.store.set("card", "amd")
         page.refresh()
         self.assertNotEqual(self.core_.compose().environ({}), expected)
         row.load_btn.click()
@@ -140,23 +146,22 @@ class SimpleWindow(TempHome):
         finally:
             self.close(window)
 
-    def test_mismatch_previews_selected_vendor_without_applying(self):
+    def test_profile_filter_uses_saved_card_not_the_name(self):
         row, page = self.w.run_page.profiles, self.w.settings
         self.core_.load_preset("NVIDIA 1440p")
+        page.refresh()
+        self.assertEqual(row.preset.findData("AMD 1440p FSR"), -1)
+        self.core_.presets.save("AMD 1440p FSR", {"values": {"card": "nvidia"}})
         page.refresh()
         row.preset.setCurrentIndex(row.preset.findData("AMD 1440p FSR"))
         self.assertEqual(page.preset.currentData(), "AMD 1440p FSR")
         self.assertEqual(row.current.text(), "Current: NVIDIA 1440p")
-        self.assertEqual(row.warning.text(), "Load switches NVIDIA to AMD.")
-        self.assertTrue(page.profile_about.text().startswith(row.about.text()))
-        self.assertIn("FSR 4 (experimental)", row.about.text())
-        row.load_btn.click()
-        self.assertFalse(row.warning.text())
-        # A user preset shadows the built-in; its name isn't a vendor hint.
-        self.core_.presets.save("AMD 1440p FSR", {"values": {"card": "nvidia"}})
-        page.refresh()
-        self.assertEqual(row.warning.text(), "Load switches AMD to NVIDIA.")
         self.assertNotIn("FSR", row.about.text())
+        self.core_.store.set("card", "amd")
+        page.refresh()
+        self.assertEqual(row.preset.findData("AMD 1440p FSR"), -1)
+        self.assertEqual(page.preset.findData("NVIDIA 1440p"), -1)
+        self.assertGreaterEqual(row.preset.findData("AMD 1080p FSR"), 0)
 
     def test_old_settings_remain_intact_and_show_custom(self):
         path = self.paths.own_settings

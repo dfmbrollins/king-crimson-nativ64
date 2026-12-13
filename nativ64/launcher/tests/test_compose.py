@@ -22,7 +22,7 @@ class Defaults(TempHome):
         self.assertEqual(got.errors, [])
         self.assertEqual(got.set["NATIV64_D3D12"], "larp")
         self.assertEqual(got.set["NATIV64_RUN"], str(self.paths.larp_binary))
-        self.assertEqual(set(got.unset), {"NATIV64_INPUT_SCRIPT", "NATIV64_INPUT_SOCKET", "NATIV64_XG_CONSOLE_DEFAULTS"})
+        self.assertEqual(set(got.unset), {"NATIV64_INPUT_SCRIPT", "NATIV64_INPUT_SOCKET", "NATIV64_XG_CONSOLE_DEFAULTS", "LARP_OWNED_DURABLES"})
         lib = self.paths.vkd3d / "prefix-player" / "lib"
         self.assertEqual(got.set["LD_PRELOAD"], f"{lib}/libvkd3d-proton-d3d12core.so {lib}/libvkd3d-proton-d3d12.so")
         self.assertEqual(got.vkd3d_prefix, "prefix-player")
@@ -141,7 +141,8 @@ class Composition(TempHome):
         switch = core.table.by_id("LARP_UPSCALER")
         self.assertEqual([(c.value, c.label) for c in switch.choices], [
             ("off", "Off"), ("dlss", "DLSS (experimental, NVIDIA only)"),
-            ("fsr4", "FSR 4 (experimental)"), ("fsr", "FSR 3.1"),
+            ("fsr4", "FSR 4 (experimental)"), ("xess", "Intel XeSS (experimental)"),
+            ("d4r", "DLSS preset M via d4r (experimental)"), ("fsr", "FSR 3.1"),
         ])
         self.assertNotIn("LARP_UPSCALER", core.compose(RUN).environ({}))
         for setting, extra, expected in (
@@ -178,7 +179,8 @@ class Composition(TempHome):
         switch = core.table.by_id(key)
         self.assertEqual(switch.choices[0].label, "No launcher override")
         wide = ["2560x1080", "3440x1440", "5120x1440"]
-        self.assertEqual([c.value for c in switch.choices], ["", "1920x1080", "2560x1440", "3840x2160", *wide])
+        tall = ["1920x1280", "2160x1440", "2496x1664", "2880x1920", "3000x2000", "3240x2160", "3840x2560"]
+        self.assertEqual([c.value for c in switch.choices], ["", "1920x1080", "2560x1440", "3840x2160", *tall, *wide])
         self.assertNotIn(key, core.compose(RUN).environ({}))
         default = core.compose(RUN).set
         for size in ["2560x1440", *wide]:
@@ -218,7 +220,7 @@ class Composition(TempHome):
 
     def test_window_title_unless_the_extra_line_sets_it(self):
         core = Core(self.paths)
-        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.5.5-rc1")
+        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.5.5")
         core.store.set_many({}, extra='NATIV64_WINDOW_TITLE="My window"')
         self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "My window")
 

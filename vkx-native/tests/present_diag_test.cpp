@@ -9,6 +9,10 @@
 #include <string>
 
 #include "gfx/present_diag.h"
+#include "gfx/perf_hud.h"
+#include "gfx/vk_anti_lag.h"
+#include <vector>
+#include "gfx/vk_nvperf.h"
 
 using namespace host::gfx;
 
@@ -24,6 +28,79 @@ bool near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
 } // namespace
 
 int main() {
+    check(std::string_view(sr_hud_label(5, 0)) == "XeSS pending", "pending XeSS is not an FSR fallback");
+    check(std::string_view(sr_hud_label(6, 0)) == "Preset M pending", "pending preset M");
+    check(std::string_view(sr_hud_label(4, 0)) == "FSR 4 pending", "pending FSR 4");
+    check(std::string_view(sr_hud_label(5, 5)) == "XeSS", "active XeSS");
+    check(std::string_view(sr_hud_label(6, 6)) == "Preset M", "active preset M");
+    check(std::string_view(sr_hud_label(4, 4)) == "FSR 4", "active FSR 4");
+    for (unsigned requested : {3, 4, 5, 6})
+        check(std::string_view(sr_hud_label(requested, 3)) == "FSR 3.1", "actual FSR 3.1 dispatch");
+    PerfHud hud;
+    hud.frame(1, {});
+    for (auto level : {PerfHudLevel::Fps, PerfHudLevel::Frame, PerfHudLevel::Full}) {
+        auto panel = hud.build(level, 1920, 1080);
+        check(panel.size() > 5 && panel[0].a == 230 && panel[1].a == 26, "default overlay unchanged");
+        if (panel.size() <= 5) continue;
+        const auto text_alpha = panel[5].a;
+        for (auto [percent, alpha] : {std::pair{0, 255}, {50, 128}, {100, 0}, {10, 230}}) {
+            auto q = hud.build(level, 1920, 1080, PerfHudCorner::TopLeft, percent);
+            check(q[0].a == alpha && q[5].a == text_alpha, "only the panel changes on cached layouts");
+            if (percent == 100) check(q[1].a == 0 && q[4].a == 0, "transparent border");
+        }
+    }
+    for (auto height : {720u, 1080u, 2160u}) {
+        std::string rows = "Single player";
+        for (int i = 0; i < 25; ++i) rows += i == 7 ? "\n>Selected" : "\nItem";
+        auto panel = hud.menu(rows, height * 16 / 9, height);
+        check(panel.size() > 100, "host menu visible without the performance overlay");
+        bool highlight = false;
+        for (const auto& q : panel) {
+            highlight |= q.u == PerfHudQuad::kSolid && q.b == 122;
+            check(q.x >= 0 && q.y >= 0 && q.x + q.w <= int(height * 16 / 9) && q.y + q.h <= int(height),
+                  "menu inside picture");
+        }
+        check(highlight, "selected menu row highlighted");
+        check(hud.menu({}, 1280, 720).empty(), "closing host menu clears quads");
+    }
+    static std::vector<uint64_t> marks;
+    AntiLag lag;
+    lag.input(1);
+    check(!lag.claim(), "unavailable Anti-Lag is inert");
+    lag.attach(VK_NULL_HANDLE, [](VkDevice, const VkAntiLagDataAMD* data) {
+        const auto* p = data->pPresentationInfo;
+        marks.push_back(p ? 2 * p->frameIndex + (p->stage == VK_ANTI_LAG_STAGE_PRESENT_AMD) : 0);
+    });
+    lag.input(30); lag.input(30); lag.input(31); lag.render(30);
+    const auto first = lag.claim();
+    check(first == 1 && lag.claim() == 0, "claim once at real PresentX");
+    lag.render(31); lag.present(first); lag.present(first); lag.present(lag.claim());
+    lag.input(32); lag.render(32); (void)lag.claim(); // dropped before scanout
+    lag.input(33); lag.render(33); lag.present(lag.claim()); lag.shutdown();
+    check(marks == std::vector<uint64_t>{2, 4, 3, 5, 6, 8, 9, 0}, "Anti-Lag pairs input with real frames only");
+    // 2x through 6x, including late arrivals and a discontinuity. No wall clock in this test.
+    for (uint32_t count = 2; count <= 6; ++count) {
+        GeneratedFrameClock clock;
+        constexpr uint64_t step = 36'000'000, start = 100'000'000;
+        check(!clock.delay_ns(4, 1, count, 10, start), "warmup immediate");
+        check(!clock.delay_ns(5, 1, count, 10 + step, start + step), "lead immediate");
+        for (uint32_t k = 1; k < count; ++k) {
+            const auto idx = (k + 1) % count;
+            check(clock.delay_ns(5, idx, count, 0, start + step + 1000) == step * k / count - 1000,
+                  "spaced deadlines");
+        }
+        check(!clock.delay_ns(5, 0, count, 0, start + 2 * step), "never wait when late");
+        check(!clock.delay_ns(6, 0, count, 0, start + step), "no first copy");
+        check(!clock.delay_ns(6, 1, count, 500'000'000, 500'000'000) &&
+              !clock.delay_ns(6, 0, count, 0, 500'000'000), "ignore loading stalls");
+        check(!clock.delay_ns(7, 0, 0, 0, 0), "non-FG clears the clock");
+    }
+    NvPerfRangeNames names;
+    NvPerfRangeMeta meta;
+    meta.range_name = names.next(50, 40);
+    check(meta.range_name == "p40#0" && names.next(51, 40) == meta.range_name &&
+          names.next(50, 40) == "p40#1" && names.next(51, 11) == "p11#0", "stable per-pass profiling names");
+    check(format_nvperf_range_meta_row(2, 50, 0, meta).starts_with("2\t50\tp40#0\t0\t"), "matching range metadata");
     // Names.
     check(std::strcmp(present_mode_name(VK_PRESENT_MODE_FIFO_KHR), "fifo") == 0, "fifo");
     check(std::strcmp(present_mode_name(VK_PRESENT_MODE_MAILBOX_KHR), "mailbox") == 0, "mailbox");

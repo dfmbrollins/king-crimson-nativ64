@@ -32,7 +32,7 @@ pub fn feeds() -> u64 {
 }
 
 /// (PE `TimeDateStamp`, `SizeOfImage`) of the image `patcher` holds, from its mapped headers.
-fn build_of(patcher: &Patcher) -> Option<(u32, u32)> {
+pub(crate) fn build_of(patcher: &Patcher) -> Option<(u32, u32)> {
     let u32_at =
         |rva: u32| patcher.bytes(rva, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let pe = u32_at(0x3c)?;

@@ -123,6 +123,27 @@ fn module_handle(name: Option<String>) -> usize {
     })
 }
 
+// Modules are resident for the process lifetime, so PIN and UNCHANGED_REFCOUNT
+// require no bookkeeping. FROM_ADDRESS takes a pointer, never a string.
+unsafe fn module_handle_ex(flags: u32, name: *const u8, out: *mut usize, wide: bool) -> i32 {
+    if out.is_null() || flags & !7 != 0 || flags & 3 == 3 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let handle = if flags & 4 != 0 {
+        crate::process::image_base_of(name as usize).unwrap_or_else(|| {
+            set_last_error(ERROR_MOD_NOT_FOUND);
+            0
+        })
+    } else {
+        module_handle((!name.is_null()).then(|| {
+            if wide { wide_to_string(name.cast()) } else { ansi_to_string(name.cast()) }
+        }))
+    };
+    *out = handle;
+    i32::from(handle != 0)
+}
+
 /// Copies `s` as UTF-16 into `buf` (capacity `size`), truncating like `GetModuleFileNameW`.
 unsafe fn store_w(s: &str, buf: *mut u16, size: u32) -> u32 {
     let w: Vec<u16> = s.encode_utf16().collect();
@@ -250,6 +271,26 @@ fn first_refusal(name: &str) -> bool {
 
 win32! {
     module "api-ms-win-core-libraryloader" => "kernel32";
+    Native fn K32EnumProcessModules(process: usize, list: *mut usize, bytes: u32, needed: *mut u32) -> i32 {
+        if process != usize::MAX { set_last_error(ERROR_INVALID_HANDLE); return 0; }
+        if needed.is_null() || (bytes > 0 && list.is_null()) { set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        let modules = crate::process::guest_module_bases();
+        needed.write_unaligned((modules.len() * size_of::<usize>()) as u32);
+        for (i,&m) in modules.iter().take(bytes as usize / size_of::<usize>()).enumerate() {
+            list.add(i).write_unaligned(m);
+        }
+        1
+    }
+    Native fn K32GetModuleFileNameExW(process: usize, module: usize, out: *mut u16, count: u32) -> u32 {
+        if process != usize::MAX { set_last_error(ERROR_INVALID_HANDLE); return 0; }
+        GetModuleFileNameW(module,out,count)
+    }
+    Native fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut usize) -> i32 {
+        module_handle_ex(flags, name.cast(), out, true)
+    }
+    Native fn GetModuleHandleExA(flags: u32, name: *const c_char, out: *mut usize) -> i32 {
+        module_handle_ex(flags, name.cast(), out, false)
+    }
     Native fn GetModuleHandleW(name: *const u16) -> usize {
         module_handle((!name.is_null()).then(|| wide_to_string(name)))
     }
@@ -349,12 +390,34 @@ mod tests {
     }
 
     #[test]
+    fn process_modules_are_limited_to_guest_images() {
+        let mut bytes=0;
+        unsafe {
+            assert_eq!(K32EnumProcessModules(1,std::ptr::null_mut(),0,&mut bytes),0);
+            assert_eq!(K32EnumProcessModules(usize::MAX,std::ptr::null_mut(),0,&mut bytes),1);
+            assert_eq!(bytes % 8,0);
+            let k = GetModuleHandleA(c"kernel32".as_ptr());
+            let mut name = [0u16;80];
+            let n = K32GetModuleFileNameExW(usize::MAX,k,name.as_mut_ptr(),80);
+            assert!(String::from_utf16(&name[..n as usize]).unwrap().ends_with("kernel32.dll"));
+        }
+    }
+
+    #[test]
     fn host_module_handles_and_proc_address() {
         unsafe {
             let k = LoadLibraryExW(w("KERNEL32.dll").as_ptr(), 0, 0);
             assert_ne!(k, 0);
             assert_eq!(GetModuleHandleW(w("kernel32").as_ptr()), k);
             assert_eq!(GetModuleHandleA(c"Kernel32.DLL".as_ptr()), k);
+            let mut handle = 0;
+            assert_eq!(GetModuleHandleExA(2, c"kernel32".as_ptr(), &mut handle), 1);
+            assert_eq!(handle, k);
+            assert_eq!(GetModuleHandleExW(1, w("kernel32").as_ptr(), &mut handle), 1);
+            assert_eq!(handle, k);
+            assert_eq!(GetModuleHandleExW(3, std::ptr::null(), &mut handle), 0);
+            assert_eq!(GetModuleHandleExA(6, 1usize as *const c_char, &mut handle), 0);
+            assert_eq!(handle, 0);
             assert_eq!(
                 LoadLibraryExA(c"C:\\Windows\\System32\\kernel32.dll".as_ptr(), 0, 0),
                 k

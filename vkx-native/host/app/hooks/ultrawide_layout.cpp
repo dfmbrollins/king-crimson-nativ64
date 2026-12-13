@@ -131,7 +131,7 @@ void compute_ultrawide_16_9_pillarbox(uint32_t width, uint32_t height, uint32_t&
 }
 
 void ultrawide_layout_configure(uint32_t display_w, uint32_t display_h, bool interface_plane) noexcept {
-    const bool active = is_ultrawide_resolution(display_w, display_h);
+    const bool active = is_ultrawide_resolution(display_w, display_h) || is_three_two(display_w, display_h);
     uint32_t left = 0u, right = display_w;
     float ndc_x_scale = 1.0f;
     compute_ultrawide_16_9_pillarbox(display_w, display_h, left, right, ndc_x_scale);
@@ -302,6 +302,10 @@ void __attribute__((ms_abi)) ultrawide_get_display_rect(void* self, int32_t* out
     g_compute_display_rect_fn(self, w, h, out_left, out_top, out_right, out_bottom);
     const UltrawideLayoutConfig cfg = ultrawide_layout_config();
     if (cfg.active && w == cfg.display_w && h == cfg.display_h) {
+        if (is_three_two(w, h)) {
+            if (out_top) *out_top = 0;
+            if (out_bottom) *out_bottom = static_cast<int32_t>(h);
+        }
         if (out_left)
             *out_left = static_cast<int32_t>(cfg.pillar_left);
         if (out_right)

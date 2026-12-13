@@ -3,6 +3,7 @@
 #pragma once
 
 #include "diag/diag.h"
+#include "gfx/memory/alias_page_history.h"
 #include "gfx/memory/host_staging_pool.h"
 #include "gfx/memory/memory_sync.h"
 
@@ -428,6 +429,7 @@ struct RegionState {
         return it == protect_override.end() ? cpu_rw : it->second;
     }
     uint64_t mirror_bind_gen = 0;           // incremented on every alias binding mutation
+    std::vector<AliasPageHistory> alias_history; // empty unless GPU resource history was requested
     std::vector<uint32_t> bound;            // frame index bound at each page, 0: none
     std::vector<uint32_t> bound_gen;        // per-page binding generation (bumped only on that page's bind/unbind)
     std::vector<uint16_t> cover;            // live raw resources per 4 KiB page

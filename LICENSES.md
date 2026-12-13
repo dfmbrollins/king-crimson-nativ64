@@ -85,3 +85,16 @@ leaves to the system: glibc (LGPL-2.1-or-later), Python (PSF-2.0), Qt 6 and PySi
 fontconfig, GLib, libxcb, Wayland, xkbcommon, OpenSSL and the other libraries they load. The
 image keeps each package's licence files in its `licenses/` folder; `--appimage-extract` unpacks
 them. Their source code is Arch Linux's, at the versions BUILD-INFO inside the image lists.
+
+## Optional rendering providers in 1.5.5
+
+The binary release includes the unmodified Intel XeSS SDK 3.0.2 runtimes
+`libxess.dll` and `libxess_fg.dll`. See `licenses/Intel-XeSS-LICENSE.txt` and
+`licenses/Intel-XeSS-third-party-programs.txt`. The Vulkan interpolation data is
+packaged separately from the Intel binaries. It is not part of the Intel SDK license.
+
+The native Radeon integrations use d4r and dlssg-amd. See `licenses/d4r/` and
+`licenses/dlssg-amd/` in the package for upstream notices. The GPUOpen frame generation
+code uses the FidelityFX SDK terms listed above. Distribution of provider binaries,
+model data and compiled caches is separate from the source code license. Do not assume
+that permission to redistribute source covers any of these files.

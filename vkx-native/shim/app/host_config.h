@@ -11,6 +11,7 @@ struct TranslatorConfig {
     bool aligned_wide_loads = false; // Input::aligned_wide_loads (opt-in)
     uint8_t xlat_fast_math = 0;      // PerfConfig::xlat_fast_math (folded into effective_translator_version)
     std::string shader_override_dir; // <16-hex>.spv replacements; empty: none
+    bool custom_compute_only = false;
     bool operator==(const TranslatorConfig&) const = default;
 };
 

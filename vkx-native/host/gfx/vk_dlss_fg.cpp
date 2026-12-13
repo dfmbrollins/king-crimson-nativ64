@@ -1,3 +1,4 @@
+#include "gfx/radeon_fg.h"
 #include "diag/diag.h"
 #include <algorithm>
 #include <cmath>
@@ -8,6 +9,9 @@
 #include <vector>
 
 #include "gfx/vk_backend.h"
+#include "gfx/motion_fg.h"
+#include "gfx/amd_fg.h"
+#include "gfx/xe_fg.h"
 #include "gfx/vk_dlss_internal.h"
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_state.h"
@@ -685,6 +689,8 @@ bool VkDeviceContext::capture_fg_inputs_submit_locked(VkCommandBuffer cmd, const
         meta.mv_scale_y = op.mv_scale_y;
         // Preserve raw guest/FFX near/far planes in meta so checking-mode fg_eval validates them before
         // vk_present.cpp normalizes them via normalize_fg_near_far() for NGX.
+        meta.delta_ms = op.frame_time_delta_ms;
+        meta.meters = op.view_space_to_meters;
         meta.camera_near = op.camera_near;
         meta.camera_far = op.camera_far;
         meta.camera_fov_y = op.camera_fov_y;
@@ -714,7 +720,7 @@ bool VkDeviceContext::capture_fg_inputs_submit_locked(VkCommandBuffer cmd, const
 
 bool VkDeviceContext::ensure_fg_bundle_locked(uint32_t tw, uint32_t th, VkColorSpaceKHR cs, uint32_t rw, uint32_t rh,
                                               const Image* depth, const Image* mv) {
-    if (!dlss_fg_active_ || !dlss_->ngx_dlss.initialized() || dlss_fg_multi_frame_count_ == 0 || tw == 0 || th == 0)
+    if (!dlss_fg_active_ || (!config_.motion_fg && !dlss_->ngx_dlss.initialized()) || dlss_fg_multi_frame_count_ == 0 || tw == 0 || th == 0)
         return false;
     FgBundle next = dlss_->close_fg_bundle ? *dlss_->close_fg_bundle : FgBundle{};
     bool changed = !dlss_->close_fg_bundle;
@@ -724,7 +730,8 @@ bool VkDeviceContext::ensure_fg_bundle_locked(uint32_t tw, uint32_t th, VkColorS
             (depth->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : depth->aspects;
         auto before = next.depth_copy;
         if (!ensure_fg_image_ref(next.depth_copy, depth->width, depth->height, depth->format,
-                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, depth_view_aspect,
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                     (config_.intel_fg ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u), depth_view_aspect,
                                  depth->aspects, false)) {
             return false;
         }
@@ -733,7 +740,8 @@ bool VkDeviceContext::ensure_fg_bundle_locked(uint32_t tw, uint32_t th, VkColorS
     if (mv) {
         auto before = next.mv_copy;
         if (!ensure_fg_image_ref(next.mv_copy, mv->width, mv->height, mv->format,
-                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                     (config_.intel_fg ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
                                  VK_IMAGE_ASPECT_COLOR_BIT, mv->aspects, false)) {
             return false;
         }
@@ -780,11 +788,63 @@ bool VkDeviceContext::ensure_fg_bundle_locked(uint32_t tw, uint32_t th, VkColorS
     want.dynamic_resolution = true;
 
     const bool drs_fits =
-        next.fg_handle && next.fg_params.width == want.width && next.fg_params.height == want.height &&
+        next.ready() && next.fg_params.width == want.width && next.fg_params.height == want.height &&
         next.fg_params.backbuffer_format == want.backbuffer_format &&
         next.fg_params.dynamic_resolution == want.dynamic_resolution &&
         want.render_width <= next.fg_params.render_width && want.render_height <= next.fg_params.render_height;
-    if (!drs_fits) {
+    if (radeon_fg_) {
+        if (!drs_fits || !next.radeon) {
+            std::string why;
+            const bool ran = run_now([&](VkCommandBuffer cmd) {
+                next.radeon = radeon_fg_->create(cmd, want, false, why);
+            });
+            if (!ran || !next.radeon) {
+                std::fprintf(stderr, "vkx: Radeon DLSS-G creation failed: %.240s\n", why.c_str());
+                return false;
+            }
+            next.fg_generation = ++dlss_->fg_handle_generation;
+            next.fg_params = want;
+            changed = true;
+            DIAG_ALWAYS(gpu_device, "type=radeon_dlssg_ready output=%ux%u render=%ux%u",fg_w,fg_h,rw,rh);
+        }
+    } else if (config_.intel_fg) {
+        if (!depth || !mv || mv->format != VK_FORMAT_R16G16_SFLOAT) return false;
+        if (!drs_fits || changed || want.render_width != next.fg_params.render_width ||
+            want.render_height != next.fg_params.render_height) {
+            next.intel = XeFg::create(phys_,device_,rw,rh,tw,th,fg_format,depth->format);
+            if (!next.intel) {
+                DIAG_ALWAYS(gpu_device, "type=xefg_create_failed output=%ux%u render=%ux%u",tw,th,rw,rh);
+                return false;
+            }
+            next.fg_generation = ++dlss_->fg_handle_generation;
+            next.fg_params = want;
+            changed = true;
+            DIAG_ALWAYS(gpu_device, "type=xefg_ready output=%ux%u render=%ux%u",tw,th,rw,rh);
+        }
+    } else if (config_.amd_fg && (!drs_fits || changed)) {
+        next.amd = AmdFg::create(phys_, device_, want.render_width, want.render_height, tw, th, fg_format);
+        if (!next.amd) {
+            DIAG_ALWAYS(gpu_device, "type=amd_fg_create_failed output=%ux%u render=%ux%u", tw, th, rw, rh);
+            return false;
+        }
+        next.fg_generation = ++dlss_->fg_handle_generation;
+        next.fg_params = want;
+        changed = true;
+        DIAG_ALWAYS(gpu_device, "type=amd_fg_ready output=%ux%u render=%ux%u", tw, th, rw, rh);
+    } else if (config_.motion_fg && (!drs_fits || changed)) {
+        next.motion = MotionFg::create(device_);
+        if (!next.motion) return false;
+        for (auto& image : next.history) {
+            // Don't share temporal storage with the retiring bundle.
+            image.reset();
+            if (!ensure_fg_image_ref(image, tw, th, fg_format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+                                     VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_COLOR_BIT, true)) return false;
+        }
+        next.fg_generation = ++dlss_->fg_handle_generation;
+        next.fg_params = want;
+        changed = true;
+        DIAG_ALWAYS(gpu_device, "type=motion_fg_ready output=%ux%u render=%ux%u", tw, th, rw, rh);
+    } else if (!drs_fits) {
         void* new_handle = nullptr;
         bool create_ok = false;
         std::string err_text;
@@ -828,7 +888,7 @@ bool VkDeviceContext::dlss_fg_record_hudless_capture(VkCommandBuffer cmd, Image*
     if (!config_.display.dlss_hudless)
         return false;
     std::unique_lock<std::mutex> dl(dlss_->mutex);
-    if (!dlss_fg_active_ || !dlss_->ngx_dlss.initialized())
+    if (!dlss_fg_active_ || (!config_.motion_fg && !dlss_->ngx_dlss.initialized()))
         return false;
     if (!display_buf || display_buf->image == VK_NULL_HANDLE || display_buf->width == 0 || display_buf->height == 0 ||
         display_buf->samples != 1 || (display_buf->aspects & VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
@@ -855,7 +915,7 @@ bool VkDeviceContext::dlss_fg_record_hudless_capture(VkCommandBuffer cmd, Image*
                              VK_IMAGE_ASPECT_COLOR_BIT, false)) {
         return false;
     }
-    if (!dlss_fg_active_ || !dlss_->ngx_dlss.initialized() || !dlss_->fg_hudless_close ||
+    if (!dlss_fg_active_ || (!config_.motion_fg && !dlss_->ngx_dlss.initialized()) || !dlss_->fg_hudless_close ||
         dlss_->fg_hudless_close->image == VK_NULL_HANDLE || dlss_->fg_hudless_close->view == VK_NULL_HANDLE) {
         return false;
     }

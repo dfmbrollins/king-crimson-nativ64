@@ -1,4 +1,5 @@
 #include "gfx/d3d12_pipelines_internal.h"
+#include "gfx/rtx_compat.h"
 
 #include <algorithm>
 #include <array>
@@ -178,7 +179,9 @@ uint64_t mix2(uint64_t h, uint64_t v) noexcept {
 }
 
 StoreKey store_key_compute(uint64_t hash, uint64_t size) noexcept {
-    return {hash, mix2(kStoreKindCompute, size)};
+    // Change only the affected stage identities, including derived batched and
+    // specialized keys. Preserve the rest of the user's prepared pipeline store.
+    return {hash, mix2(rtx_compat::cache_kind(hash, kStoreKindCompute, runtime_config().vk.rtx_compat), size)};
 }
 
 StoreKey store_key_compute_batched(uint64_t hash, uint64_t size) noexcept {

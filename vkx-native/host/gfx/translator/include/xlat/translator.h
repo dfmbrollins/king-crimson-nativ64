@@ -848,7 +848,7 @@ struct Input {
     // dynamic args (HLSL-style NaN suppression without OpIsNan), FOutMod to plain OpFMul, and FMad to single-rounded
     // OpFmaKHR when device_fma. Keeps exact FFloor/FCeil subnormal guards and FLog2 pow2 table intact.
     bool fast_fp_ftz = false;
-    // Opt-in unbarriered same-PSO compute dispatch instancing variant (OFF by default; GFX_INSTANCE_COMPUTE_RUNS=1).
+    // Unbarriered same-PSO compute dispatch instancing variant. The runtime selects it for eligible batches.
     // Compute stage with Launch::registers only: push bytes 16..31 carry {u64 inst_table_bda, u64 wg_map_bda},
     // WorkgroupId.x indexes wg_map[w] -> {u16 inst_idx, u16 wg_x, u16 wg_y, u16 wg_z}, and root args load from
     // inst_table[inst_idx].args[0..11] (128 B/instance) with table_blocks disabled so per-instance descriptor tables

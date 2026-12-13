@@ -111,6 +111,8 @@ pub fn preinit() {
     default_env("NATIV64_WINDOW_TITLE", nativ64_gpu::wsi::DEFAULT_WINDOW_TITLE);
     default_env("NATIV64_WINDOW_ICON", "applications-games");
     logging();
+    #[cfg(feature = "owner-durables")]
+    nativ64::xstore::init_durables();
     default_env("LARP_UPSCALER", "off");
     if !SHADER_REPLACE.is_empty() {
         default_env("LARP_SHADER_REPLACE", SHADER_REPLACE);
@@ -166,7 +168,7 @@ pub fn provider(source_pe: &[u8], check_only: bool) -> Provider {
 }
 
 /// The larp hook sets the vkx engine takes (it places vkx's own patches instead of the rest):
-/// the DualSense's pad effects, and the button-prompt redraw when `LARP_PROMPTS` asks for one.
+/// direct mouse camera, menu and map, DualSense effects and button prompts.
 /// The same build check and source PE check as [`provider`].
 pub fn vkx_provider(source_pe: &[u8]) -> Option<Provider> {
     if !hooks::input_requested() { return None; }

@@ -1,3 +1,4 @@
+#include "gfx/radeon_fg.h"
 #include "diag/diag.h"
 
 #include <algorithm>
@@ -8,6 +9,9 @@
 
 #include "gfx/gfx_auditor.h"
 #include "gfx/vk_backend.h"
+#include "gfx/motion_fg.h"
+#include "gfx/amd_fg.h"
+#include "gfx/xe_fg.h"
 #include "gfx/vk_dlss_internal.h"
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_internal.h"
@@ -359,6 +363,21 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
     const FgImage* fg_bb = (fg_bundle && fg_bundle->backbuffer) ? fg_bundle->backbuffer.get() : nullptr;
     std::shared_ptr<FgImage> fg_depth_ref, fg_mv_ref, fg_hudless_ref;
 
+    std::shared_ptr<void> amd_lease;
+    float fg_delta_ms = 0, fg_meters = 1;
+    auto interpolate = [&](VkCommandBuffer cb, std::string& error) {
+        if (fg_bundle->radeon) return fg_bundle->radeon->record(cb, fg_eval, error);
+        if (fg_bundle->intel) return fg_bundle->intel->record(cb, fg_eval, error);
+        if (fg_bundle->amd) {
+            amd_lease = fg_bundle->amd->record(cb, fg_eval, fg_delta_ms, fg_meters, error);
+            return bool(amd_lease);
+        }
+        if (!fg_bundle->motion)
+            return dlss_->ngx_dlss.evaluate_fg(cb, fg_bundle->fg_handle.get(), fg_eval, &error);
+        const DlssImageResource history[]{fg_bundle->history[0]->as_dlss_resource(),
+                                          fg_bundle->history[1]->as_dlss_resource()};
+        return fg_bundle->motion->record(cb, fg_eval, history, error);
+    };
     auto blit_src_to_fg_backbuffer = [&](VkCommandBuffer bcmd, bool& src_transitioned) {
         src_transitioned = !src->initialized.load(std::memory_order_acquire);
         VkImageMemoryBarrier2 b_pre[2];
@@ -413,7 +432,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
     };
 
     if (dlss_fg_active_) {
-        if (fg_bundle && fg_bundle->fg_handle && fg_bundle->fg_generation != dlss_->active_fg_generation) {
+        if (fg_bundle && fg_bundle->ready() && fg_bundle->fg_generation != dlss_->active_fg_generation) {
             dlss_->active_fg_generation = fg_bundle->fg_generation;
             dlss_->fg_create_params = fg_bundle->fg_params;
             dlss_->fg_needs_reset.store(true, std::memory_order_release);
@@ -450,7 +469,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             fg_skip_reason = "no_meta";
         } else if (!direct_fg_supported) {
             fg_skip_reason = "unsupported_format";
-        } else if (!fg_bundle || !fg_bundle->fg_handle) {
+        } else if (!fg_bundle || !fg_bundle->ready()) {
             fg_skip_reason = "no_bundle";
         } else if (!fg_bb || fg_bb->image == VK_NULL_HANDLE || fg_bb->width != tw || fg_bb->height != th ||
                    fg_bb->format != want_fg_format) {
@@ -536,6 +555,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             fg_eval.backbuffer_frame_id = dlss_->fg_backbuffer_frame_id;
             fg_eval.jitter_offset_x = meta.jitter_x;
             fg_eval.jitter_offset_y = meta.jitter_y;
+            fg_delta_ms = meta.delta_ms;
+            fg_meters = meta.meters;
             fg_eval.mv_scale_x = meta.mv_scale_x;
             fg_eval.mv_scale_y = meta.mv_scale_y;
             if (__builtin_expect(dlss_hook_checker_.enabled(), 0)) {
@@ -737,7 +758,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
                     }
                     std::string fg_err;
-                    if (!dlss_->ngx_dlss.evaluate_fg(gcmd, fg_bundle->fg_handle.get(), fg_eval, &fg_err)) {
+                    if (!interpolate(gcmd, fg_err)) {
                         char quoted[768];
                         DIAG(gpu_dlss_failed, "type=evaluate_fg index=%u count=%u text=%s", g,
                              dlss_fg_multi_frame_count_, diag::quote(quoted, sizeof quoted, fg_err.c_str()));
@@ -864,13 +885,15 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                         }
                         // Pin the whole FG bundle + captures until this q0 submission completes.
                         gentry.callbacks.push_back(
-                            [b = fg_bundle, d = fg_depth_ref, m = fg_mv_ref, hl = fg_hudless_ref] {});
+                            [b = fg_bundle, d = fg_depth_ref, m = fg_mv_ref, hl = fg_hudless_ref, fg = amd_lease] {});
                         if (gen_dump_slot != UINT32_MAX) {
                             const bool bgra = active_ring_format == VK_FORMAT_B8G8R8A8_UNORM ||
                                               active_ring_format == VK_FORMAT_B8G8R8A8_SRGB;
                             gentry.callbacks.push_back(
-                                [this, dslot = gen_dump_slot, cur_frame, tw, th, bgra, g, dir = dump_dir] {
-                                    enqueue_async_dump({dslot, cur_frame, tw, th, bgra, true, false, dir, g});
+                                [this, dslot = gen_dump_slot, cur_frame, tw, th, bgra, g, dir = dump_dir,
+                                 fmt = active_ring_format] {
+                                    enqueue_async_dump({dslot, cur_frame, tw, th, bgra, true, false, dir, g,
+                                                        false, false, fmt});
                                 });
                         }
                         commit.finish_and_unlock(std::move(gentry));
@@ -888,6 +911,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                     gitem.color_space = req.color_space;
                     gitem.is_generated = true;
                     gitem.fg_gen_index = g;
+                    if (g == 1 && config_.display.fg_pacing)
+                        gitem.fg_produced_ns = now_monotonic_ns();
                     gitem.fg_burst_size = 1u + dlss_fg_multi_frame_count_;
                     gitem.sync_readback = gen_sync_rb;
                     gitem.staging_offset = gen_staging_off;
@@ -953,7 +978,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
 
     bool src_transitioned_in_main = false;
     bool ring_seeded_general = false;
-    if (fg_reset_seed_only && fg_bundle && fg_bundle->fg_handle && fg_bb && fg_bb->image != VK_NULL_HANDLE &&
+    if (fg_reset_seed_only && fg_bundle && fg_bundle->ready() && fg_bb && fg_bb->image != VK_NULL_HANDLE &&
         fg_bb->width == tw && fg_bb->height == th && ring.has_storage && ring.view != VK_NULL_HANDLE) {
         blit_src_to_fg_backbuffer(cmd, src_transitioned_in_main);
 
@@ -974,7 +999,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                                  0, nullptr, 0, nullptr);
         }
         std::string seed_err;
-        if (dlss_->ngx_dlss.evaluate_fg(cmd, fg_bundle->fg_handle.get(), fg_eval, &seed_err)) {
+        if (interpolate(cmd, seed_err)) {
             if (!fg_eval.manage_barriers) {
                 VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -1236,7 +1261,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             entry.release_objects.push_back(iface_img);
         }
         if (use_fg_backbuffer || ring_seeded_general) {
-            entry.callbacks.push_back([b = fg_bundle, d = fg_depth_ref, m = fg_mv_ref, hl = fg_hudless_ref] {});
+            entry.callbacks.push_back([b = fg_bundle, d = fg_depth_ref, m = fg_mv_ref, hl = fg_hudless_ref, fg = amd_lease] {});
         }
         nvperf_.on_present(present_frame, busy_base);
         if (float_health_slot != UINT32_MAX && !did_sync_readback) {
@@ -1292,6 +1317,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
     item.write_q0_serial = vk_serial;
     item.frame = cur_frame;
     item.ll_present_id = ll_present_id;
+    item.anti_lag_id = payload->anti_lag_id;
     item.color_space = req.color_space;
     item.is_generated = false;
     item.fg_gen_index = 0;

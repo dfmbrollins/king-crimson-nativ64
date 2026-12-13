@@ -19,7 +19,11 @@ STAMP = re.compile(rb"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z")
 EXIT = re.compile(rb"^exit (-?\d+)\s*$")
 SAVED = b"nativ64: XGameSave saved"
 WORLD_DRAWS = 500  # a frame line with more draws than this is a world frame
-CACHE_VERSION = 2
+CACHE_VERSION = 3
+VKX_RATE = re.compile(rb"\bmetrics\.frames +(?:n=\d+ +)?fps=(\d{1,5}(?:\.\d{1,6})?)\s")
+VKX_FG = re.compile(rb"\bwhat=fg_frames [^\n]*?rendered_fps=([0-9.]{1,12}) real=\d+ displayed_fps=([0-9.]{1,12}) "
+                    rb"total=\d+ generated=([1-9]\d*)\b")
+SIM_GPU = re.compile(rb"\bsim_to_gpu=(\d{1,6}(?:\.\d{1,6})?)ms\b")
 
 
 def stats(values: list[float]) -> dict | None:
@@ -52,6 +56,10 @@ def stamp_seconds(raw: bytes) -> float | None:
 
 def summarize(log: Path) -> dict:
     """Reads the whole log once. Front end: frame lines before the first world frame."""
+    rates: list[float] = []
+    rendered: list[float] = []
+    displayed: list[float] = []
+    simulation: list[float] = []
     front: list[float] = []
     world: list[float] = []
     saves = 0
@@ -64,7 +72,21 @@ def summarize(log: Path) -> dict:
                 m = STAMP.match(line)
                 if m:
                     first = m.group(1)
-            if b" fps, " in line:
+            if b"metrics.frames" in line and (m := VKX_RATE.search(line)):
+                last_fps = float(m[1])
+                rates.append(last_fps)
+            elif b"what=fg_frames " in line and (m := VKX_FG.search(line)):
+                try:
+                    real, total = float(m[1]), float(m[2])
+                except ValueError:
+                    continue
+                if 0 < real <= total:
+                    rendered.append(real)
+                    displayed.append(total)
+            elif line.startswith(b"[frames]") and (m := SIM_GPU.search(line)):
+                if (delay := float(m[1])) > 0:
+                    simulation.append(delay)
+            elif b" fps, " in line:
                 fl = frame_line(line)
                 if fl:
                     fps, _, draws = fl
@@ -87,6 +109,10 @@ def summarize(log: Path) -> dict:
         "first": stamp_seconds(first) if first else None,
         "last": stamp_seconds(m.group(1)) if last and (m := STAMP.match(last)) else None,
         "last_fps": last_fps,
+        "vkx": stats(rates),
+        "fg_real": stats(rendered),
+        "fg_total": stats(displayed),
+        "sim_gpu": stats(simulation),
     }
 
 
@@ -222,6 +248,20 @@ def fmt_length(seconds: float | None) -> str:
     return f"{s // 60}m {s % 60:02d}s"
 
 
+def vkx_timing(summary: dict) -> str:
+    """FG windows exclude skipped menu frames. These are not scanout measurements."""
+    if summary.get("fg_real") and summary.get("fg_total"):
+        text = (f"FG median {summary['fg_real']['median']:.1f} rendered fps, "
+                f"{summary['fg_total']['median']:.1f} including generated frames")
+    elif summary.get("vkx"):
+        text = f"median {summary['vkx']['median']:.1f} rendered fps"
+    else:
+        return ""
+    if summary.get("sim_gpu"):
+        text += f"; simulation to GPU median {summary['sim_gpu']['median']:.1f} ms"
+    return text
+
+
 def one_line(r: Run) -> str:
     """The summary line shown when a run ends."""
     s = r.summary
@@ -229,6 +269,8 @@ def one_line(r: Run) -> str:
     w = s.get("world")
     if w:
         parts.append(f"world median {w['median']:.1f} fps (min {w['min']:.1f}, {w['n']} lines)")
+    elif timing := vkx_timing(s):
+        parts.append(timing)
     elif s.get("front"):
         parts.append(f"front end median {s['front']['median']:.1f} fps, never in the world")
     else:

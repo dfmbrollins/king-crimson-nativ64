@@ -46,6 +46,12 @@ if [[ -d $here/lib/deps ]]; then
     esac
 fi
 
+# Only Radeon DLSS-G loads libcrypto.so.3. Keep the provider dependency
+# outside lib/deps so selecting it does not replace the system C++ runtime.
+if [[ ${NATIV64_VKX_MOTION_FG:-} == radeon && -f $here/lib/provider-deps/libcrypto.so.3 && ${NATIV64_SYSTEM_LIBS:-auto} != 1 ]]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$here/lib/provider-deps"
+fi
+
 if [[ ${1:-} == --check ]]; then
     exec "$host" --check --data "$game" "$title"
 fi

@@ -44,12 +44,25 @@ inline bool apply_start_diagnostics(const VkxStartConfig& start, host::gfx::VkBa
     }
     if (start.struct_size < offsetof(VkxStartConfig, diagnostics) + sizeof(start.diagnostics))
         return true;
+    if (start.struct_size >= offsetof(VkxStartConfig, profile_lazy) + sizeof(start.profile_lazy)) {
+        if (start.reflex > 2 || start.fg_pacing > 1 || start.custom_compute_only > 1 ||
+            start.rt_pool_lookback > 8 || start.profile_lazy > 1)
+            return false;
+        using host::gfx::LowLatencyMode;
+        vk.display.low_latency = start.reflex == 1 ? LowLatencyMode::Off
+                                 : start.reflex == 2 ? LowLatencyMode::Boost : LowLatencyMode::On;
+        vk.display.fg_pacing = start.fg_pacing != 0;
+        translator.custom_compute_only = start.custom_compute_only != 0;
+        vk.perf.rt_pool_lookback = start.rt_pool_lookback;
+        vk.perf.profile_lazy = start.profile_lazy != 0;
+    }
     const auto& d = start.diagnostics;
     vk.fault.history = d.fault_history != 0;
     vk.fault.checkpoints = d.fault_checkpoints != 0;
     vk.enable_sync_validation = d.sync_validation != 0;
     vk.log_probes = d.log_probes != 0;
-    if (d.recording_flags & ~0x3fffu)
+    vk.performance_history = (d.recording_flags & 0x100000u) != 0;
+    if (d.recording_flags & ~0x1fffffu)
         return false;
     vk.diag.draw_reemit = d.recording_flags & 0x7ffu;
     vk.diag.late_draw_reset = (d.recording_flags & 0x800u) != 0;
@@ -57,6 +70,17 @@ inline bool apply_start_diagnostics(const VkxStartConfig& start, host::gfx::VkBa
         return false;
     vk.diag.no_compute_batch = (d.recording_flags & 0x1000u) != 0;
     vk.diag.indirect_sentinel = (d.recording_flags & 0x2000u) != 0;
+    vk.diag.indirect_guard = (d.recording_flags & 0x4000u) != 0;
+    vk.diag.descriptor_guard = (d.recording_flags & 0x8000u) != 0;
+    vk.diag.heap_watch = (d.recording_flags & 0x10000u) != 0;
+    vk.rt.no_update_compaction = (d.recording_flags & 0x20000u) != 0;
+    translator.loop_guard = (d.recording_flags & 0x40000u) != 0;
+    if (d.recording_flags & 0x80000u) {
+        translator.sampler_faults = true;
+        vk.stop_on_sampler_fault = true;
+    }
+    if (start.struct_size >= offsetof(VkxStartConfig, no_batch_shader) + sizeof(start.no_batch_shader))
+        vk.diag.no_batch_shader = start.no_batch_shader;
     auto& fc = vk.capture;
     if (!d.frame_count && !d.shader_count)
         return true;

@@ -300,6 +300,7 @@ struct DeviceProcs {
 
 struct WindowState {
     bool sdl_initialized = false;
+    void* wayland_content = nullptr;
     SDL_Window* window = nullptr;
     std::string video_driver = "none";
     VkExtent2D native_display_mismatch_reported{};

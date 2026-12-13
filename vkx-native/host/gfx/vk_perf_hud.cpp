@@ -61,7 +61,9 @@ void VkDeviceContext::perf_hud_stats(PerfHudStats& out, bool detail) {
         if (dlss_sr_active_) {
             d.render_w = dlss_sr_render_w_.load(std::memory_order_acquire);
             d.render_h = dlss_sr_render_h_.load(std::memory_order_acquire);
-            std::snprintf(d.upscaler, sizeof d.upscaler, "%s", upscaler_name(config_.dlss_sr_mode));
+            const char* label = config_.fsr ? sr_hud_label(config_.fsr, recorded_sr_.load(std::memory_order_relaxed))
+                                            : upscaler_name(config_.dlss_sr_mode);
+            std::snprintf(d.upscaler, sizeof d.upscaler, "%s", label);
         }
         // The driver's count of this process on the card's main heap, against the budget it gives; without the
         // budget extension, what the host itself has allocated there.

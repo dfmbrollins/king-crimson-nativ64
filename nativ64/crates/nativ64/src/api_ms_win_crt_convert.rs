@@ -352,6 +352,9 @@ win32! {
         }
         if more { STRUNCATE } else { 0 }
     }
+    Native fn wcstol(s: *const u16, end: *mut *mut u16, base: i32) -> i32 {
+        strto_i(s, end, base, i32::MIN as i64, i32::MAX as i64) as i32
+    }
     Native fn wcstoul(s: *const u16, end: *mut *mut u16, base: i32) -> u32 {
         strto_u(s, end, base, u32::MAX as u64) as u32
     }
@@ -426,6 +429,17 @@ mod tests {
         assert_eq!(names.split(' ').count(), 20);
         for n in names.split(' ') {
             assert!(crate::lookup("api-ms-win-crt-convert", n).is_some(), "{n}");
+        }
+    }
+
+    #[test]
+    fn signed_wide_long() {
+        unsafe {
+            let s = w(" -0x2a!");
+            let mut end = std::ptr::null_mut();
+            assert_eq!(wcstol(s.as_ptr(), &mut end, 0), -42);
+            assert_eq!(end.offset_from(s.as_ptr()), 6);
+            assert_eq!(wcstol(w("2147483648").as_ptr(), &mut end, 10), i32::MAX);
         }
     }
 

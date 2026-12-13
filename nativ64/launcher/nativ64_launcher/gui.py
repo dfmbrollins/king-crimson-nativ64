@@ -13,17 +13,24 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
-from . import WINDOW_TITLE, checksums, history, saves, theme, ziplogs
+from . import WINDOW_TITLE, checksums, dependencies, history, saves, theme, ziplogs
 from . import core as core_mod
 from . import prepare as prep
+from .compose import VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES, VKX_NVIDIA_ONLY, dlss_fg_modes, geforce_series
 from .core import Core, PAD_PREFERENCE, picker_rows
+from .issue_report import ReportDialog
 from .larp_saves import Importer
+from .updates import UpdateCard
 from .save_import_dialog import ImportDialog
 from .paths import mask_user, write_game_dir
 from .runs import RunError, RunRecord
 from .settings import ENGINE_LABELS, ENGINES
 
 README = Path(__file__).resolve().parents[3] / "README.md"
+try:
+    PROJECT_URL = Path(__file__).with_name("release-site.txt").read_text(encoding="utf-8").strip()
+except OSError:
+    PROJECT_URL = ""
 
 TAIL_START = 512 << 10  # bytes of an existing log read when following it
 TAIL_MOST = 4 << 20  # most bytes read a tick; beyond, jump ahead
@@ -168,7 +175,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.extra.setPlaceholderText("VAR=value VAR2=value (-u VAR unsets)")
         self.extra.setFont(fixed_font())
         self.extra.editingFinished.connect(self._extra_done)
-        note = Label("Applied last, over everything above. The input variables stay unset.")
+        note = Label("Applied last. Card restrictions still apply to shaders. Input variables stay unset.")
         note.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
         ev.addWidget(self.extra)
         ev.addWidget(note)
@@ -265,6 +272,12 @@ class SettingsPage(QtWidgets.QWidget):
         grid.addWidget(title, row, 0, 1, 2)
         grid.addWidget(combo, row, 2, 2, 1, Qt.AlignmentFlag.AlignTop)
         grid.addWidget(desc, row + 1, 0, 1, 2)
+        if s.section == "Effects":
+            reset = QtWidgets.QPushButton("Reset")
+            reset.setAccessibleName(f"Reset {s.label}")
+            reset.clicked.connect(lambda: combo.setCurrentIndex(combo.findData(s.default)))
+            self.rows[s.id].append(reset)
+            grid.addWidget(reset, row, 3, 2, 1, Qt.AlignmentFlag.AlignTop)
         row += 2
         if s.id == PAD_PREFERENCE:
             self.detect_btn = QtWidgets.QPushButton("Detect controllers")
@@ -276,12 +289,18 @@ class SettingsPage(QtWidgets.QWidget):
             row += 1
         return row
 
-    def show_engine(self) -> None:
-        """Only the switches of the engine in use are shown; the others keep their values."""
+    def show_engine(self, card: str, custom: bool) -> None:
+        """Hide unsupported rows without touching saved choices for the other card."""
         engine = self.core.engine
+        amd_vkx = engine == "vkx" and card == "amd"
         for s in self.core.table.switches:
+            visible = s.applies(engine) and not (amd_vkx and s.id in VKX_NVIDIA_ONLY)
+            if s.id == "NATIV64_VKX_ANTI_LAG":
+                visible = amd_vkx
+            if engine == "vkx" and not custom and s.id in VKX_CUSTOM_ONLY:
+                visible = False
             for w in self.rows[s.id]:
-                w.setVisible(s.applies(engine))
+                w.setVisible(visible)
 
     def set_engine(self, engine: str) -> None:
         """Switches the engine: its switches show and its profile list, at the profile last used
@@ -291,10 +310,7 @@ class SettingsPage(QtWidgets.QWidget):
             return
         self.core.store.set_picked_profile(old, self.preset.currentData())
         self.core.set_engine(engine)
-        presets = self.core.presets
-        names = presets.names()
-        own = self.core.store.own()
-        chosen = self.core.store.picked_profile(engine) or own.loaded_profile or (names[0] if names else None)
+        chosen = self.core.store.picked_profile(engine) or self.core.store.own().loaded_profile
         self.preset.blockSignals(True)
         self.preset.clear()
         self.preset.blockSignals(False)
@@ -314,24 +330,79 @@ class SettingsPage(QtWidgets.QWidget):
 
     def refresh(self, profile: str | None = None) -> None:
         values = self.core.store.values()
-        self.show_engine()
+        vkx = self.core.engine == "vkx"
+        launch = self.core.compose() if vkx else None
+        custom = vkx and launch.custom_shaders_available
+        self.show_engine(values["card"], custom)
         for s in self.core.table.switches:
             combo = self.combos[s.id]
+            if s.id == "LARP_RESOLUTION":
+                help_text = s.description
+                if vkx:
+                    help_text = "The game's output size, separate from Window size. Restart to change it."
+                self.rows[s.id][1].setText(help_text)
+            if s.id == "LARP_UPSCALER":
+                self.rows[s.id][1].setText("Off uses the game's upscaler. FSR 4 falls back to FSR 3.1 if unavailable."
+                                           if vkx and values["card"] == "amd" else s.description)
+            if s.id == "LARP_UPSCALER_SCALE":
+                self.rows[s.id][1].setText("Choose a render scale. FSR accepts 0.33 to 1. DLSS uses the nearest mode."
+                                           if vkx else s.description)
             if s.apply == "card":
                 fill_card_picker(combo, self.core)
                 continue
+            if s.id == "NATIV64_VKX_SHADERS":
+                combo.setEnabled(custom)
+                combo.lineEdit().setReadOnly(not custom)
+                self.rows[s.id][1].setText(s.description if custom else
+                    "This card uses Translated shaders. Custom requires a GeForce RTX 50-series card.")
+                if not custom:
+                    combo.blockSignals(True)
+                    combo.clear()
+                    combo.addItem("Translated", "off")
+                    combo.blockSignals(False)
+                    continue
             if s.free and combo.lineEdit().hasFocus():
                 continue  # being typed in
             combo.blockSignals(True)
             combo.clear()
             v = values[s.id]
-            for c in s.choices:
+            choices = s.choices
+            if vkx and s.id == "LARP_MNK":
+                choices = [c for c in choices if c.value]
+                v = v or "1"
+            if s.id == "NATIV64_CHEATS":
+                self.rows[s.id][1].setText("F8 opens single-player cheats. Use arrows, Enter and Esc. Money can persist in your save."
+                                           if vkx else s.description)
+            if not vkx and s.id == "LARP_RESOLUTION":
+                choices = [c for c in choices if "(3:2)" not in c.label]
+                if not any(c.means(v) for c in choices):
+                    v = s.default
+            if vkx and s.id == "NATIV64_VKX_DLSS_FG":
+                supported = dlss_fg_modes(launch.set.get("NATIV64_GPU", ""))
+                choices = [c for c in choices if c.value in supported]
+                if v not in supported:
+                    v = "off"
+            if vkx and s.id == "NATIV64_VKX_MOTION_FG":
+                provider = self.core.compose().environ(os.environ).get("LARP_UPSCALER", "off")
+                allowed = self.core.interpolators(provider, values["card"])
+                choices = [c for c in choices if c.value in allowed]
+                if v not in allowed:
+                    v = s.default
+            if s.id == "LARP_UPSCALER":
+                allowed = {"off", "dlss", "fsr4", "fsr"}
+                if vkx:
+                    if values["card"] == "amd":
+                        allowed.discard("dlss")
+                    allowed.update(self.core.external_upscalers(values["card"]))
+                choices = [c for c in choices if c.value in allowed]
+                if not any(c.means(v) for c in choices):
+                    v = s.default
+            for c in choices:
                 label = c.label + (" (default)" if c.means(s.default) else "")
+                if vkx and s.id == "LARP_MNK" and c.value == "1":
+                    label = "On (default)"
+                tip = f"{s.var or s.id}={c.value}" if c.value else f"{s.var or s.id} not set"
                 combo.addItem(label, c.value)
-                if s.apply == "card":
-                    tip = f"NATIV64_GPU={self.core.paths.card_name(c.value)}"
-                else:
-                    tip = f"{s.var or s.id}={c.value}" if c.value else f"{s.var or s.id} not set"
                 combo.setItemData(combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
             if s.id == PAD_PREFERENCE:
                 rows = picker_rows(self.pad_inventory, self.show_devices.isChecked())
@@ -357,7 +428,7 @@ class SettingsPage(QtWidgets.QWidget):
                 combo.addItem(f"Other: {v}", v)
                 combo.setCurrentIndex(combo.count() - 1)
             else:
-                combo.setCurrentIndex(s.choices.index(chosen))
+                combo.setCurrentIndex(choices.index(chosen))
             combo.blockSignals(False)
         if not self.extra.hasFocus():
             self.extra.setText(self.core.store.extra())
@@ -371,7 +442,8 @@ class SettingsPage(QtWidgets.QWidget):
         """The user's presets and the built-in profiles, the built-ins marked. Each item's data
         is its name."""
         presets = self.core.presets
-        names = presets.names()
+        card = self.core.store.values()["card"]
+        names = self.core.visible_presets(card)
         cur = chosen or self.preset.currentData() or self.core.store.own().loaded_profile
         self.preset.blockSignals(True)
         self.preset.clear()
@@ -389,10 +461,12 @@ class SettingsPage(QtWidgets.QWidget):
                 tip = "Your preset" + (", in place of the built-in profile of this name"
                                        if name in presets.profiles() else "")
             self.preset.setItemData(self.preset.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        if cur not in names and self.core.engine == "vkx" and card == "amd":
+            cur = "vkx AMD 1080p"
         if cur in names:
             self.preset.setCurrentIndex(names.index(cur))
         self.preset.blockSignals(False)
-        self.profile_list.setText(f"Profiles of the {ENGINE_LABELS[self.core.engine]} engine")
+        self.profile_list.setText(f"{ENGINE_LABELS[self.core.engine]} profiles for {card.upper()}")
         self._preset_buttons()
 
     def _preset_buttons(self) -> None:
@@ -406,24 +480,41 @@ class SettingsPage(QtWidgets.QWidget):
         self.preset_changed.emit()
 
     def update_diff(self) -> None:
-        c = self.core.compose()
+        c = self.core.compose().for_base(os.environ)
         # Match the runner after inherited variables and the extra line. Keep the
         # stored scale choice so switching back to TAA2 restores it.
         env = c.environ(os.environ)
         provider = env.get("LARP_UPSCALER", "off").strip().lower()
         self.combos["LARP_NATIVE_RENDER"].setEnabled(provider in {"off", "0"})
-        for section, show in [("DLSS options", provider in {"dlss", "1"}),
-                              ("FSR options", provider in {"fsr", "fsr4", "2"}),
-                              ("Ultrawide", env.get("LARP_RESOLUTION") in
-                               {"2560x1080", "3440x1440", "5120x1440"})]:
-            self.graphics_sections[section].setVisible(show)
-        # A section with no switch of the engine in use is hidden too.
-        engine = self.core.engine
+        fsr = provider in {"fsr", "fsr4", "2", "xess", "d4r"}
+        interp = self.combos["NATIV64_VKX_MOTION_FG"]
+        if c.engine == "vkx":
+            available = self.core.interpolators(provider, c.card)
+            if {interp.itemData(i) for i in range(interp.count())} != available:
+                interp.blockSignals(True)
+                interp.clear()
+                for item in self.core.table.by_id("NATIV64_VKX_MOTION_FG").choices:
+                    if item.value in available:
+                        interp.addItem(item.label, item.value)
+                interp.setCurrentIndex(max(0, interp.findData(env.get("NATIV64_VKX_MOTION_FG", "off"))))
+                interp.blockSignals(False)
+            interp.setEnabled(len(available) > 1)
+        smooth = "NVPRESENT_ENABLE_SMOOTH_MOTION"
+        blocked = c.generates_frames(os.environ)
+        self.combos[smooth].setEnabled(not blocked)
+        self.rows[smooth][1].setText("Off for this run. Turn off vkx frame generation to use Smooth Motion."
+                                     if blocked else self.core.table.by_id(smooth).description)
+        fg = env.get("NATIV64_VKX_MOTION_FG", "off")
+        self.combos["NATIV64_VKX_ANTI_LAG"].setEnabled(not (fsr and fg in {"on", "amd", "xefg", "radeon"}))
+        for key in VKX_DLSS_SWITCHES:
+            blocked_fg = key == "NATIV64_VKX_DLSS_FG" and (fg == "xefg" or self.combos[key].count() < 2)
+            self.combos[key].setEnabled(not fsr and not blocked_fg)
+        sections = {"DLSS options": provider in {"dlss", "1"},
+                    "FSR options": fsr,
+                    "Ultrawide": env.get("LARP_RESOLUTION") in {"2560x1080", "3440x1440", "5120x1440"}}
         for box, switches in self.section_boxes:
-            if not any(s.applies(engine) for s in switches):
-                box.setVisible(False)
-            elif box not in self.graphics_sections.values():
-                box.setVisible(True)
+            enabled = sections.get(box.title(), True) if box in self.graphics_sections.values() else True
+            box.setVisible(enabled and any(not self.combos[s.id].isHidden() for s in switches))
         self.errors.setText("\n".join(c.errors))
         self.errors.setVisible(bool(c.errors))
         lines = [f"error: {e}" for e in c.errors] + [f"note: {n}" for n in c.notes]
@@ -439,6 +530,9 @@ class SettingsPage(QtWidgets.QWidget):
             return
         value = combo.currentData()
         self.core.store.set_many({sid: value})
+        if sid == "card":
+            self.refresh()
+            return
         self._stamp = self._file_stamp()
         self.update_diff()
 
@@ -472,8 +566,7 @@ class SettingsPage(QtWidgets.QWidget):
         text = self.extra.text().strip()
         if text != self.core.store.extra():
             self.core.store.set_many({}, extra=text)
-            self._stamp = self._file_stamp()
-            self.update_diff()
+            self.refresh()  # NATIV64_GPU may have changed shader eligibility
 
     def _defaults(self) -> None:
         self.core.store.defaults(self.core.engine)
@@ -629,8 +722,7 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         self.about.setWordWrap(True)
         self.current = Label()
         self.current.setTextFormat(Qt.TextFormat.PlainText)
-        self.warning = StatusLabel()
-        # The engine: larp, or vkx (experimental) where the runner has it and an NVIDIA card is in.
+        # The engine: larp, or vkx (experimental) where the runner and card allow it.
         self.engine = QtWidgets.QComboBox()
         self.engine.setAccessibleName("Engine")
         for e in ENGINES:
@@ -647,7 +739,6 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         self.addWidget(Label("Profile"), 1, 0)
         self.addWidget(self.preset, 1, 1)
         self.addWidget(self.load_btn, 1, 2)
-        self.addWidget(self.warning, 1, 3)
         self.setColumnStretch(3, 1)
         self.addWidget(self.current, 1, 4)
         self.addWidget(self.about, 2, 0, 1, 5)
@@ -686,8 +777,14 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         if self.run_up:
             notes.insert(0, "The engine can change when the run has ended.")
         note = core.engine_note()
-        if core.engine == "vkx" and (nr := core.vkx_dlssnr_note(core.store.values())):
-            notes.append(nr)
+        if core.engine == "vkx":
+            values = core.store.values()
+            if values["card"] == "amd":
+                notes.append("AMD: use Mesa RADV and Translated shaders. Run Prepare after switching cards.")
+            elif geforce_series(core.compose().set.get("NATIV64_GPU", "")) in (30, 40):
+                notes.append("RTX 30/40 support is alpha. Use a normal profile for play or RTX 30/40 diagnostics to report a problem.")
+            elif nr := core.vkx_dlssnr_note(values):
+                notes.append(nr)
         self.engine_note.setText(note or "\n".join(notes))
 
     def refresh(self) -> None:
@@ -704,17 +801,40 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         self.current.setToolTip(active)
         self.current.setText(self.current.fontMetrics().elidedText(active, Qt.TextElideMode.ElideRight,
                                                                    self.preset.sizeHint().width()))
-        card = own.values.get("card", settings.core.table.by_id("card").default)
-        target = settings.core.presets.get(name).get("values", {}).get("card") if name else None
-        if settings.core.engine != "larp":
-            target = None  # the card is larp's setting
-        mismatch = target in ("amd", "nvidia") and target != card
-        self.warning.setText(f"Load switches {card.upper()} to {target.upper()}." if mismatch else "")
 
 
-# The Play page's first line before any run, by engine: vkx has no prepare.
+# The Play page's first line before any run, by engine.
 FIRST_RUN = {"larp": "First run? Prepare the shaders before you play to shorten startup.",
              "vkx": "First run with vkx? Prepare builds the shaders before you play, so the game loads in about a minute."}
+
+
+class LibraryNotice(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__()
+        self.message = Label()
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
+        self.message.setWordWrap(True)
+        self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.copy = QtWidgets.QPushButton("Copy install command")
+        self.copy.clicked.connect(self.copy_command)
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.message, 1)
+        row.addWidget(self.copy)
+        self.update_error("")
+
+    def update_error(self, output: str) -> None:
+        missing = dependencies.detect(output)
+        self.command = missing.command if missing else ""
+        self.message.setText(missing.message if missing else "")
+        self.copy.setText("Copy install command")
+        self.copy.setVisible(bool(self.command))
+        self.setVisible(missing is not None)
+
+    def copy_command(self) -> None:
+        if self.command:
+            QtWidgets.QApplication.clipboard().setText(self.command)
+            self.copy.setText("Copied")
 
 
 class RunPage(QtWidgets.QWidget):
@@ -813,8 +933,8 @@ class RunPage(QtWidgets.QWidget):
         rtext = QtWidgets.QVBoxLayout()
         rtext.setSpacing(4)
         rtext.addWidget(theme.label("Game crashed or won't start?", "dangerTitle"))
-        rtext.addWidget(theme.label("Zip the logs of the latest run into one file, with your user name masked "
-                                    "and no saves, and attach it to an issue on the project page.", wrap=True))
+        rtext.addWidget(theme.label("Preview a report and open the issue form in your browser. "
+                                    "Check the latest run's logs before attaching them. No saves are included.", wrap=True))
         self.zip_result = Label("")
         self.zip_result.setObjectName("subtitle")
         self.zip_result.setWordWrap(True)
@@ -825,13 +945,28 @@ class RunPage(QtWidgets.QWidget):
         self.zip_btn = QtWidgets.QPushButton("Zip logs for a report")
         self.zip_btn.setObjectName("dangerButton")
         self.zip_btn.clicked.connect(self.zip_logs)
-        rl.addWidget(self.zip_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.report_btn = QtWidgets.QPushButton("Preview issue report…")
+        self.report_btn.clicked.connect(lambda: ReportDialog(
+            PROJECT_URL, self.core.paths, self.profiles.engine.currentData(), self).open())
+        report_actions = QtWidgets.QVBoxLayout()
+        report_actions.addWidget(self.report_btn)
+        report_actions.addWidget(self.zip_btn)
+        rl.addLayout(report_actions)
 
         panel = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(panel)
         lay.setContentsMargins(28, 22, 28, 22)
         lay.setSpacing(12)
         lay.addWidget(hero)
+        self.libraries = LibraryNotice()
+        lay.addWidget(self.libraries)
+        # The cached engine probe runs outside the portable wrapper. If the
+        # wrapper can supply bundled libraries, wait for an actual launch error.
+        bundled = core.paths.repo.parent / "lib/deps"
+        if core.has_gpu and (not bundled.is_dir() or os.environ.get("NATIV64_SYSTEM_LIBS") == "1"):
+            code, output, _ = core.runner_answer()
+            if code:
+                self.libraries.update_error(output)
         lay.addWidget(self.hint)
         lay.addWidget(profile_card)
         heading = QtWidgets.QHBoxLayout()
@@ -975,6 +1110,8 @@ class PreparePage(QtWidgets.QWidget):
         lay.addLayout(form)
         lay.addWidget(self.bar)
         lay.addWidget(self.status)
+        self.libraries = LibraryNotice()
+        lay.addWidget(self.libraries)
         lay.addWidget(Label("<b>Last lines</b>"))
         lay.addWidget(self.log, 1)
         self.tip = tip = Label("Clear the shader cache only if a driver update or crash left it unusable. "
@@ -1026,6 +1163,7 @@ class PreparePage(QtWidgets.QWidget):
                   p.step == "shaders" and prep.has_shader_failures(p.counts, ""))
         self.status.setStyleSheet(f"color: {theme.ORANGE}" if failed else "")
         self.status.setText(p.status())
+        self.libraries.update_error(text if p.exit else "")
         return True
 
     def update_state(self, preparing: bool, run_up: bool) -> None:
@@ -1040,6 +1178,103 @@ class PreparePage(QtWidgets.QWidget):
 
 
 # History
+
+
+class PerformanceDialog(QtWidgets.QDialog):
+    def __init__(self, folder: Path, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Performance recordings")
+        self.resize(660, 430)
+        self.folder = folder
+        self.data = b""
+        layout = QtWidgets.QVBoxLayout(self)
+        help_text = Label("Press Shift+F7 in vkx to start or stop a manual recording, up to 30 seconds. "
+                          "Optional rolling history keeps up to 60 seconds per run. Both measure queue presents, "
+                          "not monitor scanout. The 99th percentile needs 100 rendered intervals.")
+        help_text.setWordWrap(True)
+        layout.addWidget(help_text)
+        self.files = QtWidgets.QComboBox()
+        self.files.currentIndexChanged.connect(self.load)
+        layout.addWidget(self.files)
+        self.result = Label("")
+        self.result.setTextFormat(Qt.TextFormat.PlainText)
+        self.result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.result.setWordWrap(True)
+        layout.addWidget(self.result, 1)
+        self.retention = Label("")
+        self.retention.setWordWrap(True)
+        layout.addWidget(self.retention)
+        row = QtWidgets.QHBoxLayout()
+        refresh = QtWidgets.QPushButton("Refresh")
+        refresh.clicked.connect(self.refresh)
+        row.addWidget(refresh)
+        self.open_folder = QtWidgets.QPushButton("Open folder")
+        self.open_folder.clicked.connect(lambda: open_path(self.folder))
+        row.addWidget(self.open_folder)
+        row.addStretch()
+        self.export = QtWidgets.QPushButton("Export CSV")
+        self.export.clicked.connect(self.save)
+        row.addWidget(self.export)
+        self.json = QtWidgets.QPushButton("Export JSON")
+        self.json.setToolTip("Save the report, intervals, frame data and system samples together")
+        self.json.clicked.connect(lambda: self.save(as_json=True))
+        row.addWidget(self.json)
+        layout.addLayout(row)
+        self.refresh()
+
+    def refresh(self):
+        from . import performance
+        self.files.blockSignals(True)
+        self.files.clear()
+        histories = list(self.folder.glob("vkx-*.ring"))
+        paths = histories + list(self.folder.glob("vkx-*.csv"))
+        for path in sorted(paths, reverse=True)[:256]:
+            if not path.is_symlink() and path.is_file():
+                kind = "Rolling" if path.suffix == ".ring" else "Manual"
+                self.files.addItem(f"{kind}    {path.name}", str(path))
+        self.files.blockSignals(False)
+        self.open_folder.setEnabled(self.folder.is_dir())
+        limit = performance.MAX_HISTORIES
+        note = ("Rolling history full. Move old .ring files out of this folder before the next run."
+                if len(histories) >= limit else f"Rolling history: {len(histories)} of {limit} saved runs. No automatic deletion.")
+        if len(paths) > 256:
+            note += " Showing only the latest 256 files."
+        self.retention.setText(note)
+        self.load()
+
+    def load(self, *_):
+        from . import performance
+        self.data = b""
+        name = self.files.currentData()
+        if name:
+            try:
+                report, self.data = performance.read(Path(name))
+                self.result.setText(report.text())
+            except (OSError, ValueError) as error:
+                self.result.setText(str(error))
+        else:
+            self.result.setText("No recordings yet.")
+        self.export.setEnabled(bool(self.data))
+        self.json.setEnabled(bool(self.data))
+
+    def save(self, *, as_json=False):
+        from . import performance
+        if not self.data:
+            return
+        source = Path(self.files.currentData())
+        ext = "json" if as_json else "csv"
+        name, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export performance recording", f"{source.stem}-export.{ext}", f"{ext.upper()} files (*.{ext})",
+            options=QtWidgets.QFileDialog.Option.DontConfirmOverwrite)
+        if name:
+            try:
+                data = performance.export_json(self.data) if as_json else self.data
+                with open(name, "xb") as out:
+                    out.write(data)
+            except FileExistsError:
+                QtWidgets.QMessageBox.warning(self, "Export failed", "Choose a new file name. The existing file was not changed.")
+            except (OSError, ValueError) as error:
+                QtWidgets.QMessageBox.warning(self, "Export failed", mask_user(str(error)))
 
 
 class HistoryPage(QtWidgets.QWidget):
@@ -1070,10 +1305,13 @@ class HistoryPage(QtWidgets.QWidget):
         self.refresh_btn.clicked.connect(self.reload)
         self.open_btn.clicked.connect(lambda: self._open(""))
         self.frames_btn.clicked.connect(lambda: self._open("frames"))
+        self.performance_btn = QtWidgets.QPushButton("Performance")
+        self.performance_btn.setToolTip("Analyze or export vkx Shift+F7 recordings")
+        self.performance_btn.clicked.connect(lambda: PerformanceDialog(self.core.paths.state / "performance", self).exec())
         self.table.itemSelectionChanged.connect(self._selection)
         bar = QtWidgets.QHBoxLayout()
         bar.addWidget(self.status, 1)
-        for b in (self.refresh_btn, self.open_btn, self.frames_btn):
+        for b in (self.refresh_btn, self.open_btn, self.frames_btn, self.performance_btn):
             bar.addWidget(b)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(self.table, 1)
@@ -1125,7 +1363,7 @@ class HistoryPage(QtWidgets.QWidget):
                 item.setToolTip(mask_user(tip))
             if col == 0:
                 item.setData(Qt.ItemDataRole.UserRole, str(r.dir))
-                item.setToolTip(mask_user(str(r.dir)))
+                item.setToolTip(mask_user(str(r.dir) + "\n" + history.vkx_timing(s)).rstrip())
             self.table.setItem(row, col, item)
 
     def _done(self, gen: int) -> None:
@@ -1445,6 +1683,7 @@ class HelpPage(QtWidgets.QWidget):
         inner.addSpacing(6)
         inner.addWidget(link)
         layout.addWidget(card)
+        layout.addWidget(UpdateCard(PROJECT_URL))
         layout.addStretch()
 
 
@@ -1488,8 +1727,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.saves = SavesPage(core, self.run_up)
         self.files = FilesPage(core, self.bridge)
         self.tabs = theme.SideNav()
+        extras = ()
+        from .owner_addons import SWITCH, products_page
+        if any(s.id == SWITCH for s in core.table.switches):
+            self.products = products_page(core, self.settings)
+            extras = ((self.products, "Owned products", "package", theme.TEAL),)
         groups = (("Game", ((self.run_page, "Play", "play", theme.PINK),
-                            (self.settings, "Settings", "gear", theme.ORANGE))),
+                            (self.settings, "Settings", "gear", theme.ORANGE), *extras)),
                   ("Maintenance", ((self.prepare_page, "Prepare", "refresh", theme.YELLOW),
                                    (self.history, "History", "clock", theme.TEAL),
                                    (self.saves, "Saves", "save", theme.PURPLE),
@@ -1603,19 +1847,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run_warnings = c.errors + c.warnings
         self.prepare_binary = Path(c.set.get("NATIV64_RUN") or self.core.paths.larp_binary)
         fill_card_picker(self.run_page.card, self.core)
-        vkx = c.engine == "vkx"
-        self.vkx = vkx
-        self.run_page.card.setVisible(not vkx)
+        self.vkx = c.engine == "vkx"
         self.show_engine_tools()
         sole = self.core.paths.detected.sole_vendor()
-        mismatch = bool(sole and sole != c.card) and not vkx
+        mismatch = bool(sole and sole != c.card)
         if mismatch:
             self.run_page.use_auto.setText(f"Use {sole.upper()}")
         self.run_page.use_auto.setVisible(mismatch)
         note = self.core.card_status(c)
-        if vkx:
-            note = f"vkx runs on the NVIDIA card: {self.core.paths.card_name('nvidia')}."
-        self.run_page.badges["Graphics card"].setText("check" if note and not vkx else "ok")
+        self.run_page.badges["Graphics card"].setText("check" if note else "ok")
         self.run_page.card_note.setText(note)
         self.run_page.card_note.setVisible(bool(note))
         pad = self.settings.combos[PAD_PREFERENCE]
@@ -1659,6 +1899,8 @@ class MainWindow(QtWidgets.QMainWindow):
     @staticmethod
     def last_run_text(run: history.Run, ended: str) -> str:
         text = f"Last run: {when(run.start)[:16]}, {ended}"
+        if timing := history.vkx_timing(run.summary):
+            return f"{text}, {timing}."
         stats = run.summary.get("world") or run.summary.get("front") or {}
         if "mean" in stats:
             where = "world" if run.summary.get("world") else "front end"
@@ -1816,6 +2058,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.was_running = True
         self.term_sent = False
         self.run_page.result.setText("")
+        self.run_page.libraries.update_error("")
         self.run_page.log.clear()
         self.tick()
 
@@ -1851,6 +2094,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.preparing = True
         self.prepare_page._seen = None
+        self.prepare_page.libraries.update_error("")
         self.prepare_page.log.clear()
         self.prepare_page.status.setText("Starting…")
         self.prepare_page.bar.setValue(0)
@@ -1895,6 +2139,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _check_done(self, code: int, text: str) -> None:
         self.checking = False
+        self.run_page.libraries.update_error(text if code else "")
         if self.check_label == "Detect controllers" and code == 0:
             self.settings.pad_inventory = text
             self.settings.refresh()
@@ -1914,6 +2159,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _summary(self, run: history.Run) -> None:
         line = history.one_line(run)
         self.run_page.result.setText(line)
+        if run.exit and self.tail:
+            self.run_page.libraries.update_error("\n".join(self.tail.lines))
         ended = ("You stopped the game" if self.term_sent else "The game closed" if run.exit == 0
                  else "The game stopped unexpectedly")
         self.message = f"{ended} after {history.fmt_length(run.length)}."

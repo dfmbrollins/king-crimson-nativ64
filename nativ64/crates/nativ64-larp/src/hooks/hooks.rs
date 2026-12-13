@@ -826,11 +826,20 @@ static SESSION_BOUNDARY: AtomicBool = AtomicBool::new(false);
 /// wait for the host pipelines of what it created
 /// (`larp_gpu::pipeline`, `make::wait_until_all_made`).
 extern "win64" fn phases_created() -> u64 {
+    create_phases(true)
+}
+
+// vkx only needs the session boundary, never larp's pipeline drain.
+extern "win64" fn vkx_session_created() -> u64 {
+    create_phases(false)
+}
+
+fn create_phases(wait_for_larp: bool) -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     larp_hle::cheats::session_loading(true);
     let result = original();
-    larp_hle::modules::d3d12x::wait_until_all_made();
+    if wait_for_larp { larp_hle::modules::d3d12x::wait_until_all_made(); }
     larp_hle::cheats::session_loading(false);
     result
 }
@@ -840,6 +849,18 @@ extern "win64" fn phases_created() -> u64 {
 /// for the host pipelines too, and its world does not start before they
 /// are made. Call before the title runs.
 pub fn render_phases_create(blake3_hex: &str, base: usize) {
+    install_session_boundary(blake3_hex, base, phases_created);
+}
+
+pub(super) fn vkx_cheats(blake3_hex: &str, base: usize, digest: [u8; 32]) {
+    install_session_boundary(blake3_hex, base, vkx_session_created);
+    if SESSION_BOUNDARY.load(Ordering::Acquire) {
+        larp_hle::cheats::switch_on();
+        cheats(blake3_hex, base, Some(digest));
+    }
+}
+
+fn install_session_boundary(blake3_hex: &str, base: usize, hook: extern "win64" fn() -> u64) {
     const WITHOUT: &str = "a first run's world starts while its pipelines are still being made";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
         tracing::warn!("hook: none for this build (frame_render_phases_create): {WITHOUT}");
@@ -847,10 +868,10 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     };
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook as *const () as usize, &PHASES_CREATE) } {
         Ok(()) => {
             SESSION_BOUNDARY.store(true, Ordering::Release);
-            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva);
+            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (session boundary)", f.rva);
         }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }

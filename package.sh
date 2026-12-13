@@ -29,7 +29,7 @@ die() { printf 'package.sh: %s\n' "$*" >&2; exit 1; }
 
 # NVIDIA's DLSS 5 neural rendering library is a user drop-in, never bundled: it is NVIDIA's
 # binary with no redistribution license. Refuse the file anywhere in the stage.
-[[ ! -e $STAGE/owned-addons.txt ]] || die "stale local settings in stage: rebuild first"
+[[ -z $(find "$STAGE" -iname 'owned-addons.txt' -print -quit) ]] || die "stale local settings in stage: rebuild first"
 if find "$STAGE" -name 'nvngx_dlssnr.dll' 2>/dev/null | grep -q .; then
     die "nvngx_dlssnr.dll is staged; the DLSS 5 library is a user drop-in, never bundled"
 fi
@@ -69,7 +69,12 @@ system_lib() {
 sys="$ROOT/build/tar-deps"
 mkdir -p "$dir/lib/deps"
 python3 -I "$ROOT/scripts/arch-packages.py" --cache "$ROOT/build/appimage/packages" --dest "$sys" \
-    libgcc libstdc++ libgomp brotli zlib zstd sdl3 liburing libdecor openssl >"$ROOT/build/tar-deps.txt"
+    libgcc libstdc++ libgomp brotli zlib zstd sdl3 liburing libdecor openssl openssl-3 >"$ROOT/build/tar-deps.txt"
+# The Radeon interpolation provider verifies its files via dlopen, not DT_NEEDED.
+if [[ -d $dir/nativ64/target/larp/release/lib/radeon-fg ]]; then
+    install -Dm755 "$sys/usr/lib/libcrypto.so.3" "$dir/lib/provider-deps/libcrypto.so.3"
+    cp -a "$sys/usr/share/licenses/openssl-3" "$dir/licenses/openssl-3"
+fi
 declare -A own=()
 while IFS= read -r f; do own[$(basename -- "$f")]=1; done < <(find "$dir" \( -type f -o -type l \) -name '*.so*')
 for e in "${elves[@]}"; do
@@ -99,7 +104,7 @@ dirty=$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null | hea
     echo "glibc needed: $glibc or later"
     echo "rust: $(rustc --version 2>/dev/null || echo unknown)"
     echo "vkd3d-proton: $(cd "$dir/lib/vkd3d" && ls -d prefix-* | tr '\n' ' ')(build.sh's pins and patches/vkd3d-proton/)"
-    echo "nativ64-run: larp$( [[ -e $dir/nativ64/target/larp-diag/release/nativ64-run ]] && echo ", larp-diagnostics")"
+    echo "nativ64-run: larp, vkx$( [[ -e $dir/nativ64/target/larp-diag/release/nativ64-run ]] && echo ", larp-diagnostics")"
     echo "licences: GPL-3.0-or-later and component terms including NVIDIA RTX SDKs (see LICENSES.md)"
 } >"$dir/BUILD-INFO"
 

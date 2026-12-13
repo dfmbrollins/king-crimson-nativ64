@@ -390,6 +390,34 @@ impl MenuKeyboard {
     }
 }
 
+/// Install the vkx-only view of the existing single-player cheat page.
+pub fn start_vkx_menu(send: fn(&str)) -> bool {
+    if !crate::hle::cheats::active() || !nativ64::gameinput::set_keyboard_taken(crate::hle::settings::is_open) {
+        return false;
+    }
+    crate::hle::settings::init_vkx_menu(send);
+    true
+}
+
+/// F8 uses the same edge tracking as the larp menu. F10 remains mouse release.
+/// Swallow key presses while open, including the closing press, but allow
+/// releases to clear gameplay keys that were already held on entry.
+pub fn vkx_menu_key(event: nativ64_gpu::wsi::KeyEvent) -> bool {
+    use nativ64_gpu::wsi::KeyEvent;
+    use crate::hle::settings;
+    static MENU: std::sync::LazyLock<std::sync::Mutex<MenuKeyboard>> = std::sync::LazyLock::new(Default::default);
+    let was_open = settings::is_open();
+    let menu_event = match event {
+        KeyEvent::Key { code: 68, .. } | KeyEvent::Held(68) => return false,
+        KeyEvent::Key { code: 66, down } => KeyEvent::Key { code: 68, down },
+        KeyEvent::Held(66) => KeyEvent::Held(68),
+        other => other,
+    };
+    let held = MENU.lock().unwrap_or_else(|e| e.into_inner()).held(menu_event);
+    if let Some(held) = held { settings::input(held, held != 0); }
+    matches!(event, KeyEvent::Key { down: true, .. }) && (was_open || settings::is_open())
+}
+
 /// The keyboard observer sends menu keys to F10 and handles larp-gpu's panel keys.
 pub fn on_key(event: nativ64_gpu::wsi::KeyEvent) {
     static MENU: std::sync::LazyLock<std::sync::Mutex<MenuKeyboard>> = std::sync::LazyLock::new(Default::default);

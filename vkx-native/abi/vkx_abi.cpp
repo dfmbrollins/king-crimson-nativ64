@@ -32,7 +32,11 @@ extern "C" uint32_t vkx_abi_version(void) {
 }
 
 extern "C" const char* vkx_build_info(void) {
+#if VKX_HAVE_AMD_FG
+    return "vkx-native " VKX_SOURCE_REVISION " amd-fg (no built-in shader overrides" VKX_NGX_NOTE ")";
+#else
     return "vkx-native " VKX_SOURCE_REVISION " (no built-in shader overrides" VKX_NGX_NOTE ")";
+#endif
 }
 
 extern "C" int32_t vkx_init(const VkxHostCallbacks* host) {

@@ -150,7 +150,7 @@ class Window(TempHome):
                     self.assertGreaterEqual(b.width(), b.sizeHint().width(), (nav.tabText(i), b.text()))
 
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.5.5-rc1")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.5.5")
 
     def test_choose_game_folder_writes_config_and_rechecks(self):
         game = self.root / "picked"
@@ -318,6 +318,50 @@ class Window(TempHome):
         self.assertIn("3.1", rows[0].label)
         self.assertIn("3.2", rows[1].label)
         self.assertEqual([p.usable for p in rows], [True, True, False, False])
+
+    def test_engine_probe_does_not_suggest_replacing_bundled_libraries(self):
+        error = "runner: error while loading shared libraries: liburing.so.2: cannot open shared object file: No such file or directory"
+        self.c.has_gpu = True
+        self.c._engines = (127, error, "cannot load runtime libraries")
+        bundled = self.c.paths.repo.parent / "lib/deps"
+        bundled.mkdir(parents=True)
+        for policy, hidden in (("0", True), ("1", False)):
+            with self.subTest(policy=policy), patch.dict(os.environ, NATIV64_SYSTEM_LIBS=policy):
+                window = gui.MainWindow(self.c)
+                try:
+                    self.assertEqual(window.run_page.libraries.isHidden(), hidden)
+                finally:
+                    close_window(window)
+
+    def test_copy_missing_dependency_and_clear_after_retry(self):
+        error = "runner: error while loading shared libraries: libSDL3.so.0: cannot open shared object file: No such file or directory"
+        script = self.root / "missing-library.sh"
+        script.write_text(f"#!/bin/sh\nprintf '%s\\n' '{error}' >&2\nexit 127\n")
+        script.chmod(0o755)
+        self.c.runner.check_command = [str(script)]
+        with patch("platform.freedesktop_os_release", return_value={"ID": "ubuntu"}):
+            self.w.check_btn.click()
+            self.assertTrue(pump(lambda: "Check: exit 127" in self.w.state.text()))
+            notice = self.w.run_page.libraries
+            self.assertFalse(notice.isHidden())
+            self.assertIn("libSDL3.so.0", notice.message.text())
+            self.assertFalse(notice.copy.isHidden())
+            with patch.object(QtWidgets.QApplication, "clipboard") as clipboard:
+                notice.copy.click()
+                clipboard.return_value.setText.assert_called_once_with("sudo apt install libsdl3-0")
+            self.w._check_done(0, "Check passed")
+            self.assertTrue(notice.isHidden())
+            self.assertFalse(notice.command)
+            log = self.c.preparer.log
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(f"{error}\nexit 127\n")
+            self.w.prepare_page.follow()
+            self.assertEqual(self.w.prepare_page.libraries.command, "sudo apt install libsdl3-0")
+        with patch("platform.freedesktop_os_release", return_value={"ID": "other"}):
+            self.w._check_done(127, error)
+            self.assertFalse(notice.isHidden())
+            self.assertTrue(notice.copy.isHidden())
+            self.assertFalse(notice.command)
 
     def test_check_button(self):
         script = self.root / "check.sh"

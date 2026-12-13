@@ -162,12 +162,16 @@ fn filetime(sec: i64, nsec: i64) -> u64 {
 }
 
 fn attrs_of(m: &std::fs::Metadata) -> u32 {
-    let mut a = if m.is_dir() {
+    attrs_from_mode(m.mode())
+}
+
+fn attrs_from_mode(mode: u32) -> u32 {
+    let mut a = if mode & libc::S_IFMT == libc::S_IFDIR {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
         FILE_ATTRIBUTE_NORMAL
     };
-    if m.mode() & 0o222 == 0 {
+    if mode & 0o222 == 0 {
         a = (a & !FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_READONLY;
     }
     a
@@ -397,7 +401,7 @@ pub(crate) fn delete_file(path: &str) -> Result<(), u32> {
     }
 }
 
-fn remove_directory(path: &str) -> Result<(), u32> {
+pub(crate) fn remove_directory(path: &str) -> Result<(), u32> {
     let host = write_target(path)?;
     match std::fs::symlink_metadata(&host) {
         Ok(m) if !m.is_dir() => Err(ERROR_DIRECTORY),
@@ -413,7 +417,7 @@ fn remove_directory(path: &str) -> Result<(), u32> {
     }
 }
 
-fn move_file(from: &str, to: &str, flags: u32) -> Result<(), u32> {
+pub(crate) fn move_file(from: &str, to: &str, flags: u32) -> Result<(), u32> {
     let src = write_target(from)?;
     let dst = write_target(to)?;
     if std::fs::symlink_metadata(&src).is_err() {
@@ -566,6 +570,42 @@ crate::win32! {
             }
             None => 0,
         }
+    }
+    Native fn AreFileApisANSI() -> i32 { 1 }
+    Native fn GetTempPathW(size: u32, buf: *mut u16) -> u32 {
+        // Guest path only. The caller's file operations use the private write view.
+        const TEMP: &[u16] = &[84, 58, 92, 84, 101, 109, 112, 92, 0]; // T:\Temp\
+        if size < TEMP.len() as u32 { return TEMP.len() as u32; }
+        if buf.is_null() {
+            set_last_error(crate::handles::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        std::ptr::copy_nonoverlapping(TEMP.as_ptr(), buf, TEMP.len());
+        TEMP.len() as u32 - 1
+    }
+    Native fn GetFileInformationByHandle(h: usize, out: *mut u8) -> i32 {
+        if out.is_null() {
+            set_last_error(crate::handles::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let result = crate::handles::with_file(h, |f| {
+            let mut st: libc::stat = std::mem::zeroed();
+            (libc::fstat(f.fd.as_raw_fd(), &mut st) == 0).then_some(st)
+        });
+        let Some(Some(st)) = result else {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        // BY_HANDLE_FILE_INFORMATION: FILETIME fields are only DWORD-aligned.
+        out.cast::<u32>().write_unaligned(attrs_from_mode(st.st_mode));
+        out.add(4).cast::<u64>().write_unaligned(filetime(st.st_ctime, st.st_ctime_nsec));
+        out.add(12).cast::<u64>().write_unaligned(filetime(st.st_atime, st.st_atime_nsec));
+        out.add(20).cast::<u64>().write_unaligned(filetime(st.st_mtime, st.st_mtime_nsec));
+        let size = st.st_size as u64;
+        let rest = [st.st_dev as u32, (size >> 32) as u32, size as u32,
+                    st.st_nlink as u32, (st.st_ino >> 32) as u32, st.st_ino as u32];
+        out.add(28).cast::<[u32; 6]>().write_unaligned(rest);
+        1
     }
     Native fn GetFileSizeEx(h: usize, size: *mut i64) -> i32 {
         let r = crate::handles::with_file(h, |f| {
@@ -749,6 +789,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn temporary_directory_is_a_guest_path() {
+        unsafe {
+            let mut out = [0xffff; 9];
+            assert_eq!(GetTempPathW(0, std::ptr::null_mut()), 9);
+            assert_eq!(GetTempPathW(8, out.as_mut_ptr()), 9);
+            assert_eq!(out[0], 0xffff);
+            assert_eq!(GetTempPathW(9, out.as_mut_ptr()), 8);
+            assert_eq!(String::from_utf16(&out[..8]).unwrap(), "T:\\Temp\\");
+            assert_eq!(out[8], 0);
+        }
+    }
+
+    #[test]
     fn attributes_of_dir_file_and_missing() {
         unsafe {
             let dir = std::env::temp_dir();
@@ -793,6 +846,12 @@ mod tests {
             let mut size = 0i64;
             assert_eq!(GetFileSizeEx(h, &mut size), 1);
             assert_eq!(size, 10);
+            let mut info = [0xffu8; 53];
+            assert_eq!(GetFileInformationByHandle(h, info.as_mut_ptr()), 1);
+            assert_eq!(&info[32..36], &0u32.to_le_bytes());
+            assert_eq!(&info[36..40], &10u32.to_le_bytes());
+            assert_ne!(&info[40..44], &[0; 4]);
+            assert_eq!(info[52], 0xff);
             let mut pos = 0i64;
             assert_eq!(SetFilePointerEx(h, -4, &mut pos, 2), 1);
             assert_eq!(pos, 6);

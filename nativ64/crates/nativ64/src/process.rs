@@ -80,6 +80,14 @@ pub fn clear_modules() {
     MODULES.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// Only guest-visible images, never the Linux process's ELF dependencies.
+pub fn guest_module_bases() -> Vec<usize> {
+    let mut bases: Vec<_> = main_module().into_iter().map(|m| m.base).collect();
+    let modules = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+    bases.extend(modules.iter().map(|m| m.base));
+    bases
+}
+
 /// A registered module by file name (case-insensitive; `.dll` optional).
 pub fn registered_module(name: &str) -> Option<RegisteredModule> {
     let want = name.to_ascii_lowercase();
@@ -320,9 +328,19 @@ impl GuestPool {
     }
 }
 
-fn guest_pool() -> &'static std::sync::Arc<GuestPool> {
-    static POOL: std::sync::OnceLock<std::sync::Arc<GuestPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| GuestPool::new(POOL_IDLE))
+static GUEST_POOL: Mutex<Option<std::sync::Arc<GuestPool>>> = Mutex::new(None);
+
+fn guest_pool() -> std::sync::Arc<GuestPool> {
+    GUEST_POOL.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(|| GuestPool::new(POOL_IDLE)).clone()
+}
+
+/// Start subsequent callbacks on workers attached to the new module set.
+/// A worker's static TLS array and DLL notifications are fixed at attach time.
+/// Already submitted jobs keep their pool alive and drain normally; its workers
+/// retire on idle timeout. Never join a callback from DLL initialization.
+pub fn guest_modules_changed() {
+    *GUEST_POOL.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Runs `f` on a worker thread of the process's guest pool (threads of [`spawn_guest`], kept

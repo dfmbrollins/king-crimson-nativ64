@@ -1,5 +1,9 @@
 // Exercise the real XMem budget check. Linux backs these frame IDs only on first touch.
 #include "gfx/memory/game_budgets.h"
+#include "gfx/memory/alias_page_history.h"
+#include "gfx/memory/gpu_memory.h"
+#include "gfx/rt_pool_plan.h"
+#include "gfx/rt_manager_internal.h"
 #include "mem/xmem.h"
 #include "vkx.h"
 
@@ -73,9 +77,59 @@ void tiers() {
     check(static_budgets_for_card(8 * GiB, 0, tight).budgets.page_pool == kSeriesSBudgets.page_pool,
           "static small card floor");
 }
+void alias_history() {
+    check(!Options{}.alias_history, "normal play does not allocate page history");
+    constexpr uint64_t page = 0x40000;
+    auto normal = alias_page_details(page, 2, 0, 7, nullptr);
+    check(normal.find("history=off") != std::string::npos && normal.find("bind_submit_seq") == std::string::npos,
+          "disabled history never reports invented events");
+    AliasPageHistory h;
+    check(alias_page_details(page, 0, 0, 1, &h).find("history=never_bound") != std::string::npos, "never mapped");
+    h.record(0, 42, 5000000000ull);
+    h.record(42, 42, 5000000001ull);
+    h.record(42, 0, 5000000002ull);
+    check(alias_page_details(page, 2, 0, 7, &h) ==
+          "page=0x40000 bind_gen=2 current_frame=0 unmap_seq=7 history=unbind last_frame=42 "
+          "bind_submit_seq=5000000000 clear_submit_seq=5000000002", "last bind and unbind, including 64-bit sequence");
+    h.record(0, 71, 5000000003ull);
+    h.record(71, 72, 5000000004ull);
+    check(h.last == AliasPageHistory::Event::Replace && h.last_frame == 72 && h.clear_submit == h.bind_submit,
+          "in-place replacement");
+    h.record(72, 0, 5000000004ull, AliasPageHistory::Event::Rollback);
+    check(alias_page_details(page, 5, 0, 8, &h).find("history=rollback last_frame=72") != std::string::npos,
+          "failed map is not an ordinary unmap");
+}
 } // namespace
 
 int main() {
+    alias_history();
+    auto supports = [](uint64_t mib, bool host_twin, bool placed = true, bool fd = true) {
+        return host::gfx::memory::GpuMemory::check_discrete_requirements(
+            "fixture", placed, mib << 20, 12ull << 30, fd, true, host_twin).empty();
+    };
+    check(!supports(246, false) && supports(246, true) && supports(12288, false), "small BAR requires host twin");
+    check(!supports(246, true, false) && !supports(246, true, true, false) && !supports(0, true) &&
+          !supports(64, true), "small BAR requires placement, FD and space for renderer tables");
+    using host::gfx::rt_detail::blas_vk_build_flags;
+    for (bool fetch : {false, true}) {
+        const auto initial = blas_vk_build_flags(3, fetch, true);
+        check(initial == blas_vk_build_flags(3 | 0x20, fetch, true), "BLAS initial build and update agree");
+        check((initial & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) &&
+              !(initial & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR), "guarded dynamic BLAS");
+        check(blas_vk_build_flags(3, fetch) == (initial | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR),
+              "ordinary BLAS still compact");
+        check(blas_vk_build_flags(2, fetch, true) == blas_vk_build_flags(2, fetch), "static BLAS unchanged");
+    }
+    {
+        using namespace host::gfx;
+        const RtPlanInput items[] = {{1, false, true, 6, 6, 4096, 256, 1}, {2, false, true, 8, 8, 4096, 256, 1}};
+        const RtPlanAsyncOverlapWindow base[] = {{8, 8, 10}}, extended[] = {{8, 8, 10, 6}};
+        auto a = plan_rt_pool(items, 1, 1, {}, base);
+        auto b = plan_rt_pool(items, 1, 1, {}, extended);
+        check(verify_rt_pool_plan(items, a, 1, nullptr, {}, base) && a.total_planned_bytes == 4096, "forward reuse");
+        check(!verify_rt_pool_plan(items, a, 1, nullptr, {}, extended), "backward conflict is rejected");
+        check(verify_rt_pool_plan(items, b, 1, nullptr, {}, extended) && b.total_planned_bytes == 8192, "extended separation");
+    }
     reported_allocation();
     tiers();
     std::puts("boot_pool_test: ok");

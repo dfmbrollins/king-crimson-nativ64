@@ -78,7 +78,6 @@ label = "Developer"
 
 [[switch]]
 id = "card"
-engines = ["larp"]
 group = "engine"
 page = "graphics"
 label = "Graphics card"
@@ -101,6 +100,8 @@ choices = [
   { value = "off", label = "Off" },
   { value = "dlss", label = "DLSS (experimental, NVIDIA only)" },
   { value = "fsr4", label = "FSR 4 (experimental)" },
+  { value = "xess", label = "Intel XeSS (experimental)" },
+  { value = "d4r", label = "DLSS preset M via d4r (experimental)" },
   { value = "fsr", label = "FSR 3.1" },
 ]
 
@@ -130,6 +131,13 @@ choices = [
   { value = "1920x1080", label = "1920x1080" },
   { value = "2560x1440", label = "2560x1440" },
   { value = "3840x2160", label = "3840x2160" },
+  { value = "1920x1280", label = "1920x1280 (3:2)" },
+  { value = "2160x1440", label = "2160x1440 (3:2)" },
+  { value = "2496x1664", label = "2496x1664 (3:2)" },
+  { value = "2880x1920", label = "2880x1920 (3:2)" },
+  { value = "3000x2000", label = "3000x2000 (3:2)" },
+  { value = "3240x2160", label = "3240x2160 (3:2)" },
+  { value = "3840x2560", label = "3840x2560 (3:2)" },
   { value = "2560x1080", label = "2560x1080 (ultrawide)" },
   { value = "3440x1440", label = "3440x1440 (ultrawide)" },
   { value = "5120x1440", label = "5120x1440 (ultrawide)" },
@@ -502,6 +510,24 @@ choices = [
 ]
 
 [[switch]]
+var = "NATIV64_VKX_HUD_TRANSPARENCY"
+engines = ["vkx"]
+group = "window"
+page = "display"
+label = "Perf HUD background transparency"
+description = "Fade the performance overlay background without fading text or graphs. At 100% the background and border disappear."
+default = "10"
+choices = [
+  { value = "0", label = "0% (opaque)" },
+  { value = "10", label = "10% (default)" },
+  { value = "25", label = "25%" },
+  { value = "50", label = "50%" },
+  { value = "75", label = "75%" },
+  { value = "90", label = "90%" },
+  { value = "100", label = "100% (transparent)" },
+]
+
+[[switch]]
 var = "NATIV64_VKX_BUILD_NOTICE"
 engines = ["vkx"]
 group = "window"
@@ -535,7 +561,7 @@ group = "window"
 page = "graphics"
 section = "Frame generation"
 label = "Frame generation (NVIDIA Smooth Motion)"
-description = "The NVIDIA driver adds a generated frame between every two the game draws. RTX 40 series and newer."
+description = "The NVIDIA driver adds a frame between rendered frames on RTX 40 series and newer. Disabled while vkx generates frames."
 default = ""
 choices = [
   { value = "", label = "Off" },
@@ -646,11 +672,10 @@ description = "Detect connected controllers, then choose one. Automatic uses the
 default = ""
 choices = [{ value = "", label = "Automatic" }]
 
-# Keyboard and mouse: larp's port, every switch off by default (2026-12-06).
+# The empty direct-camera choice uses larp settings on larp and On on vkx.
 
 [[switch]]
 var = "LARP_MNK"
-engines = ["larp"]
 group = "console"
 page = "controls"
 section = "Keyboard and mouse"
@@ -744,7 +769,7 @@ choices = [
 
 [[switch]]
 var = "NATIV64_CHEATS"
-engines = ["larp"]
+engines = ["larp", "vkx"]
 group = "gameplay"
 page = "sound"
 label = "Cheats"
@@ -776,7 +801,7 @@ page = "controls"
 section = "Controller"
 label = "Gamepad rumble"
 description = "Send rumble to the selected controller. SDL drives pads it opens. Linux joystick and event input use kernel force feedback."
-default = ""
+default = "1"
 choices = [
   { value = "", label = "Off", aliases = ["0"] },
   { value = "1", label = "On" },
@@ -789,7 +814,7 @@ page = "controls"
 section = "Controller"
 label = "DualSense adaptive triggers"
 description = "Let the game control L2 and R2 on the selected DualSense or DualSense Edge. Requires write access to the pad's hidraw device. Gamepad rumble is separate."
-default = "0"
+default = "1"
 choices = [
   { value = "0", label = "Off" },
   { value = "1", label = "Game controlled" },
@@ -802,7 +827,7 @@ page = "controls"
 section = "Controller"
 label = "DualSense light bar"
 description = "Let the game set the light bar, choose a fixed colour or type RRGGBB. Requires write access to the selected pad's hidraw device. Game controlled resets to dim blue on exit."
-default = ""
+default = "title"
 free = true
 choices = [
   { value = "", label = "As the pad has it" },
@@ -815,6 +840,32 @@ choices = [
 ]
 
 # Sound: the console's DSP streams (2026-11-29). Run 43's log: the title uses nine of them.
+
+[[switch]]
+var = "NATIV64_AUDIO_BUFFER_MS"
+engines = ["vkx"]
+group = "console"
+page = "sound"
+label = "Audio buffer"
+description = "Try 60 ms if sound crackles in busy scenes. A smaller buffer reduces audio delay. Restart to change it."
+default = "40"
+choices = [
+  { value = "30", label = "30 ms" },
+  { value = "40", label = "40 ms" },
+  { value = "60", label = "60 ms" },
+]
+
+[[switch]]
+var = "NATIV64_AUDIO_DIAGNOSTICS"
+group = "console"
+page = "sound"
+label = "Audio clipping diagnostics"
+description = "Log the final mix peak before limiting, samples above full scale and affected 10 ms periods every five seconds. Does not record sound or change the volume."
+default = ""
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
 
 [[switch]]
 var = "NATIV64_DSP"
@@ -925,7 +976,7 @@ group = "diagnostics"
 page = "advanced"
 section = "Diagnostics"
 label = "Hang watcher"
-description = "After 20 seconds without progress in the log, writes every thread's stack to the run folder, twice at most."
+description = "After 20 seconds without progress, record thread states and ask gdb for stacks. Saves up to two reports per run."
 default = "off"
 apply = "hang-watch"
 choices = [
@@ -1139,13 +1190,66 @@ choices = [
 ]
 
 [[switch]]
+id = "owner-durables"
+group = "gameplay"
+page = "advanced"
+section = "Add-ons"
+label = "Offline add-ons"
+description = "Manage your Store IDs under Owned products. Base game only ignores the saved list without deleting it."
+apply = "local-file"
+default = "owned"
+choices = [{value = "owned", label = "Owned add-ons"}, {value = "base", label = "Base game only"}]
+
+[[switch]]
+var = "NATIV64_VKX_VIGNETTE"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "Effects"
+label = "Vignette"
+description = "Off removes the dark edges and the screen colour gradient. Restart the game to apply."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DEPTH_OF_FIELD"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "Effects"
+label = "Depth of field"
+description = "Off disables the camera focus blur. Restart the game to apply."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HEAT_HAZE"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "Effects"
+label = "Heat haze"
+description = "Off disables the distortion caused by hot air. Restart the game to apply."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
 var = "NATIV64_VKX_HDR"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx (experimental)"
 label = "HDR"
-description = "Auto uses HDR when the screen has it turned on in the system settings."
+description = "Auto follows the display, except on GeForce RTX 30 and 40 series where it uses SDR. Choose On to request HDR explicitly."
 default = "auto"
 choices = [
   { value = "auto", label = "Auto" },
@@ -1160,8 +1264,8 @@ group = "engine"
 page = "graphics"
 section = "vkx (experimental)"
 label = "4K interface"
-description = "Draws menus and the HUD at 4K and scales them to fit the picture. Turn this off if the interface is missing."
-default = "on"
+description = "Draw menus and the HUD at 4K and scale them to fit. At 4K, keep them separate during frame generation. Only the built-in 4K profiles turn this on."
+default = "off"
 choices = [
   { value = "on", label = "On" },
   { value = "off", label = "Off" },
@@ -1188,6 +1292,52 @@ choices = [
 ]
 
 [[switch]]
+var = "NATIV64_VKX_MOTION_FG"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Frame interpolation"
+description = "Add one frame between rendered frames. Motion and AMD FSR work with FSR, XeSS or preset M. Intel XeFG also works with DLSS upscaling. Only one generator can run at a time."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "Motion 2x (experimental)" },
+  { value = "amd", label = "AMD FSR 2x (experimental)" },
+  { value = "xefg", label = "Intel XeFG 2x (experimental)" },
+  { value = "radeon", label = "DLSS-G 2x on Radeon (experimental)" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_ANTI_LAG"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "AMD Anti-Lag 2"
+description = "Paces input against real frames on Radeon drivers with VK_AMD_anti_lag. Unsupported drivers keep the normal frame cap."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_REFLEX"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "NVIDIA Reflex"
+description = "On limits the number of frames waiting for the GPU. Off can increase input lag. Boost asks the GPU to keep its clocks high."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+  { value = "boost", label = "On + Boost" },
+]
+
+[[switch]]
 var = "NATIV64_VKX_DLSS_FG"
 engines = ["vkx"]
 group = "engine"
@@ -1203,6 +1353,21 @@ choices = [
   { value = "4x", label = "4x" },
   { value = "5x", label = "5x" },
   { value = "6x", label = "6x" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FG_PACING"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Space generated frames"
+description = "With DLSS frame generation, try On if frames arrive in pairs. This can add latency. It has no effect without generated frames."
+default = "off"
+experiment = true
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
 ]
 
 [[switch]]
@@ -1268,12 +1433,27 @@ group = "engine"
 page = "graphics"
 section = "vkx (experimental)"
 label = "Shaders"
-description = "Custom uses the pre-built shaders, Translated has vkx translate every shader itself. Or type a folder's full path."
+description = "GeForce RTX 50-series cards default to the bundled Custom shaders. Choose Translated or type a shader folder's full path to override this."
 default = ""
 free = true
 choices = [
   { value = "", label = "Custom" },
   { value = "off", label = "Translated" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_CUSTOM_SCOPE"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Custom shader stages"
+description = "Mixed uses Custom compute shaders and translates every graphics stage. Run Prepare after changing this. There is no effect with Translated shaders."
+default = "all"
+experiment = true
+choices = [
+  { value = "all", label = "All available" },
+  { value = "compute", label = "Mixed (compute only)" },
 ]
 
 [[switch]]
@@ -1298,12 +1478,98 @@ group = "engine"
 page = "graphics"
 section = "vkx (experimental)"
 label = "Graphics state refresh"
-description = "Off reuses unchanged graphics state. For black menus or missing objects, try Compatibility. Full also refreshes shader parameters before the current draw. Both can cost performance."
-default = "off"
+description = "Auto selects Compatibility on GeForce RTX 30 and 40 series and Off elsewhere. Full also refreshes shader parameters before the current draw. Both can cost performance."
+default = "auto"
 choices = [
+  { value = "auto", label = "Auto" },
   { value = "off", label = "Off" },
   { value = "reported", label = "Compatibility" },
   { value = "all", label = "Full" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_INDIRECT_GUARD"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Guard indirect dispatches"
+description = "Auto enables this on GeForce RTX 30 and 40 series. Skip compute dispatches with more than 65,535 groups on any axis. Unlike full validation, this does not trace writers or check draws."
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DESCRIPTOR_GUARD"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Guard descriptor indices"
+description = "Redirect out-of-range descriptor array indices to slot zero and log counts. May hide objects. Requires separate pipeline compilation."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HEAP_WATCH"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Check heap reads"
+description = "Check the descriptor buffer length and word offsets when Custom shaders read it. Logs discrepancies without changing the requested word."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_NO_UPDATE_COMPACTION"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Skip compaction for dynamic geometry"
+description = "Build updateable ray tracing geometry without compaction. May use more video memory."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_LOOP_GUARD"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Stop on long shader loops"
+description = "Translated shaders only. End runaway loops and report the program and instruction. May stop valid long loops."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SAMPLER_FAULTS"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Stop on unwritten samplers"
+description = "Translated shaders only. Stop and report the program when it samples through an unwritten sampler."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
 ]
 
 [[switch]]
@@ -1318,6 +1584,28 @@ default = "off"
 choices = [
   { value = "off", label = "Off" },
   { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_MINIMAP_ZOOM"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Minimap zoom"
+description = "Adjust the map inside the radar in 10% steps. Level 5 keeps the game's zoom. Restart to apply."
+default = "5"
+choices = [
+  { value = "1", label = "1 (60%)" },
+  { value = "2", label = "2 (70%)" },
+  { value = "3", label = "3 (80%)" },
+  { value = "4", label = "4 (90%)" },
+  { value = "5", label = "5 (100%)" },
+  { value = "6", label = "6 (110%)" },
+  { value = "7", label = "7 (120%)" },
+  { value = "8", label = "8 (130%)" },
+  { value = "9", label = "9 (140%)" },
+  { value = "10", label = "10 (150%)" },
 ]
 
 [[switch]]
@@ -1718,7 +2006,7 @@ group = "engine"
 page = "developer"
 section = "vkx (experimental)"
 label = "GPU resource history"
-description = "Records recent memory and command activity for crash reports. Disables compute batching and may change timing."
+description = "Records recent memory and command activity and the last streaming page bindings for crash reports. Disables compute batching and may change timing."
 default = "off"
 choices = [
   { value = "off", label = "Off" },
@@ -1752,6 +2040,20 @@ choices = [
   { value = "off", label = "Off" },
   { value = "list", label = "List" },
   { value = "full", label = "Full" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PERFORMANCE_HISTORY"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx (experimental)"
+label = "Performance history"
+description = "Keep the last 60 seconds of frame timings during Play. Open History to review or export them. Shift+F7 records a separate sample even when this is off."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
 ]
 
 [[switch]]

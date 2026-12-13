@@ -266,6 +266,39 @@ fn abs_info(fd: i32, code: u16) -> io::Result<Abs> {
     }
     Ok(a)
 }
+// Some analog keyboards advertise an extra gamepad whose first report never
+// arrives. Its unsigned sticks would be read as held in the corner. Require
+// both X and Y and every other candidate stick axis to be at unsigned zero.
+// Check Z/Rz too if there's no Rx/Ry pair (e.g. a Bluetooth pad). A missing
+// reading isn't evidence against the device.
+fn idle_sticks(advertised: u64, read: impl Fn(u16) -> io::Result<Abs>) -> bool {
+    let right = if advertised & 0b11000 == 0 { [2, 5] } else { [3, 4] };
+    advertised & 3 == 3 && [0, 1, right[0], right[1]].into_iter().all(|code| {
+        advertised & (1 << code) == 0
+            || read(code).is_ok_and(|a| a.min == 0 && a.max > 0 && a.value == 0)
+    })
+}
+
+/// Probe only classified event nodes, never a keyboard or a hidraw interface.
+pub(super) fn idle_gamepad(node: &Node) -> bool {
+    if node.layout.is_err() || !node.node.starts_with("event") {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(node.path()) else {
+        return false;
+    };
+    let fd = file.as_raw_fd();
+    advertised_axes(fd).is_ok_and(|bits| idle_sticks(bits, |code| abs_info(fd, code)))
+}
+
+fn advertised_axes(fd: i32) -> io::Result<u64> {
+    let mut advertised = 0u64; // EVIOCGBIT(EV_ABS, sizeof(unsigned long))
+    if unsafe { libc::ioctl(fd, 0x80084523, &mut advertised) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(advertised)
+}
+
 const AXES: [u16; 8] = [0, 1, 2, 3, 4, 5, 16, 17];
 pub(super) struct Events {
     file: File,
@@ -286,10 +319,7 @@ impl Events {
         if unsafe { libc::ioctl(file.as_raw_fd(), 0x400445a0, &libc::CLOCK_MONOTONIC) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut advertised = 0u64; // EVIOCGBIT(EV_ABS, sizeof(unsigned long))
-        if unsafe { libc::ioctl(file.as_raw_fd(), 0x80084523, &mut advertised) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let advertised = advertised_axes(file.as_raw_fd())?;
         let mut e = Self::from_file(file, layout, advertised);
         e.snapshot()?;
         Ok(e)
@@ -397,6 +427,22 @@ mod tests {
         }
         Bits(b)
     }
+    #[test]
+    fn unsigned_zero_sticks_require_a_pair_and_exclude_triggers() {
+        let axis = |min, value| Ok(Abs { min, max: 510, value, ..Abs::default() });
+        assert!(idle_sticks(0x3f, |_| axis(0, 0)));
+        assert!(!idle_sticks(1, |_| axis(0, 0)));
+        assert!(!idle_sticks(3, |_| axis(-510, 0)));
+        assert!(!idle_sticks(3, |_| Ok(Abs::default())));
+        assert!(!idle_sticks(3, |_| Err(io::ErrorKind::Interrupted.into())));
+        assert!(!idle_sticks(0x3f, |c| axis(0, if c == 4 { 255 } else { 0 })));
+        assert!(!idle_sticks(0x27, |c| axis(0, if c == 5 { 255 } else { 0 })));
+        assert!(idle_sticks(0x3f, |c| {
+            assert!(!matches!(c, 2 | 5));
+            axis(0, 0)
+        }));
+    }
+
     #[test]
     fn classify_kernel_nodes() {
         let classify = |name: &str, abs: &Bits, key: &Bits, prop: &Bits| super::classify((0, 0), name, abs, key, prop);

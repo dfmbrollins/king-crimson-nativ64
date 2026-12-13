@@ -9,7 +9,10 @@ fn probe_reports_the_compiled_policy_without_renderer_setup() {
         .output()
         .unwrap();
     assert!(out.status.success());
+    #[cfg(not(feature = "owner-durables"))]
     assert!(out.stdout.is_empty());
+    #[cfg(feature = "owner-durables")]
+    assert_eq!(out.stdout, b"owner-durables\n");
 }
 
 /// The launcher asks before it offers vkx: one line, nothing initialised, no title.
@@ -27,7 +30,14 @@ fn the_runner_names_its_engines() {
         } else {
             b"engines: larp\n"
         };
-        assert_eq!(out.stdout, want, "{args:?}");
+        assert!(out.stdout.starts_with(want), "{args:?}");
+        let capabilities = std::str::from_utf8(&out.stdout[want.len()..]).unwrap();
+        if cfg!(feature = "vkx") {
+            assert!(capabilities.lines().any(|line| line.starts_with("vkx dlss-nr: ")));
+            assert!(capabilities.lines().all(|line| line.starts_with("vkx ")));
+        } else {
+            assert!(capabilities.is_empty());
+        }
         assert!(
             out.stderr.is_empty(),
             "{}",

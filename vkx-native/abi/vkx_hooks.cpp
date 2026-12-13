@@ -505,7 +505,8 @@ const char* unwanted_by(When when, const VkxHookSwitches& sw) {
     case When::native_display:
         return display ? nullptr : "display_width/display_height (native display mode)";
     case When::ultrawide:
-        return sw.ultrawide && display && is_ultrawide_resolution(sw.display_width, sw.display_height)
+        return sw.ultrawide && display && (is_ultrawide_resolution(sw.display_width, sw.display_height) ||
+                                            is_three_two(sw.display_width, sw.display_height))
                    ? nullptr
                    : "ultrawide (at an ultrawide display_width/display_height)";
     case When::preset_select:
@@ -898,7 +899,10 @@ std::string g_ui_pool_why; // optional extension only; failure must not unbind t
 // as well as the display size's targets: both of the pool's sizes become what that takes, written with the budget
 // rule, whose slack assert stands in the same function.
 void size_ui_pool(const std::vector<Section>& image, Bound& b, const VkxHookSwitches& sw) {
-    if (!sw.interface_plane || !host::app::interface_plane_wanted(sw.display_width, sw.display_height))
+    const bool plane = sw.interface_plane && host::app::interface_plane_wanted(
+        sw.display_width, sw.display_height, sw.frame_generation != 0);
+    if (!plane && !(host::app::is_three_two(sw.display_width, sw.display_height) &&
+                    host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, false) > (64u << 20)))
         return;
     uint32_t rva = 0;
     const uint8_t* m = nullptr;
@@ -909,7 +913,8 @@ void size_ui_pool(const std::vector<Section>& image, Bound& b, const VkxHookSwit
         g_ui_pool_why = "the sizes are not within reach before the budget assert";
         return;
     }
-    const uint32_t bytes = host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height);
+    const uint32_t bytes = std::max(82u << 20,
+        host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, plane));
     for (const auto& [at, expect] : {std::pair{rva + 1u, kUiPoolSeriesS}, std::pair{rva + 6u, kUiPoolSeriesX}}) {
         VkxHookWrite vw{};
         vw.rva = at;
@@ -1060,8 +1065,8 @@ extern "C" int32_t vkx_hooks_bind(const void* pe_file, uint64_t size, const char
     // Their native display mode's size check (apply_native_display_mode_patches): even, within the 64 MiB display block.
     if (sw.display_width || sw.display_height) {
         const uint32_t w = sw.display_width, h = sw.display_height;
-        if (w < 320u || h < 200u || w > 5120u || h > 2160u || (w & 1u) || (h & 1u) ||
-            uint64_t(w) * uint64_t(h) > 3840ull * 2160ull)
+        if (!host::app::is_three_two(w, h) && (w < 320u || h < 200u || w > 5120u || h > 2160u || (w & 1u) ||
+            (h & 1u) || uint64_t(w) * uint64_t(h) > 3840ull * 2160ull))
             g_refusal = "native display size " + std::to_string(w) + "x" + std::to_string(h) +
                         " out of the supported range (even dimensions, at most 3840x2160 pixels, e.g. 5120x1440)";
     }
@@ -1238,9 +1243,20 @@ extern "C" int32_t vkx_hooks_finish(uint64_t image_base, char* why, uint64_t why
         host::app::player_hooks_set_reflex_interval_us(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX)));
     }
     // The host applies a rule's writes all or none. A pattern match alone says nothing about placement.
+    if (host::app::is_three_two(sw.display_width, sw.display_height)) {
+        if (!placed("graphics.native-display-resolution") || !placed("graphics.ultrawide-aspect-ratio"))
+            return refuse("3:2 display needs resolution and aspect hooks");
+        if (host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, false) > (64u << 20)) {
+            bool budget = false;
+            for (const Bound& b : g_bound)
+                if (std::string_view(b.rule->name) == "graphics.native-display-buffer-budget")
+                    budget = b.told && b.writes.size() == b.rule->write_count + 2;
+            if (!budget) return refuse("3:2 display needs the larger checked display pool");
+        }
+    }
     bool plane = false;
     if (sw.interface_plane && placed("graphics.native-display-resolution") &&
-        host::app::interface_plane_wanted(sw.display_width, sw.display_height)) {
+        host::app::interface_plane_wanted(sw.display_width, sw.display_height, sw.frame_generation != 0)) {
         for (const Bound& b : g_bound)
             if (std::string_view(b.rule->name) == "graphics.native-display-buffer-budget")
                 plane = b.told && b.writes.size() == b.rule->write_count + 2;

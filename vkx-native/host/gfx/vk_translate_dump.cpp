@@ -308,10 +308,7 @@ void dump_op_bound_inputs(VkDeviceContext& ctx, const OpInputDumpDesc& desc, FIL
             if ((w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0)
                 continue;
             const bool decl_buf = is_declared_buf_slot(t.table_ordinal, d);
-            const uint32_t w3lo = w[3] & 0xFFFFu;
-            const bool is_buf_desc = decl_buf || (native_abi::slot_is_buffer(w) &&
-                                                  ((w[1] & 0xFFFFu) != 0 || w3lo == 0x4facu || w3lo == 0x6facu ||
-                                                   w3lo == 0x4204u || w3lo == 0x5204u || w3lo == 0xb204u));
+            const bool is_buf_desc = decl_buf || native_abi::diagnostic_buffer_slot(w);
             if (is_buf_desc) {
                 const uint64_t raw48 = uint64_t(w[0]) | (uint64_t(w[1] & 0xFFFFu) << 32);
                 const bool is_split_span = (raw48 & (1ull << 47)) != 0;
@@ -346,6 +343,8 @@ void dump_op_bound_inputs(VkDeviceContext& ctx, const OpInputDumpDesc& desc, FIL
                                      what, static_cast<unsigned long long>(base_va),
                                      static_cast<unsigned long long>(bytes), w[2], stride, w[3], owner.c_str());
                 }
+            } else if (verbose && !native_abi::slot_is_image(w)) {
+                std::fprintf(out, "          desc[%u] unclassified w=[%08x %08x %08x %08x]\n", d, w[0], w[1], w[2], w[3]);
             } else if (verbose) {
                 const uint32_t img_idx = w[0] & 0x7FFFFFu;
                 const uint32_t raw_first_mip = w[3] & 0xFu;

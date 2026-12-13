@@ -695,7 +695,13 @@ bool translate_program(uint64_t hash, const void* bytes, uint64_t size, const gf
 
 std::string register_translation_provider(const TranslatorConfig& cfg) {
     g_cfg = cfg;
-    g_overrides = gfx::load_shader_overrides(cfg.shader_override_dir);
+    g_overrides = gfx::load_shader_overrides(cfg.shader_override_dir, false, cfg.custom_compute_only);
+    if (cfg.custom_compute_only) {
+        size_t count = 0;
+        for (const auto& entry : g_overrides.stages)
+            count += !entry.second.builtin;
+        runlog_line(false, "[shader-override] mixed: %zu custom compute stages, translated graphics", count);
+    }
     if (!g_overrides.error.empty())
         runlog_line(true, "[shader-override] refused override pack %s; overrides unscoped", g_overrides.error.c_str());
     g_base_provider_version = provider_version(0);

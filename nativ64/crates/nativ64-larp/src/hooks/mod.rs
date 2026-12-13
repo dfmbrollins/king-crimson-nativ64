@@ -208,7 +208,13 @@ fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Opti
     done("video_planes", Ok(""), QUIET);
     heap_events::heap_events(hash, base);
     done("heap_events", Ok(""), QUIET);
-    match input_gate(hle::settings::mouse_requested(), range_source_matches, std::env::var("NATIV64_KBM").as_deref() != Ok("0")) {
+    install_mouse(base, range_source_matches, hle::settings::mouse_requested());
+    install_prompts(base, range_source_matches);
+    RAN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn install_mouse(base: usize, reviewed: bool, requested: bool) {
+    match input_gate(requested, reviewed, std::env::var("NATIV64_KBM").as_deref() != Ok("0")) {
         Err(why) => {
             skipped("mousehook", why);
             skipped("menu_focus", why);
@@ -227,8 +233,6 @@ fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Opti
             }
         }
     }
-    install_prompts(base, range_source_matches);
-    RAN.store(true, std::sync::atomic::Ordering::Release);
 }
 
 fn prompt_style() -> Option<larp_game::prompts::Style> {
@@ -248,20 +252,46 @@ fn install_prompts(base: usize, reviewed: bool) {
     }
 }
 
+// vkx never loads larp's settings file. Only an explicit request enables the camera.
+fn vkx_mouse_requested() -> bool {
+    std::env::var("LARP_MNK").as_deref() == Ok("1")
+}
+
 pub(crate) fn input_requested() -> bool {
-    prompt_style().is_some() || nativ64::gameinput::pad_effects::requested()
+    vkx_mouse_requested() || prompt_style().is_some() || nativ64::gameinput::pad_effects::requested() || cheats_on()
 }
 
 /// The renderer-independent input hooks run after vkx's own rules.
 pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, reviewed: bool) {
+    let mouse = vkx_mouse_requested();
     if let Err(why) = check {
+        if cheats_on() { skipped("cheats", &why); }
+        if mouse {
+            for name in ["mousehook", "menu_focus", "map_input"] { skipped(name, &why); }
+        }
         if nativ64::gameinput::pad_effects::requested() { skipped("pad-effects", &why); }
         skipped("prompts", &why);
         return;
     }
     pad_effects(p, reviewed);
     let base = p.base() as usize;
-    loader::with_patcher(p, || install_prompts(base, reviewed));
+    // Gate on the bytes actually mapped, not a path or just the PE headers.
+    let cheats = cheats_on();
+    let digest = if cheats && reviewed { p.source().and_then(source_sha256) } else { None };
+    loader::with_patcher(p, || {
+        if mouse { install_mouse(base, reviewed, mouse); }
+        install_prompts(base, reviewed);
+        if cheats {
+            if let Some(hash) = digest.filter(|d| *d == REVIEWED_SHA256) {
+                hooks::vkx_cheats(table_key(), base, hash);
+                let result = if hle::cheats::active() { Ok("single-player cheats on (F8)") }
+                             else { Err("session or reader hook unavailable".into()) };
+                done("cheats", result, QUIET);
+            } else {
+                skipped("cheats", "source SHA-256 mismatch");
+            }
+        }
+    });
 }
 
 /// The title's trigger effects and light bar to a DualSense ([`nativ64::gameinput::pad_effects`]).

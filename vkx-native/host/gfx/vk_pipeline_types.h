@@ -112,6 +112,7 @@ inline uint64_t vram_budget_for_heap(uint64_t heap_bytes) {
 inline constexpr char kPipelineCacheHeader[32] = "vkx-host vk pipeline cache v2";
 
 struct VkBackendConfig {
+    bool rtx_compat = false; // resolved from the physical device, not the name filter
     WindowMode window_mode = WindowMode::Auto;
     uint32_t width = 1280;
     uint32_t height = 720;
@@ -151,6 +152,10 @@ struct VkBackendConfig {
     // ------------------------------------------------ device features
     // Opt-in native Vulkan NVIDIA NGX DLSS Super Resolution & Frame Generation. 100% OFF by default (zero NGX init or
     // extra extensions).
+    bool anti_lag = false, motion_fg = false, amd_fg = false, intel_fg = false;
+    uint32_t fsr = 0;
+    float fsr_scale = 0;
+    std::string fsr_library, fsr_assets, radeon_fg_dir;
     DlssSrMode dlss_sr_mode = DlssSrMode::Off;
     DlssFgMode dlss_fg_mode = DlssFgMode::Off;
     bool dlss_rr = false; // Opt-in DLSS 4 Ray Reconstruction (requires dlss_sr_mode != Off + RR-capable GPU)
@@ -212,6 +217,8 @@ struct VkBackendConfig {
     bool diag_hotkeys = true;
     // vkx: F7 takes the next two frames' passes into the frame capture (when it has a folder), whatever diag_hotkeys.
     bool capture_hotkey = false;
+    std::string performance_dir;
+    bool performance_history = false;
     // vkx: the desktop cursor over the window outside the relative mouse mode. 0: the shared port's own rule (shown,
     // hidden after idle time on a focused window); 1: always hidden (nativ64's default); 2: always shown.
     int cursor_policy = 0;

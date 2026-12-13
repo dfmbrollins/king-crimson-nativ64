@@ -961,6 +961,8 @@ class Translator final : public NativeRootViewResolver {
         uint64_t ind_off = 0;
         uint64_t ind_bda = 0;
     };
+    void guard_held_dispatches(HeldCsDispatch* held, size_t count);
+    bool exclude_batch_shader();
     std::vector<HeldCsDispatch> pending_cs_run_;
     // Barrier-free multi-bucket holdback for multi-PSO uber-kernel families (`batched_family_id != 0`).
     // Interleaved non-family compute indirect dispatches in the same barrier-free sweep do not flush these buckets;

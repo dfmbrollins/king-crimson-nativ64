@@ -287,18 +287,36 @@ void GpuMemory::read_alias_bytes(uint64_t va, uint64_t bytes, uint8_t* out) {
     }
 }
 
-bool GpuMemory::try_read_alias_bytes(uint64_t va, uint64_t bytes, uint8_t* out) {
+// Caller holds state_mu. No history or string construction on a successful read.
+static std::string page_state(const RegionState& rs, uint64_t page, uint64_t unmap_seq) {
+    return alias_page_details(rs.base + page * kPage, rs.bound_gen[page], rs.bound[page], unmap_seq,
+                              rs.alias_history.empty() ? nullptr : &rs.alias_history[page]);
+}
+
+std::string GpuMemory::describe_alias_page(uint64_t va) const {
+    Impl& m = *impl_;
+    StateLockGuard lk(m.state_mu);
+    const RegionState* rs = m.lookup(va);
+    if (!rs || !rs->cls.arena_alias || va < rs->base || va - rs->base >= rs->size) return "outside_alias";
+    return page_state(*rs, (va - rs->base) / kPage, m.unmap_seq.load(std::memory_order_relaxed));
+}
+
+bool GpuMemory::try_read_alias_bytes(uint64_t va, uint64_t bytes, uint8_t* out, std::string* missing) {
     Impl& m = *impl_;
     StateLockGuard lk(m.state_mu);
     RegionState* rs = m.lookup(va);
-    if (!rs || !rs->cls.arena_alias || bytes > rs->size || va - rs->base > rs->size - bytes)
+    if (!rs || !rs->cls.arena_alias || bytes > rs->size || va - rs->base > rs->size - bytes) {
+        if (missing) *missing = "outside_alias";
         return false;
+    }
     for (uint64_t at = va, end = va + bytes; at < end;) {
         const uint64_t page = (at - rs->base) / kPage, off = (at - rs->base) % kPage;
         const uint64_t n = std::min(end - at, kPage - off);
         const uint32_t f = rs->bound[page];
-        if (!f)
+        if (!f) {
+            if (missing) *missing = page_state(*rs, page, m.unmap_seq.load(std::memory_order_relaxed));
             return false;
+        }
         const uint8_t* src = m.view + static_cast<uint64_t>(f) * kPage + off;
         std::memcpy(out + (at - va), src, n);
         at += n;

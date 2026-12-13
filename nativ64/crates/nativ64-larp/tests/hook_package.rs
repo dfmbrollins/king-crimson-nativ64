@@ -282,6 +282,38 @@ fn input_sites_are_independent_and_reject_stale_mapped_values() {
 }
 
 #[test]
+fn vkx_mouse_requires_an_explicit_request_and_reviewed_source() {
+    for (mode, reason) in [("0", ""), ("1", "SHA-256")] {
+        let out = common::in_child(CHILD_TEST, "vkx mouse fixture", &[("LARP_MNK", mode)]);
+        assert!(out.status.success(), "{}", said(&out));
+        let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+        if mode == "0" {
+            assert!(lines.is_empty());
+        } else {
+            for name in ["mousehook", "menu_focus", "map_input"] {
+                assert!(lines.iter().any(|l| l.name == name && l.placed.is_none() && l.line.contains(reason)), "{lines:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "reads the title's executable, no title code runs"]
+fn vkx_mouse_alone_places_checked_camera_menu_and_map() {
+    let path = std::env::var("NATIV64_TITLE_EXE").unwrap();
+    for scenario in ["vkx mouse retail", "vkx mouse veto", "vkx mouse stale"] {
+        let kbm = if scenario.ends_with("veto") { "0" } else { "1" };
+        let out = common::in_child(CHILD_TEST, scenario, &[("NATIV64_TITLE_EXE", &path), ("NATIV64_KBM", kbm), ("LARP_MNK", "1")]);
+        assert!(out.status.success(), "{}", said(&out));
+        let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+        for (name, counts) in [("mousehook", [1,0,0]), ("menu_focus", [7,0,0]), ("map_input", [6,0,0])] {
+            let expected = scenario.ends_with("retail").then_some(counts);
+            assert!(lines.iter().any(|l| l.name == name && l.placed == expected), "{lines:?}");
+        }
+    }
+}
+
+#[test]
 fn input_hooks_require_the_mapped_build() {
     let out = common::in_child(CHILD_TEST, "wrong mapped build", &[("LARP_MNK", "1"), ("LARP_PROMPTS", "keys")]);
     assert!(out.status.success(), "{}", said(&out));
@@ -311,6 +343,25 @@ fn opt_in_with_an_incomplete_binder_only_observes_the_pick() {
 #[test]
 fn package_in_a_child_process() {
     let Some(scenario) = common::scenario() else { return };
+    if scenario.starts_with("vkx mouse ") {
+        let fixture = common::title_shaped();
+        let source = (!scenario.ends_with("fixture")).then(|| title_exe().unwrap());
+        let provider = nativ64_larp::vkx_provider(source.as_deref().unwrap_or(&fixture));
+        if std::env::var("LARP_MNK").as_deref() == Ok("0") {
+            assert!(provider.is_none());
+            return;
+        }
+        let provider = provider.expect("direct camera alone must request the vkx input provider");
+        let ready = scenario.ends_with("retail");
+        let img = common::load(&fixture, Provider::new(move |p| {
+            common::seed_input(p, scenario.ends_with("stale"), false);
+            if let Some(bytes) = &source { common::seed_ui(p, bytes, ""); }
+            (provider.0)(p);
+        }));
+        assert_eq!(nativ64::gameinput::mnk::enabled(), ready);
+        assert_eq!(img.bytes_at(common::CAMERA_RVA, 1).unwrap() == [0xe9], ready);
+        return;
+    }
     // Resolve the new port mode from the same saved Resolution choice as ordinary modes.
     if scenario == "retail wide 2560x1080 series-s" {
         std::fs::write(nativ64_larp::hooks::settings_file(), "resolution = 2560x1080\n").unwrap();

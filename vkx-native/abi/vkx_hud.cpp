@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <vector>
+#include <memory>
+#include <string>
 
 namespace {
 
@@ -28,8 +30,11 @@ using host::gfx::PerfHudStats;
 
 std::atomic<uint8_t> g_level{uint8_t(PerfHudLevel::Off)};
 std::atomic<uint8_t> g_corner{uint8_t(host::gfx::PerfHudCorner::TopLeft)};
+std::atomic<std::shared_ptr<const std::string>> g_menu;
+std::atomic<bool> g_menu_visible{false};
 std::atomic<uint64_t> g_drawn{0}; // presents the HUD put quads on
 std::atomic<bool> g_notice_on{true};
+std::atomic<uint32_t> g_transparency{10};
 std::atomic<uint64_t> g_notice_presents{0};
 std::atomic<uint32_t> g_compiling{0};
 constexpr uint64_t kNoticeLingerNs = 2'000'000'000ull; // the notice stays this long after the last compile
@@ -115,9 +120,21 @@ uint64_t now_ns() {
 
 } // namespace
 
+extern "C" void vkx_set_menu_text(const char* text, uint32_t bytes) {
+    if (text && bytes && bytes <= 4096) {
+        g_menu.store(std::make_shared<const std::string>(text, bytes), std::memory_order_release);
+        g_menu_visible.store(true, std::memory_order_release);
+    } else {
+        g_menu_visible.store(false, std::memory_order_release);
+        g_menu.store(nullptr, std::memory_order_release);
+    }
+}
+
 namespace vkx {
 
-void hud_configure(uint32_t level, uint32_t corner, bool compile_notice) {
+void hud_configure(uint32_t level, uint32_t corner, bool compile_notice, uint32_t transparency) {
+    vkx_set_menu_text(nullptr, 0);
+    g_transparency.store(transparency, std::memory_order_release);
     g_notice_on.store(compile_notice, std::memory_order_release);
     g_level.store(uint8_t(level <= VKX_HUD_FULL ? level : VKX_HUD_OFF), std::memory_order_release);
     g_corner.store(uint8_t(corner <= VKX_HUD_BOTTOM_RIGHT ? corner : VKX_HUD_TOP_LEFT), std::memory_order_release);
@@ -160,6 +177,15 @@ void hud_attach(host::gfx::VkDeviceContext& dev) {
                 g_notice_presents.fetch_add(1, std::memory_order_relaxed);
             return q;
         };
+        // A host menu is independent of the F9 level. It temporarily takes
+        // the overlay layer, without changing any saved HUD setting.
+        if (g_menu_visible.load(std::memory_order_acquire)) {
+            if (auto menu = g_menu.load(std::memory_order_acquire)) {
+                static PerfHud menu_hud;
+                auto q = menu_hud.menu(*menu, picture.width, picture.height);
+                return host::gfx::VkDeviceContext::PresentHud{q, &menu_hud.atlas()};
+            }
+        }
         if (level == PerfHudLevel::Off) {
             delete feed;
             feed = nullptr;
@@ -206,7 +232,8 @@ void hud_attach(host::gfx::VkDeviceContext& dev) {
         // Streaming (io_bytes) stays unknown: the package reads are the host's (nativ64's storage), not vkx's.
         stats.compiling = compiles.in_flight;
         f.hud.frame(now, stats);
-        const auto quads = f.hud.build(level, picture.width, picture.height, corner);
+        const auto quads = f.hud.build(level, picture.width, picture.height, corner,
+                                       g_transparency.load(std::memory_order_acquire));
         if (!quads.empty())
             g_drawn.fetch_add(1, std::memory_order_relaxed);
         if (level == PerfHudLevel::Full) // its panel names the compiles

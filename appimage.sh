@@ -185,6 +185,21 @@ done
 mkdir -p "$app_dir/licenses"
 cp -a "$sys/usr/share/licenses/." "$app_dir/licenses/"
 
+# Arch's Qt and xz packages install absolute license symlinks. Resolve them
+# inside this sysroot, not against the host that builds or mounts the image.
+while IFS= read -r -d '' link; do
+    target=$(readlink -- "$link")
+    [[ $target == /* ]] || continue
+    case $target in
+        /usr/share/licenses/*|/usr/share/doc/*) ;;
+        *) die "unexpected license link: $target" ;;
+    esac
+    resolved=$(realpath -e -- "$sys$target") || die "missing license: $target"
+    [[ $resolved == "$sys/usr/share/"* ]] || die "license outside sysroot: $target"
+    unlink -- "$link"
+    cp -a -- "$resolved" "$link"
+done < <(find "$app_dir/licenses" -type l -print0)
+
 # Python and each nativ64-run start through the bundled loader.
 cat >"$rt/bin/python3" <<EOF
 #!/bin/sh

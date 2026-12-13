@@ -2,6 +2,7 @@
 // Observer, resolve/resource, query/diagnostic, and subsystem implementations live in sibling .cpp units.
 
 #include "diag/diag.h"
+#include "gfx/rtx_compat.h"
 #include "gfx/memory/gpu_memory_internal.h"
 #include "gfx/memory/range_c_shadow.h"
 
@@ -703,11 +704,19 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
                                           ? m.mem_props.memoryHeaps[m.rebar_heap].size
                                           : 0;
             const uint64_t dev_sz = m.mem_props.memoryHeaps[m.device_local_heap].size;
+            // Keep the normal mapping whenever BAR capacity is sufficient. The
+            // small-aperture path still needs both placed mapping and FD export.
+            m.small_bar_host = rtx_compat::host_twin(rtx_compat::affected(props.vendorID, props.deviceName),
+                                                     rebar_sz, dev_sz, m.placed_wb_sysmem_type != UINT32_MAX,
+                                                     m.has_placed, m.get_memory_fd != nullptr);
             const std::string req_err =
                 check_discrete_requirements(props.deviceName, m.has_placed_ext, rebar_sz, dev_sz,
-                                            m.get_memory_fd != nullptr, m.get_host_ptr_props != nullptr);
+                                            m.get_memory_fd != nullptr, m.get_host_ptr_props != nullptr, m.small_bar_host);
             if (!req_err.empty())
                 stop("%s", req_err.c_str());
+            if (m.small_bar_host)
+                DIAG_ALWAYS(gpu_device, "type=small_bar_host bar_mib=%llu coherent_type=%u arena=host slot2=host",
+                            static_cast<unsigned long long>(rebar_sz >> 20), m.placed_wb_sysmem_type);
         }
     }
     // Initialize HostHeap (Pool 0 + READBACK committed buffers, in an arena below 2^40 on discrete GPUs).
@@ -771,6 +780,7 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
         const uint32_t fallback_mt =
             (m.placed_wb_sysmem_type != UINT32_MAX) ? m.placed_wb_sysmem_type : m.host_cached_type;
         ah.fallback_mem_type = fallback_mt;
+        ah.host_only = m.small_bar_host;
         ah.fallback_host_coherent = fallback_mt != UINT32_MAX && (m.mem_props.memoryTypes[fallback_mt].propertyFlags &
                                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
         ah.unified_memory = m.unified_memory;

@@ -111,6 +111,13 @@ xlat::Input input_for(std::span<const uint8_t> container, uint64_t hash, uint32_
     xlat::Input in;
     in.container = container;
     in.device_flushes_denormals = d.flushes_denormals;
+    in.mesh_preferred_workgroup = d.mesh_preferred_workgroup;
+    in.native_buffer_caps.max_push_data_size = d.max_push_data;
+    in.device_contracts_const_mul = d.contracts_const_mul;
+    in.device_f2i_saturates = d.f2i_saturates;
+    in.device_log2_edges_exact = d.log2_edges_exact;
+    in.caps.minmax_orders_zero = d.minmax_orders_zero;
+    in.caps.raw_access_chains = d.raw_access_chains;
     in.device_fma = d.fma;
     in.device_float16 = d.float16;
     in.device_float16_szinp = d.float16_szinp;

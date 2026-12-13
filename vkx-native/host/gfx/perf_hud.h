@@ -21,6 +21,18 @@
 
 namespace host::gfx {
 
+// The shared FFX path runs no provider during startup screens. Only the
+// submitter knows whether a provider actually recorded or fell back to 3.1.
+constexpr const char* sr_hud_label(uint32_t requested, uint32_t recorded) {
+    switch (recorded ? recorded : requested) {
+    case 3: return recorded ? "FSR 3.1" : "FSR 3.1 pending";
+    case 4: return recorded ? "FSR 4" : "FSR 4 pending";
+    case 5: return recorded ? "XeSS" : "XeSS pending";
+    case 6: return recorded ? "Preset M" : "Preset M pending";
+    default: return "";
+    }
+}
+
 enum class PerfHudLevel : uint8_t { Off, Fps, Frame, Full };
 // "off", "fps", "frame", "full" (a setting's value) and back; an unknown name is Off.
 PerfHudLevel perf_hud_level(std::string_view name);
@@ -96,7 +108,8 @@ class PerfHud {
     // The HUD for a width x height picture, back to front; empty when the level is Off or the picture cannot hold it.
     // The quads index atlas(): the one for this picture's height. Valid until the next call.
     std::span<const PerfHudQuad> build(PerfHudLevel level, uint32_t width, uint32_t height,
-                                       PerfHudCorner corner = PerfHudCorner::TopLeft);
+                                       PerfHudCorner corner = PerfHudCorner::TopLeft, uint32_t transparency = 10);
+    std::span<const PerfHudQuad> menu(std::string_view lines, uint32_t width, uint32_t height);
     const HudAtlas& atlas() const { return *atlas_; }
     // One line on its own small panel in `corner`, `offset` pixels further in from the corner's edge (below a panel
     // at the top, above one at the bottom); empty when the picture cannot hold it. The quads index atlas() and are

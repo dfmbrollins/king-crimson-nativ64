@@ -115,7 +115,8 @@ void VkDeviceContext::ensure_dump_config_locked() {
         frame_dump_->dump_every = config_.display.dump_frames_every;
         frame_dump_->dump_latest_every = 25;
     } else {
-        frame_dump_->dump_latest_every = 25;
+        // A directory alone only selects the destination for explicit frames and bursts.
+        frame_dump_->dump_every = frame_dump_->dump_latest_every = 0;
     }
 }
 

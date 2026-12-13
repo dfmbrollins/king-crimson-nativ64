@@ -13,8 +13,8 @@
 //                     latest GPU calibration (tl::gpu_calib: the sampler's clock is the Vulkan device clock, ns). Turn
 //                     the channel on (VKX_TIMELINE=default,counter) to keep them.
 //   GFX_NVPERF=range:<frame spec>  per-range metrics of the frames the spec selects (diag/frame_spec.h: N, A-B,
-//                     busy+A-B), one profiler pass per frame: every recorded segment is a range named as its debug
-//                     label (list r<rec> s<seg>), so a list replayed twice in a frame is two ranges. Rows go to
+//                     busy+A-B), one profiler pass per frame: each recorded segment has a pass-local ordinal
+//                     instead of a recording id that changes on each replay. Rows go to
 //                     <run>/gpu/nvperf/ranges.tsv (v1: pass frame range <metric>...; columns by name). Needs
 //                     GFX_VK_QUEUES=1 (VkBackendConfig::device.vk_queue_count). Perturbing only in the selected frames.
 //   GFX_NVPERF_METRICS=m1,...  the metric set of either mode (periodic: it must schedule in one pass).
@@ -28,6 +28,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,7 +41,7 @@ namespace host::gfx {
 
 // Per-range attribution metadata recorded strictly when GFX_NVPERF=range is active (zero overhead when off) and
 // written to <run>/gpu/nvperf/ranges_meta.tsv for the profiled frame(s) so `native/runs nvperf` can join each
-// `list r<rec> s<seg>` range to its PIX/pass labels, draw/dispatch/RT counts, and top shaders.
+// `p<pass>#<ordinal>` range to its PIX/pass labels, draw/dispatch/RT counts, and top shaders.
 struct NvPerfShaderUse {
     uint64_t hash = 0; // stage FNV-1a hash (matches hash_to_pid.json / programs.tsv)
     uint8_t stage = 0; // NvPerfRangeMeta::kStage*
@@ -53,6 +55,7 @@ struct NvPerfRangeMeta {
     static constexpr uint8_t kStageVs = 3;
     static constexpr uint8_t kStageGs = 4;
 
+    std::string range_name;
     uint32_t rec_id = 0;
     uint32_t seg_idx = 0;
     uint32_t draws = 0;
@@ -78,6 +81,15 @@ struct NvPerfQueue {
     std::function<void(std::function<void(VkQueue)>)> post, run;
 };
 
+// Only accessed during counter collection. Parallel recording can straddle frame boundaries.
+class NvPerfRangeNames {
+  public:
+    std::string next(uint64_t frame, uint16_t pass);
+  private:
+    std::mutex mutex_;
+    std::map<uint64_t, std::map<uint16_t, uint32_t>> counters_;
+};
+
 class NvPerf {
   public:
     NvPerf();
@@ -98,6 +110,7 @@ class NvPerf {
     bool ranges() const noexcept { return ranges_; }
     // True only while range mode has an active pass/collection window (predictable false when off or outside window).
     bool range_recording_active() const noexcept { return ranges_ && range_active_.load(std::memory_order_relaxed); }
+    NvPerfRangeNames range_names;
     void push_range(VkCommandBuffer cb, const char* name) const;
     void pop_range(VkCommandBuffer cb) const;
     // Submit side: posts metadata for segments submitted during an active range window onto the queue's thread so it

@@ -750,6 +750,8 @@ void VkDeviceContext::dump_in_flight_diagnostic(FILE* out, bool lost, const char
             }
         }
         uint64_t lost_faults = 0;
+        if (lost && guard_slot_)
+            safe_page_.report_descriptor_guards(true);
         const auto rf = safe_page_.snapshot_faults(&lost_faults);
         if (lost)
             safe_page_.report_faults_from(rf, lost_faults, false);

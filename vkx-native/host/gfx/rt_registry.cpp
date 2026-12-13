@@ -4,6 +4,7 @@
 #include "gfx/vk_backend.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstdio>
 
@@ -789,6 +790,23 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
             char msg[256];
             std::snprintf(msg, sizeof msg, "RT pool %u plan verification failed: %s", pool_index, bad ? bad : "?");
             stop_loudly(msg, 0);
+        }
+
+        // Opt-in comparison. Keep the verified base plan on any refusal, and do not
+        // accept a layout that crosses the large buffer-reuse cliff described above.
+        if (const uint32_t back = ctx->config().perf.rt_pool_lookback) {
+            auto extended = std::to_array(kTitleViAsyncOverlapWindows);
+            for (auto& window : extended)
+                window.overlap_first = window.async_first - std::min(back, window.async_first);
+            auto candidate = plan_rt_pool(plan_inputs, gran, dev_local_mask, kTitleViSubSchedules, extended);
+            const uint64_t before = plan.total_planned_bytes, after = candidate.total_planned_bytes;
+            const bool within_budget = after <= before || after - before <= (64ull << 20);
+            const bool verified = verify_rt_pool_plan(plan_inputs, candidate, gran, &bad, kTitleViSubSchedules, extended);
+            DIAG_ALWAYS(gpu_rt_registry_info, "kind=overlap_trial pool=%u back=%u base_bytes=%llu trial_bytes=%llu result=%s",
+                        pool_index, back, static_cast<unsigned long long>(before), static_cast<unsigned long long>(after),
+                        !verified ? "invalid" : !within_budget ? "too_large" : "applied");
+            if (within_budget && verified)
+                plan = std::move(candidate);
         }
 
         RtActivePoolState active{};

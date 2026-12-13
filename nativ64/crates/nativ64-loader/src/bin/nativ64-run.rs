@@ -108,12 +108,24 @@ fn main() -> ExitCode {
     // The engines this runner can start (the launcher asks before offering vkx): one line.
     if args == ["--check", "--engines"] || args == ["--engines"] {
         println!("engines: larp{}", if cfg!(feature = "vkx") { " vkx" } else { "" });
+        #[cfg(feature = "vkx")]
+        if nativ64_vkx::has_amd_fg() { println!("vkx amd-fg: available"); }
         // Where a vkx run would take DLSS 5's nvngx_dlssnr.dll from with no file set: the
         // launcher shows it (one search, the runner's).
         #[cfg(feature = "vkx")]
         {
             let exe = nativ64::self_exe();
             let get = |k: &str| std::env::var(k).ok();
+            if nativ64_vkx::settings::xess_path(exe.as_deref(), &get).is_some_and(|p| nativ64_loader::sdk::intel::verified(&p)) {
+                println!("vkx xess: available");
+            }
+            if nativ64_vkx::settings::xefg_dir(exe.as_deref(), &get).is_some_and(|p| nativ64_loader::sdk::verified_xefg(&p)) {
+                println!("vkx xefg: available");
+            }
+            if nativ64_vkx::abi_version().1 >= 36 && nativ64_vkx::settings::radeon_fg_path(&get).is_some() {
+                println!("vkx radeon-fg: files");
+            }
+            if nativ64_vkx::settings::d4r_path(&get).is_some() { println!("vkx d4r: files"); }
             match nativ64_vkx::trust::dlssnr_path(None, exe.as_deref(), get) {
                 Some(p) => println!("vkx dlss-nr: {}", p.display()),
                 None => println!(
@@ -129,6 +141,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args == ["--check", "--build-features"] {
+        #[cfg(feature = "owner-durables")]
+        println!("owner-durables");
         return ExitCode::SUCCESS;
     }
     // Standalone connection diagnostic: never load a title. Play scripts do
@@ -363,15 +377,29 @@ fn main() -> ExitCode {
 #[cfg(feature = "vkx")]
 const VKX_RULE_GROUPS: &str = "stream,memory,graphics,timing";
 
-/// vkx's rules, then the larp hook sets that do not depend
-/// on the renderer: the DualSense's pad effects and the button-prompt redraw (`LARP_PROMPTS`).
+/// Apply vkx's rules before the shared camera, menu, map, DualSense and prompt hooks.
 #[cfg(feature = "vkx")]
 fn vkx_patches(source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
     let vkx = nativ64_vkx::patches::provider(VKX_RULE_GROUPS, vkx_settings().switches());
-    let Some(larp_sets) = nativ64_larp::vkx_provider(source_pe) else { return Some(vkx) };
+    let larp_sets = nativ64_larp::vkx_provider(source_pe);
+    let zoom = vkx_settings().minimap_zoom;
+    let effects = vkx_settings().disabled_effects;
     Some(nativ64_loader::patch::Provider::new(move |patcher| {
         (vkx.0)(patcher);
-        (larp_sets.0)(patcher);
+        if let Some(sets) = &larp_sets { (sets.0)(patcher); }
+        if zoom != 5 {
+            match nativ64_vkx::minimap::install(patcher, &nativ64_larp::hooks::REVIEWED_SHA256, zoom) {
+                Ok(()) => eprintln!("vkx minimap: level {zoom}"),
+                Err(why) => eprintln!("vkx minimap: unchanged: {why}"),
+            }
+        }
+        if effects != Default::default() {
+            match effects.install(patcher, &nativ64_larp::hooks::REVIEWED_SHA256) {
+                Ok(()) => eprintln!("vkx effects: disabled vignette={} depth_of_field={} heat_haze={}",
+                    effects.vignette, effects.depth_of_field, effects.heat_haze),
+                Err(why) => eprintln!("vkx effects: unchanged: {why}"),
+            }
+        }
     }))
 }
 
@@ -454,12 +482,27 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     }
     let full = std::fs::canonicalize(path)
         .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
+    #[cfg(feature = "owner-durables")]
+    nativ64::xstore::init_durables();
     nativ64::process::set_main_module(img.base() as usize, &full);
     nativ64_loader::fault::install(img.base(), img.size());
     for d in img.dlls() {
         nativ64_loader::fault::register_dll(d.name(), d.base(), d.size());
     }
     nativ64_loader::fault::set_timeout(timeout);
+    if let Some(dir) = &vkx_settings().xefg {
+        if let Err(why) = nativ64_loader::sdk::configure_xefg(dir) {
+            eprintln!("vkx: cannot enable XeFG: {why}");
+            return ExitCode::from(2);
+        }
+    }
+    if vkx_settings().fsr.version == 5 {
+        let result = vkx_settings().fsr.library.as_deref().ok_or_else(|| "missing XeSS DLL".to_string())
+            .and_then(|path| nativ64_loader::sdk::intel::configure_for_package(path, img));
+        if let Err(why) = result {
+            eprintln!("vkx: XeSS disabled: {why}. Using FSR 3.1.");
+        }
+    }
     // The sound larp's crate computes for nativ64's audio, as under larp: the XMA decoder (music
     // and most effects) and the DSP's convolutions (TVs, phone calls, reverb). Neither touches
     // larp's renderer.
@@ -510,6 +553,12 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         width: vkx_settings().width,
         height: vkx_settings().height,
         dlss: vkx_settings().dlss.clone(),
+        fsr: vkx_settings().fsr.clone(),
+        disable_anti_lag: vkx_settings().disable_anti_lag,
+        motion_fg: vkx_settings().motion_fg,
+        amd_fg: vkx_settings().amd_fg,
+        intel_fg: vkx_settings().xefg.is_some(),
+        radeon_fg_dir: vkx_settings().radeon_fg_dir.clone(),
         hud: vkx_settings().hud,
         capture,
         // The launcher's themed icon as a PNG (larp's window names it to the compositor instead).
@@ -520,6 +569,13 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         output: vkx_settings().output.clone(),
         capture_frames: vkx_capture_frames(),
         diagnostics: vkx_settings().diagnostics,
+        reflex: vkx_settings().reflex,
+        rt_pool_lookback: vkx_settings().rt_pool_lookback,
+        profile_lazy: vkx_settings().profile_lazy,
+        no_batch_shader: vkx_settings().no_batch_shader,
+        nvperf: vkx_settings().nvperf.clone(),
+        nvperf_metrics: vkx_settings().nvperf_metrics.clone(),
+        fg_pacing: vkx_settings().fg_pacing,
         // The window's keyboard, mouse, focus and close go through nativ64's own input path.
         input: true,
         ..vkx_settings().device_base()
@@ -575,13 +631,23 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     {
         let h = vkx_settings().hud;
         eprintln!(
-            "nativ64-vkx: performance overlay {} at {}: F9 steps it (off, fps, frame, full); building-shaders line {}",
+            "nativ64-vkx: performance overlay {} at {}: F9 steps it (off, fps, frame, full); building-shaders line {}; background transparency {}%",
             nativ64_vkx::device::HUD_LEVELS[h.level as usize],
             nativ64_vkx::device::HUD_CORNERS[h.corner as usize],
-            if h.compile_notice { "on" } else { "off" }
+            if h.compile_notice { "on" } else { "off" }, h.transparency
         );
     }
     // vkx's window is the title's: its messages, pumped at every peek of the title's queue.
+    if nativ64_larp::hle::cheats::active() {
+        if !nativ64_larp::glue::start_vkx_menu(nativ64_vkx::window::menu_text)
+            || !nativ64_vkx::window::set_menu_key(nativ64_larp::glue::vkx_menu_key)
+        {
+            eprintln!("vkx: single-player menu input already claimed");
+            nativ64_vkx::device::stop();
+            return ExitCode::from(2);
+        }
+        eprintln!("vkx: F8 single-player cheats; arrows, Enter, Escape");
+    }
     nativ64::windowing::set_backend(nativ64_vkx::window::backend());
     match img.run_main() {
         Ok(code) => ExitCode::from(code as u8),

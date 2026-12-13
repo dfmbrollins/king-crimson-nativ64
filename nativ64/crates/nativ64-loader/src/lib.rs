@@ -7,6 +7,8 @@ mod exports;
 pub mod fault;
 mod image;
 pub mod module;
+#[cfg(feature = "vkx")]
+pub mod sdk;
 mod pe;
 mod stubs;
 pub mod teb;

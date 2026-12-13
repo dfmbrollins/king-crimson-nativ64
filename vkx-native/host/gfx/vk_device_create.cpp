@@ -1,3 +1,5 @@
+#include "gfx/radeon_fg.h"
+#include "gfx/wayland_game.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
@@ -21,6 +23,7 @@
 #include "gfx/root_binding.h"
 #include "gfx/runtime_invariants.h"
 #include "gfx/vk_backend.h"
+#include "gfx/vk_fsr.h"
 #include "gfx/vk_present_state.h"
 #include "gfx/xg_layout.h"
 #include "mem/xmem.h"
@@ -103,6 +106,7 @@ bool VkDeviceContext::create_instance_and_device() {
     std::vector<const char*> inst_exts;
     uint32_t initial_dm_w = 0, initial_dm_h = 0;
     if (mode == WindowMode::Visible || mode == WindowMode::Hidden) {
+        SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_TYPE_STRING, "game");
         // Publish a Freedesktop-standard reverse-DNS Wayland app_id / X11 class so compositors (e.g. Hyprland
         // VRR/tearing rules) can match the window cleanly without overriding user-provided SDL_APP_ID.
         SDL_SetHintWithPriority(SDL_HINT_APP_ID, "com.example.title", SDL_HINT_DEFAULT);
@@ -129,6 +133,8 @@ bool VkDeviceContext::create_instance_and_device() {
                 SDL_CreateWindow(config_.window_title.c_str(), int(config_.width), int(config_.height), f);
             if (window_state_.window) {
                 if (mode == WindowMode::Visible) {
+                    if (window_state_.video_driver == "wayland")
+                        window_state_.wayland_content = tag_wayland_game(window_state_.window);
                     SDL_DisableScreenSaver();
                     if (config_.display.fullscreen)
                         SDL_SetWindowFullscreen(window_state_.window, true);
@@ -214,6 +220,16 @@ bool VkDeviceContext::create_instance_and_device() {
     }
     mark("SDL window");
     std::vector<const char*> layers;
+    if (!config_.radeon_fg_dir.empty()) {
+        const auto root = std::filesystem::path(config_.radeon_fg_dir);
+        const auto* path = std::getenv("VK_ADD_LAYER_PATH");
+        const auto* cache = std::getenv("NVXRT_CACHE");
+        if (!path || !cache || root / "nvxrt" != path || root / "cache" != cache) {
+            DIAG(gpu_init_failed, "type=radeon_fg_environment");
+            return false;
+        }
+        layers.push_back(RadeonFgRuntime::layer);
+    }
     const FaultHistoryConfig& fault = config_.fault;
     detailed_fault_tracing_.store(fault.detailed(), std::memory_order_release);
     fault_history_.configure(fault);
@@ -546,11 +562,52 @@ bool VkDeviceContext::create_instance_and_device() {
         vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ne, nullptr);
         std::vector<VkExtensionProperties> exts(ne);
         vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ne, exts.data());
+        for (const char* required : dev_exts) {
+            if (std::none_of(exts.begin(), exts.end(), [required](const VkExtensionProperties& e) {
+                    return std::strcmp(e.extensionName, required) == 0;
+                })) {
+                DIAG(gpu_init_failed, "type=missing_extension ext=%s gpu=%s", required, gpu_name_.c_str());
+                return false;
+            }
+        }
         for (const auto& e : exts)
             if (!std::strcmp(e.extensionName, VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME))
                 caps_.uniform_control_flow = true;
             else if (!std::strcmp(e.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME))
                 caps_.mesh_shader = true;
+    }
+    // A driver advertising an extension need not expose every feature in it. Check the bits
+    // vkx unconditionally requests before vkCreateDevice loses the name of the missing one.
+    VkPhysicalDeviceRobustness2FeaturesKHR have_rb2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR};
+    {
+        VkPhysicalDeviceMeshShaderFeaturesEXT mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+        VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR flow{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR,
+            caps_.mesh_shader ? &mesh : nullptr};
+        VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+                                                           caps_.uniform_control_flow ? &flow : flow.pNext};
+        VkPhysicalDeviceDescriptorHeapFeaturesEXT heap{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT,
+                                                      &border};
+        VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &heap};
+        VkPhysicalDeviceVulkan14Features v14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, &v13};
+        have_rb2.pNext = &v14;
+        VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have_rb2};
+        vkGetPhysicalDeviceFeatures2(phys_, &have);
+        have_rb2.pNext = nullptr;
+        caps_.mesh_shader = caps_.mesh_shader && mesh.meshShader;
+        caps_.uniform_control_flow = caps_.uniform_control_flow && flow.shaderSubgroupUniformControlFlow;
+        for (auto [ok, name] : {std::pair{heap.descriptorHeap, "descriptorHeap"},
+                                std::pair{have_rb2.nullDescriptor, "nullDescriptor"},
+                                std::pair{border.customBorderColors, "customBorderColors"},
+                                std::pair{border.customBorderColorWithoutFormat, "customBorderColorWithoutFormat"},
+                                std::pair{v13.subgroupSizeControl, "subgroupSizeControl"},
+                                std::pair{v13.computeFullSubgroups, "computeFullSubgroups"},
+                                std::pair{v14.pushDescriptor, "pushDescriptor"}}) {
+            if (!ok) {
+                DIAG(gpu_init_failed, "type=missing_feature feature=%s gpu=%s", name, gpu_name_.c_str());
+                return false;
+            }
+        }
     }
     {
         VkFormatProperties fp{};
@@ -564,6 +621,12 @@ bool VkDeviceContext::create_instance_and_device() {
         VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, &p13};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
         vkGetPhysicalDeviceProperties2(phys_, &p2);
+        if (phys_props_.vendorID == 0x1002) {
+            DIAG_ALWAYS(gpu_device, "type=radeon_limits gpu=\"%s\" pci=0x%04x driver=\"%s\" subgroup_min=%u "
+                        "subgroup_max=%u size_stages=0x%x compute_shared=%u descriptor_heap=1 null_descriptor=1",
+                        gpu_name_.c_str(), phys_props_.deviceID, p12.driverInfo, p13.minSubgroupSize,
+                        p13.maxSubgroupSize, p13.requiredSubgroupSizeStages, phys_props_.limits.maxComputeSharedMemorySize);
+        }
         caps_.quad_divergent_implicit_lod = p12.quadDivergentImplicitLod == VK_TRUE;
         caps_.float16_szinp = p12.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE;
         native_buffer_caps_.robust_storage_buffer_alignment =
@@ -697,6 +760,15 @@ bool VkDeviceContext::create_instance_and_device() {
         const bool use_quad = has_quad && quad.shaderQuadControl && mrc.shaderMaximalReconvergence;
         csd_quads = has_csd && have_csd.computeDerivativeGroupQuads == VK_TRUE;
         csd_linear = has_csd && have_csd.computeDerivativeGroupLinear == VK_TRUE;
+        if (phys_props_.vendorID == 0x1002) {
+            const auto& m = caps_.mesh_limits;
+            DIAG_ALWAYS(gpu_device, "type=radeon_shaders mesh=%d mesh_threads=%u mesh_vertices=%u mesh_primitives=%u "
+                        "mesh_shared=%u mesh_subgroup_control=%d uniform_flow=%d vulkan_memory_model=%d "
+                        "image_atomic64=%d barycentric=%d derivative_quads=%d derivative_linear=%d",
+                        int(caps_.mesh_shader), m.max_invocations, m.max_vertices, m.max_primitives, m.max_shared_bytes,
+                        int(m.subgroup_size_control), int(caps_.uniform_control_flow), int(has_vmm),
+                        int(caps_.image_int64_atomics), int(use_bary), int(csd_quads), int(csd_linear));
+        }
         caps_.compute_shader_derivatives_ok = csd_linear && use_quad;
         bary = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
         bary.fragmentShaderBarycentric = use_bary;
@@ -727,11 +799,6 @@ bool VkDeviceContext::create_instance_and_device() {
     csd.pNext = &cbc;
     VkPhysicalDeviceDescriptorHeapFeaturesEXT dh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT};
     dh.descriptorHeap = VK_TRUE;
-    VkPhysicalDeviceRobustness2FeaturesKHR have_rb2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR};
-    {
-        VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have_rb2};
-        vkGetPhysicalDeviceFeatures2(phys_, &have);
-    }
     VkPhysicalDeviceRobustness2FeaturesKHR rb2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR};
     rb2.nullDescriptor = VK_TRUE;
     // Console drops out-of-range image stores/atomics and returns 0 on out-of-range loads (read-xlat finding 1);
@@ -1112,6 +1179,80 @@ bool VkDeviceContext::create_instance_and_device() {
                     "shaderStorageTexelBufferArrayNonUniformIndexing"}})
         if (on)
             enabled_.emplace_back(name);
+    // These are used only by the external FidelityFX pipelines. The guest shader
+    // store must have the same fingerprint during Prepare and during Play.
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT db{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_desc{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT};
+#if defined(VK_VALVE_shader_mixed_float_dot_product)
+    VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE dot2{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE};
+#endif
+    if (config_.intel_fg) {
+        VkPhysicalDeviceVulkan13Features have13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 caps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have13};
+        vkGetPhysicalDeviceFeatures2(phys_, &caps);
+        if (!have13.robustImageAccess || !have13.shaderIntegerDotProduct || !f2.features.robustBufferAccess ||
+            !caps.features.shaderStorageImageExtendedFormats || phys_props_.limits.maxPushConstantsSize < 204) {
+            DIAG_ALWAYS(gpu_device, "type=xefg_unavailable reason=missing_device_features");
+            config_.motion_fg = config_.intel_fg = false;
+        } else {
+            f13.robustImageAccess = f13.shaderIntegerDotProduct = VK_TRUE;
+            f2.features.shaderStorageImageExtendedFormats = VK_TRUE;
+        }
+    }
+    bool external_sr = false;
+    if (config_.fsr) {
+        VkPhysicalDeviceVulkan13Features have13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have13};
+        if (config_.fsr == 4 && !config_.fsr_library.empty() && has_device_extension(phys_, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME))
+            have13.pNext = &db;
+        vkGetPhysicalDeviceFeatures2(phys_, &have);
+        f2.features.shaderStorageImageExtendedFormats = have.features.shaderStorageImageExtendedFormats;
+        if (config_.fsr == 5 && f12.shaderInt8 && f12.scalarBlockLayout && have13.shaderIntegerDotProduct &&
+            f2.features.shaderStorageImageWriteWithoutFormat &&
+            has_device_extension(phys_, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mutable_desc};
+            vkGetPhysicalDeviceFeatures2(phys_, &query);
+            if (mutable_desc.mutableDescriptorType) {
+                mutable_desc.pNext = f2.pNext;
+                f2.pNext = &mutable_desc;
+                f13.shaderIntegerDotProduct = VK_TRUE;
+                dev_exts.push_back(VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME);
+                external_sr = true;
+            }
+        }
+#if defined(VK_VALVE_shader_mixed_float_dot_product)
+        if (config_.fsr == 6 && phys_props_.vendorID == 0x1002 && f12.shaderInt8 && f12.shaderFloat16 &&
+            f12.vulkanMemoryModel && f12.storageBuffer8BitAccess && f11.storageBuffer16BitAccess &&
+            f13.computeFullSubgroups && f13.subgroupSizeControl && have13.shaderIntegerDotProduct &&
+            has_device_extension(phys_, VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &dot2};
+            vkGetPhysicalDeviceFeatures2(phys_, &query);
+            VkPhysicalDeviceSubgroupSizeControlProperties sub{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+            VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sub};
+            vkGetPhysicalDeviceProperties2(phys_, &props);
+            if (dot2.shaderMixedFloatDotProductFloat16AccFloat32 && sub.minSubgroupSize <= 32 &&
+                sub.maxSubgroupSize >= 32 && (sub.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+                dot2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE, f2.pNext};
+                dot2.shaderMixedFloatDotProductFloat16AccFloat32 = VK_TRUE;
+                f2.pNext = &dot2;
+                f13.shaderIntegerDotProduct = VK_TRUE;
+                dev_exts.push_back(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
+                external_sr = true;
+            }
+        }
+#endif
+        if (config_.fsr >= 5 && !external_sr)
+            std::fprintf(stderr, "vkx: GPU lacks requested SR features, using FSR 3.1\n");
+        if (db.descriptorBuffer && have13.shaderIntegerDotProduct && csd_linear) {
+            f13.shaderIntegerDotProduct = VK_TRUE;
+            db = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, f2.pNext};
+            db.descriptorBuffer = VK_TRUE;
+            f2.pNext = &db;
+            dev_exts.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+        }
+    }
     // VK_KHR_calibrated_timestamps (or VK_EXT_calibrated_timestamps fallback; DEVICE + CLOCK_MONOTONIC or
     // QUERY_PERFORMANCE_COUNTER): the GPU timeline's map from GPU ticks to the CPU clock (gpu_timeline.h), and present
     // timing's. After enabled_ is taken: it changes no pipeline.
@@ -1266,6 +1407,15 @@ bool VkDeviceContext::create_instance_and_device() {
         }
     }
 
+    if (!config_.radeon_fg_dir.empty()) {
+        if (phys_props_.vendorID != 0x1002) {
+            DIAG(gpu_init_failed, "type=radeon_fg_wrong_device");
+            return false;
+        }
+        for (const char* ext : RadeonFgRuntime::extensions)
+            if (std::none_of(dev_exts.begin(), dev_exts.end(), [ext](const char* e) { return !std::strcmp(e, ext); }))
+                dev_exts.push_back(ext);
+    }
     nvperf_.add_device_extensions(instance_, phys_, dev_exts); // after enabled_: no pipeline depends on them
 
     // VK_EXT_hdr_metadata (HDR10 ST.2086 mastering metadata; after enabled_ so PipelineBinaryStore keys are untouched).
@@ -1274,6 +1424,19 @@ bool VkDeviceContext::create_instance_and_device() {
         has_device_extension(phys_, VK_EXT_HDR_METADATA_EXTENSION_NAME)) {
         dev_exts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
         present_->hdr_metadata_ext = true;
+    }
+    // RADV counts swapchain presents, including generated ones. Keep its pacer
+    // separate from the software clock used for motion interpolation.
+    VkPhysicalDeviceAntiLagFeaturesAMD anti{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
+    if (surface_ && phys_props_.vendorID == 0x1002 && !config_.motion_fg && config_.anti_lag && config_.dlss_fg_mode == DlssFgMode::Off &&
+        has_device_extension(phys_, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &anti};
+        vkGetPhysicalDeviceFeatures2(phys_, &available);
+        if (anti.antiLag) {
+            anti.pNext = f2.pNext;
+            f2.pNext = &anti;
+            dev_exts.push_back(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+        }
     }
     // VK_NV_low_latency2 (NVIDIA Reflex, on by default; after enabled_ so PipelineBinaryStore keys are untouched).
     // Also enables VK_KHR_present_id when present_->timing did not already enable VK_KHR_present_id2.
@@ -1629,10 +1792,14 @@ bool VkDeviceContext::create_instance_and_device() {
         device_ = VK_NULL_HANDLE;
         return false;
     }
+    if (config_.fsr)
+        fsr_ = fsr_device(instance_, phys_, device_, dci2, config_.fsr_library, config_.fsr_assets);
     caps_.high_global_priority = try_high_prio;
     for (uint32_t q = 0; q < vk_queue_count_; ++q)
         vkGetDeviceQueue(device_, family_for_queue(q), dedicated_compute() && q ? q - 1 : q, &queues_[q]);
     queue_ = queues_[0];
+    if (fsr_ && external_sr)
+        fsr_set_external(*fsr_, config_.fsr, config_.fsr_scale, config_.fsr_assets, queue_, q0_submit_mutex_);
     vkGetDeviceQueue(device_, present_family_, present_queue_index, &present_vk_queue_);
     mem_queue_ = VK_NULL_HANDLE;
     if (want_transfer_q)
@@ -1647,6 +1814,10 @@ bool VkDeviceContext::create_instance_and_device() {
     submitter_.start(queue_, device_, card_lock, [this](const char* op) { stop_device_lost(op); });
     present_->swapchain_maint.init(device_, swapchain_maint_ok);
     // Reflex is NVIDIA's (VK_NV_low_latency2): asked of another card it only warns that it is missing.
+    if (anti.antiLag)
+        anti_lag_.attach(device_, reinterpret_cast<PFN_vkAntiLagUpdateAMD>(vkGetDeviceProcAddr(device_, "vkAntiLagUpdateAMD")));
+    if (phys_props_.vendorID == 0x1002 && surface_)
+        DIAG_ALWAYS(gpu_device, "type=amd_anti_lag requested=%d enabled=%d", int(config_.anti_lag), int(anti_lag_.active()));
     low_latency_.init(device_, phys_props_.vendorID == 0x10de ? config_.display.low_latency : LowLatencyMode::Off,
                       low_latency_ext);
     procs_.set_hdr_metadata =

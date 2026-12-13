@@ -290,6 +290,10 @@ void start_compute_prewarm(XsDevice* dev) {
             }
         }
     }
+    // Profiling layers may always return COMPILE_REQUIRED for binary restores. Leave
+    // cache recording and live linking intact; skip only the speculative jobs.
+    if (dev->ctx->config().perf.profile_lazy)
+        return;
     if (to_warm.empty() && post_boot_psos.empty())
         return;
     for (const PrewarmItem& item : to_warm) {

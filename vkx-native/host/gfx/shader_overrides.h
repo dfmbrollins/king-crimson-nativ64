@@ -97,7 +97,7 @@ ShaderOverrides load_builtin_shader_overrides();
 // table of contents. `dir` may also name a `.pak` file. Every per-stage digest and the effective external digest depend
 // only on the active external stages (loose, packed, and loose-over-pack layouts with the same bytes produce identical
 // digests).
-ShaderOverrides load_shader_overrides(std::string_view dir, bool ignore_pack = false);
+ShaderOverrides load_shader_overrides(std::string_view dir, bool ignore_pack = false, bool compute_only = false);
 
 // Overlays entries listed in `manifest_tsv` (`<16-hex>\t<spv_path>\t<batched_spv_path>\t<desc_off:desc_len>`,
 // optionally followed by `\t<batched_desc_off:batched_desc_len>\t<family_hex>\t<variant_id>:<flags>`) onto

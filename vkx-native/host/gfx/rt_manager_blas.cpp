@@ -216,7 +216,7 @@ const char* RtManager::prebuild_sizes(uint32_t inputs_type, uint32_t inputs_flag
             max_prims.push_back(0);
         }
         bgi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-        bgi.flags = blas_vk_build_flags(inputs_flags, allow_position_fetch_);
+        bgi.flags = blas_vk_build_flags(inputs_flags, allow_position_fetch_, no_update_compaction_);
     }
     bgi.geometryCount = uint32_t(geoms.size());
     bgi.pGeometries = geoms.data();
@@ -251,8 +251,8 @@ bool probe_rage_meshlet_ib(memory::GpuMemory& gm, uint64_t ib_va, uint32_t reque
 
     uint32_t hdr[3] = {};
     if (cls.arena_alias) {
-        if (!gm.try_read_alias_bytes(ib_va, sizeof(hdr), reinterpret_cast<uint8_t*>(hdr))) {
-            why = "RAGE meshlet IB header at " + format_hex(ib_va) + " is unbound in streaming arena alias";
+        if (!gm.try_read_alias_bytes(ib_va, sizeof(hdr), reinterpret_cast<uint8_t*>(hdr), &why)) {
+            why = "RAGE meshlet IB header at " + format_hex(ib_va) + " is unbound in streaming arena alias " + why;
             return false;
         }
     } else if (cls.row == memory::Row::VideoOnly) {
@@ -318,7 +318,7 @@ bool probe_rage_meshlet_ib(memory::GpuMemory& gm, uint64_t ib_va, uint32_t reque
             why = "RAGE meshlet IB at " + format_hex(ib_va) + " truncated in streaming arena alias at page " +
                   format_hex(missing_page) + " (need " + std::to_string(exact_bytes) +
                   " bytes: clusters=" + std::to_string(clusters) + ", triangles=" + std::to_string(triangles) +
-                  ", vertex_refs=" + std::to_string(vertex_refs) + ")";
+                  ", vertex_refs=" + std::to_string(vertex_refs) + ") " + gm.describe_alias_page(missing_page);
             return false;
         }
     }
@@ -941,10 +941,17 @@ RtOpResult RtManager::record_blas_batch_locked(VkCommandBuffer cmd, const RtOpPa
                     if (!ib_dev) {
                         RageMeshletIbInfo mib{};
                         std::string mib_why;
-                        if (!probe_rage_meshlet_ib(gm, t.index_buffer_va, prims, mib, mib_why))
-                            return fail_after_flush(
-                                RtOpResult::fail(RtOpError::UnmappedInput,
-                                                 "RtManager: " + mib_why + " for BLAS " + format_hex(desc.dest_va)));
+                        if (!probe_rage_meshlet_ib(gm, t.index_buffer_va, prims, mib, mib_why)) {
+                            const char* kind = desc.is_rebuild_from_geometry ? "rehydrate" :
+                                               current_op_is_refit ? "refit" : want_update ? "rebuild" : "build";
+                            const std::string context = " for BLAS " + format_hex(desc.dest_va) +
+                                " stage=submit build=" + kind + " geom=" + std::to_string(gi) +
+                                " flags=" + format_hex(desc.inputs_flags) + " prims=" + std::to_string(prims) +
+                                " submit_ticket=" + std::to_string(submit_ticket) +
+                                " batch_unmap_seq=" + std::to_string(batch_unmap_seq);
+                            return fail_after_flush(RtOpResult::fail(RtOpError::UnmappedInput,
+                                                                     "RtManager: " + mib_why + context));
+                        }
                         const uint64_t src_ib_dev = resolve_or_stage_build_input_locked(
                             gm, t.index_buffer_va, mib.exact_bytes, 16, touched, "RT meshlet IB staging");
                         if (!src_ib_dev)
@@ -1039,7 +1046,7 @@ RtOpResult RtManager::record_blas_batch_locked(VkCommandBuffer cmd, const RtOpPa
         // (VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03663, 03664, 03667, 03758, 03759, 03761-03768, 03769) and
         // only issue MODE_UPDATE_KHR when every constraint matches; otherwise fall back cleanly to MODE_BUILD_KHR.
         const VkBuildAccelerationStructureFlagsKHR build_flags =
-            blas_vk_build_flags(desc.inputs_flags, allow_position_fetch_);
+            blas_vk_build_flags(desc.inputs_flags, allow_position_fetch_, no_update_compaction_);
         if ((build_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0)
             stat_add_locked(stats_.blas_fast_build_promoted, 1);
 

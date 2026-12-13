@@ -702,7 +702,12 @@ void Translator::ensure_cb_open() {
         stop_close("vkBeginCommandBuffer failed");
     rec_->segments[seg_idx_].cmd = cmd_;
     cb_open_ = true;
-    ctx_.open_segment_marks(cmd_, rec_->diag_rec_id, seg_idx_);
+    ctx_.open_segment_marks(cmd_, rec_->diag_rec_id, seg_idx_, !nvperf_ranges_);
+    if (__builtin_expect(nvperf_ranges_, 0)) {
+        auto& meta = ensure_nvperf_seg_meta_cold();
+        meta.range_name = ctx_.nvperf().range_names.next(rec_->closed_frame, cur_pass_id_);
+        ctx_.nvperf().push_range(cmd_, meta.range_name.c_str());
+    }
     write_owed_crumb_zero();
     if (seg_idx_ == 0 && rec_->timestamps_reset_hint && !rec_->timestamp_pools.empty()) {
         // Steady state: reset the queries the last translation wrote up front, outside rendering, so WriteTimestamp

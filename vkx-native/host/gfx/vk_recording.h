@@ -211,6 +211,8 @@ struct DlssEvaluateDesc {
     bool mv_jittered = false;
     bool auto_exposure = true;
     bool enable_sharpening = false;
+    bool infinite_depth = false;
+    float view_space_to_meters = 1.0f;
     CameraMatricesSnapshot camera{}; // Frame-paired render-thread viewport matrices (TLS->current_viewport at dispatch)
 };
 
@@ -356,6 +358,7 @@ struct Recording {
     struct DlssEvalOp {
         DlssEvaluateDesc op{};
         DlssSrEvalParams eval_params{};
+        std::shared_ptr<struct FsrContext> fsr;
         Recording* rec = nullptr;
         // Its operation number in `rec`: the submission's evaluation buffer writes it + 1 into `rec`'s breadcrumb
         // after the evaluation (UINT32_MAX: no op trace numbered it).

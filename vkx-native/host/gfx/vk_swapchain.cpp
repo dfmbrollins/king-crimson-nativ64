@@ -1067,6 +1067,12 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                             config_.capture.max_slices, unsigned(config_.capture.dispatch_packet));
                 return;
             }
+            // Shift+F7 never falls through to the heavier F7 capture.
+            if (ev.key.scancode == SDL_SCANCODE_F7 && (ev.key.mod & SDL_KMOD_SHIFT)) {
+                if (!SDL_TextInputActive(window_state_.window) && !config_.performance_dir.empty())
+                    present_capture_.toggle(config_.performance_dir);
+                return;
+            }
             if (ev.key.scancode == SDL_SCANCODE_F7 && config_.capture_hotkey) {
                 trigger_capture_burst(0, 2);
                 DIAG_ALWAYS(gfx_capture_burst, "key=f7 pass_frames=2 watch=%ux%u:%u,%u", config_.capture.watch_w,

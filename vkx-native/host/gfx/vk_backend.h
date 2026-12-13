@@ -6,6 +6,8 @@
 // presentation.
 
 #include <vulkan/vulkan.h>
+#include "gfx/vk_anti_lag.h"
+#include "gfx/present_capture.h"
 
 #include <algorithm>
 #include <array>
@@ -234,6 +236,7 @@ class VkDeviceContext {
     VkExtent2D target_extent() const noexcept;
     const std::string& gpu_name() const noexcept { return gpu_name_; }
     // Opt-in native Vulkan NGX DLSS Super Resolution & Frame Generation lifecycle & queries (100% off when unset).
+    const std::shared_ptr<class RadeonFgRuntime>& radeon_fg_runtime() const noexcept { return radeon_fg_; }
     bool dlss_sr_active() const noexcept { return dlss_sr_active_; }
     DlssSrMode dlss_sr_mode() const noexcept { return config_.dlss_sr_mode; }
     bool dlss_rr_enabled() const noexcept { return config_.dlss_rr; }
@@ -325,6 +328,7 @@ class VkDeviceContext {
     void reap_dlss_destroy(uint64_t completed_ticket);
     // Checking-mode render-target & DLSS-input numerical sanity sentinel (zero overhead when `--no-checking`).
     IndirectSentinel& indirect_sentinel() noexcept { return indirect_sentinel_; }
+    std::atomic<bool> batch_exclusion_seen{false};
     RenderSanitySentinel& render_sanity_sentinel() noexcept { return render_sanity_sentinel_; }
     const RenderSanitySentinel& render_sanity_sentinel() const noexcept { return render_sanity_sentinel_; }
     // Checking-mode per-frame DLSS hook freshness & parameter sanity invariants (zero overhead when `--no-checking`).
@@ -514,6 +518,7 @@ class VkDeviceContext {
     // Encodes a sampled image descriptor (or null descriptor when `key == nullptr`) into `out_bytes`.
     void encode_sampled_view_bytes(const Image* img, const ViewKey* key, std::vector<uint8_t>& out_bytes) const;
     DescriptorHeapStore& descriptor_heaps() noexcept { return heaps_; }
+    AntiLag& anti_lag() noexcept { return anti_lag_; }
     LowLatencyNv& low_latency() noexcept { return low_latency_; }
     RootTableArena& root_tables() noexcept { return root_tables_; }
     SafePage& safe_page() noexcept { return safe_page_; }
@@ -1423,6 +1428,7 @@ class VkDeviceContext {
     uint32_t device_local_memory_type_mask_ = 0;
 
     VkPipelineLayout program_layout_ = VK_NULL_HANDLE;
+    AntiLag anti_lag_;
     LowLatencyNv low_latency_;
     FeatureUseCounters feature_use_;
     std::mutex stale_mutex_;
@@ -1512,7 +1518,9 @@ class VkDeviceContext {
                                                              const VkDebugUtilsMessengerCallbackDataEXT*, void*);
 
     static constexpr uint32_t kHeapMappingCount = 11;
-    static constexpr uint32_t kHeapMappingCountMax = kHeapMappingCount + native_abi::kSet3BindingCount;
+    static constexpr uint32_t kHeapMappingCountMax = kHeapMappingCount + native_abi::kSet3BindingCount + 1;
+    uint32_t guard_slot_ = 0;
+    bool create_guarded_module(const std::vector<uint32_t>& code, VkShaderModule& module, std::string& why);
     uint32_t heap_mappings(VkDescriptorSetAndBindingMappingEXT (&maps)[kHeapMappingCountMax],
                            bool native_v1 = false) const;
     // Pipelines made for a native-v1 program (native_binding_abi.h): every stage maps set 3 (a graphics pipeline's
@@ -1553,6 +1561,9 @@ class VkDeviceContext {
     struct DlssState;
     static PimplPtr<DlssState> make_dlss_state();
     PimplPtr<DlssState> dlss_;
+    std::shared_ptr<struct FsrDevice> fsr_;
+    std::shared_ptr<class RadeonFgRuntime> radeon_fg_;
+    std::atomic<uint32_t> recorded_sr_{0}; // 0 pending, otherwise the successful FFX provider
     bool dlss_sr_active_ = false;
     bool dlss_rr_available_ = false;
     bool dlss_nr_active_ = false;
@@ -1935,6 +1946,7 @@ class VkDeviceContext {
     void install_flush_phase_listener();
     GpuTimeline gpu_timeline_;
     vk_detail::FrameProfileState profile_;
+    PresentCapture present_capture_;
     bool is_profiled_frame(uint64_t frame) const noexcept;
     bool is_profiled_list_close_frame(uint64_t frame) const noexcept;
     void finish_present_metrics(bool shown, bool stamp, uint64_t serial, uint64_t frame = 0);

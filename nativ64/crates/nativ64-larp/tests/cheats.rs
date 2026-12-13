@@ -509,6 +509,41 @@ fn text() -> String {
 }
 
 #[test]
+fn vkx_f8_is_single_page_and_queues_one_pick_without_loading_larp_settings() {
+    let _l = lock();
+    static PANEL: Mutex<String> = Mutex::new(String::new());
+    assert!(glue::start_vkx_menu(|lines| *PANEL.lock().unwrap() = lines.to_owned()));
+    let key = |code, down| glue::vkx_menu_key(KeyEvent::Key { code, down });
+    let tap = |code| { key(code, true); key(code, false); };
+    glue::vkx_menu_key(KeyEvent::Focus(true));
+    assert!(!key(68, true)); // F10 still releases the pointer
+    key(68, false);
+    assert!(!settings::is_open());
+    tap(66);
+    assert!(settings::is_open());
+    for code in [15, 105, 106, 104, 109] { tap(code); }
+    let panel = PANEL.lock().unwrap().clone();
+    assert!(panel.starts_with("Single-player cheats") && panel.contains(">Restore health"), "{panel}");
+    assert!(!panel.contains("F10") && panel.contains("F8 hide"));
+    forget_ran();
+    tap(108);
+    assert!(key(28, true));
+    assert!(key(28, true));
+    key(28, false);
+    assert_eq!(ran(), u32::MAX);
+    frame();
+    assert_eq!(ran(), 3);
+    forget_ran();
+    frame();
+    assert_eq!(ran(), u32::MAX);
+    assert!(key(1, true));
+    key(1, false);
+    assert!(!settings::is_open() && PANEL.lock().unwrap().is_empty());
+    assert!(!key(28, true));
+    key(28, false);
+}
+
+#[test]
 fn f10_opens_the_menu_and_enter_on_the_cheats_page_queues_the_row_picked() {
     let _l = lock();
     let dir = std::env::temp_dir().join(format!("nativ64-larp-cheats-{}", std::process::id()));

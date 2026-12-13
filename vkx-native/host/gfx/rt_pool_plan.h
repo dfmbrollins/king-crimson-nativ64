@@ -115,12 +115,14 @@ struct RtPlanSubSchedule {
 
 // Describes an async-compute overlap window where work executing in `[async_first, async_last]` on a compute
 // queue is intended to overlap graphics work on the universal queue through `overlap_last`. Any target live
-// during `[async_first, async_last]` must not share memory with any target active during `[async_first, overlap_last]`,
+// during `[async_first, async_last]` must not share memory with any target active during `[overlap_first, overlap_last]`,
 // preventing artificial planner-induced cross-queue memory aliasing between async compute and concurrent graphics.
 struct RtPlanAsyncOverlapWindow {
     uint32_t async_first = 0;
     uint32_t async_last = 0;
     uint32_t overlap_last = 0;
+    // UINT32_MAX means the old forward-only window. Never narrow that window.
+    uint32_t overlap_first = UINT32_MAX;
 };
 
 // Plans non-sparse aliased placement for all committed targets in one pool commit.

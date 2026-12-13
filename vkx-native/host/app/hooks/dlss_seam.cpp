@@ -638,6 +638,8 @@ uint32_t __attribute__((ms_abi)) dlss_ffx_dispatch(void** context, FfxApiHeader*
     eval.inverted_depth = (owned->create_flags & kFfxUpscaleFlagDepthInverted) != 0;
     eval.auto_exposure = (owned->create_flags & kFfxUpscaleFlagAutoExposure) != 0;
     eval.enable_sharpening = d->enable_sharpening != 0;
+    eval.infinite_depth = (owned->create_flags & kFfxUpscaleFlagDepthInfinite) != 0;
+    eval.view_space_to_meters = d->view_space_to_meters;
     // Capture this rendered frame's exact grcViewport matrices from the render thread's TLS->current_viewport
     // (bound by CRenderPhasePostFX_Draw 0x1404adbcb across PostFX_Draw -> gfxFsrUpscaler_Dispatch -> ffxDispatch).
     if (auto reader = hooks.read_current_viewport_camera ? hooks.read_current_viewport_camera

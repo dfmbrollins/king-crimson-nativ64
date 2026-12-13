@@ -808,6 +808,7 @@ class RtManager {
     bool rt_maintenance1_ = false;
     bool shutting_down_ = false;
     bool allow_position_fetch_ = false;
+    bool no_update_compaction_ = false;
     VkPipelineStageFlags2 graphics_shader_stages_ =
         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;

@@ -105,6 +105,7 @@ inline constexpr uint64_t kLiveVramBudget = UINT64_MAX;
 // Every policy, tuning and diagnostic switch of this component. GpuMemory reads no environment: the host
 // (host/app) maps its command line and environment onto these fields.
 struct Options {
+    bool alias_history = false;              // record MapTiles provenance only for GPU resource history
     bool write_guard = false;                // the checking mode: copied pages are read-only for the CPU
     uint64_t vram_block_bytes = 16ull << 20; // video memory is allocated in blocks of this size, used in 64 KiB pages
     uint64_t staging_chunk_bytes = 32ull << 20; // the frame file is imported for copies in chunks of this size
@@ -798,10 +799,12 @@ class GpuMemory final : public host::mem::GpuObserver {
     // frames == nullptr) unmaps that page. Applied at the next flush.
     // Returns true when any page replaced an already-mapped distinct live frame (A -> B remap).
     bool gpu_pages_mapped(uint64_t alias_va, const uint64_t* frame_ids, size_t count, uint64_t unmap_seq = 0,
-                          std::vector<std::pair<uint64_t, uint64_t>>* out_changed_mapped_runs = nullptr);
+                          std::vector<std::pair<uint64_t, uint64_t>>* out_changed_mapped_runs = nullptr,
+                          uint64_t submit_seq = 0);
     bool gpu_pages_mapped_scatter(const uint64_t* alias_vas, const uint64_t* frame_ids, size_t count,
                                   uint64_t unmap_seq = 0,
-                                  std::vector<std::pair<uint64_t, uint64_t>>* out_changed_mapped_runs = nullptr);
+                                  std::vector<std::pair<uint64_t, uint64_t>>* out_changed_mapped_runs = nullptr,
+                                  uint64_t submit_seq = 0);
     // Monotonic sequence bumped at each guest-time unmap (tile unmap, physical-page unmap, region release) so an
     // async flush delivering pending unmaps never evicts address views created at or after that unmap.
     uint64_t unmap_seq() const noexcept;
@@ -1369,10 +1372,13 @@ class GpuMemory final : public host::mem::GpuObserver {
     void read_alias_bytes(uint64_t va, uint64_t bytes, uint8_t* out);
     // Like read_alias_bytes, but returns false instead of stopping when [va, +bytes) lies outside the streaming
     // arena's GPU alias or touches any 64 KiB page with no frame bound.
-    bool try_read_alias_bytes(uint64_t va, uint64_t bytes, uint8_t* out);
+    // When requested, describe the first missing page under the same lock as the read.
+    bool try_read_alias_bytes(uint64_t va, uint64_t bytes, uint8_t* out, std::string* missing = nullptr);
     // Verifies that every 64 KiB page covering [va, +bytes) inside the streaming arena's GPU alias has a bound frame.
     // Returns true if all pages are bound; otherwise returns false and (if non-null) writes the first unbound page VA.
     bool check_alias_pages_bound(uint64_t va, uint64_t bytes, uint64_t* out_missing_page = nullptr) const;
+    // Snapshot after a failed lock-free range check; current_frame may already show a rebind.
+    std::string describe_alias_page(uint64_t va) const;
     // True when [va, +bytes) currently has live mapped backing (bound arena alias pages, live Slot-2 demand chunk,
     // mapped physical pages, or live committed region). False if unmapped, draining, or freed.
     // True when every byte of [va, va + bytes) has live backing right now. When `out_map_gen` is non-null and the
@@ -1444,7 +1450,7 @@ class GpuMemory final : public host::mem::GpuObserver {
     // diagnostic message naming the missing requirement.
     static std::string check_discrete_requirements(const char* device_name, bool has_placed_ext, uint64_t rebar_bytes,
                                                    uint64_t device_local_bytes, bool has_external_memory_fd,
-                                                   bool has_external_memory_host = true);
+                                                   bool has_external_memory_host = true, bool small_bar_host = false);
     // For a stop report: whether the component's lock comes free within `ms` (a component that stopped inside it
     // holds it for good, and stats() would wait forever). A free lock may be taken again at once; the report's own
     // backstop covers that.

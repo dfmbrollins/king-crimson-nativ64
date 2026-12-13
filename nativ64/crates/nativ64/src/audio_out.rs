@@ -11,7 +11,7 @@
 //! it. Builds of the crate's own tests always use the null clock and keep what was "played"
 //! (`take_recorded`), so tests never reach a real device.
 //!
-//! Latency: the server buffer is 30 ms (`TARGET_MS`, total, sink included), plus at most
+//! Latency: the server buffer is 30 ms by default (40 ms under vkx, sink included), plus at most
 //! `QUEUE_MAX` periods waiting per stream; a stream that hands over more than it is asked for
 //! loses its oldest periods ("dropped"), so latency cannot grow. A stream that has not handed
 //! over its period when the device wants one gets `LATE_WAIT` of grace, then silence ("late").
@@ -31,8 +31,21 @@ use std::time::{Duration, Instant};
 pub const RATE: u32 = 48_000;
 /// Frames per period: 10 ms.
 pub const PERIOD: usize = 480;
-/// Server-side latency asked for, sink included.
-const TARGET_MS: u32 = 30;
+/// One extra 10 ms period under vkx for late decoder wakeups, not an unbounded queue.
+fn buffer_ms(vkx: bool, value: Option<&str>) -> u32 {
+    if !vkx { return 30; }
+    match value {
+        Some("30") => 30,
+        Some("60") => 60,
+        _ => 40,
+    }
+}
+
+fn target_ms() -> u32 {
+    static MS: OnceLock<u32> = OnceLock::new();
+    *MS.get_or_init(|| buffer_ms(std::env::var("NATIV64_D3D12").as_deref() == Ok("vkx"),
+                                 std::env::var("NATIV64_AUDIO_BUFFER_MS").ok().as_deref()))
+}
 /// Periods a stream may have waiting.
 const QUEUE_MAX: usize = 3;
 /// How long a slot waits for a stream's period before playing silence for it.
@@ -218,9 +231,9 @@ impl Source {
         e.add(self);
         if START_LINES.fetch_add(1, Ordering::Relaxed) < START_LINES_MAX {
             eprintln!(
-                "nativ64: audio: stream started: {RATE} Hz stereo float32, {TARGET_MS} ms \
+                "nativ64: audio: stream started: {RATE} Hz stereo float32, {} ms \
                  buffer asked, {PERIOD}-frame periods; output: {}",
-                e.device_name()
+                target_ms(), e.device_name()
             );
         }
     }
@@ -440,7 +453,7 @@ fn open_device() -> Result<Device, String> {
     if forced_null() {
         return Err("NATIV64_AUDIO=null".into());
     }
-    let p = crate::pulse::Playback::open(TARGET_MS, PERIOD as u32, Duration::from_secs(3))?;
+    let p = crate::pulse::Playback::open(target_ms(), PERIOD as u32, Duration::from_secs(3))?;
     eprintln!(
         "nativ64: audio: sound server stream open (target {} ms, minreq {} ms, prebuf {} ms)",
         p.attr.tlength / (RATE / 1000 * 8),
@@ -491,7 +504,31 @@ impl Engine {
     }
 }
 
+/// Observe the final stereo mix, not individual DSP streams. One period is
+/// 10 ms; count both channels but count an affected period just once.
+#[derive(Default)]
+struct ClipMeter {
+    peak: f32,
+    clipped_samples: u64,
+    clipped_periods: u64,
+    periods: u64,
+}
+
+impl ClipMeter {
+    fn observe(&mut self, mix: &[f32]) {
+        let before = self.clipped_samples;
+        for &sample in mix {
+            let magnitude = sample.abs();
+            self.peak = self.peak.max(magnitude);
+            self.clipped_samples += u64::from(magnitude > 1.0);
+        }
+        self.clipped_periods += u64::from(before != self.clipped_samples);
+        self.periods += 1;
+    }
+}
+
 struct Meter {
+    clips: Option<ClipMeter>,
     since: Instant,
     peak: f32,
     sum_sq: f64,
@@ -514,8 +551,9 @@ fn db(x: f64) -> String {
 }
 
 impl Meter {
-    fn new(underflows: u64) -> Meter {
+    fn new(underflows: u64, diagnose_clipping: bool) -> Meter {
         Meter {
+            clips: diagnose_clipping.then(ClipMeter::default),
             since: Instant::now(),
             peak: 0.0,
             sum_sq: 0.0,
@@ -530,8 +568,14 @@ impl Meter {
         }
     }
 
-    fn add(&mut self, mix: &[f32]) {
-        for &s in mix {
+    fn finish_period(&mut self, mix: &mut [f32]) {
+        if let Some(clips) = &mut self.clips {
+            clips.observe(mix);
+        }
+        for s in mix.iter_mut() {
+            *s = s.clamp(-1.0, 1.0);
+        }
+        for &s in mix.iter() {
             self.peak = self.peak.max(s.abs());
             self.sum_sq += (s as f64) * (s as f64);
         }
@@ -571,7 +615,7 @@ impl Meter {
             (Some(a), Some(b)) => format!("{}-{} ms", a.as_millis(), b.as_millis()),
             _ => "n/a".into(),
         };
-        let line = format!(
+        let mut line = format!(
             "nativ64: audio: {:.1} s to the {}: peak {:.4} ({} dBFS), rms {:.4} ({} dBFS), \
              underruns {}, late {}, dropped {}, latency {lat}, objects {objects}; opus packets \
              {} (errors {}), xma voices {} frames {} (bad {})",
@@ -590,7 +634,12 @@ impl Meter {
             xma - self.xma_at,
             XMA_BAD_FRAMES.load(Ordering::Relaxed),
         );
-        *self = Meter::new(under);
+        if let Some(clips) = &self.clips {
+            use std::fmt::Write;
+            let _ = write!(line, "; pre_clamp_peak={:.6} clipped_samples={}/{} clipped_periods_10ms={}/{}",
+                           clips.peak, clips.clipped_samples, self.samples, clips.clipped_periods, clips.periods);
+        }
+        *self = Meter::new(under, self.clips.is_some());
         self.late_at = late;
         self.dropped_at = dropped;
         Some(line)
@@ -607,7 +656,8 @@ fn run(e: &'static Engine) {
             let _ = tx.send(open_device());
         });
     let mut opening = true;
-    let mut meter = Meter::new(0);
+    let diagnose_clipping = std::env::var("NATIV64_AUDIO_DIAGNOSTICS").as_deref() == Ok("1");
+    let mut meter = Meter::new(0, diagnose_clipping);
     let mut mix = vec![0f32; PERIOD * 2];
     let mut was_running = false;
     let mut latency_check = 0u32;
@@ -627,7 +677,7 @@ fn run(e: &'static Engine) {
                     dev = d;
                     opening = false;
                     *lock(&e.device_name) = dev.name();
-                    meter = Meter::new(dev.underflows());
+                    meter = Meter::new(dev.underflows(), diagnose_clipping);
                 }
                 Ok(Err(why)) => {
                     opening = false;
@@ -660,10 +710,7 @@ fn run(e: &'static Engine) {
                 s.take_into(&mut mix, LATE_WAIT);
             }
         }
-        for s in mix.iter_mut() {
-            *s = s.clamp(-1.0, 1.0);
-        }
-        meter.add(&mix);
+        meter.finish_period(&mut mix);
         if peak(&mix) > 0.0 {
             first_sound(Producer::Device, || {
                 format!("the device mix ({})", dev.name())
@@ -704,7 +751,7 @@ fn run(e: &'static Engine) {
                 }
             }
         } else if was_running {
-            meter = Meter::new(dev.underflows());
+            meter = Meter::new(dev.underflows(), diagnose_clipping);
         }
         was_running = running;
     }
@@ -713,6 +760,15 @@ fn run(e: &'static Engine) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn vkx_adds_one_audio_period_by_default_without_changing_larp() {
+        assert_eq!(buffer_ms(true, None), 40);
+        assert_eq!(buffer_ms(true, Some("30")), 30);
+        assert_eq!(buffer_ms(true, Some("60")), 60);
+        assert_eq!(buffer_ms(true, Some("999999")), 40);
+        assert_eq!(buffer_ms(false, Some("60")), 30);
+    }
 
     /// Tests that play through the process-wide output run one at a time.
     pub(crate) fn serial() -> MutexGuard<'static, ()> {
@@ -857,9 +913,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn clipping_is_metered_before_clamping_without_changing_the_output() {
+        let mut enabled = Meter::new(0, true);
+        let mut stock = Meter::new(0, false);
+        for mut mix in [[1.0, -1.0, 0.5, 0.0], [-1.25, 2.0, -4.375, 0.0], [1.01, 0.0, 0.0, 0.0]] {
+            let mut reference = mix;
+            enabled.finish_period(&mut mix);
+            stock.finish_period(&mut reference);
+            assert_eq!(mix, reference);
+            assert!(mix.iter().all(|v| v.abs() <= 1.0));
+        }
+        enabled.since -= METER_EVERY;
+        stock.since -= METER_EVERY;
+        let line = enabled.line(&Device::null(), &[]).unwrap();
+        assert!(line.contains("peak 1.0000"));
+        assert!(line.contains("pre_clamp_peak=4.375000 clipped_samples=4/12 clipped_periods_10ms=2/3"), "{line}");
+        assert!(!stock.line(&Device::null(), &[]).unwrap().contains("pre_clamp_peak"));
+        enabled.finish_period(&mut [1.0, -1.0]);
+        enabled.since -= METER_EVERY;
+        let next = enabled.line(&Device::null(), &[]).unwrap();
+        assert!(next.contains("pre_clamp_peak=1.000000 clipped_samples=0/2 clipped_periods_10ms=0/1"));
+    }
+
+    #[test]
     fn meter_line_reports_peak_and_rms() {
-        let mut m = Meter::new(0);
-        m.add(&[0.5, -0.5, 0.5, -0.5]);
+        let mut m = Meter::new(0, false);
+        m.finish_period(&mut [0.5, -0.5, 0.5, -0.5]);
         m.since -= METER_EVERY;
         let line = m.line(&Device::null(), &[]).unwrap();
         assert!(

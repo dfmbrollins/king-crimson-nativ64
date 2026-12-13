@@ -407,6 +407,7 @@ class Profile:
     base_preset: str | None = None  # the user's preset of this name, if there is one
     engine: str = "larp"  # the engine whose list it is in
     changes_only: bool = False
+    rtx_series: tuple[int, ...] = ()  # Optional GUI filter, not an engine override.
 
 
 def load_profiles(path: Path = PROFILES) -> dict[str, Profile]:
@@ -430,9 +431,12 @@ def load_profiles(path: Path = PROFILES) -> dict[str, Profile]:
         engine = str(e.get("engine", "larp"))
         if engine not in ENGINES:
             raise ValueError(f"{path.name}: {name}: engine is one of {ENGINES}")
+        series = e.get("rtx_series", [])
+        if not isinstance(series, list) or any(v not in (30, 40, 50) for v in series) or (series and engine != "vkx"):
+            raise ValueError(f"{name}: expected vkx GeForce series numbers")
         out[name] = Profile(name, {str(k): str(v) for k, v in dict(e.get("values", {})).items()}, str(extra),
                             bool(e.get("played", False)), str(e.get("about", "")),
-                            base.get("profile"), base.get("preset"), engine, e.get("changes_only") is True)
+                            base.get("profile"), base.get("preset"), engine, e.get("changes_only") is True, tuple(series))
     return out
 
 
@@ -559,9 +563,21 @@ class Presets:
         out.update(user)
         return out
 
-    def names(self) -> list[str]:
+    def names(self, *, card: str | None = None, automatic: str | None = None) -> list[str]:
+        """The GUI filters by the card Load would select. CLI inventory stays complete."""
         profiles = self.profiles()
-        return [*profiles, *sorted(self.user().keys() - profiles.keys(), key=str.casefold)]
+        user = self.user()
+        names = [*profiles, *sorted(user.keys() - profiles.keys(), key=str.casefold)]
+        if card is None:
+            return names
+        visible = []
+        for name in names:
+            snap = user[name] if name in user else self.profile(name, user)
+            # Unpinned snapshots restore Automatic. Partial profiles keep the current card.
+            default = card if snap.get("changes_only") is True else automatic
+            if snap.get("values", {}).get("card", default) == card:
+                visible.append(name)
+        return visible
 
     def save(self, name: str, snap: dict) -> None:
         """Saves a preset of the user's (under a built-in's name too: it then takes its place)."""

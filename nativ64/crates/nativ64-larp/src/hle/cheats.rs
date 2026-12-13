@@ -277,6 +277,9 @@ pub fn placed() {
     if on() && HOOKED.get().is_some_and(|h| h.speed.is_some()) { set_vehicle_speed(VehicleSpeed::NoReading); }
 }
 
+/// Ready for the vkx menu only after the checked reader was installed.
+pub fn active() -> bool { PLACED.load(Ordering::Acquire) }
+
 /// Whether item `item` of `larp_game::cheats::ITEMS` can run in this
 /// process.
 pub fn available(item: usize) -> Result<(), Refusal> {

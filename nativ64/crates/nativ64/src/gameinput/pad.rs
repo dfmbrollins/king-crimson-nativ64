@@ -117,20 +117,41 @@ pub fn classic_keys() -> Vec<(PadControl, Vec<u32>)> {
     ]
 }
 
-/// The PC map's keys (`NATIV64_CONTROLS=pc`), the mouse first for the triggers and R3.
+/// Keep a file's primary and alternate keys in order. The seat's mouse
+/// defaults lead only when the file didn't bind that control.
+pub(super) fn mouse_prompts(keys: &mut [(PadControl, Vec<u32>)], rebound: &[PadControl], pc: bool) {
+    use super::bindings::{BTN_EXTRA, BTN_SIDE};
+    use PadControl as C;
+    for (control, codes) in keys {
+        let mouse = match control {
+            C::LeftTrigger => BTN_RIGHT,
+            C::RightTrigger => BTN_LEFT,
+            C::RightStick => BTN_MIDDLE,
+            C::LeftShoulder if pc => BTN_SIDE,
+            C::RightShoulder if pc => BTN_EXTRA,
+            _ => continue,
+        };
+        if matches!(control, C::LeftShoulder | C::RightShoulder) || rebound.contains(control) {
+            if !codes.contains(&mouse) {
+                codes.push(mouse);
+            }
+        } else {
+            codes.retain(|&code| code != mouse);
+            codes.insert(0, mouse);
+        }
+    }
+}
+
+/// The PC map's keys, including the mouse buttons always active in `PcControls`.
 pub fn pc_keys(pc: &PcControls) -> Vec<(PadControl, Vec<u32>)> {
     use PadControl as C;
     let mut keys: Vec<(PadControl, Vec<u32>)> = BUTTON_CONTROLS
         .iter()
         .map(|&(bit, control)| (control, pc.buttons.iter().filter(|(_, b)| *b == bit).map(|(c, _)| *c).collect()))
         .collect();
-    if let Some((_, rs)) = keys.iter_mut().find(|(c, _)| *c == C::RightStick) {
-        rs.insert(0, BTN_MIDDLE);
-    }
-    let with = |mouse: u32, keys: &[u32]| [&[mouse][..], keys].concat();
     keys.extend([
-        (C::LeftTrigger, with(BTN_RIGHT, &pc.left_trigger)),
-        (C::RightTrigger, with(BTN_LEFT, &pc.right_trigger)),
+        (C::LeftTrigger, pc.left_trigger.clone()),
+        (C::RightTrigger, pc.right_trigger.clone()),
         (C::LeftStickUp, pc.move_up.clone()),
         (C::LeftStickDown, pc.move_down.clone()),
         (C::LeftStickLeft, pc.move_left.clone()),
@@ -138,6 +159,7 @@ pub fn pc_keys(pc: &PcControls) -> Vec<(PadControl, Vec<u32>)> {
         (C::RightStickUp, pc.look_up.clone()), (C::RightStickDown, pc.look_down.clone()),
         (C::RightStickLeft, pc.look_left.clone()), (C::RightStickRight, pc.look_right.clone()),
     ]);
+    mouse_prompts(&mut keys, &pc.rebound_mouse, true);
     keys
 }
 

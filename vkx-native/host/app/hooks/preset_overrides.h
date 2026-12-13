@@ -154,16 +154,16 @@ uint32_t preset_overrides_base_key(std::string_view preset) noexcept;
 // menus, map and HUD are drawn into a 3840x2160 buffer of their own, presented as PresentX's second plane and laid over
 // the picture by vkx (gfx/interface_plane_draw.h). Its layout and Scaleform movies are made for 3840x2160 and drawn at
 // their pixel sizes, so drawn into a smaller display buffer they come out too large (1.5x at 1440 lines). Wanted at
-// every native display size but the console's own 3840x2160, where the interface is drawn into the picture.
+// smaller or wider display sizes when selected. At 4K separate the interface only for frame generation.
 inline constexpr uint32_t kInterfacePlaneWidth = 3840u;
 inline constexpr uint32_t kInterfacePlaneHeight = 2160u;
-bool interface_plane_wanted(uint32_t display_width, uint32_t display_height) noexcept;
+bool interface_plane_wanted(uint32_t display_width, uint32_t display_height, bool generating = false) noexcept;
 
 // The title's UI memory pool (0x14247ad45: 82 MiB with a Series S, 0x14247ad4a: 64 MiB otherwise) holds two interface
 // targets at the display size, and with the interface plane its two 3840x2160 buffers as well: RGBA8 in 64 KiB tiles
 // of 128x128 pixels, the whole rounded up to 2 MiB (the stock sizes are exactly that: two 4K targets in 64 MiB, two 4K
 // buffers and two 1920x1080 targets in 82 MiB). The size the pool takes with the interface plane at this display size.
-uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height) noexcept;
+uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, bool plane = true) noexcept;
 
 // True if any field override needs to run after CSystemSettings_ApplyNamedPreset deserializes.
 bool preset_overrides_needed(const PresetOverrideConfig& cfg) noexcept;

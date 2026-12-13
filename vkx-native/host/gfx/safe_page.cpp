@@ -6,6 +6,7 @@
 
 #include "diag/diag.h"
 #include "gfx/gfx_abi.h"
+#include "gfx/descriptor_guard.h"
 #include "gfx/memory/card_memory.h"
 #include "gfx/program_ids.h"
 
@@ -68,7 +69,7 @@ bool SafePage::init(VkDevice device, memory::CardMemory& card, std::string& why)
         shutdown();
         return false;
     }
-    if (!alloc_buf(kFaultBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+    if (!alloc_buf(kGuardOffset + kGuardBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                    {hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, hv}, fault_buffer_, fault_memory_, fault_map_,
                    fault_address_, "the shader diagnostic fault ring")) {
         shutdown();
@@ -93,7 +94,8 @@ bool SafePage::init(VkDevice device, memory::CardMemory& card, std::string& why)
     const uint64_t diag_hdr_addr = address_ + kDiagHeaderOffset;
     std::memcpy(map_, &diag_hdr_addr, sizeof(diag_hdr_addr));
 
-    std::memset(fault_map_, 0, kFaultBytes);
+    std::memset(fault_map_, 0, kGuardOffset + kGuardBytes);
+    for (auto& seen : guard_seen_) seen.store(0, std::memory_order_relaxed);
     FaultBufferHeader fh;
     std::memcpy(fault_map_, &fh, sizeof(fh));
     fault_cursor_ = 0;
@@ -183,6 +185,26 @@ std::vector<AddressFault> SafePage::snapshot_faults(uint64_t* lost) const {
         ++cur;
     }
     return out;
+}
+
+// Called at GPU quiescence. On device loss the published sample is best effort, like snapshot_faults().
+void SafePage::report_descriptor_guards(bool force) {
+    if (!fault_map_)
+        return;
+    static constexpr const char* names[] = {"image", "sampler", "ssbo", "uniform_texel", "storage_texel",
+                                            "ubo", "heap_word_range", "heap_length_words"};
+    static_assert(std::size(names) * DescriptorGuard::kWordsPerCounter * sizeof(uint32_t) <= kGuardBytes);
+    const auto* words = reinterpret_cast<const uint32_t*>(fault_map_ + kGuardOffset);
+    for (unsigned i = 0; i < std::size(names); ++i) {
+        const auto* row = words + DescriptorGuard::kWordsPerCounter * i;
+        const uint32_t count = __atomic_load_n(row, __ATOMIC_RELAXED);
+        const uint32_t tag = __atomic_load_n(row + 3, __ATOMIC_ACQUIRE);
+        if (!force && (!tag || guard_seen_[i].exchange(count, std::memory_order_relaxed) == count))
+            continue;
+        if (count || tag)
+            DIAG_ALWAYS(gpu_device, "type=descriptor_violation partition=%s total=%u first=%u limit=%u code_hash=%08x%08x",
+                        names[i], count, tag ? row[1] : 0, tag ? row[2] : 0, tag ? row[5] : 0, tag ? row[4] : 0);
+    }
 }
 
 void SafePage::report_faults() {

@@ -33,6 +33,24 @@ class Summary(TempHome):
             (d / "run.env").write_text(env)
         return d
 
+    def test_vkx_rendered_and_generated_are_distinct(self):
+        d = self.run_dir(log="""I +0004.0 f25 gfx_present/4 metrics.frames fps=30.01 cpu_ms=33.3
+I +0005.0 f55 gfx_present/4 metrics.frames n=2 fps=15.00 cpu_ms=66.6
+I gpu.dlss_status what=fg_frames mode=2x count=1 rendered_fps=30.00 real=150 displayed_fps=30.00 total=150 generated=0 skipped=150
+I gpu.dlss_status what=fg_frames mode=2x count=1 rendered_fps=15.00 real=75 displayed_fps=30.00 total=150 generated=75 skipped=0
+[frames] 150 presents in 5.0 s | reflex(id=8 sim_to_gpu=0.00ms in_to_gpu=0.00ms)
+[frames] 75 presents in 5.0 s | reflex(id=9 sim_to_gpu=179.23ms in_to_gpu=0.00ms)
+exit 0
+""")
+        s = history.summarize(d / "title.log")
+        self.assertEqual(s["last_fps"], 15)
+        self.assertEqual(s["vkx"]["n"], 2)
+        self.assertEqual(s["fg_real"]["n"], 1)
+        self.assertEqual(s["sim_gpu"]["n"], 1)
+        timing = history.vkx_timing(s)
+        self.assertIn("15.0 rendered fps, 30.0 including generated", timing)
+        self.assertIn("simulation to GPU median 179.2 ms", timing)
+
     def test_summary(self):
         d = self.run_dir()
         s = history.summarize(d / "title.log")

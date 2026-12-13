@@ -2,6 +2,8 @@
 #include <SDL3/SDL_video.h>
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -185,7 +187,8 @@ void VkDeviceContext::present_worker_loop() {
                     const uint64_t latest_frame = present_->queue.back().frame;
                     while (present_->queue.size() > 1) {
                         const DisplayItem& front = present_->queue.front();
-                        if (front.sync_readback || front.frame >= latest_frame ||
+                        if ((config_.display.fg_pacing && front.fg_burst_size > 1) ||
+                            front.sync_readback || front.frame >= latest_frame ||
                             front.frame == active_fg_burst_frame) {
                             break;
                         }
@@ -242,9 +245,11 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
     }
 
     const bool track_stutter = stutter_log_active();
-    uint64_t ps_t = track_stutter ? now_monotonic_ns() : 0;
+    const bool record_timing = present_capture_.active();
+    const bool measure_laps = track_stutter || record_timing;
+    uint64_t ps_t = measure_laps ? now_monotonic_ns() : 0;
     auto ps_lap = [&]() -> uint64_t {
-        if (!track_stutter)
+        if (!measure_laps)
             return 0;
         const uint64_t now = now_monotonic_ns();
         const uint64_t d = now - ps_t;
@@ -459,6 +464,7 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
     };
 
     if (surface_minimized) {
+        present_->fg_clock = {};
         note_skip(PresentSkip::zero_surface);
         dlss_->fg_metering_active = false;
         if (item.write_q0_serial > 0 && !device_lost_.load(std::memory_order_acquire))
@@ -734,7 +740,29 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         }
     }
 
+    // Never block the submitter or hold the display queue mutex while pacing. The first
+    // copy's semaphore covers the generated frame on q0 and the image acquisition. Without
+    // this wait a pair of early present calls can still reach the compositor together.
+    if (config_.display.fg_pacing) {
+        if (pi.swapchainCount && item.fg_burst_size > 1 && !present_metering_ext_) {
+            if (item.fg_gen_index == 1)
+                wait_present_timeline(copy_serial);
+            const uint64_t delay = present_->fg_clock.delay_ns(item.frame, item.fg_gen_index, item.fg_burst_size,
+                                                               item.fg_produced_ns, now_monotonic_ns());
+            if (delay && !present_->stop_worker.load(std::memory_order_acquire)) {
+                if (!present_->fg_pacing_logged) {
+                    DIAG_ALWAYS(gpu_present_info, "what=software_fg_pacing burst=%u delay_us=%llu", item.fg_burst_size,
+                                static_cast<unsigned long long>(delay / 1000));
+                    present_->fg_pacing_logged = true;
+                }
+                std::this_thread::sleep_for(std::chrono::nanoseconds(delay));
+            }
+        } else {
+            present_->fg_clock = {};
+        }
+    }
     VkResult pr = VK_SUCCESS;
+    uint64_t present_ns = 0;
     if (pi.swapchainCount) {
         const GuestThread::CallScope in_call("vkQueuePresentKHR");
         const diag::SlowSpan span("vkQueuePresentKHR (the driver queuing the frame for the display)", copy_serial,
@@ -742,11 +770,15 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         if (item.ll_present_id)
             low_latency_.mark(item.ll_present_id, ll_oob ? VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV
                                                          : VK_LATENCY_MARKER_PRESENT_START_NV);
+        anti_lag_.present(item.anti_lag_id);
+        const uint64_t begin_present = record_timing ? now_monotonic_ns() : 0;
         pr = vkQueuePresentKHR(present_vk_queue_, &pi);
         if (chained_timing && pr == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) {
             drain_present_timing(present_feedback, /*clear_retry=*/true, pr, /*record_result=*/true);
             pr = vkQueuePresentKHR(present_vk_queue_, &pi);
         }
+        if (record_timing)
+            present_ns = now_monotonic_ns() - begin_present;
         if (chained_timing)
             present_->timing.on_present_result(pr);
         if (item.ll_present_id)
@@ -776,6 +808,9 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
     VkResult effective_pr = pr;
     if (!item.is_generated && test_present_result != VK_SUCCESS)
         effective_pr = test_present_result;
+    if (pi.swapchainCount && !skip_present && (effective_pr == VK_SUCCESS || effective_pr == VK_SUBOPTIMAL_KHR))
+        present_capture_.present(item.frame, item.width, item.height, item.is_generated,
+                                 record_timing ? acquire_ns : 0, present_ns);
     if (effective_pr == VK_ERROR_DEVICE_LOST)
         stop_device_lost("vkQueuePresentKHR", kMaxQueues, copy_serial);
     if (surface_ != VK_NULL_HANDLE && (effective_pr == VK_SUBOPTIMAL_KHR || effective_pr == VK_ERROR_OUT_OF_DATE_KHR))

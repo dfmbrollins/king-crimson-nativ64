@@ -1,3 +1,6 @@
+#include "gfx/radeon_fg.h"
+#include "gfx/rtx_compat.h"
+#include "gfx/wayland_game.h"
 #include "diag/diag.h"
 
 #include <SDL3/SDL.h>
@@ -19,6 +22,7 @@
 #include "gfx/rt_registry.h"
 #include "gfx/textures/texture_commit_tracker.h"
 #include "gfx/vk_backend.h"
+#include "gfx/descriptor_guard.h"
 #include "gfx/vk_present_state.h"
 #include "mem/xmem.h"
 #include "os/clock.h"
@@ -58,6 +62,7 @@ memory::Options VkDeviceContext::memory_options() {
         o.describe_code = config_.describe_code;
     if (!config_.diag.mem_watch_ranges.empty())
         o.mem_watch_ranges = config_.diag.mem_watch_ranges;
+    o.alias_history = config_.fault.history;
     o.enable_rt_build_inputs = caps_.native_rt; // what the device negotiated
     if (!o.vram_budget_bytes)
         o.vram_budget_bytes = memory::kLiveVramBudget;
@@ -76,6 +81,8 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
     if (device_)
         return true;
     config_ = cfg;
+    if (config_.performance_history && !config_.performance_dir.empty() && config_.window_mode != WindowMode::Headless)
+        present_capture_.enable_history(config_.performance_dir);
     if (config_.width == 0)
         config_.width = 1280;
     if (config_.height == 0)
@@ -92,6 +99,12 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
     if (!create_instance_and_device()) {
         shutdown();
         return false;
+    }
+    config_.rtx_compat = rtx_compat::affected(phys_props_.vendorID, phys_props_.deviceName);
+    if (config_.rtx_compat) {
+        if (config_.display.hdr_mode == HdrMode::Auto)
+            config_.display.hdr_mode = HdrMode::Off;
+        DIAG_ALWAYS(gpu_device, "type=rtx_compat compute_votes=on hdr_mode=%u", unsigned(config_.display.hdr_mode));
     }
     mark("vkCreateDevice");
     // The GPU memory component: the one queue through the submitter, the change listener that marks detiled images
@@ -121,14 +134,24 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
     gpu_memory_.set_frame_arena_changed_hook(&VkDeviceContext::invalidate_frame_arena_cache_cb, this);
     gpu_memory_.slot2_checking().set_desc_image_resolver(&VkDeviceContext::resolve_slot2_desc_image_cb, this);
     render_sanity_sentinel_.configure(this, checking_mode());
+    batch_exclusion_seen.store(false, std::memory_order_relaxed);
     cs_inst_.override_flag.store(config_.diag.no_compute_batch ? 0 : -1, std::memory_order_relaxed);
-    if (config_.diag.indirect_sentinel)
-        indirect_sentinel_.init(*this, config_.diag.indirect_sentinel_max_groups,
-                                config_.diag.indirect_sentinel_max_draw);
+    if (config_.diag.indirect_sentinel &&
+        !indirect_sentinel_.init(*this, config_.diag.indirect_sentinel_max_groups,
+                                 config_.diag.indirect_sentinel_max_draw)) {
+        shutdown();
+        return false;
+    }
     if (config_.diag.draw_reemit || config_.diag.no_compute_batch || config_.diag.indirect_sentinel)
         DIAG_ALWAYS(gpu_device, "type=recording_probe reemit=0x%03x late_reset=%d compute_batch=%d indirect_sentinel=%d",
                     config_.diag.draw_reemit, config_.diag.late_draw_reset, instance_compute_runs_enabled(),
                     indirect_sentinel_.enabled());
+    if (config_.diag.indirect_guard || config_.diag.descriptor_guard || config_.diag.heap_watch ||
+        config_.rt.no_update_compaction || config_.diag.no_batch_shader)
+        DIAG_ALWAYS(gpu_device, "type=dispatch_controls guard=%d descriptor_guard=%d heap_watch=%d "
+                    "no_update_compaction=%d no_batch_shader=%016llx", config_.diag.indirect_guard,
+                    config_.diag.descriptor_guard, config_.diag.heap_watch, config_.rt.no_update_compaction,
+                    static_cast<unsigned long long>(config_.diag.no_batch_shader));
     const bool dlss_requested = config_.dlss_sr_mode != DlssSrMode::Off || config_.dlss_fg_mode != DlssFgMode::Off ||
                                 config_.dlss_rr || config_.dlss_nr;
     dlss_hook_checker_.set_enabled(checking_mode() || dlss_requested);
@@ -189,6 +212,27 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
             shutdown();
             return false;
         }
+        if (config_.diag.descriptor_guard || config_.diag.heap_watch) {
+            // Fixed binding in a separate set, never itself an indexed descriptor. Lasts as long as the heap.
+            if (config_.diag.heap_watch && heaps_.max_push_data_size() < DescriptorGuard::kExpectedWordsOffset + 4) {
+                DIAG(gpu_init_failed, "type=heap_watch step=push_bytes required=184");
+                shutdown();
+                return false;
+            }
+            {
+                std::unique_lock<std::shared_mutex> lock(nb_.view_mutex);
+                guard_slot_ = heaps_.add_storage_buffer(safe_page_.fault_buffer_address() + SafePage::kGuardOffset,
+                                                        SafePage::kGuardBytes, 0);
+            }
+            if (!guard_slot_) {
+                DIAG(gpu_init_failed, "type=descriptor_guard step=counter_slot");
+                shutdown();
+                return false;
+            }
+            DIAG_ALWAYS(gpu_device, "type=descriptor_limits image=%u sampler=%u ssbo=%u utexel=%u stexel=%u ubo=%u",
+                        heaps_.image_capacity(), heaps_.sampler_capacity(), heaps_.storage_buffer_capacity(),
+                        heaps_.uniform_texel_capacity(), heaps_.storage_texel_capacity(), heaps_.uniform_buffer_capacity());
+        }
         if (caps_.native_rt) {
             const VkPipelineStageFlags2 rt_gfx_stages =
                 VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
@@ -225,7 +269,7 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
         fault_history_.on_host_fixed(safe_page_.word_address(), SafePage::kTotalBytes,
                                      reinterpret_cast<uint64_t>(safe_page_.buffer()), 0, "host:safe_page", init_qs);
         if (safe_page_.fault_buffer_address())
-            fault_history_.on_host_fixed(safe_page_.fault_buffer_address(), SafePage::kFaultBytes,
+            fault_history_.on_host_fixed(safe_page_.fault_buffer_address(), SafePage::kGuardOffset + SafePage::kGuardBytes,
                                          reinterpret_cast<uint64_t>(safe_page_.fault_buffer()), 0,
                                          "host:diag_fault_buf", init_qs);
     }
@@ -443,6 +487,15 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
         eh = mix64(eh, heaps_.uniform_texel_offset());
         eh = mix64(eh, heaps_.storage_texel_offset());
         eh = mix64(eh, native_buffer_caps_.robust_storage_buffer_alignment);
+        if (guard_slot_) {
+            // A binary restore bypasses shader module creation. Never share it with uninstrumented pipelines.
+            eh = mix64(eh, 0x6775617264000002ull);
+            eh = mix64(eh, config_.diag.descriptor_guard | (uint64_t(config_.diag.heap_watch) << 1));
+            eh = mix64(eh, guard_slot_);
+            for (auto cap : {heaps_.image_capacity(), heaps_.sampler_capacity(), heaps_.storage_buffer_capacity(),
+                             heaps_.uniform_texel_capacity(), heaps_.storage_texel_capacity(), heaps_.uniform_buffer_capacity()})
+                eh = mix64(eh, cap);
+        }
         // Not on NVIDIA's driver: 620.85.02 (RTX 5090) answers vkGetPipelineKeyKHR with a null create info by
         // filling 27 32-bit values into a 26-entry array in its own stack frame; the 27th lands on the caller's saved
         // rbx, which comes back changed (tools/pipeline_key_probe.c shows it without vkx; vkx phase3.md has the
@@ -472,10 +525,43 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
         }
     }
     mark("pipeline cache");
+    if (config_.fsr) {
+        if (!fsr_) {
+            shutdown();
+            return false;
+        }
+        recorded_sr_.store(0, std::memory_order_relaxed);
+        // Both SR providers use the same title FFX seam, but only DLSS starts NGX.
+        dlss_sr_active_ = true;
+        if (!config_.radeon_fg_dir.empty()) {
+            std::string why;
+            radeon_fg_ = RadeonFgRuntime::open(config_.radeon_fg_dir, L"/dev/null", instance_, phys_, device_,
+                                               vkGetInstanceProcAddr, vkGetDeviceProcAddr, why);
+            if (!radeon_fg_) {
+                std::fprintf(stderr, "vkx: Radeon DLSS-G unavailable: %.240s; generation off\n", why.c_str());
+                config_.motion_fg = false;
+            } else {
+                dlss_fg_active_ = true;
+                dlss_fg_multi_frame_count_ = 1;
+                dlss_fg_multi_frame_count_max_ = radeon_fg_->max_generated();
+                DIAG_ALWAYS(gpu_device, "type=radeon_dlssg multiplier=2 pacing=software");
+            }
+        } else if (config_.motion_fg && !config_.intel_fg) {
+            dlss_fg_active_ = true;
+            dlss_fg_multi_frame_count_ = dlss_fg_multi_frame_count_max_ = 1;
+            DIAG_ALWAYS(gpu_device, "type=%s multiplier=2 pacing=software", config_.amd_fg ? "amd_fg" : "motion_fg");
+        }
+        mark("FidelityFX");
+    }
     // vkx: neural rendering alone starts NGX too (init_ngx_dlss sets DLSS-NR up; their condition left it out).
     if (config_.dlss_sr_mode != DlssSrMode::Off || config_.dlss_fg_mode != DlssFgMode::Off || config_.dlss_nr) {
         init_ngx_dlss();
         mark("NGX DLSS");
+    }
+    if (config_.intel_fg && dlss_sr_active_) {
+        dlss_fg_active_ = true;
+        dlss_fg_multi_frame_count_ = dlss_fg_multi_frame_count_max_ = 1;
+        DIAG_ALWAYS(gpu_device, "type=xefg multiplier=2 pacing=software");
     }
     // Denormal probe and GPU detiler compile compute pipelines through pipeline_cache_ lazily on first shader
     // translation / first detile, keeping cold device start-up to win_main free of shader compilation (~45 ms saved).
@@ -584,11 +670,12 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
         DIAG_ALWAYS(gpu_device, "type=translation_probes flushes_denormals=%d contracts_const_mul=%d f2i_saturates=%d "
                     "log2_edges_exact=%d minmax_orders_zero=%d cache_uuid=%s gpl=%d eds3_fo_dynamic=%d "
                     "vulkan_memory_model=%d raw_access_chains=%d subgroup_partitioned=%d max_push_data=%u "
-                    "history=%d checkpoints_requested=%d validation=%d sync_validation=%d",
+                    "history=%d checkpoints_requested=%d validation=%d sync_validation=%d mesh_preferred=%u",
                     caps_.flushes_denormals, caps_.contracts_const_mul, caps_.f2i_saturates, caps_.log2_edges_exact,
                     caps_.minmax_orders_zero, uuid, caps_.gpl, caps_.eds3_fo_dynamic, caps_.vulkan_memory_model_ok,
                     caps_.raw_access_chains_ok, caps_.subgroup_partitioned_ok, native_buffer_caps().max_push_data_size,
-                    config_.fault.history, config_.fault.checkpoints, validation_enabled_, sync_validation_enabled_);
+                    config_.fault.history, config_.fault.checkpoints, validation_enabled_, sync_validation_enabled_,
+                    caps_.mesh_limits.preferred_invocations);
     }
     if (!config_.diag.placed_census_path.empty())
         placed_census_.configure(&gpu_memory_.card(), config_.diag.placed_census_path);
@@ -707,6 +794,7 @@ bool VkDeviceContext::create_fault_host_command_buffer(VkCommandPool pool, VkCom
 }
 
 void VkDeviceContext::shutdown() {
+    present_capture_.stop();
     rt_registry().set_planned_reqs_resolver({});
     rt_registry().set_checking_enabled(false);
     if (submit_q_.worker_thread.joinable() || present_->worker_thread.joinable()) {
@@ -1022,6 +1110,10 @@ void VkDeviceContext::shutdown() {
             streamed_textures_->shutdown();
             streamed_textures_.reset();
         }
+        if (guard_slot_) {
+            safe_page_.report_descriptor_guards(true);
+            guard_slot_ = 0;
+        }
         heaps_.shutdown();
         root_tables_.shutdown();
         safe_page_.shutdown();
@@ -1123,7 +1215,9 @@ void VkDeviceContext::shutdown() {
         if (pipeline_cache_)
             vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
         pipeline_cache_ = VK_NULL_HANDLE;
+        anti_lag_.shutdown();
         shutdown_dlss();
+        radeon_fg_.reset();
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
     }
@@ -1153,9 +1247,12 @@ void VkDeviceContext::shutdown() {
         SDL_ShowCursor();
         window_state_.cursor_hidden_by_host = false;
     }
-    if (window_state_.window)
+    if (window_state_.window) {
+        untag_wayland_game(window_state_.wayland_content);
+        window_state_.wayland_content = nullptr;
         SDL_DestroyWindow(window_state_.window);
-    window_state_.window = nullptr;
+        window_state_.window = nullptr;
+    }
     if (window_state_.sdl_initialized)
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
     window_state_.sdl_initialized = false;

@@ -54,6 +54,21 @@ pub struct Config {
     /// Hang trace detail, an index into [`BREADCRUMB_MODES`].
     pub breadcrumbs: u32,
     pub diagnostics: Diagnostics,
+    /// ABI 0.31: Reflex 0 on, 1 off, 2 boost. Only windowed NVIDIA devices use it.
+    pub reflex: u32,
+    pub fg_pacing: bool,
+    pub custom_compute_only: bool,
+    pub rt_pool_lookback: u32,
+    pub profile_lazy: bool,
+    pub no_batch_shader: u64,
+    pub fsr: Fsr,
+    pub disable_anti_lag: bool,
+    pub motion_fg: bool,
+    pub amd_fg: bool,
+    pub intel_fg: bool,
+    pub radeon_fg_dir: Option<std::path::PathBuf>,
+    pub nvperf: Option<String>,
+    pub nvperf_metrics: Option<String>,
     /// Also read the `GFX_*` environment the shared port reads.
     pub read_env: bool,
     /// Built shader overrides (`<hash>.spv`, `<hash>.desc`); `None`: every program through the
@@ -102,6 +117,8 @@ pub struct Hud {
     pub level: u32,
     /// 0 top left, 1 top right, 2 bottom left, 3 bottom right.
     pub corner: u32,
+    /// Performance panel background transparency, 0..100 percent.
+    pub transparency: u32,
     /// "Building shaders: N in progress, M done" while the driver compiles pipelines, at any
     /// level (on by default).
     pub compile_notice: bool,
@@ -109,7 +126,7 @@ pub struct Hud {
 
 impl Default for Hud {
     fn default() -> Self {
-        Hud { level: 0, corner: 0, compile_notice: true }
+        Hud { level: 0, corner: 0, transparency: 10, compile_notice: true }
     }
 }
 
@@ -165,6 +182,15 @@ pub fn hud(set_level: Option<u32>) -> HudState {
         compile_notice: raw.compile_notice != 0,
         compiling: raw.compiling,
     }
+}
+
+/// FidelityFX Vulkan super resolution (ABI 0.33). Version zero leaves the game's provider alone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fsr {
+    pub version: u32,
+    pub scale: f32,
+    pub library: Option<std::path::PathBuf>,
+    pub assets: Option<std::path::PathBuf>,
 }
 
 /// The DLSS features a run asks vkx for (`vkx.h` 0.13). Off by default.
@@ -239,6 +265,20 @@ impl Default for Config {
             checking: false,
             breadcrumbs: 0,
             diagnostics: Diagnostics::default(),
+            reflex: 0,
+            fg_pacing: false,
+            custom_compute_only: false,
+            rt_pool_lookback: 0,
+            profile_lazy: false,
+            no_batch_shader: 0,
+            fsr: Fsr::default(),
+            disable_anti_lag: false,
+            motion_fg: false,
+            amd_fg: false,
+            intel_fg: false,
+            radeon_fg_dir: None,
+            nvperf: None,
+            nvperf_metrics: None,
             shader_overrides: None,
             dlss_feature_dir: dlss_model_dir(),
             dlss_data_dir: dlss_data_dir(),
@@ -296,11 +336,34 @@ struct StartConfig {
     checking: u32,
     breadcrumbs: u32,
     diagnostics: Diagnostics,
+    reflex: u32,
+    fg_pacing: u32,
+    custom_compute_only: u32,
+    rt_pool_lookback: u32,
+    nvperf: *const c_char,
+    nvperf_metrics: *const c_char,
+    profile_lazy: u32,
+    no_batch_shader: u64,
+    fsr: u32,
+    fsr_scale: f32,
+    fsr_library: *const c_char,
+    fsr_assets: *const c_char,
+    motion_fg: u32,
+    disable_anti_lag: u32,
+    radeon_fg_dir: *const c_char,
+    hud_transparency_plus_one: u32,
 }
 
 const _: () = assert!(std::mem::offset_of!(StartConfig, checking) == 208
     && std::mem::offset_of!(StartConfig, diagnostics) == 216
-    && std::mem::offset_of!(Diagnostics, shader_hashes) == 40 && size_of::<StartConfig>() == 320);
+    && std::mem::offset_of!(Diagnostics, shader_hashes) == 40
+    && std::mem::offset_of!(StartConfig, reflex) == 320
+    && std::mem::offset_of!(StartConfig, nvperf) == 336
+    && std::mem::offset_of!(StartConfig, no_batch_shader) == 360 && std::mem::offset_of!(StartConfig, fsr) == 368
+    && std::mem::offset_of!(StartConfig, motion_fg) == 392
+    && std::mem::offset_of!(StartConfig, disable_anti_lag) == 396
+    && std::mem::offset_of!(StartConfig, radeon_fg_dir) == 400
+    && std::mem::offset_of!(StartConfig, hud_transparency_plus_one) == 408 && size_of::<StartConfig>() == 416);
 
 /// `VkxDeviceInfo` of `vkx.h`.
 #[repr(C)]
@@ -414,6 +477,21 @@ pub fn start(config: &Config) -> Result<(), String> {
     {
         return Err("vkx targeted capture needs a private capture directory; check XDG_STATE_HOME or HOME and write permissions".into());
     }
+    if (config.reflex != 0 || config.fg_pacing || config.custom_compute_only || config.rt_pool_lookback != 0
+        || config.profile_lazy || config.nvperf.is_some())
+        && crate::abi_version().1 < 31
+    {
+        return Err("performance options require vkx ABI 0.31 or newer".into());
+    }
+    if (config.diagnostics.recording_flags & !0x3fff != 0 || config.no_batch_shader != 0) && crate::abi_version().1 < 32 {
+        return Err("dispatch and descriptor diagnostics require vkx ABI 0.32 or newer".into());
+    }
+    if config.hud.transparency > 100 || (config.hud.transparency != 10 && crate::abi_version().1 < 37) {
+        return Err("overlay transparency requires 0..100 and vkx ABI 0.37 or newer".into());
+    }
+    if config.diagnostics.recording_flags & 0x100000 != 0 && crate::abi_version().1 < 35 {
+        return Err("Performance history requires vkx ABI 0.35 or newer".into());
+    }
     if config.diagnostics.recording_flags != 0 && crate::abi_version().1 < 30 {
         return Err("recording diagnostics require vkx ABI 0.30 or newer".into());
     }
@@ -427,6 +505,27 @@ pub fn start(config: &Config) -> Result<(), String> {
             .map_err(|e| e.to_string()),
         None => Ok(None),
     };
+    let nvperf = config.nvperf.as_deref().map(CString::new).transpose().map_err(|e| e.to_string())?;
+    let metrics = config.nvperf_metrics.as_deref().map(CString::new).transpose().map_err(|e| e.to_string())?;
+    if config.intel_fg && (crate::abi_version().1 < 35 || config.amd_fg || !config.motion_fg || config.dlss.fg != 0) {
+        return Err("Intel XeFG requires ABI 0.35 and exclusive frame generation".into());
+    }
+    if config.amd_fg && (config.fsr.version == 0 || !config.motion_fg || !crate::has_amd_fg()) {
+        return Err("AMD FSR frame generation requires FidelityFX SR and a vkx build with GPUOpen FG".into());
+    }
+    if config.fsr.version >= 5 && crate::abi_version().1 < 35 {
+        return Err("External SR requires vkx ABI 0.35 or newer".into());
+    }
+    if config.fsr.version != 0 && crate::abi_version().1 < 33 {
+        return Err("FidelityFX requires vkx ABI 0.33 or newer".into());
+    }
+    let fsr_library = path(&config.fsr.library)?;
+    if config.radeon_fg_dir.is_some() && (crate::abi_version().1 < 36 || config.prebuild || config.fsr.version == 0
+        || !config.motion_fg || config.amd_fg || config.intel_fg || config.dlss.fg != 0) {
+        return Err("Radeon DLSS-G requires ABI 0.36 and an exclusive FFX upscaler".into());
+    }
+    let radeon_fg = path(&config.radeon_fg_dir)?;
+    let fsr_assets = path(&config.fsr.assets)?;
     let cache = path(&config.pipeline_cache)?;
     let overrides = path(&config.shader_overrides)?;
     let feature_dir = path(&config.dlss_feature_dir)?;
@@ -495,6 +594,7 @@ pub fn start(config: &Config) -> Result<(), String> {
         dlss_nr_dll: nr_dll.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         hud_level: config.hud.level,
         hud_corner: config.hud.corner,
+        hud_transparency_plus_one: config.hud.transparency + 1,
         compile_notice: if config.hud.compile_notice { 1 } else { 2 },
         prebuild: config.prebuild as u32,
         pipeline_capture_path: capture_path.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
@@ -507,6 +607,21 @@ pub fn start(config: &Config) -> Result<(), String> {
         checking: u32::from(config.checking),
         breadcrumbs: config.breadcrumbs,
         diagnostics: config.diagnostics,
+        reflex: config.reflex,
+        fg_pacing: u32::from(config.fg_pacing),
+        custom_compute_only: u32::from(config.custom_compute_only),
+        rt_pool_lookback: config.rt_pool_lookback,
+        nvperf: nvperf.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        nvperf_metrics: metrics.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        profile_lazy: u32::from(config.profile_lazy),
+        no_batch_shader: config.no_batch_shader,
+        radeon_fg_dir: radeon_fg.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        motion_fg: if config.radeon_fg_dir.is_some() { 4 } else if config.intel_fg { 3 } else if config.amd_fg { 2 } else { u32::from(config.motion_fg) },
+        disable_anti_lag: u32::from(config.disable_anti_lag),
+        fsr: config.fsr.version,
+        fsr_scale: config.fsr.scale,
+        fsr_library: fsr_library.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        fsr_assets: fsr_assets.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
     };
     keep_default_stop_signals();
     // SAFETY: `c` and the strings it points at live across the call.
@@ -907,6 +1022,7 @@ mod tests {
             window: Window::Headless,
             title: "vkx test".into(),
             diagnostics: settings.diagnostics,
+            no_batch_shader: settings.no_batch_shader,
             capture_frames: settings.capture.then(|| {
                 let dir = std::env::var_os("NATIV64_VKX_TEST_CAPTURE_DIR").expect("provide a fresh test capture directory");
                 (dir.into(), settings.capture_watch())
@@ -1114,7 +1230,7 @@ mod tests {
             fullscreen,
             output: settings.output.clone(),
             // The full overlay at the top left, where the sample grid's first cell lies.
-            hud: Hud { level: 3, corner: 0, compile_notice: true },
+            hud: Hud { level: 3, corner: 0, transparency: 10, compile_notice: true },
             ..Config::default()
         })
         .unwrap();

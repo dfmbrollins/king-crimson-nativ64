@@ -130,6 +130,7 @@ class Paths:
 
 def system_cards(drm: Path = DRM, pci_ids: Path | None = None) -> DetectedCards:
     return detect_cards(drm, pci_ids or _pci_ids(),
+                        amd_ids=Path("/usr/share/libdrm/amdgpu.ids") if drm == DRM else None,
                         nvidia_gpus=Path("/proc/driver/nvidia/gpus") if drm == DRM else None)
 
 

@@ -26,6 +26,17 @@ unsafe fn variable_name<'a>(p: *const c_char) -> Option<&'a [u8]> {
 
 win32! {
     module "api-ms-win-core-processenvironment" => "kernel32";
+    Native fn GetCurrentDirectoryW(cap: u32, out: *mut u16) -> u32 {
+        crate::api_ms_win_core_file_extra::path_out(Ok("D:\\".into()), out, cap, std::ptr::null_mut())
+    }
+    Native fn SetCurrentDirectoryW(path: *const u16) -> i32 {
+        // The guest package root is fixed. Never change cwd for concurrent host threads.
+        match crate::handles::name_w(path).as_deref() {
+            Some("D:\\" | "d:\\" | "." | "\\") => 1,
+            Some(_) => { set_last_error(50); 0 }
+            None => { set_last_error(ERROR_INVALID_PARAMETER); 0 }
+        }
+    }
     // The whole command line, program name included, as the CRT startup sees it.
     Native fn GetCommandLineA() -> *const c_char {
         full_command_line().0

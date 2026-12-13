@@ -1038,6 +1038,7 @@ bool start(const GfxRuntimeConfig& config) {
     auto ctx = std::make_unique<VkDeviceContext>();
     if (!ctx->initialize(g_config.vk))
         return false;
+    g_config.vk.rtx_compat = ctx->config().rtx_compat;
     const auto effective_version = [&](uint64_t version) {
         return effective_translator_version(version, ctx->supports_native_rt(), ctx->tier1_xlat_ext_mask(),
                                             ctx->xlat_fast_math_mode());

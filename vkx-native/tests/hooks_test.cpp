@@ -4,6 +4,7 @@
 // xmm is checked (the harness is the shared port's, app/tests/test_game_events.cpp): stream.release_small_slab and
 // stream.free_mip_block. Prints one PASS or FAIL line per check; exit 0 when all pass.
 #include "game_events.h"
+#include "ultrawide_layout.h"
 #include "gfx/gfx_abi.h"
 #include "gfx/vk_swapchain_maint.h"
 #include "guest_hook.h"
@@ -264,6 +265,14 @@ void preset_fields_checks() {
 void interface_plane_checks() {
     using namespace host::app;
     using namespace host::gfx;
+    ultrawide_layout_configure(3840, 2560, false);
+    auto tall = ultrawide_layout_config();
+    check("three_two_full_width", tall.active && tall.safezone_w == 3840 && tall.ndc_x_scale == 1.0f &&
+          ultrawide_get_display_aspect() == 1.5f && !tall.interface_plane);
+    check("three_two_display_budget", interface_plane_ui_pool_bytes(3840, 2560, false) == (76u << 20) &&
+          interface_plane_ui_pool_bytes(3840, 2560) == (140u << 20));
+    check("three_two_bounds", is_three_two(3000, 2000) && !is_three_two(3843, 2562) && !is_three_two(1920, 1200));
+    ultrawide_layout_configure(1920, 1080, false);
     D3D12XboxPresentPlaneParams planes[2]{};
     check("present_sdr_picture_first", present_picture_plane(2, planes) == 0);
     planes[1].color_space = 0xc;
@@ -286,7 +295,7 @@ void interface_plane_checks() {
         PresetOverrideConfig cfg;
         cfg.display_width = w;
         cfg.display_height = h;
-        cfg.interface_plane = true;
+        cfg.interface_plane = interface_plane_wanted(w, h);
         std::memset(fw, 0xee, 0x1000);
         preset_overrides_apply_to_struct(fw, cfg);
     };
@@ -351,8 +360,9 @@ void interface_budget_checks() {
                 return w.rva == at && w.expect_len == len && !std::memcmp(w.expect, pe + at, len) &&
                        w.bytes_len == len && !std::memcmp(w.bytes, bytes, len);
             };
+            const char* pool_size = sw.display_width == 3840 ? "\0\0\0\x08" : "\0\0\xe0\x05";
             budget_ok = site.write_count == (extended ? 3u : 1u) && write(0, budget + 23, "\x90\x90\x90", 3) &&
-                        (!extended || (write(1, pool + 1, "\0\0\xe0\x05", 4) && write(2, pool + 6, "\0\0\xe0\x05", 4))) &&
+                        (!extended || (write(1, pool + 1, pool_size, 4) && write(2, pool + 6, pool_size, 4))) &&
                         (!place || vkx_hooks_applied(i, 0x140000000, 0x140000000, nullptr, 0) == 2);
         }
         if (!budget_ok || !preset_ok || vkx_hooks_finish(0x140000000, nullptr, 0))
@@ -385,6 +395,11 @@ void interface_budget_checks() {
     sw.display_width = 3840;
     sw.display_height = 2160;
     check("interface_budget_4k_original_only", run({pool}, false));
+    sw.frame_generation = 1;
+    check("interface_4k_fg_separate", run({pool}, true));
+    check("interface_4k_fg_missing_budget", run({}, false));
+    sw.interface_plane = 0;
+    check("interface_4k_fg_manual_off", run({pool}, false));
 }
 
 // The shared port's check (test_game_events.cpp 3c): physical entries (R14 >= RAX) retire [RCX, RCX + R9), virtual
@@ -484,9 +499,33 @@ void start_diagnostics_checks() {
         return vk;
     };
     static_assert(offsetof(VkxStartConfig, checking) == 208 && offsetof(VkxStartConfig, diagnostics) == 216);
-    static_assert(sizeof(VkxStartConfig) == 320 && offsetof(VkxDiagnostics, shader_hashes) == 40);
-    start.struct_size = sizeof(start);
+    static_assert(offsetof(VkxStartConfig, reflex) == 320 && offsetof(VkxStartConfig, nvperf) == 336 && offsetof(VkxStartConfig, no_batch_shader) == 360 && offsetof(VkxStartConfig, fsr) == 368 && offsetof(VkxStartConfig, motion_fg) == 392 && offsetof(VkxStartConfig, disable_anti_lag) == 396 && offsetof(VkxStartConfig, radeon_fg_dir) == 400 && offsetof(VkxStartConfig, hud_transparency_plus_one) == 408 && sizeof(VkxStartConfig) == 416 && offsetof(VkxDiagnostics, shader_hashes) == 40);
+    start.reflex = start.fg_pacing = start.custom_compute_only = 1;
+    start.struct_size = 320;
+    using host::gfx::LowLatencyMode;
     auto vk = config();
+    check("old_start_ignores_performance_tail", vk.display.low_latency == LowLatencyMode::On && !vk.display.fg_pacing &&
+          !translator.custom_compute_only);
+    start.struct_size = sizeof(start);
+    vk = config();
+    check("reflex_off_pace_compute_only", vk.display.low_latency == LowLatencyMode::Off && vk.display.fg_pacing &&
+          translator.custom_compute_only);
+    start.rt_pool_lookback = 2;
+    start.profile_lazy = 1;
+    vk = config();
+    check("profiling_options", vk.perf.rt_pool_lookback == 2 && vk.perf.profile_lazy);
+    check("defer_cold_compute_requires_bytecode", vk.perf.defer_cold_compute(true) &&
+          !vk.perf.defer_cold_compute(false));
+    start.rt_pool_lookback = 9;
+    check("reject_excessive_overlap", !vkx::apply_start_diagnostics(start, vk, translator));
+    start.rt_pool_lookback = start.profile_lazy = 0;
+    check("default_compute_stays_eager", !config().perf.defer_cold_compute(true));
+    start.reflex = 2;
+    check("reflex_boost", config().display.low_latency == LowLatencyMode::Boost);
+    start.reflex = 3;
+    check("refuse_unknown_reflex", !vkx::apply_start_diagnostics(start, vk, translator));
+    start.reflex = start.fg_pacing = start.custom_compute_only = 0;
+    vk = config();
     check("zeroed_start_keeps_list_without_checking", vk.diag.breadcrumb_mode == BreadcrumbMode::List &&
           !vk.memory_write_guard && !vk.fault.compact && !translator.sampler_faults);
     check("recording_probes_off", !vk.diag.draw_reemit && !vk.diag.late_draw_reset &&
@@ -494,16 +533,31 @@ void start_diagnostics_checks() {
     for (uint32_t m = 1; m <= 0x400; m <<= 1) {
         start.diagnostics.recording_flags = m;
         auto one = config();
-        check("one_recording_group", one.diag.draw_reemit == m && !one.diag.late_draw_reset &&
+        check("one_recording_group", one.diag.draw_reemit == m && one.diag.refresh_draw_arguments() == (m == 0x400) &&
+              !one.diag.late_draw_reset &&
               !one.diag.no_compute_batch && !one.diag.indirect_sentinel);
     }
     start.diagnostics.recording_flags = 0xfff;
     vk = config();
-    check("reported_late_reset", vk.diag.draw_reemit == 0x7ff && vk.diag.late_draw_reset);
+    check("reported_late_reset", vk.diag.draw_reemit == 0x7ff && vk.diag.late_draw_reset &&
+          !vk.diag.refresh_draw_arguments());
     start.diagnostics.recording_flags = 0x37ff;
     vk = config();
-    check("current_draw_and_compute_controls", vk.diag.draw_reemit == 0x7ff && !vk.diag.late_draw_reset &&
+    check("current_draw_and_compute_controls", vk.diag.draw_reemit == 0x7ff && vk.diag.refresh_draw_arguments() &&
           vk.diag.no_compute_batch && vk.diag.indirect_sentinel);
+    start.diagnostics.recording_flags = 0x100000;
+    vk = config();
+    check("rolling_history_only", vk.performance_history && !translator.loop_guard && !vk.diag.draw_reemit);
+    start.diagnostics.recording_flags = 0xfc000;
+    start.no_batch_shader = 0x1234;
+    vk = config();
+    check("independent_compute_guards", vk.diag.indirect_guard && !vk.diag.indirect_sentinel &&
+          vk.diag.descriptor_guard && vk.diag.heap_watch && vk.rt.no_update_compaction &&
+          translator.loop_guard && translator.sampler_faults && vk.stop_on_sampler_fault && !vk.diag.no_compute_batch && vk.diag.no_batch_shader == 0x1234);
+    start.struct_size = 360;
+    check("ignore_new_hash_for_031", !config().diag.no_batch_shader);
+    start.struct_size = sizeof(start);
+    start.no_batch_shader = 0;
     start.diagnostics.recording_flags = 0;
     start.breadcrumbs = VKX_BREADCRUMBS_OFF;
     check("start_can_disable_breadcrumbs", config().diag.breadcrumb_mode == BreadcrumbMode::Off);

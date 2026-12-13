@@ -299,6 +299,7 @@ bool RtManager::init(VkPhysicalDevice phys, VkDevice device, memory::CardMemory&
     completed_ = std::move(completed);
     shutting_down_ = false;
     allow_position_fetch_ = allow_position_fetch;
+    no_update_compaction_ = config.no_update_compaction;
     if (!phys_ || !device_) {
         why = "RtManager: null Vulkan physical or logical device";
         return false;

@@ -56,6 +56,9 @@ enum ClockPhase {
 
 #[derive(Default)]
 pub(super) struct Menu {
+    // A vkx run displays only the Cheats page. Publish a snapshot when it
+    // changes; the display thread must never enter the title or menu locks.
+    send: Option<fn(&str)>,
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
@@ -104,6 +107,10 @@ fn index(pick: Pick) -> usize {
 
 fn pick(index: usize) -> Pick {
     index.checked_sub(1)
+}
+
+pub(super) fn cheats_only(send: fn(&str)) -> Menu {
+    Menu { page: TAB_CHEATS, send: Some(send), ..Menu::default() }
 }
 
 /// Whether the menu is shown (mouse and keyboard lets the mouse go while it is).
@@ -181,7 +188,7 @@ fn close(s: &mut State) {
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = true;
-    overlay::hide();
+    if let Some(send) = s.menu.send { send(""); } else { overlay::hide(); }
 }
 
 fn act_on(s: &mut State, act: u32) {
@@ -277,6 +284,9 @@ fn act_on_cheats(s: &mut State, act: u32) {
             }
         }
         return; // Left/Right browse tabs only outside the editor.
+    }
+    if s.menu.send.is_some() && act & (LEFT | RIGHT | PREV_PAGE | NEXT_PAGE) != 0 {
+        return; // No larp settings tabs on vkx. Clock adjustment above still uses the arrows.
     }
     if act & UP != 0 {
         s.menu.cursor[TAB_CHEATS] = (at + n - 1) % n;
@@ -418,6 +428,8 @@ fn cheats_panel(s: &State) -> Panel {
     rows.push(rule());
     let hints = if s.menu.clock.is_some() {
         "Left/Right hour  Up/Down minute  Enter set  Esc cancel"
+    } else if s.menu.send.is_some() {
+        "Up/Down move  Enter select  Esc close  F8 hide"
     } else {
         "Up/Down move  Left/Right tab  Enter select  Esc close  F10 hide"
     };
@@ -611,7 +623,21 @@ pub(crate) fn clock_moved() {
 
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
-    overlay::show(panel(s));
+    let output = panel(s);
+    if let Some(send) = s.menu.send {
+        let mut lines = String::from("Single-player cheats");
+        for row in output.rows.iter().skip(1) {
+            lines.push('\n');
+            if row.band == Band::Selected { lines.push('>'); }
+            for (i, span) in row.spans.iter().enumerate() {
+                if i != 0 { lines.push_str("     "); }
+                lines.extend(span.text.chars().take(100).map(|c| if c.is_control() { ' ' } else { c }));
+            }
+        }
+        send(&lines);
+    } else {
+        overlay::show(output);
+    }
 }
 
 /// The panel for the menu as it stands.

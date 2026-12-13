@@ -7,12 +7,14 @@ compile_error!("nativ64 supports Linux x86_64 only");
 #[macro_use]
 mod registry;
 
+mod desktop_messages;
 pub mod acphal;
 pub mod api_ms_win_core_com;
 pub mod api_ms_win_core_debug;
 pub mod api_ms_win_core_errorhandling;
 pub mod api_ms_win_core_fibers;
 pub mod api_ms_win_core_file;
+pub mod api_ms_win_core_file_extra;
 pub mod api_ms_win_core_handle;
 pub mod api_ms_win_core_interlocked;
 pub mod api_ms_win_core_libraryloader;
@@ -27,6 +29,7 @@ pub mod api_ms_win_core_rtlsupport;
 pub mod api_ms_win_core_string;
 pub mod api_ms_win_core_synch;
 pub mod api_ms_win_core_sysinfo;
+pub mod api_ms_win_core_threadpool;
 pub mod api_ms_win_core_util;
 pub mod api_ms_win_crt_convert;
 pub mod api_ms_win_crt_environment;
@@ -86,6 +89,8 @@ pub use registry::{lookup, lookup_ordinal, nativ64_lookup, normalize_module, Exp
 
 /// One table per Windows module file. Add a new module file here.
 pub static TABLES: &[&[Export]] = &[
+    desktop_messages::format::EXPORTS,
+    desktop_messages::heap::EXPORTS,
     acphal::EXPORTS,
     api_ms_win_core_com::EXPORTS,
     api_ms_win_core_debug::EXPORTS,
@@ -93,6 +98,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_errorhandling::ASM_EXPORTS,
     api_ms_win_core_fibers::EXPORTS,
     api_ms_win_core_file::EXPORTS,
+    api_ms_win_core_file_extra::EXPORTS,
     api_ms_win_core_handle::EXPORTS,
     api_ms_win_core_interlocked::EXPORTS,
     api_ms_win_core_libraryloader::EXPORTS,
@@ -109,6 +115,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_psm_appnotify::EXPORTS,
     api_ms_win_core_synch::EXPORTS,
     api_ms_win_core_sysinfo::EXPORTS,
+    api_ms_win_core_threadpool::EXPORTS,
     api_ms_win_core_util::EXPORTS,
     api_ms_win_crt_convert::EXPORTS,
     api_ms_win_crt_environment::EXPORTS,

@@ -55,6 +55,63 @@ unsafe fn read_wstr(p: *const u16) -> Option<String> {
 
 win32! {
     module "api-ms-win-core-localization" => "kernel32";
+    Native fn GetCPInfo(cp: u32, out: *mut u8) -> i32 {
+        let size = match cp { 0 | 1 | 3 | 1252 => 1u32, 65001 => 4, _ => 0 };
+        if out.is_null() || size == 0 { set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        // CPINFO: DWORD MaxCharSize, BYTE DefaultChar[2], LeadByte[12], padding.
+        std::ptr::write_bytes(out, 0, 20);
+        out.cast::<u32>().write_unaligned(size);
+        *out.add(4) = b'?';
+        1
+    }
+    Native fn GetLocaleInfoEx(locale: *const u16, field: u32, out: *mut u16, len: i32) -> i32 {
+        let id = LocaleNameToLCID(locale, 0);
+        if id == 0 { return 0; }
+        let invariant = id == INVARIANT_LCID;
+        let value = match field & !0xe000_0000 {
+            1 => if invariant { "007f" } else { "0409" },
+            2 => if invariant { "Invariant Language (Invariant Country)" } else { "English (United States)" },
+            3 => if invariant { "IVL" } else { "ENU" },
+            5 => "1", 6 => "United States", 7 => "USA", 0x0b => "437",
+            0x0c => ",", 0x0e => ".", 0x0f => ",", 0x10 => "3;0", 0x11 => "2", 0x12 => "1",
+            0x13 => "0123456789", 0x14 => "$", 0x15 => "USD", 0x16 => ".", 0x17 => ",",
+            0x18 => "3;0", 0x19 | 0x1a => "2", 0x1b | 0x1c => "0", 0x1d => "/", 0x1e => ":",
+            0x1f => "M/d/yyyy", 0x20 => "dddd, MMMM d, yyyy", 0x28 => "AM", 0x29 => "PM",
+            0x50 => "", 0x51 => "-", 0x59 => "en", 0x5a => "US",
+            0x5c => if invariant { "" } else { DEFAULT_LOCALE_NAME },
+            0x1001 => "English", 0x1002 => "United States", 0x1004 => "1252", 0x1003 => "h:mm:ss tt",
+            _ => { set_last_error(1004); return 0; }
+        };
+        if field & 0x2000_0000 == 0 { return copy_name(value, out, len); }
+        let number = if field & 0xffff == 1 { id } else if let Ok(n) = value.parse::<u32>() { n } else {
+            set_last_error(1004); return 0;
+        };
+        if len == 0 { return 2; }
+        if len < 2 || out.is_null() { set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        out.cast::<u32>().write_unaligned(number);
+        2
+    }
+    Native fn LCMapStringEx(locale: *const u16, flags: u32, src: *const u16, n: i32, out: *mut u16,
+                             len: i32, version: usize, reserved: usize, param: isize) -> i32 {
+        if src.is_null() || n == 0 || n < -1 || len < 0 || (len != 0 && out.is_null())
+            || version != 0 || reserved != 0 || param != 0 || LocaleNameToLCID(locale, 0) == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER); return 0;
+        }
+        let text = if n == -1 {
+            let Some(s) = crate::handles::name_w(src) else { set_last_error(ERROR_INVALID_PARAMETER); return 0; };
+            s
+        } else { String::from_utf16_lossy(std::slice::from_raw_parts(src, n as usize)) };
+        let mapped = match flags & !0x01000000 {
+            0x100 => text.to_lowercase(), 0x200 => text.to_uppercase(),
+            _ => { set_last_error(1004); return 0; }
+        };
+        let mut units: Vec<u16> = mapped.encode_utf16().collect();
+        if n == -1 { units.push(0); }
+        if len == 0 { return units.len() as i32; }
+        if (len as usize) < units.len() { set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), out, units.len());
+        units.len() as i32
+    }
     // The user's locale name, e.g. `en-US`.
     Native fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32 {
         copy_name(DEFAULT_LOCALE_NAME, name, len)
@@ -98,6 +155,27 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
+    }
+
+    #[test]
+    fn sdk_locale_and_ctypes() {
+        use crate::api_ms_win_core_string::{CompareStringEx, GetStringTypeW};
+        unsafe {
+            let a = w("aF9 "); let b = w("AF9 "); let mut words = [0u16; 5];
+            let lang = std::ptr::null();
+            assert_eq!(CompareStringEx(lang, 1, a.as_ptr(), -1, b.as_ptr(), 4, 0, 0, 0), 2);
+            assert_eq!(GetStringTypeW(1, a.as_ptr(), -1, words.as_mut_ptr()), 1);
+            assert_eq!(words, [0x382,0x381,0x284,0x248,0x220]);
+            assert_eq!(LCMapStringEx(lang,0x200,a.as_ptr(),-1,words.as_mut_ptr(),4,0,0,0),0);
+            assert_eq!(LCMapStringEx(lang,0x200,a.as_ptr(),-1,words.as_mut_ptr(),5,0,0,0),5);
+            assert_eq!(words.as_slice(), b.as_slice());
+            assert_eq!(GetLocaleInfoEx(lang, 0x20001004, words.as_mut_ptr(), 2), 2);
+            assert_eq!(&words[..2], &[1252,0]);
+            let mut cp = [0xffu8; 21];
+            assert_eq!(GetCPInfo(65001, cp.as_mut_ptr()),1);
+            assert_eq!((&cp[..5],cp[20]), (&[4,0,0,0,63][..],0xff));
+            assert_eq!(GetCPInfo(12345,cp.as_mut_ptr()),0);
+        }
     }
 
     #[test]

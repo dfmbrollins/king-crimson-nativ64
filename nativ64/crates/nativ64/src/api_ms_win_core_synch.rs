@@ -304,6 +304,10 @@ fn cond_sleep(c: &AtomicU32, ms: u32, unlock: impl FnOnce(), relock: impl FnOnce
 const ONCE_RUNNING: usize = 1;
 const ONCE_WAITERS: usize = 5;
 const ONCE_DONE: usize = 2;
+const ONCE_ASYNC: usize = 3;
+const CHECK_ONLY: u32 = 1;
+const ASYNC: u32 = 2;
+const INIT_FAILED: u32 = 4;
 
 pub type InitOnceFn = unsafe extern "win64" fn(*mut usize, *mut (), *mut *mut ()) -> Bool;
 
@@ -402,47 +406,77 @@ win32! {
         futex_wake(c, i32::MAX);
     }
 
+    Native fn InitOnceBeginInitialize(once: *mut usize, flags: u32, pending: *mut Bool, context: *mut *mut ()) -> Bool {
+        if once.is_null() || pending.is_null() || !matches!(flags, 0 | CHECK_ONLY | ASYNC) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let a = srw(once);
+        loop {
+            let s = a.load(Acquire);
+            if s & 3 == ONCE_DONE {
+                *pending = 0;
+                if !context.is_null() { *context = (s & !3) as *mut (); }
+                return 1;
+            }
+            if flags == CHECK_ONLY {
+                set_last_error(31); // ERROR_GEN_FAILURE: not yet initialized.
+                return 0;
+            }
+            if s == 0 {
+                let state = if flags == ASYNC { ONCE_ASYNC } else { ONCE_RUNNING };
+                if a.compare_exchange(0, state, Acquire, Relaxed).is_err() { continue; }
+                *pending = 1;
+                return 1;
+            }
+            if s == ONCE_ASYNC && flags == ASYNC {
+                *pending = 1;
+                return 1;
+            }
+            if flags == ASYNC || !matches!(s, ONCE_RUNNING | ONCE_WAITERS) {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            if s == ONCE_WAITERS || a.compare_exchange(s, ONCE_WAITERS, Relaxed, Relaxed).is_ok() {
+                futex_wait(low32(a), ONCE_WAITERS as u32, None);
+            }
+        }
+    }
+    Native fn InitOnceComplete(once: *mut usize, flags: u32, context: *mut ()) -> Bool {
+        if once.is_null() || !matches!(flags, 0 | INIT_FAILED | ASYNC) || (context as usize) & 3 != 0
+            || (flags == INIT_FAILED && !context.is_null()) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let a = srw(once);
+        let new = if flags == INIT_FAILED { 0 } else { context as usize | ONCE_DONE };
+        let old = a.fetch_update(Release, Relaxed, |s| {
+            let valid = if flags == ASYNC { s == ONCE_ASYNC } else { matches!(s, ONCE_RUNNING | ONCE_WAITERS) };
+            valid.then_some(new)
+        });
+        match old {
+            Ok(ONCE_WAITERS) => { futex_wake(low32(a), i32::MAX); 1 }
+            Ok(_) => 1,
+            Err(_) => { set_last_error(ERROR_INVALID_PARAMETER); 0 }
+        }
+    }
     Native fn InitOnceExecuteOnce(once: *mut usize, f: Option<InitOnceFn>, param: *mut (), context: *mut *mut ()) -> Bool {
         let Some(f) = f else {
             set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         };
-        let a = srw(once);
-        loop {
-            let s = a.load(Acquire);
-            if s & ONCE_DONE != 0 {
-                if !context.is_null() {
-                    *context = (s & !3) as *mut ();
-                }
-                return 1;
-            }
-            if s == 0 {
-                if a.compare_exchange(0, ONCE_RUNNING, Acquire, Relaxed).is_err() {
-                    continue;
-                }
-                let mut ctx: *mut () = std::ptr::null_mut();
-                let ok = f(once, param, &mut ctx) != 0 && (ctx as usize) & 3 == 0;
-                let new = if ok { (ctx as usize) | ONCE_DONE } else { 0 };
-                let old = a.swap(new, Release);
-                if old == ONCE_WAITERS {
-                    futex_wake(low32(a), i32::MAX);
-                }
-                if ok {
-                    if !context.is_null() {
-                        *context = ctx;
-                    }
-                    return 1;
-                }
-                if (ctx as usize) & 3 != 0 {
-                    set_last_error(ERROR_INVALID_PARAMETER);
-                }
-                return 0;
-            }
-            // Running: mark waiters and sleep until the runner finishes.
-            if s == ONCE_WAITERS || a.compare_exchange(s, ONCE_WAITERS, Relaxed, Relaxed).is_ok() {
-                futex_wait(low32(a), ONCE_WAITERS as u32, None);
-            }
+        let mut pending = 0;
+        let begun = InitOnceBeginInitialize(once, 0, &mut pending, context);
+        if begun == 0 || pending == 0 { return begun; }
+        let mut ctx = std::ptr::null_mut();
+        if f(once, param, &mut ctx) == 0 || (ctx as usize) & 3 != 0 {
+            InitOnceComplete(once, INIT_FAILED, std::ptr::null_mut());
+            if (ctx as usize) & 3 != 0 { set_last_error(ERROR_INVALID_PARAMETER); }
+            return 0;
         }
+        let ok = InitOnceComplete(once, 0, ctx);
+        if ok != 0 && !context.is_null() { *context = ctx; }
+        ok
     }
 
     Native fn WaitOnAddress(address: *const u8, compare: *const u8, size: usize, ms: u32) -> Bool {
@@ -899,6 +933,28 @@ mod tests {
     unsafe extern "win64" fn once_fail(_o: *mut usize, _p: *mut (), _c: *mut *mut ()) -> Bool {
         RUNS.fetch_add(1, SeqCst);
         0
+    }
+
+    #[test]
+    fn split_init_once_publishes_only_a_completed_context() {
+        let mut once = 0;
+        let mut pending = 0;
+        let mut ctx = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(InitOnceBeginInitialize(&mut once, CHECK_ONLY, &mut pending, &mut ctx), 0);
+            assert_eq!(InitOnceBeginInitialize(&mut once, 0, &mut pending, &mut ctx), 1);
+            assert_eq!(pending, 1);
+            assert_eq!(InitOnceComplete(&mut once, INIT_FAILED, ctx), 1);
+            for _ in 0..2 {
+                assert_eq!(InitOnceBeginInitialize(&mut once, ASYNC, &mut pending, &mut ctx), 1);
+                assert_eq!(pending, 1);
+            }
+            assert_eq!(InitOnceComplete(&mut once, 0, ctx), 0);
+            assert_eq!(InitOnceComplete(&mut once, ASYNC, 0x1000 as *mut ()), 1);
+            assert_eq!(InitOnceComplete(&mut once, ASYNC, 0x2000 as *mut ()), 0);
+            assert_eq!(InitOnceBeginInitialize(&mut once, CHECK_ONLY, &mut pending, &mut ctx), 1);
+            assert_eq!((pending, ctx as usize), (0, 0x1000));
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 // Prepares ExecuteIndirect argument records for the card in a dense scratch copy, never modifying the guest's buffer
 // (IndirectArgsPrep in vk_translate_draws.cpp):
 //   - scales a dispatch record's X group count by `scale_x` (translator Description::wave_groups > 1);
+//   - with work_words but no ring, checks dispatch axes only (after 64-bit scaling). No product limit or reporting.
 //   - with the indirect-argument sentinel (`ring_va` set; indirect_sentinel.h), checks each record the consumer will
 //     run: words 0..2 against `cap` (the device's group-count limits) and the product of the work words against
 //     `work_cap`. A violating record is clamped to zero work and reported into the sentinel's ring. A count word above
@@ -31,8 +32,8 @@ layout(push_constant, scalar) uniform Push {
     uint64_t src_va;   // the guest's first record
     uint64_t dst_va;   // the dense copy (count word after the records)
     uint64_t count_va; // the guest's count word, or 0
-    uint64_t ring_va;  // the sentinel's ring, or 0: scale only
-    uint stride_bytes; // the guest's record stride
+    uint64_t ring_va;  // optional report ring
+    uint stride_bytes; // the guest stride, or 0 for a table of held {address, scale} pairs
     uint count;        // records to prepare (the signature's maxCount)
     uint scale_x;      // multiplies word 0
     uint words;        // dwords per record (3..5)
@@ -80,28 +81,35 @@ void main() {
         }
         live = min(c, pc.count);
     }
-    Src src = Src(pc.src_va + uint64_t(i) * uint64_t(pc.stride_bytes));
+    uint64_t address = pc.src_va + uint64_t(i) * uint64_t(pc.stride_bytes);
+    uint scale = pc.scale_x;
+    if (pc.stride_bytes == 0u) {
+        Src held = Src(pc.src_va + uint64_t(i) * 16ul);
+        address = uint64_t(held.w[0]) | (uint64_t(held.w[1]) << 32);
+        scale = held.w[2];
+    }
+    Src src = Src(address);
     Dst dst = Dst(pc.dst_va + uint64_t(i) * dst_stride);
     uint v[5] = uint[5](0u, 0u, 0u, 0u, 0u);
     for (uint k = 0u; k < words && k < 5u; ++k)
         v[k] = src.w[k];
-    const uint64_t x0 = uint64_t(v[0]) * uint64_t(pc.scale_x);
+    const uint64_t x0 = uint64_t(v[0]) * uint64_t(scale);
     uint why = 0u;
-    if (checking && i < live) {
+    if (pc.work_words != 0u && i < live) {
         const uint64_t axis[3] = uint64_t[3](x0, uint64_t(v[1]), uint64_t(v[2]));
         const uint caps[3] = uint[3](pc.cap0, pc.cap1, pc.cap2);
         uint64_t work = 1ul;
         for (uint k = 0u; k < 3u; ++k) {
             if (k < words && axis[k] > uint64_t(caps[k]))
                 why |= kWhyAxis;
-            if (k < pc.work_words) {
+            if (checking && k < pc.work_words) {
                 if (axis[k] != 0ul && work > pc.work_cap / axis[k])
                     why |= kWhyWork;
                 else
                     work *= axis[k];
             }
         }
-        if (why != 0u)
+        if (checking && why != 0u)
             report(i, why, v);
     }
     dst.w[0] = why != 0u ? 0u : uint(x0);

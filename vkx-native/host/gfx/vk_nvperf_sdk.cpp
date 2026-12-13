@@ -516,7 +516,7 @@ void NvPerf::Impl::start_range(VkInstance instance, VkPhysicalDevice phys, VkDev
     profiler::SessionOptions options;
     options.maxNumRanges = 8192; // segment executions in one frame
     options.avgRangeNameLength = 24;
-    options.numTraceBuffers = 5;
+    options.numTraceBuffers = 8;
     bool ok = false;
     queue.run([&](VkQueue q) { ok = profiler.BeginSession(instance, phys, device, q, queue.family, options); });
     if (!ok) {
@@ -560,7 +560,9 @@ void NvPerf::Impl::range_step(uint64_t next_frame, bool want) {
         in_pass = false;
         ++sub_pass;
     }
-    if (collecting && profiler.AllPassesSubmitted()) {
+    // Drain completed passes as they arrive. Waiting for the last submission first
+    // exhausts the trace-buffer pool on long, multi-pass metric sets.
+    if (collecting && sub_pass != 0) {
         nv::perf::profiler::DecodeResult r;
         if (!profiler.DecodeCounters(r)) {
             char quoted[256];

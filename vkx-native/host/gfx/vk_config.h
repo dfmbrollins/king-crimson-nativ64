@@ -71,6 +71,7 @@ struct DisplayConfig {
     // Blackwell hardware Flip Metering (VK_NV_present_metering) for DLSS 4 Multi-Frame Generation bursts; opt-in until
     // paired RTX 5080 measurements prove a net win.
     bool present_metering = false;
+    bool fg_pacing = false; // Software spacing on the present worker, never with hardware metering.
     // Opt-in DLSS-FG pre-HUD color capture (DLSSG.HUDLess); default OFF until paired RTX 5080 measurements prove a win.
     bool dlss_hudless = false;
     // Opt-in DLSS-RR pre-transparency color capture (DLSSD.ColorBeforeTransparency); default OFF until paired RTX 5080
@@ -78,7 +79,7 @@ struct DisplayConfig {
     bool dlss_rr_pretransp = false;
     // Frame dumps (PPM) of presented frames: every `dump_frames_every` frames into `dump_frames_dir` (empty: none).
     std::string dump_frames_dir;
-    uint64_t dump_frames_every = 0; // 0: device default when unset; disables periodic dumps when explicitly set to 0
+    uint64_t dump_frames_every = 0; // 0: no periodic dumps, including when only a directory was supplied
     bool dump_frames_every_set = false;
 };
 
@@ -89,11 +90,17 @@ struct PerfConfig {
     // Opt-in Tier-1 zero-readback PGO specialization on invariant ArgKind::constant root dwords
     // (GFX_PGO_USER_DATA_CONST=1; default OFF until live-measured).
     bool pgo_user_data_const = false;
+    bool profile_lazy = false; // keep the store open but skip speculative restores and cold compute compiles
+    bool defer_cold_compute(bool retained_bytecode) const noexcept {
+        return profile_lazy && retained_bytecode;
+    }
+    uint32_t rt_pool_lookback = 0; // include earlier graphics phases in async overlap windows
     uint32_t detile_fixup_max_cold_views = 32; // per-fixup cap on cold storage VkImageView creations (0: unlimited)
 };
 
 // Native ray tracing's runtime (rt_manager.cpp). VkBackendConfig::enable_native_rt asks for the extensions.
 struct RtConfig {
+    bool no_update_compaction = false; // omit compaction for updateable BLAS, including the initial build
     // Checking-mode structural invariants (RtManager): off by default (zero overhead). Automatically enabled when
     // VkDeviceContext::checking_mode() is active (--checking) or VKX_BVH_CHECK_INSTANCES=1.
     bool check_invariants = false;
@@ -241,10 +248,15 @@ struct DiagConfig {
     // separate late mode reproduces the reported workaround at pipeline selection.
     uint32_t draw_reemit = 0;
     bool late_draw_reset = false;
+    bool refresh_draw_arguments() const noexcept { return (draw_reemit & 0x400u) && !late_draw_reset; }
     bool no_compute_batch = false;
     // The indirect-argument sentinel (indirect_sentinel.h, GFX_INDIRECT_SENTINEL): checks every ExecuteIndirect record
     // on the card before its consumer runs, clamps a runaway one to zero work and reports it. A diagnostic, off.
     bool indirect_sentinel = false;
+    bool indirect_guard = false;
+    bool descriptor_guard = false;
+    bool heap_watch = false;
+    uint64_t no_batch_shader = 0;
     uint64_t indirect_sentinel_max_groups = 1ull << 22; // a dispatch or mesh record's groups (x * y * z)
     uint64_t indirect_sentinel_max_draw = 1ull << 30;   // a draw record's vertex (index) count x instances
     // Targeted memory watchpoint (GFX_MEM_WATCH=<va>[+<bytes>|<lo>-<hi>], comma-separated up to 4 ranges; empty = off).

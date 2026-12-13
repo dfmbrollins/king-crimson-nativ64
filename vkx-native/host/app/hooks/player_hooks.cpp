@@ -1122,6 +1122,11 @@ void player_hooks_on_frame_trace_mark(uint64_t game_frame_id, uint32_t phase) no
         return;
     auto* dev = host::gfx::active_device();
     auto* pacing = host::gfx::active_pacing();
+    if (dev && dev->anti_lag().active()) {
+        // The simulation start is the fallback when the title skipped its pace wait.
+        if (phase == 0x0bu || phase == 1u) dev->anti_lag().input(game_frame_id);
+        if (phase == 3u) dev->anti_lag().render(game_frame_id);
+    }
     const bool reflex_active = dev && dev->low_latency().active();
     if (phase == 0x0bu) { // gfxFrameTrace_PaceWait (0x1409ef0f0): simulation-origin pacing slot (+0x80..+0x88)
         if (reflex_active) {
@@ -1206,7 +1211,7 @@ bool player_hooks_adjust_perspective_pre(const float* vp, float& io_fov_deg, flo
 
     // 1. Native Ultrawide (21:9 / 32:9): when the game passes a hardcoded 16:9 aspect (1.75..1.80) on a wider display
     //    viewport, expand aspect to the true display aspect (Hor+) instead of stretching horizontally.
-    if (g_ultrawide_aspect.load(std::memory_order_acquire) && win_aspect > 1.85f) {
+    if (g_ultrawide_aspect.load(std::memory_order_acquire) && (win_aspect > 1.85f || win_aspect == 1.5f)) {
         if (io_aspect >= 1.74f && io_aspect <= 1.82f) {
             io_aspect = win_aspect;
         }

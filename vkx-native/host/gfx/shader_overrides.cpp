@@ -1307,7 +1307,35 @@ constexpr uint64_t kSkippedCustomShaders[] = {
     0x5eb35d75c2e99103ull,
 };
 
-ShaderOverrides load_shader_overrides(std::string_view dir, bool ignore_pack) {
+// Keep graphics stages together: a linked raster pipeline cannot mix root-view ABIs.
+// A file name is only a hash. Inspect OpEntryPoint, including lazy packed entries, before
+// computing the provider key, scheduling hints and per-stage cache identities.
+static bool compute_entry(const ShaderOverride& stage) {
+    ShaderOverridePayload payload;
+    std::string why;
+    if (stage.pack && !stage.load(false, payload, why))
+        return false;
+    const auto& words = stage.pack ? payload.spirv : stage.spirv;
+    if (words.size() < 5 || words[0] != 0x07230203u)
+        return false;
+    bool compute = false;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t size = words[i] >> 16, op = words[i] & 0xffffu;
+        if (!size || size > words.size() - i)
+            return false;
+        if (op == 15) { // OpEntryPoint
+            if (size < 4 || words[i + 1] != 5) // GLCompute
+                return false;
+            compute = true;
+        }
+        if (op == 54) // OpFunction: all entry points have been declared
+            break;
+        i += size;
+    }
+    return compute;
+}
+
+ShaderOverrides load_shader_overrides(std::string_view dir, bool ignore_pack, bool compute_only) {
     ShaderOverrides out = load_all_shader_overrides(dir, ignore_pack);
     bool dropped = false;
     for (const uint64_t hash : kSkippedCustomShaders) {
@@ -1316,6 +1344,12 @@ ShaderOverrides load_shader_overrides(std::string_view dir, bool ignore_pack) {
             out.stages.erase(it);
             dropped = true;
         }
+    }
+    if (compute_only) {
+        const auto removed = std::erase_if(out.stages, [](const auto& pair) {
+            return !pair.second.builtin && !compute_entry(pair.second);
+        });
+        dropped |= removed != 0;
     }
     if (dropped)
         out.external_digest = hash_stages_digest(out.stages, /*external_only=*/true);

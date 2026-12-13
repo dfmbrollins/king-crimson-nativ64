@@ -152,14 +152,17 @@ inline ShippedFillSchedule schedule_shipped_stages_lpt(const ShippedList& L, con
 // - Wave 1 holds one leader per `(kind, spirv_id)` (plus every un-overridden stage), sorted descending by
 //   `(spirv_usize ? spirv_usize : st.size) * variant_multiplier` (tie-breaking by stage index ascending).
 // - Wave 2 holds all followers sharing a `(kind, spirv_id)` with a Wave 1 leader, sorted by the same weight,
-//   so followers run after Wave 1 has populated the store and never park worker threads on `ContentBuild::cv`.
+//   so each follower can run as soon as its leader has finished and all leaders have been dispatched.
 struct ShippedFillWaves {
     std::vector<uint32_t> wave1;
     std::vector<uint32_t> wave2;
+    // By wave1 position, the wave2 positions this leader releases. Omit singletons.
+    std::unordered_map<size_t, std::vector<size_t>> followers;
 };
 ShippedFillWaves schedule_shipped_stages_waves(
     const ShippedList& L, const std::vector<uint32_t>& which, const CapturedState* captured = nullptr,
     const std::function<gfx::OverrideScheduleHint(uint64_t)>& override_hint = {}, bool prebuild_qsm = true);
+void run_shipped_waves(const ShippedFillWaves& waves, unsigned threads, const std::function<void(uint32_t)>& build);
 
 // The root signature the game creates for a program from its PRIV part (gfxProgramSet_Get, through device slot 16;
 // gfxRootSignature_UnpackSerialize 0x1455ac630 serializes it to RTS0), once per key; nullptr with `why` when the

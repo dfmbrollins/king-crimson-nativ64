@@ -66,6 +66,23 @@ pub static ASM_EXPORTS: &[Export] = &[
 
 win32! {
     module "api-ms-win-core-rtlsupport" => "kernel32";
+    // glibc stops at a frame it cannot unwind. Omit host frames, and report
+    // only the guest return addresses we could resolve, up to 62 like Win32.
+    Native fn RtlCaptureStackBackTrace(skip: u32, count: u32, out: *mut usize, hash: *mut u32) -> u16 {
+        if out.is_null() || count == 0 { return 0; }
+        let mut pcs = [std::ptr::null_mut(); 128];
+        let n = libc::backtrace(pcs.as_mut_ptr(), pcs.len() as i32).max(0) as usize;
+        let mut sum = 0u32;
+        let mut copied = 0;
+        for addr in pcs[..n].iter().map(|p| *p as usize).filter(|pc| image_base_of(*pc).is_some())
+            .skip(skip as usize).take(count.min(62) as usize) {
+            out.add(copied).write_unaligned(addr);
+            sum = sum.wrapping_add(addr as u32);
+            copied += 1;
+        }
+        if !hash.is_null() { hash.write_unaligned(sum); }
+        copied as u16
+    }
     // Returns the base of the image holding `pc` (and stores it in `*base` when `base` is not
     // NULL), or NULL (also stored) when `pc` is in no image.
     Native fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize {

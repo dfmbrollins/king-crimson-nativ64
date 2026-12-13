@@ -1,5 +1,42 @@
 # Release notes
 
+## 1.5.5
+
+**We need logs from GeForce RTX 30 and 40 series users, especially runs with the `vkx RTX 30/40 diagnostics` profile.** This is a full 1.5.5 release. Support for these two GPU generations is **alpha**. An RTX 3060 reached gameplay, but it did not stay stable. We need reports from more cards, including laptops and full-ReBAR systems.
+
+1. On **Play**, select **vkx** and **NVIDIA**. Choose **vkx RTX 30/40 diagnostics** and click **Load**. Please use that profile for the report, not the general `vkx diagnostics` profile.
+2. Run **Prepare**, then **Play**. Try the same save or scene that gave you trouble. Don't clear your shader cache.
+3. After the run, before starting another, click **Zip logs for a report** on Play. Review the ZIP before sharing it. Attach it to the relevant issue or open a new one. Include your GPU model, driver version, system RAM, whether ReBAR is enabled, how long you played and what happened. **Successful runs help too.**
+
+Use `vkx RTX 30/40 shader diagnostics` only for a follow-up if the first log is inconclusive. Run Prepare again for that profile. The extra checks can change the result and use much more memory. If the first profile runs out of RAM, try your usual play settings with **Settings → Developer → GPU breadcrumbs → Full** instead. Return to a normal play profile afterward.
+
+### Rendering and performance
+
+- **vkx is now the default on AMD and NVIDIA.** The launcher keeps an explicit engine choice. You can still select **larp** on Play.
+- RTX 30/40 cards use the normal GeForce play profiles. vkx automatically selects Translated shaders, refreshes graphics state and uses SDR with HDR set to Auto. Three targeted shader fixes cover vehicle lighting, wind and water. Cards with a small BAR can use system RAM for bulk uploads when supported. Full ReBAR keeps the normal VRAM path.
+- Custom and Mixed shaders are available on GeForce RTX 50 series. Compute batching defaults to Auto and stays off with Translated shaders to avoid square shadows.
+- **New vkx profiles** cover native rendering, upscaling and frame generation at 1080p, 1440p and 4K. The launcher filters profiles by graphics card and available runtimes. Only 4K profiles enable the separate 4K interface by default.
+- Added FSR 3.1, FSR 4 (experimental), Intel XeSS and Radeon DLSS preset M to vkx. Added Motion 2x, AMD FSR frame generation, Intel XeFG and Radeon DLSS-G. Frame generation and the Radeon DLSS paths are experimental. The launcher avoids stacking generation with Smooth Motion. AMD Anti-Lag 2 is enabled by default on supported drivers when interpolation is off.
+- Improved shader preparation, reuse of graphics memory and Wayland game hints. Fixed overlapping local shadow tiles and improved missing reflection hit distances for ray reconstruction. Added native 3:2 display modes and controls for vignette, depth of field, heat haze and minimap zoom.
+- Fixed an illegal-instruction crash on CPUs without CLWB, including the path used for CPU-accessible graphics memory.
+
+### Controls and launcher
+
+- Direct mouse camera defaults to On in vkx. F10 releases the mouse. Controller detection, keyboard bindings and mouse button prompts have been updated. Rumble defaults to On. DualSense triggers and lighting default to Game controlled. Bluetooth light-bar behavior is still under investigation.
+- **F8** opens the optional single-player Cheats menu in vkx. Enable it under **Settings → Sound and game** before starting. Some actions, including money changes, can persist in saves.
+- **Owned products** lets you enter Store product IDs for add-ons you own. No IDs are included. The list starts empty, stays local and does not install content.
+- F9 cycles the performance overlay. You can adjust its background transparency. The overlay distinguishes a pending upscaler from one that has actually run. **Shift+F7** records a performance sample. Review or export it in History. F7 remains the separate frame capture key when enabled.
+- Added manual update checks, issue report previews and clearer dependency instructions. No automatic log uploads. vkx play profiles decode Opus on a worker thread and use a 40 ms audio buffer by default.
+- For intermittent distortion, enable **Sound and game → Audio clipping diagnostics**. For a streaming geometry stop, enable **Developer → GPU resource history**. Both are off during normal play.
+
+### Thanks
+
+- **Nyutt** for PRs #11 and #12, the local shadow atlas fix and half-resolution reflection hit-distance recovery.
+- **Rollins** for the frame generation fixes.
+- **byte** for the initial progress on GeForce RTX 30 and 40 series.
+
+Thanks to everyone who tested builds, sent logs and helped narrow down problems across different hardware.
+
 ## 1.5.5-rc1
 
 This is a test build. The launcher now selects vkx on all detected NVIDIA cards unless you

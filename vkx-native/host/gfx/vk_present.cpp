@@ -395,6 +395,7 @@ int32_t VkDeviceContext::enqueue_present(const PresentRequest& req, std::functio
             payload->interface_ref = req.interface_plane;
         }
         payload->frame = cur_frame;
+        payload->anti_lag_id = anti_lag_.claim();
         payload->busy_base = profile_.busy_base;
         payload->last_exec_ticket = profile_.last_execute_ticket.load(std::memory_order_acquire);
         payload->sync_readback = sync_rb;

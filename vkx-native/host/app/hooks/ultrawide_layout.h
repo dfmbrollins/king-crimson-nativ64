@@ -24,6 +24,9 @@ struct UltrawideLayoutConfig {
     float ndc_x_scale = 1.0f;            // (16/9) / (W/H) for startup splash NDC X bounds
 };
 
+inline bool is_three_two(uint32_t w, uint32_t h) noexcept {
+    return w >= 1280 && w <= 3840 && !(w & 1u) && uint64_t(w) * 2 == uint64_t(h) * 3;
+}
 bool is_ultrawide_resolution(uint32_t width, uint32_t height) noexcept;
 void compute_ultrawide_16_9_pillarbox(uint32_t width, uint32_t height, uint32_t& out_left, uint32_t& out_right,
                                       float& out_ndc_x_scale) noexcept;

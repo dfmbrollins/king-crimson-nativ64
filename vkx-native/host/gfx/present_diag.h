@@ -30,6 +30,39 @@ enum class PresentSkip : uint8_t {
 };
 const char* present_skip_name(PresentSkip why) noexcept;
 
+// One display worker owns this clock. Measure cadence at the producer, before any
+// pacing delay. Anchor deadlines to the first ready copy, not to the previous sleep.
+class GeneratedFrameClock {
+  public:
+    uint64_t delay_ns(uint64_t frame, uint32_t index, uint32_t count, uint64_t produced, uint64_t now) {
+        if (count < 2 || count > 6 || index >= count) {
+            *this = {};
+            return 0;
+        }
+        if (index == 1) {
+            const uint64_t elapsed = produced - previous_;
+            const bool consecutive = previous_ && frame == frame_ + 1 && count == count_;
+            // No history on startup, after a missed burst, a mode change or a long loading stall.
+            interval_ = consecutive && elapsed >= 4'000'000 && elapsed <= 66'666'667 ? elapsed : 0;
+            previous_ = produced;
+            start_ = now;
+            frame_ = frame;
+            count_ = count;
+            return 0;
+        }
+        if (frame != frame_ || count != count_ || !interval_ || now < start_)
+            return 0;
+        // Generated indices are 1..N-1. Index zero is the real frame, last in the burst.
+        const uint64_t target = interval_ * (index ? index - 1 : count - 1) / count;
+        const uint64_t elapsed = now - start_;
+        return target > elapsed ? target - elapsed : 0;
+    }
+
+  private:
+    uint64_t previous_ = 0, start_ = 0, interval_ = 0, frame_ = 0;
+    uint32_t count_ = 0;
+};
+
 class PresentSkipLog {
   public:
     struct Change {
