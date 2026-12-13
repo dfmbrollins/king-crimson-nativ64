@@ -296,6 +296,18 @@ struct FoDynamicState {
     VkColorComponentFlags color_write_mask[8]{};
 };
 
+// Split geometry (GFX_SPLIT_GEOMETRY=<mesh hash>[,..], perf-frametime): a mesh pipeline's two twins, built in the
+// background: phase 1 (the mesh program as batched compute writing records) and the copy-mesh pipeline (same state,
+// the copy-mesh in the mesh stage). `words`: one group's record (xlat Description::split_record_words).
+struct SplitTwin {
+    bool reads_images = false; // perf-frametime: phase 1 has an image instruction (zero-cut hazard rule)
+    uint64_t p1_key = 0;       // perf-frametime: phase 1's SPIR-V hash: twins with equal keys share zero-cut slots
+    VkPipeline phase1 = VK_NULL_HANDLE;
+    VkPipeline copy = VK_NULL_HANDLE;
+    uint32_t words = 0;
+    uint64_t ms_hash = 0;
+};
+
 // What a draw needs of its pipeline, read once per pipeline change (Translator::draw).
 struct PipelineDrawInfo {
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -316,6 +328,7 @@ struct PipelineDrawInfo {
     bool native_abi = false;          // a native-v1 stage (native_binding_abi.h)
     bool has_ps = true;               // false for depth-only graphics pipelines
     bool batched_ms_eligible = false; // native-v1 mesh PSO (depth-only or MS+PS) eligible for multi-draw folding
+    const SplitTwin* split = nullptr; // its split-geometry twins once built (null: draw it whole)
 };
 PipelineDrawInfo pipeline_draw_info(const void* com_pso);
 struct GraphicsPacketPipeline;

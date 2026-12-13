@@ -1061,6 +1061,38 @@ RtOpResult RtManager::record_blas_batch_locked(VkCommandBuffer cmd, const RtOpPa
         // refits when the source BLAS signature matches: the out-of-place path below allocates/reuses a distinct
         // dst_obj handle, pins src_obj through GPU completion, and never mutates src_obj.
         const bool do_update = can_update_src && sig_ok;
+        {
+            // DIAGNOSTIC (perf-frametime): what the game asked for, and what the native path did with it.
+            RtDiagCounters& dc = rt_diag();
+            const auto bump = [](std::atomic<uint64_t>& a, uint64_t n = 1) { a.fetch_add(n, std::memory_order_relaxed); };
+            bump(dc.blas_ops);
+            if (want_update)
+                bump(do_update ? dc.upd_done : dc.upd_fell_back), bump(dc.upd_req);
+            else if (blases_.find(desc.dest_va) != blases_.end())
+                bump(dc.rebuild_existing);
+            if (desc.inputs_flags & 0x1u) {
+                bump(dc.au_ops);
+                if (desc.inputs_flags & 0x4u)
+                    bump(dc.au_fast_trace);
+                if (desc.inputs_flags & 0x8u)
+                    bump(dc.au_fast_build);
+            } else {
+                bump(dc.st_ops);
+                if (desc.inputs_flags & 0x4u)
+                    bump(dc.st_fast_trace);
+                if (desc.inputs_flags & 0x8u)
+                    bump(dc.st_fast_build);
+                if (desc.inputs_flags & 0x2u)
+                    bump(dc.st_compact);
+            }
+            bump(dc.geoms, geom_count);
+            for (uint32_t gi = 0; gi < geom_count; ++gi) {
+                if (op_geoms[gi].flags & VK_GEOMETRY_OPAQUE_BIT_KHR)
+                    bump(dc.geoms_opaque);
+                if (op_geoms[gi].geometryType == VK_GEOMETRY_TYPE_AABBS_KHR)
+                    bump(dc.geoms_aabb);
+            }
+        }
         if (!do_update)
             src_obj.reset();
 

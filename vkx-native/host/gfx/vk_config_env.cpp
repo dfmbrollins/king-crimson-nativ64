@@ -160,6 +160,7 @@ void delegated_device_and_display(VkBackendConfig& c) {
     if (const char* v = env("GFX_VK_DEVICE"))
         c.device.name = same_word(v, "auto") ? std::string() : std::string(v);
     flag("GFX_PRESENT_METERING", c.display.present_metering);
+    flag("GFX_FG_PACING", c.display.fg_pacing);
     flag("GFX_DLSS_HUDLESS", c.display.dlss_hudless);
     flag("GFX_DLSS_RR_PRETRANSP", c.display.dlss_rr_pretransp);
     text("GFX_DUMP_FRAMES_DIR", c.display.dump_frames_dir);

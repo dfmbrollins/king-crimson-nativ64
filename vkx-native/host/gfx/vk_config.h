@@ -68,6 +68,10 @@ struct DisplayConfig {
     // Blackwell hardware Flip Metering (VK_NV_present_metering) for DLSS 4 Multi-Frame Generation bursts; opt-in until
     // paired RTX 5080 measurements prove a net win.
     bool present_metering = false;
+    // DLSS FG/MFG without hardware Flip Metering: the present worker spaces a burst's frames itself (the first
+    // generated frame when the card has it, the others and the real frame at even steps of the measured frame
+    // interval). Off: a burst's frames go to the display back to back, as before.
+    bool fg_pacing = true;
     // Opt-in DLSS-FG pre-HUD color capture (DLSSG.HUDLess); default OFF until paired RTX 5080 measurements prove a win.
     bool dlss_hudless = false;
     // Opt-in DLSS-RR pre-transparency color capture (DLSSD.ColorBeforeTransparency); default OFF until paired RTX 5080

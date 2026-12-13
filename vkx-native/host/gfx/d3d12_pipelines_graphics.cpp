@@ -4,6 +4,10 @@
 #include <xlat/heap_trace.h>
 
 #include <sstream>
+#include <chrono>
+#include <algorithm>
+#include <cstdlib>
+#include <thread>
 
 namespace host::gfx {
 
@@ -290,6 +294,114 @@ MonoGraphicsOutcome build_or_restore_mono_graphics(XsDevice* dev, PipelineEntry&
     out.persisted = persisted;
     return out;
 }
+
+// ---------------------------------------------------------------- split geometry twins (perf-frametime)
+// GFX_SPLIT_GEOMETRY=<mesh program hash>[,<hash>...]: for a mesh pipeline of one of those programs, build in the
+// background (1) phase 1, the mesh program as batched compute writing records (xlat Input::mesh_split = 1), and (2)
+// the copy-mesh pipeline: the same fixed state and pixel program, the copy-mesh (mesh_split = 2) in the mesh stage.
+// Both translations prune to the pixel program's input words, so their record layouts agree. Until both exist the
+// draws stay whole (PipelineDrawInfo::split stays null).
+namespace {
+bool split_geometry_wants(uint64_t ms_hash) {
+    static const std::vector<uint64_t> hashes = [] {
+        std::vector<uint64_t> v;
+        if (const char* e = std::getenv("GFX_SPLIT_GEOMETRY"))
+            for (const char* q = e; *q;) {
+                char* end = nullptr;
+                const uint64_t h = std::strtoull(q, &end, 16);
+                if (end == q)
+                    break;
+                if (h)
+                    v.push_back(h);
+                q = *end ? end + 1 : end;
+            }
+        return v;
+    }();
+    return std::find(hashes.begin(), hashes.end(), ms_hash) != hashes.end();
+}
+
+void start_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry, const GraphicsPipelineDesc& desc) {
+    if (!desc.ms.present() || !desc.ps.present() || !split_geometry_wants(desc.ms.hash_fnv1a))
+        return;
+    if (entry->split_started.exchange(true))
+        return;
+    std::shared_ptr<SavedGraphicsDesc> saved = make_saved_graphics_desc(desc);
+    std::thread([dev, entry, saved] {
+        const GraphicsPipelineDesc& d = saved->desc;
+        auto fail = [&](const std::string& why) {
+            std::fprintf(stderr, "[gfx] split twin for MS %016llx (%s): %s\n",
+                         static_cast<unsigned long long>(d.ms.hash_fnv1a), entry->identity.c_str(), why.c_str());
+        };
+        const auto& ps_bytes = saved->stage_bytes[4];
+        const auto& ms_bytes = saved->stage_bytes[5];
+        const void* ps_ptr = ps_bytes.empty() ? d.ps.guest_ptr : ps_bytes.data();
+        const uint64_t ps_size = ps_bytes.empty() ? d.ps.size_bytes : ps_bytes.size();
+        const void* ms_ptr = ms_bytes.empty() ? d.ms.guest_ptr : ms_bytes.data();
+        const uint64_t ms_size = ms_bytes.empty() ? d.ms.size_bytes : ms_bytes.size();
+        TranslationContext tc = make_translation_context(dev);
+        configure_stage_translation(tc, ProgramStage::Pixel, vertex_translation_payload(true, false), false);
+        tc.dual_src_blend = blends_dual_source(d);
+        tc.full_precision_rt_mask = full_precision_rt_mask(d);
+        ProgramTranslation ps;
+        if (!find_translation(d.ps.hash_fnv1a, ps_ptr, ps_size, tc, ps))
+            return fail("no pixel translation: " + ps.refusal);
+        TranslationContext mc = make_translation_context(dev);
+        configure_stage_translation(mc, ProgramStage::Mesh, vertex_translation_payload(true, false), false,
+                                    &ps.input_words);
+        ProgramTranslation copy, p1;
+        mc.mesh_split = 3; // the copy-mesh with the program's body in place for a group without a record (exact)
+        if (!find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, copy))
+            return fail("no copy-mesh translation: " + copy.refusal);
+        mc.mesh_split = 1;
+        if (!find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, p1))
+            return fail("no phase-1 translation: " + p1.refusal);
+        if (!copy.split_record_words || copy.split_record_words != p1.split_record_words)
+            return fail("record layouts disagree (" + std::to_string(copy.split_record_words) + " vs " +
+                        std::to_string(p1.split_record_words) + " words)");
+        HeapGraphicsPipeline hp;
+        hp.mesh = true;
+        hp.desc = &d;
+        hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_MESH_BIT_EXT, &copy.spirv, &copy.specialisation,
+                                       copy.full_subgroups, copy.required_subgroup_size, copy.native_abi};
+        hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_FRAGMENT_BIT, &ps.spirv, &ps.specialisation, false, 0,
+                                       ps.native_abi};
+        std::string why;
+        const auto t0 = std::chrono::steady_clock::now();
+        const VkPipeline cp = dev->ctx->create_heap_graphics_pipeline(hp, why, dev->vk_cache, nullptr, "split copy-mesh");
+        if (!cp)
+            return fail("copy-mesh pipeline: " + why);
+        const VkPipeline pp = dev->ctx->create_heap_compute_pipeline(p1, why, dev->vk_cache, "split phase 1", nullptr,
+                                                                     nullptr);
+        if (!pp)
+            return fail("phase-1 pipeline: " + why);
+        auto twin = std::make_shared<SplitTwin>();
+        twin->phase1 = pp;
+        twin->copy = cp;
+        twin->words = p1.split_record_words;
+        twin->ms_hash = d.ms.hash_fnv1a;
+        twin->p1_key = 0xcbf29ce484222325ull;
+        for (uint32_t w : p1.spirv)
+            twin->p1_key = (twin->p1_key ^ w) * 0x100000001b3ull;
+        for (size_t i = 5; i < p1.spirv.size();) { // OpSampledImage .. OpImageQuerySamples, OpImageTexelPointer
+            const uint32_t op = p1.spirv[i] & 0xffffu, n = p1.spirv[i] >> 16;
+            if (!n)
+                break;
+            // OpSampledImage..OpImageQuerySamples (every sample / fetch / gather / read / write / query), OpImageTexelPointer,
+            // OpImageSparse*, OpImageSampleFootprintNV, OpColor/Depth/StencilAttachmentReadEXT
+            if ((op >= 86 && op <= 107) || op == 60 || (op >= 305 && op <= 320) || op == 5283 || (op >= 4160 && op <= 4162))
+                twin->reads_images = true;
+            i += n;
+        }
+        entry->split_twin = std::move(twin);
+        entry->split_ready.store(true, std::memory_order_release);
+        std::fprintf(stderr, "[gfx] split twin ready: MS %016llx PS %016llx, record %u words, built in %.0f ms (%s)\n",
+                     static_cast<unsigned long long>(d.ms.hash_fnv1a), static_cast<unsigned long long>(d.ps.hash_fnv1a),
+                     p1.split_record_words,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                     entry->identity.c_str());
+    }).detach();
+}
+} // namespace
 
 std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipelineDesc& desc, uint64_t rip,
                                               bool record, std::string_view compile_name, uint64_t* out_desc_hash,
@@ -665,6 +777,7 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
                 return refuse("a mesh program, and this device lacks VK_EXT_mesh_shader");
             entry->topology_type = 0;
             p.mesh = true;
+            start_split_twin(dev, entry, desc); // perf-frametime: GFX_SPLIT_GEOMETRY only
         } else if (!desc.vs.present()) {
             return refuse("no vertex program");
         }

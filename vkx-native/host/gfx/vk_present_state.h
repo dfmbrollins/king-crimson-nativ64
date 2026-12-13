@@ -71,6 +71,14 @@ struct VkDeviceContext::PresentState {
     uint32_t display_cursor = 0;
     std::deque<std::pair<uint64_t, uint32_t>> pending_hidden_releases;
     bool fg_burst_metered = false;
+    // DLSS FG software pacing (display.fg_pacing), owned by gfx_present: the burst being shown, when the card had its
+    // first generated frame, and the smoothed time from one burst's first generated frame to the next's.
+    uint64_t fg_pace_frame = UINT64_MAX;
+    uint64_t fg_pace_t0_ns = 0;
+    uint64_t fg_pace_interval_ns = 0;
+    uint64_t fg_pace_waits = 0;
+    uint64_t fg_pace_waited_ns = 0;
+    bool fg_pace_logged = false;
     mutable std::mutex enqueue_mutex;
     std::mutex queue_mutex;
     std::condition_variable queue_cv;

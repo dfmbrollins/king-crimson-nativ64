@@ -733,6 +733,19 @@ bool VkDeviceContext::create_instance_and_device() {
         quad.pNext = &mrc;
         ul.pNext = &quad;
     }
+    // DIAGNOSTIC (perf-frametime): GFX_PIPELINE_STATS_HASHES enables pipeline executable statistics (registers, spills,
+    // shared memory) for the listed compute programs (vk_pipelines.cpp).
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pexe{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    caps_.pipeline_exec_stats = false;
+    if (std::getenv("GFX_PIPELINE_STATS_HASHES") &&
+        has_device_extension(phys_, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+        dev_exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+        pexe.pipelineExecutableInfo = VK_TRUE;
+        pexe.pNext = ul.pNext;
+        ul.pNext = &pexe;
+        caps_.pipeline_exec_stats = true;
+    }
     // A constant depth bias in the depth format's exact unit (2^-n for an n-bit format), as the console applies it:
     // without it the RTX 5080 applies twice that for D24_UNORM_S8_UINT (measured 2026-11-24, the D16S8 check).
     // D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON in a console pipeline: overestimating conservative rasterisation.
@@ -1267,6 +1280,12 @@ bool VkDeviceContext::create_instance_and_device() {
             present_metering_ext_ = true;
         }
     }
+    if (surface_ && config_.dlss_fg_mode != DlssFgMode::Off)
+        DIAG_ALWAYS(gpu_present_info, "what=flip_metering_probe asked=%d extension=%d feature=%d on=%d fg_pacing=%d",
+                    int(config_.display.present_metering),
+                    int(has_device_extension(phys_, VK_NV_PRESENT_METERING_EXTENSION_NAME)),
+                    int(pm_feat.presentMetering == VK_TRUE), int(present_metering_ext_),
+                    int(config_.display.fg_pacing));
 
     // Sampler correctness extensions (after enabled_: never perturb PipelineBinaryStore keys):
     // 1. VK_EXT_non_seamless_cube_map (honors RDNA2 SQ_IMG_SAMP_WORD0::DISABLE_CUBE_WRAP)

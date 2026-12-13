@@ -31,7 +31,7 @@ struct BatchPrepJob {
     uint count;            // +40: 1..256
     uint wave_groups;      // +44: >= 1
     uint max_wg;           // +48: max emitted workgroups
-    uint compact_mode;     // +52: 0 = regular 3D (gx, gy, gz); 1 = rt_resolve 1D QueueCounts compaction
+    uint compact_mode;     // +52: 0 = regular 3D (gx, gy, gz); 1 = rt_resolve 1D QueueCounts compaction; 2 = split geometry (3D + bases)
     uint res_heap_bytes;   // +56: Resource heap byte length (bounds check for table1_off + max_end)
     uint wave_size;        // +60: Workgroup wave width for QueueCounts compaction (32 for Wave32)
 };
@@ -191,8 +191,16 @@ void main() {
     if (job_idx >= pc.num_jobs)
         return;
     const BatchPrepJob job = JobBuf(pc.jobs_va).jobs[job_idx];
-    if (job.count == 0u)
+    if (job.count == 0u) {
+        // perf-frametime (split geometry, zero-cut): a pre-recorded slot no draw used dispatches nothing
+        if ((job.compact_mode & 2u) != 0u && gl_LocalInvocationIndex == 0u) {
+            Dst out_ind = Dst(job.out_ind_va);
+            out_ind.w[0] = 0u;
+            out_ind.w[1] = 0u;
+            out_ind.w[2] = 0u;
+        }
         return;
+    }
     const uint tid = gl_LocalInvocationIndex;
     const bool want_compact = (job.compact_mode == 1u && job.res_heap_va != 0ul && job.res_heap_bytes >= 32u &&
                                job.wave_size != 0u);
@@ -413,6 +421,36 @@ void main() {
 
     const uint total_wg = s_base[job.count];
     const uint emit_wg = min(total_wg, job.max_wg);
+    // Split geometry (compact_mode bit 1, perf-frametime): each instance's first workgroup and the emitted count into
+    // InstanceRecord reserved[0..1] (+96, +100); overflow is counted at the 64-bit address in res_heap_va: [0] runs
+    // that overflowed their index table, [1] the largest total seen, [2] runs prepared. Job 0 also resets the
+    // stretch's record pool (InstanceRecord +104, shared by the stretch's jobs): its bump counter, its capacity in data
+    // words (res_heap_bytes, which split mode does not otherwise use) and the counters' address for phase 1.
+    if ((job.compact_mode & 2u) != 0u) {
+        if (tid < job.count) {
+            Dst inst = Dst(job.inst_va);
+            inst.w[tid * 32u + 24u] = s_base[tid];
+            inst.w[tid * 32u + 25u] = emit_wg;
+        }
+        // the job the host flagged (wave_size == 1: the first slot that got a draw) resets the pool header; a prologue
+        // with no draw has no flagged job and never touches its pool
+        if (job.wave_size == 1u && tid == 0u) {
+            Dst inst0 = Dst(job.inst_va);
+            Dst ph = Dst(uint64_t(inst0.w[26]) | (uint64_t(inst0.w[27]) << 32u));
+            ph.w[0] = 0u;
+            ph.w[1] = job.res_heap_bytes;
+            ph.w[2] = uint(job.res_heap_va);
+            ph.w[3] = uint(job.res_heap_va >> 32u);
+        }
+        if (tid == 0u && job.res_heap_va != 0ul) {
+            Dst ctr = Dst(job.res_heap_va);
+            if (total_wg > job.max_wg)
+                atomicAdd(ctr.w[0], 1u);
+            atomicMax(ctr.w[1], total_wg);
+            atomicAdd(ctr.w[2], 1u);
+            atomicAdd(ctr.w[3], emit_wg); // groups emitted (accounting)
+        }
+    }
     if (tid == 0u) {
         Dst out_ind = Dst(job.out_ind_va);
         out_ind.w[0] = emit_wg;

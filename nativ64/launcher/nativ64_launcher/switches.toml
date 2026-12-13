@@ -1150,6 +1150,21 @@ choices = [
 ]
 
 [[switch]]
+var = "NATIV64_VKX_REFLEX"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "NVIDIA Reflex"
+description = "On keeps input delay lowest. Off lets the graphics card queue a frame ahead: steadier and slightly shorter frame times when the card is the limit, with about one frame more input delay."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+  { value = "boost", label = "On + Boost" },
+]
+
+[[switch]]
 var = "NATIV64_VKX_PRESET"
 engines = ["vkx"]
 group = "engine"

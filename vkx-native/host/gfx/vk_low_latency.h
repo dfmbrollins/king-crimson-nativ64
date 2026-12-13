@@ -61,6 +61,8 @@ class LowLatencyNv {
     void shutdown();
 
     bool enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
+    // DIAGNOSTIC (perf-frametime): turns a deferred Reflex on once its time has come (present thread, every present).
+    void poll_deferred_enable(uint64_t now_us);
     bool present_id_khr_enabled() const noexcept { return present_id_khr_enabled_; }
     // Lock-free fast check: true iff Reflex is enabled AND currently attached to a live swapchain.
     bool active() const noexcept { return active_.load(std::memory_order_acquire); }
@@ -159,6 +161,11 @@ class LowLatencyNv {
     PFN_vkGetLatencyTimingsNV pfn_get_timings_ = nullptr;
 
     std::atomic<bool> enabled_{false};
+    // DIAGNOSTIC (perf-frametime): GFX_LOW_LATENCY_DEFER_S=<s> keeps Reflex dormant (exactly as off: no sleeps, no
+    // markers, no sleep mode) until <s> seconds into the run; the swapchain is still created latency-capable.
+    std::atomic<bool> capable_{false};
+    std::atomic<bool> deferred_{false};
+    double defer_s_ = 0.0;
     bool present_id_khr_enabled_ = false;
     bool unavailable_logged_ = false;
     VkPhysicalDevicePresentIdFeaturesKHR present_id_feat_{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};

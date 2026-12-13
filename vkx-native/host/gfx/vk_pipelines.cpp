@@ -19,6 +19,8 @@
 #include <xlat/heap_trace.h>
 
 namespace host::gfx {
+void dump_pipeline_exec_stats(VkDevice device, VkPipeline pipe, uint64_t hash); // DIAGNOSTIC (perf-frametime)
+
 
 namespace {
 
@@ -651,6 +653,9 @@ VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslatio
     VkPipelineCreateFlags2CreateInfo f2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
     f2.flags =
         VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT | (capture ? VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR : 0ull);
+    const uint64_t stats_hash = std::exchange(g_pipeline_stats_hash, 0); // DIAGNOSTIC (perf-frametime)
+    if (stats_hash && caps_.pipeline_exec_stats)
+        f2.flags |= VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR;
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, &f2};
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     ci.stage.pNext = &mi;
@@ -703,6 +708,8 @@ VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslatio
             *in_cache = r == VK_SUCCESS;
         if (r == VK_SUCCESS) {
             vkDestroyShaderModule(device_, mod, nullptr);
+            if (stats_hash && caps_.pipeline_exec_stats)
+                dump_pipeline_exec_stats(device_, pipe, stats_hash); // DIAGNOSTIC (perf-frametime)
             record_sampled_read(pipe);
             return note_pipeline_native(pipe, t.native_abi);
         }
@@ -717,6 +724,8 @@ VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslatio
     }
     compile_lock.release();
     vkDestroyShaderModule(device_, mod, nullptr);
+    if (pipe && stats_hash && caps_.pipeline_exec_stats)
+        dump_pipeline_exec_stats(device_, pipe, stats_hash); // DIAGNOSTIC (perf-frametime)
     if (pipe && capture)
         extract_and_release_binaries(pipe, *capture_out);
     record_sampled_read(pipe);
@@ -1649,4 +1658,48 @@ const std::vector<uint32_t>& VkDeviceContext::quad_sample_mask_helper_spirv() {
     return quad_sample_mask_helper_spirv_;
 }
 
+} // namespace host::gfx
+
+namespace host::gfx {
+// DIAGNOSTIC (perf-frametime): prints every statistic of every executable of `pipe` (GFX_PIPELINE_STATS_HASHES).
+void dump_pipeline_exec_stats(VkDevice device, VkPipeline pipe, uint64_t hash) {
+    auto get_props = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+        vkGetDeviceProcAddr(device, "vkGetPipelineExecutablePropertiesKHR"));
+    auto get_stats = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+        vkGetDeviceProcAddr(device, "vkGetPipelineExecutableStatisticsKHR"));
+    if (!get_props || !get_stats || !pipe)
+        return;
+    VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, nullptr, pipe};
+    uint32_t n = 0;
+    get_props(device, &pi, &n, nullptr);
+    std::vector<VkPipelineExecutablePropertiesKHR> props(n, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
+    get_props(device, &pi, &n, props.data());
+    for (uint32_t e = 0; e < n; ++e) {
+        VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, nullptr, pipe, e};
+        uint32_t sn = 0;
+        get_stats(device, &ei, &sn, nullptr);
+        std::vector<VkPipelineExecutableStatisticKHR> st(sn, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+        get_stats(device, &ei, &sn, st.data());
+        std::string line;
+        for (const auto& s : st) {
+            char buf[160];
+            switch (s.format) {
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+                std::snprintf(buf, sizeof buf, "%s=%u; ", s.name, unsigned(s.value.b32));
+                break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+                std::snprintf(buf, sizeof buf, "%s=%lld; ", s.name, static_cast<long long>(s.value.i64));
+                break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+                std::snprintf(buf, sizeof buf, "%s=%llu; ", s.name, static_cast<unsigned long long>(s.value.u64));
+                break;
+            default:
+                std::snprintf(buf, sizeof buf, "%s=%g; ", s.name, s.value.f64);
+            }
+            line += buf;
+        }
+        std::fprintf(stderr, "[gfx] pipeline_stats: hash=%016llx exe=%u name=\"%s\" subgroup=%u %s\n",
+                     static_cast<unsigned long long>(hash), e, props[e].name, props[e].subgroupSize, line.c_str());
+    }
+}
 } // namespace host::gfx

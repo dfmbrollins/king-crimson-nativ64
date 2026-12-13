@@ -586,6 +586,53 @@ fn combine(mut pad: PadState, kbm: &PadState) -> PadState {
 static KBM: LazyLock<Arc<Mutex<Kbm>>> =
     LazyLock::new(|| Arc::new(Mutex::new(Kbm::new(*look()))));
 
+/// Scripted stick pushes for measurements (`NATIV64_INPUT_STICKS`): comma-separated
+/// `<L|R><x>:<y>@<seconds>[+<duration>]`, x and y in -1..1 (y up/forward positive), the seconds
+/// counted as `NATIV64_INPUT_SCRIPT`'s, the duration 1 s by default (`L0:1@50+20,R0.4:0@52+3`:
+/// left stick forward from 50 s for 20 s, right stick to the right from 52 s for 3 s). Bad
+/// entries are skipped. Each is (right stick, x, y, start, duration).
+static STICK_SCRIPT: LazyLock<Vec<(bool, f32, f32, f64, f64)>> = LazyLock::new(|| {
+    let Ok(text) = std::env::var("NATIV64_INPUT_STICKS") else { return Vec::new() };
+    let entry = |e: &str| -> Option<(bool, f32, f32, f64, f64)> {
+        let right = match e.as_bytes().first()? {
+            b'L' | b'l' => false,
+            b'R' | b'r' => true,
+            _ => return None,
+        };
+        let (xy, when) = e[1..].split_once('@')?;
+        let (x, y) = xy.split_once(':')?;
+        let (start, hold) = match when.split_once('+') {
+            Some((start, hold)) => (start.parse::<f64>().ok()?, hold.parse::<f64>().ok()?),
+            None => (when.parse::<f64>().ok()?, 1.0),
+        };
+        let (x, y) = (x.parse::<f32>().ok()?, y.parse::<f32>().ok()?);
+        (x.is_finite() && y.is_finite() && start >= 0.0 && hold > 0.0).then_some((right, x, y, start, hold))
+    };
+    text.split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            let parsed = entry(e);
+            if parsed.is_none() {
+                eprintln!("nativ64: NATIV64_INPUT_STICKS: bad entry {e:?} skipped");
+            }
+            parsed
+        })
+        .collect()
+});
+
+/// Adds [`STICK_SCRIPT`]'s pushes at `seconds` to `pad`'s sticks, clamped to the axis range.
+fn scripted_sticks(pad: &mut PadState, seconds: f64) {
+    for &(right, x, y, start, hold) in STICK_SCRIPT.iter() {
+        if seconds < start || seconds >= start + hold {
+            continue;
+        }
+        let (px, py) = if right { (&mut pad.right_x, &mut pad.right_y) } else { (&mut pad.left_x, &mut pad.left_y) };
+        *px = (*px + x).clamp(-1.0, 1.0);
+        *py = (*py + y).clamp(-1.0, 1.0);
+    }
+}
+
 /// Scripted presses: (button mask, start seconds, duration seconds).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Script(Vec<(u32, f64, f64)>);
@@ -889,6 +936,7 @@ impl State {
         let buttons = self.buttons_at(elapsed.as_secs_f64(), taken);
         // Every source above is read either way; while held the title sees a pad at rest.
         kbm.buttons |= buttons;
+        scripted_sticks(&mut kbm, elapsed.as_secs_f64());
         history.update(timestamp, Overlay { pad: kbm, held })
     }
 

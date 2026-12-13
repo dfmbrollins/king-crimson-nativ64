@@ -1,9 +1,12 @@
 // The C ABI's device part (0.3, 0.4): the translation provider registered, host::gfx started, stopped and described,
 // and the ahead-of-time compute build; 0.21 the prebuild's fill of the pipeline store (host/app/shipped_fill.cpp).
+#include <cstdio>
+#include <cstdlib>
 #include "vkx.h"
 #include "vkx_host.h"
 #include "vkx_hud.h"
 
+#include "diag/diag.h"
 #include "gfx/memory/heavy_compile_lock.h"
 #include "gfx/d3d12_xs.h"
 #include "gfx/desc/pipeline_desc.h"
@@ -217,6 +220,9 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
     std::lock_guard lk(g_mu);
     if (host::gfx::started())
         return 0;
+    // A run folder when VKX_RUN_DIR names one: events.log, and the per-present ledger in perf/frames.tsv.
+    if (!diag::has_run())
+        diag::open_run_from_env();
     const char* overrides =
         config->struct_size >= offsetof(VkxStartConfig, shader_override_dir) + sizeof(config->shader_override_dir)
             ? config->shader_override_dir
@@ -278,6 +284,10 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
         // A prebuild's device only builds into the store: the used pipelines are not restored (the shared port's
         // main sets prewarm_used_pipelines = !is_prebuild).
         cfg.prewarm_used_pipelines = config->prebuild == 0;
+        // DIAGNOSTIC (perf-frametime): GFX_PROFILE_LAZY=1 (profiling under Nsight GPU Trace, whose layer cannot restore
+        // VK_KHR_pipeline_binary data): no startup restores; pipelines build lazily on first draw (vk_init.cpp).
+        if (const char* lazy = std::getenv("GFX_PROFILE_LAZY"); lazy && lazy[0] == '1')
+            cfg.prewarm_used_pipelines = false;
         g_prebuild = config->prebuild != 0;
         if (config->pipeline_capture_path && config->pipeline_capture_path[0] && config->pipeline_capture_tag &&
             config->pipeline_capture_tag[0]) {
@@ -313,6 +323,10 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
         cfg.vk.output_name = config->output_name;
         cfg.vk.display.fullscreen = true;
     }
+    if (config->struct_size >= offsetof(VkxStartConfig, low_latency) + sizeof(config->low_latency))
+        cfg.vk.display.low_latency = config->low_latency == VKX_LOW_LATENCY_OFF     ? host::gfx::LowLatencyMode::Off
+                                     : config->low_latency == VKX_LOW_LATENCY_BOOST ? host::gfx::LowLatencyMode::Boost
+                                                                                    : host::gfx::LowLatencyMode::On;
     if (config->struct_size >= offsetof(VkxStartConfig, hdr_mode) + sizeof(config->hdr_mode))
         cfg.vk.display.hdr_mode = config->hdr_mode == VKX_HDR_ON    ? host::gfx::HdrMode::On
                                   : config->hdr_mode == VKX_HDR_OFF ? host::gfx::HdrMode::Off

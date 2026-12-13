@@ -121,6 +121,9 @@ struct RtPlanAsyncOverlapWindow {
     uint32_t async_first = 0;
     uint32_t async_last = 0;
     uint32_t overlap_last = 0;
+    // DIAGNOSTIC (perf-frametime): first universal-queue phase the async work can overlap when the game releases it
+    // earlier than its pass ID (UINT32_MAX: async_first, the original forward-only window).
+    uint32_t overlap_first = UINT32_MAX;
 };
 
 // Plans non-sparse aliased placement for all committed targets in one pool commit.

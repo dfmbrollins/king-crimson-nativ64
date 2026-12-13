@@ -10,6 +10,7 @@
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_internal.h"
 #include "gfx/vk_submit_internal.h"
+#include "os/clock.h"
 #include "os/thread.h"
 #include "threads/guest_thread.h"
 
@@ -106,9 +107,13 @@ void VkDeviceContext::present_worker_loop() {
                 // frames instead of presenting stale backlog sequentially. Preserve items requiring synchronous
                 // readback, items of the latest queued frame (keeps its DLSS FG/MFG burst intact), and items finishing
                 // an already-started FG burst.
-                const bool uncapped_coalesce = (config_.display.vsync == VsyncMode::Off) ||
-                                               (config_.display.vsync == VsyncMode::Auto &&
-                                                !present_->swapchain_is_fifo.load(std::memory_order_acquire));
+                // Not with DLSS FG pacing: there this worker follows the card (fg_pace_before_present), the frames the
+                // title recorded ahead wait here in their order, and each one is shown.
+                const bool fg_paced = dlss_fg_active_ && config_.display.fg_pacing;
+                const bool uncapped_coalesce = !fg_paced &&
+                                               ((config_.display.vsync == VsyncMode::Off) ||
+                                                (config_.display.vsync == VsyncMode::Auto &&
+                                                 !present_->swapchain_is_fifo.load(std::memory_order_acquire)));
                 if (uncapped_coalesce && present_->queue.size() > 1) {
                     const uint64_t latest_frame = present_->queue.back().frame;
                     while (present_->queue.size() > 1) {
@@ -133,6 +138,69 @@ void VkDeviceContext::present_worker_loop() {
             active_fg_burst_frame = item.is_generated ? item.frame : UINT64_MAX;
             display_present_on_worker(item);
         }
+    }
+}
+
+// DLSS FG/MFG pacing on the present worker, for when the driver's Flip Metering is not doing it. A burst is a real frame
+// and the frames generated between it and the one before; they are queued together, generated ones first, and without
+// this they reach the display within a fraction of a millisecond of each other, followed by a whole frame interval
+// of nothing. Here the first generated frame goes out when the card has finished it, and each later frame of the burst
+// (the real one last) a further interval / burst_size after that, the interval being the smoothed time between the
+// bursts' starts, or the latest such time when that is shorter (the frame rate just rose). Nothing waits when the
+// interval is unknown (the first burst, after a pause) or the frame's time has already passed.
+void VkDeviceContext::fg_pace_before_present(const DisplayItem& item) {
+    constexpr uint64_t kMinIntervalNs = 4'000'000ull;   // 250 real frames a second
+    constexpr uint64_t kMaxIntervalNs = 200'000'000ull; // 5 real frames a second: slower is a pause, not a cadence
+    if (item.is_generated && item.fg_gen_index == 1) {
+        // Bounded: a burst whose first frame the card does not finish in time is shown unpaced.
+        if (item.write_q0_serial > 0 && !device_lost_.load(std::memory_order_acquire) &&
+            !wait_queue_serial_timeout(0, item.write_q0_serial, kMaxIntervalNs, nullptr)) {
+            present_->fg_pace_t0_ns = 0;
+            present_->fg_pace_interval_ns = 0;
+            present_->fg_pace_frame = UINT64_MAX;
+            return;
+        }
+        const uint64_t now = now_monotonic_ns();
+        if (present_->fg_pace_t0_ns != 0 && now > present_->fg_pace_t0_ns) {
+            const uint64_t gap = now - present_->fg_pace_t0_ns;
+            if (gap < kMinIntervalNs || gap > kMaxIntervalNs)
+                present_->fg_pace_interval_ns = 0;
+            else if (present_->fg_pace_interval_ns == 0)
+                present_->fg_pace_interval_ns = gap;
+            else
+                present_->fg_pace_interval_ns = std::min(gap, (present_->fg_pace_interval_ns * 3 + gap) / 4);
+        }
+        present_->fg_pace_t0_ns = now;
+        present_->fg_pace_frame = item.frame;
+        return;
+    }
+    if (item.frame != present_->fg_pace_frame || present_->fg_pace_interval_ns == 0 || item.fg_burst_size < 2)
+        return;
+    const uint32_t step = item.is_generated ? item.fg_gen_index - 1u : item.fg_burst_size - 1u;
+    const uint64_t deadline = present_->fg_pace_t0_ns + present_->fg_pace_interval_ns * step / item.fg_burst_size;
+    // The title records ahead of the card, so the next frame's items are often queued already: that is not being
+    // behind. Being behind is the deadline having passed, and then nothing waits. Nor when the newest queued frame
+    // has no generated frames (frame generation just stopped: a menu, a loading screen): those are shown at once.
+    {
+        std::lock_guard<std::mutex> lock(present_->queue_mutex);
+        if (!present_->queue.empty()) {
+            const DisplayItem& newest = present_->queue.back();
+            if (newest.frame > item.frame && !newest.is_generated && newest.fg_burst_size < 2u) {
+                present_->fg_pace_interval_ns = 0;
+                return;
+            }
+        }
+    }
+    const uint64_t now = now_monotonic_ns();
+    if (deadline <= now)
+        return;
+    os::sleep_until_ns(deadline);
+    ++present_->fg_pace_waits;
+    present_->fg_pace_waited_ns += deadline - now;
+    if (!present_->fg_pace_logged) {
+        present_->fg_pace_logged = true;
+        DIAG_ALWAYS(gpu_present_info, "what=fg_pacing burst=%u interval_us=%llu", item.fg_burst_size,
+                    static_cast<unsigned long long>(present_->fg_pace_interval_ns / 1000));
     }
 }
 
@@ -168,6 +236,10 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         fail_display(kDxgiErrorDeviceRemoved);
         return;
     }
+
+    if (dlss_fg_active_ && config_.display.fg_pacing && surface_ != VK_NULL_HANDLE && !present_->fg_burst_metered &&
+        (item.is_generated || item.fg_burst_size > 1u))
+        fg_pace_before_present(item);
 
     const bool track_stutter = stutter_log_active();
     uint64_t ps_t = track_stutter ? now_monotonic_ns() : 0;

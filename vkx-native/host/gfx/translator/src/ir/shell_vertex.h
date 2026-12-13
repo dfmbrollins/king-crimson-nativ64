@@ -33,6 +33,7 @@ uint32_t elem_type(SpvEmitCtx& ctx, const SigElement& e);
 struct RootShell : StageShell {
     std::unordered_map<uint32_t, uint32_t> builtins; // BuiltIn -> its Input variable
     std::array<uint32_t, 32> v_in{};                 // a fetched register's input, by ISG1 register
+    uint32_t split_push_member = 0; // Input::mesh_split == 2: the member at byte 64 (72 is the next)
 
     void declare_params(SpvEmitCtx& ctx, bool safe_word);
     // A launch value every such stage has (the parameter block's, exec); `handled` false for the stage's own.

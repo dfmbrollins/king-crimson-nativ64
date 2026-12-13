@@ -503,8 +503,9 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         pipeline_cache,
         title: std::env::var("NATIV64_WINDOW_TITLE").unwrap_or_else(|_| "nativ64".into()),
         set_event,
-        // One owner: the launcher's settings (vkx_settings); vkx's GFX_* environment stays unread.
-        read_env: false,
+        // One owner: the launcher's settings (vkx_settings); vkx's GFX_* environment stays unread,
+        // unless NATIV64_VKX_READ_ENV=1 asks for it (experiments and measurements).
+        read_env: std::env::var_os("NATIV64_VKX_READ_ENV").is_some_and(|v| v == "1"),
         device_name: vkx_settings().device_name.clone(),
         fullscreen: vkx_settings().fullscreen,
         width: vkx_settings().width,
@@ -518,6 +519,7 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
             .filter(|p| !p.is_empty())
             .map(std::path::PathBuf::from),
         hdr: vkx_settings().hdr,
+        low_latency: vkx_settings().reflex,
         output: vkx_settings().output.clone(),
         capture_frames: vkx_capture_frames(),
         // The window's keyboard, mouse, focus and close go through nativ64's own input path.

@@ -104,6 +104,13 @@ class VkDeviceContext {
     // Pooled GPU-only scratch buffer usable for indirect dispatch arguments (STORAGE | INDIRECT | BDA), kept until
     // `rec` is reset: the dense argument copy `indirect_args_prep_pipeline` writes (vk_translate_draws.cpp).
     VkBuffer recording_indirect_scratch(Recording& rec, uint64_t bytes, uint64_t& offset, uint64_t& device_address);
+    // perf-frametime: a whole persistent slab lent to `rec` until it resets (split geometry's record pools)
+    VkBuffer recording_persistent_scratch(Recording& rec, uint64_t bytes, uint64_t& offset, uint64_t& device_address);
+    void persistent_scratch_stats(uint64_t& allocs, uint64_t& bytes, uint32_t& in_use, uint64_t& refusals,
+                                  uint64_t& early) const;
+    // A slab whose prologue took no draw (so never writes it) goes back before the recording resets.
+    void persistent_scratch_return_early(VkBuffer buffer);
+    static constexpr uint64_t kPersistentSlabBytes = 64ull << 20; // split pools: one fixed size, so slabs always fit
     VkPipeline indirect_args_prep_pipeline();
     VkPipeline indirect_batch_prep_pipeline();
     using DeviceScratchStats = vk_detail::DeviceScratchStats;
@@ -144,9 +151,12 @@ class VkDeviceContext {
     NvPerf& nvperf() noexcept { return nvperf_; }
     // A recorded segment's command buffer, right after vkBeginCommandBuffer and right before vkEndCommandBuffer:
     // its debug label (list r<rec_id> s<seg>) and Nsight Perf range. One predictable branch while both are off.
-    void open_segment_marks(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg, bool begin_range = true) const {
+    // pass/frame (perf-frametime): with GFX_NVPERF range mode the range is named p<pass>#<n> (n: the pass's segments
+    // recorded so far in that frame) so a multi-pass collection over consecutive frames merges the same names.
+    void open_segment_marks(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg, bool begin_range = true,
+                            uint32_t pass = 0xFFFFu, uint64_t frame = 0) const {
         if (__builtin_expect(segment_marks_, 0))
-            open_segment_marks_cold(cb, rec_id, seg, begin_range);
+            open_segment_marks_cold(cb, rec_id, seg, begin_range, pass, frame);
     }
     void close_segment_marks(VkCommandBuffer cb, bool end_range = true) const {
         if (__builtin_expect(segment_marks_, 0))
@@ -407,6 +417,20 @@ class VkDeviceContext {
         return true;
     }
     bool frame_profile_lists_only() const noexcept { return profile_.lists_only; }
+    bool frame_profile_detail(uint64_t frame) const noexcept {
+        if (profile_.detail_frames == 0)
+            return false;
+        uint64_t base = profile_.detail_base.load(std::memory_order_relaxed);
+        if (base == UINT64_MAX) {
+            const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - profile_.start).count();
+            if (t < profile_.detail_at_s)
+                return false;
+            uint64_t expected = UINT64_MAX;
+            profile_.detail_base.compare_exchange_strong(expected, frame);
+            base = profile_.detail_base.load(std::memory_order_relaxed);
+        }
+        return frame >= base && frame < base + profile_.detail_frames;
+    }
     bool frame_profile_shader_runs() const noexcept { return !profile_.shader_set.empty(); }
     bool frame_profile_matches_shader(uint64_t hash) const noexcept;
     bool frame_profile_drain_compute() const noexcept { return profile_.drain_compute; }
@@ -1240,6 +1264,7 @@ class VkDeviceContext {
     void destroy_present_ring();
     void produce_present_on_submit_worker(const std::shared_ptr<PresentPayload>& payload);
     void display_present_on_worker(DisplayItem& item);
+    void fg_pace_before_present(const DisplayItem& item);
     void wait_submit_seq(uint64_t target_seq);
     void wait_image_active_writers(Image* img);
     static constexpr uint8_t kPendUav = 1u << 0;
@@ -1284,6 +1309,11 @@ class VkDeviceContext {
     VkCommandBuffer record_profile_resets_locked(const AdmittedBatch& batch, uint32_t vk_q, uint64_t vk_serial);
     void flush_and_prepare_fixups(AdmittedBatch& batch, Retire& entry);
     void append_fixup_async_reader_waits_locked(FixupPlan& fixup, std::vector<VkSemaphoreSubmitInfo>& out_waits);
+    // DIAGNOSTIC (perf-frametime): GFX_WAIT_LOG writer (vk_submit_batch.cpp).
+    void waitdiag_write_line(uint64_t vk_serial, uint32_t vk_q, size_t segs, const char* flags,
+                             const std::vector<VkSemaphoreSubmitInfo>& waits, const VkSemaphore* mem_sem,
+                             const std::string& sigs, const uint64_t* peer_serial);
+    void waitdiag_flush();
     uint64_t compute_handoff_peer_wait_serial_locked(uint32_t vk_q, uint32_t qi, uint64_t covered,
                                                      const Image* const* imgs, size_t count) const noexcept;
     void record_peer_batch_meta_locked(uint32_t vk_q, uint64_t vk_serial, const uint64_t (&pass_mask)[4],
@@ -1884,11 +1914,14 @@ class VkDeviceContext {
     DebugLabels debug_labels_;
     NvPerf nvperf_;
     bool segment_marks_ = false; // debug labels or Nsight Perf ranges in recorded segments
-    void open_segment_marks_cold(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg, bool begin_range) const;
+    void open_segment_marks_cold(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg, bool begin_range, uint32_t pass,
+                                 uint64_t frame) const;
     void close_segment_marks_cold(VkCommandBuffer cb, bool end_range) const;
     void name_debug_objects() const;
     void check_batch_waits(uint32_t queue, const VkSubmitInfo2& info, bool posting = false) const;
     VkResult submit_family_batch(uint32_t home, VkSubmitInfo2 batch, const std::vector<BufferRun>& away);
+    VkResult submit_split_forks(uint32_t home, VkSubmitInfo2 batch, const std::vector<BufferRun>& away,
+                                const std::vector<vk_detail::SubmitBuffersState::SplitFork>& forks);
 
     // Asynchronous readback / frame-dump / screenshot writer & present staging buffer (opaque in vk_present.cpp).
     struct FrameDumpState;

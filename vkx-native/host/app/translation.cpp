@@ -191,6 +191,7 @@ void build_xlat_input(uint64_t hash, const void* bytes, uint64_t size, const gfx
     in.caps.vulkan_memory_model = ctx.vulkan_memory_model;
     in.caps.compute_shader_derivatives = ctx.compute_shader_derivatives;
     in.batched_compute_dispatch = ctx.batched_compute_dispatch;
+    in.mesh_split = ctx.mesh_split;
     if (!ctx.root_image_classes.empty()) {
         s.image_classes.reserve(ctx.root_image_classes.size());
         for (const gfx::ImageClassFact& f : ctx.root_image_classes)
@@ -325,6 +326,7 @@ bool finish_program_translation(uint64_t hash, const gfx::TranslationContext& ct
         out.workgroup[i] = d.workgroup[i];
     }
     out.full_subgroups = d.full_subgroups;
+    out.split_record_words = d.split_record_words;
     out.required_subgroup_size = d.required_subgroup_size;
     out.needs_uniform_control_flow = (d.extensions & xlat::ext_subgroup_uniform_control_flow) != 0;
     out.needs_image_int64_atomics = (d.extensions & xlat::ext_image_int64_atomics) != 0;

@@ -517,7 +517,7 @@ bool prepare_spirv_emit(const IrModule& ir, const Cfg& g, const EmitOptions& opt
             if (!fn.blocks.empty())
                 simplify_independent_exec_cfg(prep.ir_opt, fn.cfg, fn.cfg.order, fn.blocks[0], false, quad_model);
         (void)prove_fmul_fnz(prep.ir_opt, /*full_fp_proofs=*/false);
-        if (!opts.mesh_capture && prep.ir_opt.stage == Stage::mesh)
+        if (!opts.mesh_capture && !opts.mesh_split && prep.ir_opt.stage == Stage::mesh)
             hoist_guarded_mesh_exports(prep.ir_opt, opts);
         prep.used_ir_opt = true;
     }

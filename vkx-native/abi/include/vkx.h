@@ -11,7 +11,7 @@ extern "C" {
 
 /* The ABI version this library implements; nativ64 refuses a library whose major differs. */
 #define VKX_ABI_MAJOR 0
-#define VKX_ABI_MINOR 26
+#define VKX_ABI_MINOR 27
 
 /* (major << 16) | minor. */
 uint32_t vkx_abi_version(void);
@@ -202,7 +202,16 @@ typedef struct VkxStartConfig {
      * that size (or a half, quarter, eighth) as its own pass with the patch around that pixel read after it. */
     const char* capture_dir;
     const char* capture_watch;
+    /* 0.27. NVIDIA Reflex low-latency mode (VK_NV_low_latency2): VKX_LOW_LATENCY_ON (0, as before this field),
+     * VKX_LOW_LATENCY_OFF, VKX_LOW_LATENCY_BOOST. On holds each frame's work back so little is queued ahead of the
+     * card, for the shortest input delay; when the card is the limit that leaves it idle between frames at times,
+     * and Off gives those back as frame time at the cost of the queued frame's delay. */
+    uint32_t low_latency;
 } VkxStartConfig;
+
+#define VKX_LOW_LATENCY_ON 0
+#define VKX_LOW_LATENCY_OFF 1
+#define VKX_LOW_LATENCY_BOOST 2
 
 #define VKX_HDR_AUTO 0
 #define VKX_HDR_ON 1

@@ -43,7 +43,7 @@
 //! `LARP_FRAME_GENERATOR` (larp's MVFG; vkx's frame generation is DLSS's). The launcher has no
 //! Reflex setting: vkx's default (on) stays.
 
-use crate::device::{Dlss, HDR_MODES, HUD_CORNERS, HUD_LEVELS, Hud};
+use crate::device::{Dlss, HDR_MODES, HUD_CORNERS, HUD_LEVELS, Hud, REFLEX_MODES};
 use crate::patches::Switches;
 use std::ffi::{CString, c_char};
 
@@ -86,6 +86,9 @@ pub struct Settings {
     pub hud: Hud,
     /// HDR10 output (`NATIV64_VKX_HDR`), an index of [`HDR_MODES`]: vkx.h's `VKX_HDR_*`.
     pub hdr: u32,
+    /// NVIDIA Reflex low-latency mode (`NATIV64_VKX_REFLEX`), an index of [`REFLEX_MODES`]: vkx.h's
+    /// `VKX_LOW_LATENCY_*`.
+    pub reflex: u32,
     /// What did not map, said once per run.
     pub notes: Vec<String>,
 }
@@ -359,6 +362,7 @@ pub fn from_env_at(
     s.hud.corner = pick("NATIV64_VKX_HUD_CORNER", &HUD_CORNERS, &mut s.notes);
     s.hud.compile_notice = get("NATIV64_VKX_BUILD_NOTICE").as_deref().map(str::trim) != Some("off");
     s.hdr = pick("NATIV64_VKX_HDR", &HDR_MODES, &mut s.notes);
+    s.reflex = pick("NATIV64_VKX_REFLEX", &REFLEX_MODES, &mut s.notes);
     s
 }
 
@@ -885,6 +889,17 @@ mod tests {
         let s = env(&[("NATIV64_VKX_HDR", "maybe")]);
         assert_eq!(s.hdr, 0);
         assert!(s.notes.iter().any(|n| n.contains("NATIV64_VKX_HDR=maybe")), "{:?}", s.notes);
+    }
+
+    #[test]
+    fn reflex_is_on_off_or_boost() {
+        assert_eq!(env(&[]).reflex, 0);
+        for (v, mode) in [("on", 0), ("off", 1), ("boost", 2)] {
+            assert_eq!(env(&[("NATIV64_VKX_REFLEX", v)]).reflex, mode, "{v}");
+        }
+        let s = env(&[("NATIV64_VKX_REFLEX", "maybe")]);
+        assert_eq!(s.reflex, 0);
+        assert!(s.notes.iter().any(|n| n.contains("NATIV64_VKX_REFLEX=maybe")), "{:?}", s.notes);
     }
 
 }

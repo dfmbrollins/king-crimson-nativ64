@@ -211,6 +211,11 @@ void RootShell::declare_params(SpvEmitCtx& ctx, bool safe) {
     const uint32_t st = ctx.m.id();
     const bool nb_push = ctx.opts.native_buffer_caps.supports_zero_span();
     std::vector<uint32_t> fields = {st, ctx.t_u64, ctx.t_u64, arr};
+    const bool split_copy = ctx.opts.mesh_split >= 2 && ctx.ir.stage == Stage::mesh;
+    if (split_copy) { // the copy-mesh's own words: this draw's InstanceRecord address (64), the records' base (72)
+        fields.push_back(ctx.t_u64);
+        fields.push_back(ctx.t_u64);
+    }
     if (safe)
         fields.push_back(ctx.t_u64);
     if (nb_push) {
@@ -223,6 +228,12 @@ void RootShell::declare_params(SpvEmitCtx& ctx, bool safe) {
     ctx.m.member_decorate(st, 1, spv::DecOffset, {8});
     ctx.m.member_decorate(st, 2, spv::DecOffset, {16});
     uint32_t next_member = 3;
+    if (split_copy) {
+        ctx.m.member_decorate(st, next_member, spv::DecOffset, {64});
+        ctx.m.member_decorate(st, next_member + 1, spv::DecOffset, {72});
+        split_push_member = next_member;
+        next_member += 2;
+    }
     if (safe) {
         ctx.m.member_decorate(st, next_member, spv::DecOffset, {120});
         ctx.writer_cache[kShellPushSafeKey] = next_member++;

@@ -1,3 +1,6 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include "diag/diag.h"
 #include "diag/game_phases.h"
 #include "gfx/d3d12_pipelines_internal.h"
@@ -47,6 +50,17 @@ ComputeBuildOutcome compile_or_restore_compute(XsDevice* dev, uint64_t prog_hash
                                                std::chrono::steady_clock::duration& t_driver, bool record_pgo_sidecar,
                                                bool skip_restore) {
     ComputeBuildOutcome out{};
+    // DIAGNOSTIC (perf-frametime): GFX_PIPELINE_STATS_HASHES=<hex,...> compiles these programs fresh (no restore,
+    // no prewarm) with executable statistics captured and printed (vk_pipelines.cpp).
+    if (const char* list = std::getenv("GFX_PIPELINE_STATS_HASHES")) {
+        char want[24];
+        std::snprintf(want, sizeof want, "%016llx", static_cast<unsigned long long>(prog_hash));
+        if (std::strstr(list, want)) {
+            skip_restore = true;
+            allow_prewarm = false;
+            g_pipeline_stats_hash = prog_hash;
+        }
+    }
     if (__builtin_expect(is_program_passed_over(prog_hash), 0)) {
         out.refusal = "compute pipeline (device slot 62): no translated GPU program for " + identity + ": " +
                       kPassOverRefusalMessage;

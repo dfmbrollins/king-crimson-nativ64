@@ -593,6 +593,10 @@ struct Description {
     uint32_t extensions = 0;             // Extension bits
     uint32_t features = 0;               // Feature bits
     uint32_t vgprs = 0;                  // vector registers the program touches (highest + 1); for test shells
+    // Input::mesh_split: the words of one group's record (both phases; 0 otherwise): 1 allocation word, 128 primitive
+    // words, then 128 words per recorded output channel (struct-of-arrays by thread)
+    uint32_t split_record_words = 0;
+    std::vector<uint16_t> split_slots; // the recorded channels in record order: output target << 2 | channel
     // derivatives that may take a neighbour's launch leftover, at zero (lane_defined.cpp), and of them the exports
     // such a leftover reaches: where the rule can show on the screen
     uint32_t derivative_leftovers = 0, derivative_leftover_exports = 0;
@@ -749,6 +753,12 @@ struct Input {
     bool table_blocks = true;  // 5.12: scalar loads at constant offsets through the first three table arguments and
                                // the sampler-heap dword read the uniform blocks; false emits plain loads (the
                                // differential check). The compute shell always loads.
+    // Split geometry (GFX_SPLIT_GEOMETRY, perf-frametime): 1 = phase 1, the mesh program's body as a batched compute
+    // shader (the batched-compute ABI: per-draw root arguments from inst_table, groups from wg_map) that stores each
+    // group's allocation word, primitive words and the live output channels to a record at push byte 32; 2 = phase 2,
+    // a copy-mesh with the mesh shell's own output epilogue fed from that record (push bytes 64: this draw's
+    // InstanceRecord address; the records' base at its +104). 0 = off (the default).
+    uint8_t mesh_split = 0;
     bool mesh_capture = false; // tests: the mesh shell also stores what it outputs (stage_mesh.cpp, kMeshCapture*) at
                                // the address in specialization constants 1000 (low) and 1001 (high)
     bool device_flushes_denormals = false;   // section 6: true when the target Vulkan device was measured to flush f32

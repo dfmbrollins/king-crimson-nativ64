@@ -724,6 +724,7 @@ struct MeshShell final : RootShell {
     bool has_mem_writes = false;
     uint32_t wg_size = 128;                    // host LocalSize.x: 32, 64, or 128
     uint32_t v_index = 0, v_wg = 0, v_nwg = 0; // LocalInvocationIndex, WorkgroupId, NumWorkgroups
+    uint32_t v_split_inst = 0, v_split_group = 0; // Input::mesh_split == 1: the draw (instance) and its group
     uint32_t v_thread = 0;                     // console thread index t = it * wg_size + lid (Private, when packed)
     uint32_t v_alloc = 0;                      // the group's m0 (Workgroup)
     uint32_t v_prim = 0;                       // the invocation's primitive word (Private)
@@ -744,7 +745,8 @@ struct MeshShell final : RootShell {
     std::array<std::vector<DirectParamOut>, 64> d_param_outs; // indexed by p * 2 + h
 
     // Channels of param `p` that reach any live output (0xf when generic or mesh_capture is on).
-    uint32_t param_live_words(const SpvEmitCtx& ctx, uint32_t p) const {
+    // ignore_capture: the split record's own set (the same whether or not the test capture is also on).
+    uint32_t param_live_words(const SpvEmitCtx& ctx, uint32_t p, bool ignore_capture = false) const {
         if (!pm_ok || p >= 32)
             return 0xfu;
         const IrModule& ir = ctx.ir;
@@ -754,7 +756,7 @@ struct MeshShell final : RootShell {
                 const int16_t ei = c4[k];
                 if (ei < 0 || ir.osg[ei].system_value != 0)
                     continue;
-                if (!ctx.opts.prune_outputs || ctx.opts.mesh_capture)
+                if (!ctx.opts.prune_outputs || (ctx.opts.mesh_capture && !ignore_capture))
                     m |= 0xfu;
                 else
                     m |= ctx.opts.live_outputs.location_mask(
@@ -788,6 +790,8 @@ struct MeshShell final : RootShell {
     }
     // The group's number in the console's order: x fastest (the game's records count groups in x only).
     uint32_t group(SpvEmitCtx& ctx) {
+        if (ctx.opts.mesh_split == 1) // phase 1: the draw's own group, from the workgroup map (emit_split_main)
+            return ctx.m.op(spv::OpLoad, ctx.t_u32, {v_split_group});
         const uint32_t t3 = ctx.m.t_vec(ctx.t_u32, 3);
         const uint32_t wg = input(ctx, v_wg, t3, spv::BuiltInWorkgroupId);
         const uint32_t nwg = input(ctx, v_nwg, t3, 24 /* NumWorkgroups */);
@@ -889,7 +893,7 @@ struct MeshShell final : RootShell {
         has_mem_writes = has_shared_or_mem_writes(*ctx.program);
         wg_size = 128;
         const uint32_t pref = ctx.opts.mesh_preferred_workgroup ? ctx.opts.mesh_preferred_workgroup : 128u;
-        if (pref < 128u && !has_mem_writes && facts.sendmsg_in_first_32) {
+        if (ctx.opts.mesh_split != 1 && pref < 128u && !has_mem_writes && facts.sendmsg_in_first_32) {
             if (ctx.wave_mode == WaveMode::Independent)
                 wg_size = pref <= 32u ? 32u : 64u;
             else if (ctx.wave_mode == WaveMode::WorkgroupLockstep)
@@ -898,8 +902,12 @@ struct MeshShell final : RootShell {
         ctx.mesh_workgroup_size = wg_size;
         pm_ok = slot_map(ir, SlotSide::vertex_outputs, pm, pm_why);
         declare_params(ctx, needs_safe_address(*ctx.program));
-        if (!ctx.opts.mesh_capture && wg_size == 128)
+        if (!ctx.opts.mesh_capture && !ctx.opts.mesh_split && wg_size == 128)
             direct_out = plan_direct_out(ir, facts, pm, pm_ok);
+        if (ctx.opts.mesh_split == 1) {
+            v_split_inst = ctx.add_private_var(ctx.t_u32);
+            v_split_group = ctx.add_private_var(ctx.t_u32);
+        }
         if (wg_size < 128)
             v_thread = ctx.add_private_var(ctx.t_u32);
         if (!direct_out.active || !direct_out.uniform_alloc_val)
@@ -922,6 +930,14 @@ struct MeshShell final : RootShell {
     bool materialize_entry(SpvEmitCtx& ctx, ValueId id, const IrInst& ins) override {
         if (ins.op == Op::MaskEntry) { // every lane of the group is launched
             ctx.block_val[id] = !convergent(ctx) ? ctx.cbool(true) : ctx.c64(~0ull);
+            return true;
+        }
+        if (ctx.opts.mesh_split == 1 && entry_kind(ins.imm) == EntryKind::RootArg) {
+            const uint32_t idx = entry_index(ins.imm);
+            if (idx >= 12)
+                return ctx.fail(Reason::unsupported_form, ins, "a root argument past the parameter block's dwords");
+            const uint32_t inst = ctx.m.op(spv::OpLoad, ctx.t_u32, {v_split_inst});
+            ctx.block_val[id] = psb_load(ctx, inst_field(ctx, inst, 16u + 4u * idx));
             return true;
         }
         bool handled = false;
@@ -1528,11 +1544,282 @@ struct MeshShell final : RootShell {
         ctx.m.label(merge);
     }
 
+    // ---- Split geometry (Input::mesh_split; perf-frametime) -------------------------------------------------------
+    // Phase 1 (1) runs the program's body as a batched compute shader, one workgroup a console group, and stores what
+    // the mesh epilogue reads (the allocation word, each thread's primitive word, the live channels of its output
+    // copies) to a record; the copy-mesh (2, 3) loads those into the same copies in place of the body and runs the
+    // unchanged epilogue (OpSetMeshOutputsEXT, vertex(), primitive()), so its outputs are the original's bits.
+    //
+    // Records are compact (gate 28): a meshlet's record is exactly 1 + np + nv * S words (the allocation word, np
+    // primitive words, then each of the S recorded channels for nv vertices), bump-allocated by phase 1 from the
+    // stretch's pool, and the run's index table maps the group's flat number to its record's word offset. The draw's
+    // InstanceRecord: +96 the draw's first flat group, +100 the groups the run emitted (indirect_batch_prep), +104 the
+    // pool, +112 the run's index table. The pool: word 0 the bump counter, 1 its capacity in data words, 2-3 the host's
+    // counters (+16 groups that did not fit, +20 the largest end offset, +24 words recorded), data from byte 64. A group
+    // that did not fit (or past what the run emitted) has no record: the copy-mesh outputs nothing for it (2, tests
+    // only) or runs the program's own body in its place (3, the runtime's: exact, and with no extra draw).
+    uint32_t psb_addr_load(SpvEmitCtx& ctx, uint32_t addr) {
+        const uint32_t ptr = ctx.m.op(spv::OpConvertUToPtr, ctx.t_pu32_psb(), {addr});
+        const uint32_t mask = spv::MemAligned | (ctx.vulkan_memory_model ? spv::MemNonPrivatePointer : 0u);
+        return ctx.m.op(spv::OpLoad, ctx.t_u32, {ptr, mask, 4});
+    }
+    uint32_t psb_load(SpvEmitCtx& ctx, uint32_t addr) { return psb_addr_load(ctx, addr); }
+    void psb_store(SpvEmitCtx& ctx, uint32_t addr, uint32_t v) {
+        const uint32_t ptr = ctx.m.op(spv::OpConvertUToPtr, ctx.t_pu32_psb(), {addr});
+        const uint32_t mask = spv::MemAligned | (ctx.vulkan_memory_model ? spv::MemNonPrivatePointer : 0u);
+        ctx.m.op0(spv::OpStore, {ptr, v, mask, 4});
+    }
+    static constexpr uint32_t kSplitNoRecord = 0xffffffffu;
+    uint32_t psb_atomic(SpvEmitCtx& ctx, spv::Op op, uint32_t addr, uint32_t v) {
+        const uint32_t ptr = ctx.m.op(spv::OpConvertUToPtr, ctx.t_pu32_psb(), {addr});
+        return ctx.m.op(op, ctx.t_u32, {ptr, ctx.c32(spv::ScopeDevice), ctx.c32(0), v});
+    }
+    uint32_t addr_u64(SpvEmitCtx& ctx, uint32_t addr) { // the u64 at a 4-aligned address (two u32 loads)
+        return u64_of(ctx, psb_load(ctx, addr), psb_load(ctx, ctx.bin_op(spv::OpIAdd, ctx.t_u64, addr, ctx.c64(4))));
+    }
+    uint32_t add64(SpvEmitCtx& ctx, uint32_t a, uint64_t k) { return ctx.bin_op(spv::OpIAdd, ctx.t_u64, a, ctx.c64(k)); }
+    uint32_t u64_of(SpvEmitCtx& ctx, uint32_t lo, uint32_t hi) {
+        return ctx.bin_op(spv::OpBitwiseOr, ctx.t_u64, ctx.un_op(spv::OpUConvert, ctx.t_u64, lo),
+                          ctx.bin_op(spv::OpShiftLeftLogical, ctx.t_u64, ctx.un_op(spv::OpUConvert, ctx.t_u64, hi),
+                                     ctx.c32(32)));
+    }
+    // Phase 1's parameter block (the batched-compute ABI): bytes 16, 24, 32 (the root argument dwords 0-5) hold the
+    // instance table, the workgroup map and the records' base.
+    uint32_t split_push_u64(SpvEmitCtx& ctx, uint32_t dword) {
+        auto w = [&](uint32_t k) {
+            return ctx.m.op(spv::OpLoad, ctx.t_u32,
+                            {ctx.m.op(spv::OpAccessChain, ctx.m.t_ptr(spv::PushConstant, ctx.t_u32),
+                                      {ctx.v_push, ctx.c32(2 /* the argument dwords */), ctx.c32(k)})});
+        };
+        return u64_of(ctx, w(dword), w(dword + 1));
+    }
+    uint32_t inst_field(SpvEmitCtx& ctx, uint32_t inst, uint32_t byte_off) {
+        const uint32_t table = split_push_u64(ctx, 0);
+        const uint32_t off = ctx.bin_op(spv::OpShiftLeftLogical, ctx.t_u64, ctx.un_op(spv::OpUConvert, ctx.t_u64, inst),
+                                        ctx.c32(7)); // 128-byte InstanceRecord
+        return ctx.bin_op(spv::OpIAdd, ctx.t_u64, ctx.bin_op(spv::OpIAdd, ctx.t_u64, table, off), ctx.c64(byte_off));
+    }
+    // The recorded channels, in record order: pos0-3 whole, then each parameter register's live words.
+    std::vector<std::pair<uint32_t, uint32_t>> split_slots(const SpvEmitCtx& ctx) const {
+        std::vector<std::pair<uint32_t, uint32_t>> s;
+        for (uint32_t tgt = kPos0; tgt < kPos0 + 4; tgt++)
+            if (v_out[tgt])
+                for (uint32_t k = 0; k < 4; k++)
+                    s.push_back({tgt, k});
+        for (uint32_t p = 0; p < 32; p++)
+            if (v_out[kParam0 + p]) {
+                const uint32_t m = param_live_words(ctx, p, true);
+                for (uint32_t k = 0; k < 4; k++)
+                    if ((m >> k) & 1u)
+                        s.push_back({kParam0 + p, k});
+            }
+        return s;
+    }
+    uint32_t split_words(const SpvEmitCtx& ctx) const { return 1u + 128u + 128u * uint32_t(split_slots(ctx).size()); }
+    uint32_t rec_word(SpvEmitCtx& ctx, uint32_t rec, uint32_t word) {
+        return ctx.bin_op(spv::OpIAdd, ctx.t_u64, rec,
+                          ctx.bin_op(spv::OpShiftLeftLogical, ctx.t_u64, ctx.un_op(spv::OpUConvert, ctx.t_u64, word),
+                                     ctx.c32(2)));
+    }
+    uint32_t chan_ptr(SpvEmitCtx& ctx, uint32_t tgt, uint32_t k) {
+        return ctx.m.op(spv::OpAccessChain, ctx.m.t_ptr(spv::Private, out_ty[tgt]), {v_out[tgt], ctx.c32(k)});
+    }
+    uint32_t clamp_counts(SpvEmitCtx& ctx, uint32_t a, bool prims) {
+        const IrModule& ir = ctx.ir;
+        const uint32_t f = prims ? ctx.bin_op(spv::OpShiftRightLogical, ctx.t_u32, a, ctx.c32(12)) : a;
+        return ctx.glsl(38 /* UMin */, ctx.t_u32,
+                        {ctx.bin_op(spv::OpBitwiseAnd, ctx.t_u32, f, ctx.c32(0xfff)),
+                         ctx.c32(prims ? ir.mesh_max_primitives : ir.mesh_max_vertices)});
+    }
+
+    // The copy-mesh's body place (2, 3). A group with a record restores thread t's copies (and thread 0's allocation
+    // word) from it; a group without one outputs nothing (2) or runs the program's own body (3). Whether it has one is
+    // the group's alone (workgroup-uniform), so a barrier in the body stays in uniform control flow.
+    void split_restore(SpvEmitCtx& ctx, uint32_t t, uint32_t body_fn) {
+        const uint32_t u64 = ctx.t_u64, u32 = ctx.t_u32;
+        const uint32_t inst_rec = ctx.push_member(split_push_member, u64);
+        const uint32_t base = psb_load(ctx, add64(ctx, inst_rec, 96));
+        const uint32_t emitted = psb_load(ctx, add64(ctx, inst_rec, 100));
+        const uint32_t flat = ctx.bin_op(spv::OpIAdd, u32, base, group(ctx));
+        const uint32_t in_run = ctx.bin_op(spv::OpULessThan, ctx.t_bool, flat, emitted);
+        // the index entry (read at 0 for a group past the run's emitted, whose entry was never written)
+        const uint32_t index = addr_u64(ctx, add64(ctx, inst_rec, 112));
+        const uint32_t at = ctx.sel(u32, in_run, flat, ctx.c32(0));
+        const uint32_t off_raw = psb_load(ctx, rec_word(ctx, index, at));
+        const uint32_t off = ctx.sel(u32, in_run, off_raw, ctx.c32(kSplitNoRecord));
+        const uint32_t ok = ctx.bin_op(spv::OpINotEqual, ctx.t_bool, off, ctx.c32(kSplitNoRecord));
+        const uint32_t l_rec = ctx.m.id(), l_none = ctx.m.id(), merge = ctx.m.id();
+        ctx.m.op0(spv::OpSelectionMerge, {merge, 0});
+        ctx.m.op0(spv::OpBranchConditional, {ok, l_rec, l_none});
+        ctx.m.label(l_rec);
+        ctx.cur_gen++;
+        {
+            const uint32_t pool = addr_u64(ctx, add64(ctx, inst_rec, 104));
+            const uint32_t rec = add64(ctx, rec_word(ctx, pool, off), 64);
+            const uint32_t a = psb_load(ctx, rec);
+            if (v_alloc)
+                if_then(ctx, ctx.bin_op(spv::OpIEqual, ctx.t_bool, t, ctx.c32(0)), [&] { ctx.wg_store_u32(v_alloc, a); });
+            const uint32_t nv = clamp_counts(ctx, a, false), np = clamp_counts(ctx, a, true);
+            if (v_prim)
+                if_then(ctx, ctx.bin_op(spv::OpULessThan, ctx.t_bool, t, np), [&] {
+                    ctx.m.op0(spv::OpStore,
+                              {v_prim, psb_load(ctx, rec_word(ctx, rec, ctx.bin_op(spv::OpIAdd, u32, t, ctx.c32(1))))});
+                });
+            const auto slots = split_slots(ctx);
+            if (!slots.empty())
+                if_then(ctx, ctx.bin_op(spv::OpULessThan, ctx.t_bool, t, nv), [&] {
+                    const uint32_t first = ctx.bin_op(spv::OpIAdd, u32, ctx.bin_op(spv::OpIAdd, u32, np, ctx.c32(1)), t);
+                    for (size_t si = 0; si < slots.size(); si++) {
+                        const auto [tgt, k] = slots[si];
+                        const uint32_t w_at = ctx.bin_op(spv::OpIAdd, u32, first,
+                                                         ctx.bin_op(spv::OpIMul, u32, nv, ctx.c32(uint32_t(si))));
+                        const uint32_t w = psb_load(ctx, rec_word(ctx, rec, w_at));
+                        ctx.m.op0(spv::OpStore,
+                                  {chan_ptr(ctx, tgt, k), out_ty[tgt] == ctx.t_u32 ? w : ctx.bitcast(out_ty[tgt], w)});
+                    }
+                });
+        }
+        ctx.m.op0(spv::OpBranch, {merge});
+        ctx.m.label(l_none);
+        ctx.cur_gen++;
+        if (ctx.opts.mesh_split == 3)
+            ctx.m.op(spv::OpFunctionCall, ctx.t_void, {body_fn}); // in place: the original mesh body
+        else if (v_alloc)
+            if_then(ctx, ctx.bin_op(spv::OpIEqual, ctx.t_bool, t, ctx.c32(0)), [&] { ctx.wg_store_u32(v_alloc, ctx.c32(0)); });
+        ctx.m.op0(spv::OpBranch, {merge});
+        ctx.m.label(merge);
+        ctx.cur_gen++;
+    }
+    void body_or_restore(SpvEmitCtx& ctx, uint32_t body_fn, uint32_t t) {
+        if (ctx.opts.mesh_split >= 2)
+            split_restore(ctx, t, body_fn);
+        else
+            ctx.m.op(spv::OpFunctionCall, ctx.t_void, {body_fn});
+    }
+
+    // Phase 1's entry: a 128-invocation compute workgroup per console group of the batched run.
+    void emit_split_main(SpvEmitCtx& ctx, uint32_t body_fn) {
+        const IrModule& ir = ctx.ir;
+        const uint32_t u64 = ctx.t_u64, t3 = ctx.m.t_vec(ctx.t_u32, 3);
+        const uint32_t fn = open_main(ctx);
+        const uint32_t lid = local_index(ctx);
+        const bool need_lds_zero = ctx.v_lds && !ctx.lds_zero_initialized();
+        if (ctx.v_lds)
+            lds_zero(ctx, lid);
+        if (v_alloc)
+            if_then(ctx, ctx.bin_op(spv::OpIEqual, ctx.t_bool, lid, ctx.c32(0)),
+                    [&] { ctx.wg_store_u32(v_alloc, ctx.c32(0)); });
+        const uint32_t flat = ctx.m.op(spv::OpCompositeExtract, ctx.t_u32, {input(ctx, v_wg, t3, spv::BuiltInWorkgroupId), 0});
+        const uint32_t entry = ctx.bin_op(spv::OpIAdd, u64, split_push_u64(ctx, 2),
+                                          ctx.bin_op(spv::OpShiftLeftLogical, u64, ctx.un_op(spv::OpUConvert, u64, flat),
+                                                     ctx.c32(3)));
+        const uint32_t inst = ctx.bin_op(spv::OpBitwiseAnd, ctx.t_u32, psb_load(ctx, entry), ctx.c32(0xffffu));
+        ctx.m.op0(spv::OpStore, {v_split_inst, inst});
+        // the draw's own group: the run's workgroup less the draw's first (indirect_batch_prep's exclusive prefix,
+        // InstanceRecord byte 96), x fastest as the mesh launch numbers them
+        ctx.m.op0(spv::OpStore, {v_split_group, ctx.bin_op(spv::OpISub, ctx.t_u32, flat, psb_load(ctx, inst_field(ctx, inst, 96)))});
+        if (v_alloc || need_lds_zero)
+            barrier(ctx);
+        ctx.m.op0(spv::OpStore, {ctx.v_lane, ctx.bin_op(spv::OpBitwiseAnd, ctx.t_u32, lid, ctx.c32(63))});
+        if (ctx.v_wave_half)
+            ctx.m.op0(spv::OpStore, {ctx.v_wave_half,
+                                     ctx.bin_op(spv::OpBitwiseAnd, ctx.t_u32,
+                                                ctx.bin_op(spv::OpShiftRightLogical, ctx.t_u32, lid, ctx.c32(5)), ctx.c32(1))});
+        if (ctx.v_wave_idx)
+            ctx.m.op0(spv::OpStore, {ctx.v_wave_idx, wave_of(ctx, lid)});
+        ctx.m.op(spv::OpFunctionCall, ctx.t_void, {body_fn});
+        barrier(ctx);
+        const uint32_t a = v_alloc ? ctx.wg_load_u32(v_alloc) : ctx.c32(0);
+        const uint32_t nv = clamp_counts(ctx, a, false), np = clamp_counts(ctx, a, true);
+        const uint32_t words = split_words(ctx);
+        const auto slots = split_slots(ctx);
+        if (!v_alloc) {
+            IrInst none;
+            ctx.fail(Reason::unsupported_form, none, "split geometry: a mesh program without an allocation word");
+            return;
+        }
+        // Thread 0 allocates the meshlet's compact record once every thread has read the allocation word (v_alloc then
+        // carries the record's offset to the group).
+        const uint32_t size = ctx.bin_op(spv::OpIAdd, ctx.t_u32, ctx.bin_op(spv::OpIAdd, ctx.t_u32, np, ctx.c32(1)),
+                                         ctx.bin_op(spv::OpIMul, ctx.t_u32, nv, ctx.c32(uint32_t(slots.size()))));
+        const uint32_t pool = addr_u64(ctx, inst_field(ctx, inst, 104));
+        barrier(ctx);
+        if_then(ctx, ctx.bin_op(spv::OpIEqual, ctx.t_bool, lid, ctx.c32(0)), [&] {
+            const uint32_t old = psb_atomic(ctx, spv::OpAtomicIAdd, pool, size);
+            const uint32_t cap = psb_load(ctx, add64(ctx, pool, 4));
+            const uint32_t room = ctx.bin_op(spv::OpISub, ctx.t_u32, cap, ctx.glsl(38 /* UMin */, ctx.t_u32, {old, cap}));
+            const uint32_t fits = ctx.bin_op(spv::OpLogicalAnd, ctx.t_bool,
+                                             ctx.bin_op(spv::OpULessThanEqual, ctx.t_bool, old, cap),
+                                             ctx.bin_op(spv::OpULessThanEqual, ctx.t_bool, size, room));
+            const uint32_t off = ctx.sel(ctx.t_u32, fits, old, ctx.c32(kSplitNoRecord));
+            const uint32_t ctrs = addr_u64(ctx, add64(ctx, pool, 8));
+            if_then(ctx, fits, [&] {
+                psb_atomic(ctx, spv::OpAtomicUMax, add64(ctx, ctrs, 20), ctx.bin_op(spv::OpIAdd, ctx.t_u32, old, size));
+                psb_atomic(ctx, spv::OpAtomicIAdd, add64(ctx, ctrs, 24), size); // words recorded, all stretches
+                psb_atomic(ctx, spv::OpAtomicIAdd, add64(ctx, ctrs, 28), nv); // vertices recorded (accounting)
+                psb_atomic(ctx, spv::OpAtomicIAdd, add64(ctx, ctrs, 32), np); // primitives recorded
+            });
+            if_then(ctx, ctx.un_op(spv::OpLogicalNot, ctx.t_bool, fits), [&] {
+                psb_atomic(ctx, spv::OpAtomicIAdd, add64(ctx, ctrs, 16), ctx.c32(1));
+            });
+            psb_store(ctx, rec_word(ctx, addr_u64(ctx, inst_field(ctx, inst, 112)), flat), off);
+            ctx.wg_store_u32(v_alloc, off);
+        });
+        barrier(ctx);
+        const uint32_t off = ctx.wg_load_u32(v_alloc);
+        if_then(ctx, ctx.bin_op(spv::OpINotEqual, ctx.t_bool, off, ctx.c32(kSplitNoRecord)), [&] {
+            const uint32_t rec = add64(ctx, rec_word(ctx, pool, off), 64);
+            if_then(ctx, ctx.bin_op(spv::OpIEqual, ctx.t_bool, lid, ctx.c32(0)), [&] { psb_store(ctx, rec, a); });
+            if_then(ctx, ctx.bin_op(spv::OpULessThan, ctx.t_bool, lid, np), [&] {
+                psb_store(ctx, rec_word(ctx, rec, ctx.bin_op(spv::OpIAdd, ctx.t_u32, lid, ctx.c32(1))),
+                          v_prim ? ctx.m.op(spv::OpLoad, ctx.t_u32, {v_prim}) : ctx.c32(kCulled));
+            });
+            if (!slots.empty())
+                if_then(ctx, ctx.bin_op(spv::OpULessThan, ctx.t_bool, lid, nv), [&] {
+                    const uint32_t first =
+                        ctx.bin_op(spv::OpIAdd, ctx.t_u32, ctx.bin_op(spv::OpIAdd, ctx.t_u32, np, ctx.c32(1)), lid);
+                    for (size_t si = 0; si < slots.size(); si++) {
+                        const auto [tgt, k] = slots[si];
+                        const uint32_t x = ctx.m.op(spv::OpLoad, out_ty[tgt], {chan_ptr(ctx, tgt, k)});
+                        const uint32_t w_at = ctx.bin_op(spv::OpIAdd, ctx.t_u32, first,
+                                                         ctx.bin_op(spv::OpIMul, ctx.t_u32, nv, ctx.c32(uint32_t(si))));
+                        psb_store(ctx, rec_word(ctx, rec, w_at), out_ty[tgt] == ctx.t_u32 ? x : ctx.bitcast(ctx.t_u32, x));
+                    }
+                });
+        });
+        close_main(ctx, fn, 5 /* GLCompute */);
+        if (convergent(ctx)) {
+            ctx.m.extension("SPV_KHR_subgroup_uniform_control_flow");
+            ctx.m.capability(spv::CapGroupNonUniform);
+            spv::Module::put(ctx.m.modes, spv::OpExecutionMode, {fn, spv::ModeSubgroupUniformControlFlowKHR});
+        }
+        spv::Module::put(ctx.m.modes, spv::OpExecutionMode, {fn, spv::ModeLocalSize, 128u, 1, 1});
+        Description& D = ctx.desc;
+        describe_root(ctx, Stage::mesh);
+        for (int k = 0; k < 3; k++)
+            D.console_group[k] = ir.group[k];
+        D.workgroup[0] = 128;
+        D.workgroup[1] = D.workgroup[2] = 1;
+        D.shared_bytes = (ctx.v_lds ? ctx.lds_word_count() * 4 : 0) + 4 + ctx.xchg_shared_bytes();
+        if (convergent(ctx)) {
+            D.full_subgroups = true;
+            D.required_subgroup_size = ctx.wave_mode == WaveMode::WorkgroupLockstep ? 32u : uint32_t(ir.wave);
+            D.extensions |= ext_subgroup_uniform_control_flow;
+        }
+        D.split_record_words = words;
+        for (const auto& [tgt, k] : slots)
+            D.split_slots.push_back(uint16_t(tgt << 2 | k));
+    }
+
     void emit_main(SpvEmitCtx& ctx, uint32_t body_fn) override {
         const IrModule& ir = ctx.ir;
         if (!ir.mesh_max_vertices || !ir.mesh_max_primitives) {
             IrInst none;
             ctx.fail(Reason::unsupported_stage, none, "a mesh program without PSV0's output limits");
+            return;
+        }
+        if (ctx.opts.mesh_split == 1) {
+            emit_split_main(ctx, body_fn);
             return;
         }
         const uint32_t fn = open_main(ctx);
@@ -1555,7 +1842,7 @@ struct MeshShell final : RootShell {
                                       ctx.bin_op(spv::OpShiftRightLogical, ctx.t_u32, lid, ctx.c32(5)), ctx.c32(1))});
             if (ctx.v_wave_idx)
                 ctx.m.op0(spv::OpStore, {ctx.v_wave_idx, wave_of(ctx, lid)});
-            ctx.m.op(spv::OpFunctionCall, ctx.t_void, {body_fn});
+            body_or_restore(ctx, body_fn, lid);
             if (direct_out.active) {
                 const uint32_t nv = ctx.m.op(spv::OpLoad, ctx.t_u32, {v_nv});
                 const uint32_t np = ctx.m.op(spv::OpLoad, ctx.t_u32, {v_np});
@@ -1625,7 +1912,15 @@ struct MeshShell final : RootShell {
                 if (v_out[tgt])
                     ctx.m.op0(spv::OpStore,
                               {v_out[tgt], ctx.m.intern(46 /* OpConstantNull */, {ctx.m.t_vec(out_ty[tgt], 4)}, true)});
-            ctx.m.op(spv::OpFunctionCall, ctx.t_void, {body_fn});
+            body_or_restore(ctx, body_fn, t);
+            // The block that branches to set_mg (the phis below name it): the restore's branches end in a block of
+            // their own, the body call stays in `body`.
+            uint32_t body_end = body;
+            if (ctx.opts.mesh_split >= 2) {
+                body_end = ctx.m.id();
+                ctx.m.op0(spv::OpBranch, {body_end});
+                ctx.m.label(body_end);
+            }
             const uint32_t is0 = ctx.bin_op(spv::OpIEqual, ctx.t_bool, it, ctx.c32(0));
             ctx.m.op0(spv::OpSelectionMerge, {set_mg, 0});
             ctx.m.op0(spv::OpBranchConditional, {is0, set_yes, set_mg});
@@ -1653,10 +1948,10 @@ struct MeshShell final : RootShell {
             ctx.m.op0(spv::OpBranch, {set_mg});
             ctx.m.label(set_mg);
             if (want_cap)
-                spv::Module::put(ctx.m.code, spv::OpPhi, {ctx.t_u32, a_out, a0, set_yes, a_in, body});
-            spv::Module::put(ctx.m.code, spv::OpPhi, {ctx.t_u32, nv_out, nv0, set_yes, nv_in, body});
-            spv::Module::put(ctx.m.code, spv::OpPhi, {ctx.t_u32, np_out, np0, set_yes, np_in, body});
-            spv::Module::put(ctx.m.code, spv::OpPhi, {ctx.t_u32, iters_out, needed_iters, set_yes, iters_in, body});
+                spv::Module::put(ctx.m.code, spv::OpPhi, {ctx.t_u32, a_out, a0, set_yes, a_in, body_end});
+            spv::Module::put(ctx.m.code, spv::OpPhi, {ctx.t_u32, nv_out, nv0, set_yes, nv_in, body_end});
+            spv::Module::put(ctx.m.code, spv::OpPhi, {ctx.t_u32, np_out, np0, set_yes, np_in, body_end});
+            spv::Module::put(ctx.m.code, spv::OpPhi, {ctx.t_u32, iters_out, needed_iters, set_yes, iters_in, body_end});
             if (want_cap)
                 capture(ctx, t, grp, a_out);
             if_then(ctx, ctx.bin_op(spv::OpULessThan, ctx.t_bool, t, nv_out), [&] { vertex(ctx, t); });
@@ -1701,6 +1996,11 @@ struct MeshShell final : RootShell {
             D.extensions |= ext_subgroup_uniform_control_flow;
         }
         D.extensions |= ext_mesh_shader;
+        if (ctx.opts.mesh_split >= 2) {
+            D.split_record_words = split_words(ctx);
+            for (const auto& [tgt, k] : split_slots(ctx))
+                D.split_slots.push_back(uint16_t(tgt << 2 | k));
+        }
     }
 };
 
@@ -1711,7 +2011,7 @@ std::unique_ptr<StageShell> make_mesh_shell() {
 }
 
 void hoist_guarded_mesh_exports(IrModule& ir, const EmitOptions& opts) {
-    if (opts.mesh_capture || ir.stage != Stage::mesh || !ir.outlined.empty() || !has_shared_or_mem_writes(ir) ||
+    if (opts.mesh_capture || opts.mesh_split || ir.stage != Stage::mesh || !ir.outlined.empty() || !has_shared_or_mem_writes(ir) ||
         ir.rpo.empty())
         return;
 

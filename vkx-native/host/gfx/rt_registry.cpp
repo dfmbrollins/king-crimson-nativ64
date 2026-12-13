@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 
 namespace host::gfx {
 
@@ -780,12 +781,65 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
             {0x6fu, 0x6fu, 0x7cu}, // async compute 0x6f vs q0 0x70..0x7c
         };
 
+        // DIAGNOSTIC (perf-frametime): GFX_RT_POOL_BACKWARD_WINDOWS=1 adds the earlier universal-queue phases the game
+        // lets async work overlap (it releases ped-skinning 0x20 with previous-frame cells, so it can run from the
+        // frame start; 0x6f follows q2's in-order chain behind 0x50). Only removes sharing; the hand-off rule stays.
+        static constexpr RtPlanAsyncOverlapWindow kBackwardWindows[] = {
+            {0x20u, 0x21u, 0x28u},
+            {0x29u, 0x29u, 0x3cu},
+            {0x31u, 0x31u, 0x3cu},
+            {0x52u, 0x53u, 0x7cu},
+            {0x58u, 0x58u, 0x7cu},
+            {0x6fu, 0x6fu, 0x7cu},
+            {0x20u, 0x20u, 0x28u, 0x00u}, // 0x20 released by previous-frame cells: overlaps q0 from the frame start
+            {0x6fu, 0x6fu, 0x7cu, 0x51u}, // 0x6f runs behind q2's in-order chain (after q0 0x50): overlaps q0 0x51..
+        };
+        static const bool backward_windows = [] {
+            const char* v = std::getenv("GFX_RT_POOL_BACKWARD_WINDOWS");
+            return v && v[0] == '1';
+        }();
         const uint64_t gran = ctx->buffer_image_granularity();
         const uint32_t dev_local_mask = ctx->device_local_memory_type_mask();
-        RtPlanResult plan =
-            plan_rt_pool(plan_inputs, gran, dev_local_mask, kTitleViSubSchedules, kTitleViAsyncOverlapWindows);
+        std::span<const RtPlanAsyncOverlapWindow> windows = kTitleViAsyncOverlapWindows;
+        RtPlanResult plan = plan_rt_pool(plan_inputs, gran, dev_local_mask, kTitleViSubSchedules, windows);
+        if (backward_windows) {
+            const uint64_t base_bytes = plan.total_planned_bytes;
+            const uint32_t base_aliased = plan.aliased_image_count;
+            RtPlanResult ext = plan_rt_pool(plan_inputs, gran, dev_local_mask, kTitleViSubSchedules, kBackwardWindows);
+            const char* ext_bad = nullptr;
+            const bool ext_ok =
+                verify_rt_pool_plan(plan_inputs, ext, gran, &ext_bad, kTitleViSubSchedules, kBackwardWindows) &&
+                verify_rt_pool_plan(plan_inputs, ext, gran, &ext_bad, kTitleViSubSchedules, kTitleViAsyncOverlapWindows);
+            std::fprintf(stderr,
+                         "[gfx] rtplan: pool=%u items=%zu backward_windows=%s base_bytes=%llu ext_bytes=%llu "
+                         "base_aliased=%u ext_aliased=%u%s%s\n",
+                         pool_index, plan_inputs.size(), ext_ok ? "on" : "REJECTED(fallback to base)",
+                         static_cast<unsigned long long>(base_bytes),
+                         static_cast<unsigned long long>(ext.total_planned_bytes), base_aliased,
+                         ext.aliased_image_count, ext_ok ? "" : " why=", ext_ok ? "" : (ext_bad ? ext_bad : "?"));
+            if (ext_ok) {
+                plan = std::move(ext);
+                windows = kBackwardWindows;
+            }
+        }
+        if (const char* dump = std::getenv("GFX_RT_PLAN_LOG")) {
+            if (FILE* f = std::fopen(dump, "a")) {
+                std::fprintf(f, "# pool=%u items=%zu planned_bytes=%llu\n", pool_index, plan_inputs.size(),
+                             static_cast<unsigned long long>(plan.total_planned_bytes));
+                for (size_t i = 0; i < plan_inputs.size() && i < plan.placements.size(); ++i) {
+                    const RtPlanPlacement& pl = plan.placements[i];
+                    std::fprintf(f, "%zu\t%llu\t%d\t%d\t%u\t%u\t%u\t%llu\t%llu\t%d\t%zu\n", i,
+                                 static_cast<unsigned long long>(bind_items[i].image ? bind_items[i].image->image_id : 0),
+                                 int(bind_items[i].is_buffer), int(plan_inputs[i].has_lifetime),
+                                 plan_inputs[i].first_phase, plan_inputs[i].last_phase, pl.group_index,
+                                 static_cast<unsigned long long>(pl.offset), static_cast<unsigned long long>(pl.size),
+                                 int(pl.shares_memory), pl.alias_input_indices.size());
+                }
+                std::fclose(f);
+            }
+        }
         const char* bad = nullptr;
-        if (!verify_rt_pool_plan(plan_inputs, plan, gran, &bad, kTitleViSubSchedules, kTitleViAsyncOverlapWindows)) {
+        if (!verify_rt_pool_plan(plan_inputs, plan, gran, &bad, kTitleViSubSchedules, windows)) {
             char msg[256];
             std::snprintf(msg, sizeof msg, "RT pool %u plan verification failed: %s", pool_index, bad ? bad : "?");
             stop_loudly(msg, 0);

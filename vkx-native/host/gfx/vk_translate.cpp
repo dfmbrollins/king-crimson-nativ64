@@ -488,6 +488,26 @@ void Translator::reset_for_begin() {
     cur_sig_[0] = cur_sig_[1] = nullptr;
     table_chunks_.clear();
     table_used_ = RootTableArena::kChunkBytes;
+    split_open_ = false; // perf-frametime: split geometry state is per recording
+    split_seg_ = UINT32_MAX;
+    split_stretches_ = 0;
+    split_last_disp_key_ = 0;
+    split_cut_pending_ = false;
+    split_cull_seg_ = UINT32_MAX;
+    split_cull_dirty_ = false;
+    split_uav_pso_ = nullptr;
+    split_gfx_root_uav_ = false;
+    zc_retire();
+    zc_ = {};
+    // positions are this list's own (the recorder lives as long as its command list, which the game reuses): seeding
+    // the dispatch-history signature with it keeps another list with the same dispatches from arming a prologue
+    zc_sig_ = (uint64_t(reinterpret_cast<uintptr_t>(this)) * 0x9e3779b97f4a7c15ull) | 1u;
+    zc_last_disp_sig_ = zc_run_key_ = zc_pending_sig_ = 0;
+    zc_pending_ = zc_img_written_ = false;
+    zc_keys_.clear();
+    zc_sf_pso_ = nullptr;
+    split_pre_ = VK_NULL_HANDLE;
+    split_groups_.clear();
     binder_ = nullptr;
     last_pushed_zero_span_addr_ = 0;
     last_pushed_heap_words_valid_ = false;
@@ -647,7 +667,7 @@ void Translator::ensure_recording_started() {
 
     const bool full_armed = ctx_.frame_profile_armed(profile_frame_);
     profile_lists_ = full_armed || ctx_.frame_profile_list_close_armed(profile_frame_);
-    profiling_ = full_armed && !ctx_.frame_profile_lists_only();
+    profiling_ = full_armed && (!ctx_.frame_profile_lists_only() || ctx_.frame_profile_detail(profile_frame_));
     profile_barriers_ = full_armed && ctx_.frame_profile_barriers();
     profile_shader_runs_ = full_armed && ctx_.frame_profile_shader_runs();
     profile_list_only_ = profile_lists_ && !profiling_ && !profile_barriers_ && !profile_shader_runs_;
@@ -702,7 +722,9 @@ void Translator::ensure_cb_open() {
         stop_close("vkBeginCommandBuffer failed");
     rec_->segments[seg_idx_].cmd = cmd_;
     cb_open_ = true;
-    ctx_.open_segment_marks(cmd_, rec_->diag_rec_id, seg_idx_);
+    ctx_.open_segment_marks(cmd_, rec_->diag_rec_id, seg_idx_, true, cur_pass_id_, rec_->closed_frame);
+    pass_label_open_ = false; // DIAGNOSTIC (perf-frametime)
+    label_pass_ = 0xFFFF;
     write_owed_crumb_zero();
     if (seg_idx_ == 0 && rec_->timestamps_reset_hint && !rec_->timestamp_pools.empty()) {
         // Steady state: reset the queries the last translation wrote up front, outside rendering, so WriteTimestamp

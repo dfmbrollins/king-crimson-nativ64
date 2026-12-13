@@ -125,6 +125,7 @@ struct EmitOptions {
     bool loop_guard_faults = false;
     bool unwritten_sampler_faults = false; // Input::unwritten_sampler_faults
     bool mesh_capture = false;
+    uint8_t mesh_split = 0; // Input::mesh_split (1 phase-1 compute, 2 copy-mesh)
     bool reuse_ray_query = false;
     bool auto_cbv_ubo = false;
     std::span<const CbvUboFact> cbv_ubo_slots;

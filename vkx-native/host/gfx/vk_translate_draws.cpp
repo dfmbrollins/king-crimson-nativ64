@@ -1157,6 +1157,15 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
         note_work(false);
         return;
     }
+    // perf-frametime: split geometry (GFX_SPLIT_GEOMETRY): cut the segment before the stretch's first draw binds.
+    const bool zerocut = __builtin_expect(info_.split != nullptr, 0) && split_zerocut_mode();
+    bool split_draw = zerocut ? zc_draw(c, stride)
+                              : __builtin_expect(info_.split != nullptr, 0) && split_eligible(c, stride);
+    if (split_draw && !zerocut) {
+        split_open_stretch();
+        if (split_cut_only_mode()) // GFX_SPLIT_CUT_ONLY: the cut alone, the draw stays whole
+            split_draw = false;
+    }
     flush_ms_run_if_active();
     bind_arguments(false);
     if (const uint64_t keys = uint64_t(info_.root_key) << 32 | binder_->bound_key(false); keys != key_checked_) {
@@ -1190,7 +1199,13 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
         ind_stride = p.stride;
     }
 
-    prepare_graphics_draw_pipeline();
+    if (split_draw) {
+        if (__builtin_expect(!heaps_bound_, 0))
+            bind_descriptor_heaps();
+        bind_guest_pipeline(false, info_.split->copy);
+    } else {
+        prepare_graphics_draw_pipeline();
+    }
     record_graphics_uav_writes();
     record_pool_desc_scan(false, "ExecuteIndirect(Mesh)");
     VkQueryPool prof_qp = VK_NULL_HANDLE;
@@ -1217,8 +1232,16 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
         apply_draw_state(&at, topology_, false);
     st_.dirty |= input_assembly;
     flush_deferred_queries_in_rendering();
-    const bool can_coalesce = !capturing_ && !profiling_ && !sentinel_on_ && !ctx_.cmd_set_checkpoint_nv() &&
-                              active_queries_ == 0 && !crumbs_;
+    if (split_draw) { // the copy-mesh's words: this draw's InstanceRecord and its group's records (push 64, 72)
+        uint64_t words[2];
+        if (zerocut)
+            zc_add_draw(*info_.split, ind_bda, words);
+        else
+            split_add_draw(*info_.split, ind_bda, words);
+        push_data(64, words, 8);
+    }
+    const bool can_coalesce = !split_draw && !capturing_ && !profiling_ && !sentinel_on_ &&
+                              !ctx_.cmd_set_checkpoint_nv() && active_queries_ == 0 && !crumbs_;
     if (__builtin_expect(prof_qp != VK_NULL_HANDLE, 0)) {
         flush_indirect_draw_run_if_active();
         const uint32_t idx = prof_q % Recording::kProfileTsPerPool;
@@ -1292,6 +1315,10 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
             end_rendering();
     }
     ++stats_.draws;
+    if (split_draw) { // push bytes 64..79 were overwritten: re-push whole blocks next time
+        known_push_bytes_ = 0;
+        binder_->invalidate_pushed();
+    }
     note_indirect_read(c->arg_address, args, span);
     if (depth_written_img)
         invalidate_twin_depth_seed(depth_written_img);

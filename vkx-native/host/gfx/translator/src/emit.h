@@ -49,6 +49,7 @@ struct EmitInput {
     bool structure_only = false; // the control-flow-only module: every block empty, each branch on an opaque bit
     bool table_blocks = false;   // 5.12's uniform blocks (Input::table_blocks)
     bool mesh_capture = false;   // Input::mesh_capture
+    uint8_t mesh_split = 0;      // Input::mesh_split
     bool device_flushes_denormals = false;               // section 6: Input::device_flushes_denormals
     bool device_fma = false;                             // Input::device_fma
     bool device_float16 = false;                         // Input::device_float16

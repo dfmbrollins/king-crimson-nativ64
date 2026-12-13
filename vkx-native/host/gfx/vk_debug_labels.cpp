@@ -1,3 +1,4 @@
+#include <mutex>
 #include "gfx/vk_debug_labels.h"
 
 #include <cstdarg>
@@ -70,13 +71,33 @@ void DebugLabels::set_commands_for_test(PFN_vkCmdBeginDebugUtilsLabelEXT begin, 
 }
 
 // ---------------------------------------------------------------- the device's marks
-void VkDeviceContext::open_segment_marks_cold(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg,
-                                              bool begin_range) const {
+void VkDeviceContext::open_segment_marks_cold(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg, bool begin_range,
+                                              uint32_t pass, uint64_t frame) const {
     char name[40];
     std::snprintf(name, sizeof name, "list r%u s%u", rec_id, seg);
     debug_labels_.begin(cb, "%s", name);
-    if (begin_range && nvperf_.ranges())
-        nvperf_.push_range(cb, name);
+    if (begin_range && nvperf_.ranges()) {
+        // Stable across frames (perf-frametime): p<pass>#<n>, n counting the pass's segments recorded in this frame.
+        static std::mutex mu;
+        static uint64_t at_frame = ~uint64_t(0);
+        static uint32_t count[257];
+        const uint32_t p = pass < 256u ? pass : 256u;
+        uint32_t n;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (frame != at_frame) {
+                std::memset(count, 0, sizeof count);
+                at_frame = frame;
+            }
+            n = count[p]++;
+        }
+        char stable[40];
+        if (p < 256u)
+            std::snprintf(stable, sizeof stable, "p%u#%u", p, n);
+        else
+            std::snprintf(stable, sizeof stable, "pX#%u", n);
+        nvperf_.push_range(cb, stable);
+    }
 }
 
 void VkDeviceContext::close_segment_marks_cold(VkCommandBuffer cb, bool end_range) const {

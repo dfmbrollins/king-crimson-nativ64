@@ -544,6 +544,15 @@ struct Recording {
         // and sets it back to true whenever any work op runs with an unset/out-of-range pass ID (>= 256).
         uint64_t pass_mask[4]{};
         bool has_unknown_pass = true;
+        // Split geometry (perf-frametime): a prologue submitted right before `cmd` (same family): the stretch's
+        // compaction, phase-1 compute and the compute -> mesh barrier, recorded while `cmd`'s render pass replays.
+        VkCommandBuffer pre_cmd = VK_NULL_HANDLE;
+        // Async split (gate 28): `pre_cmd` is a compute-family buffer the submitter runs on the compute queue, forked
+        // right after the segment carrying fork id `pre_fork_id` (the culling's, split_fork_id) and joined before
+        // `cmd`; with that segment not in the batch, it runs in line as an other-family run instead.
+        bool pre_async = false;
+        uint32_t pre_fork_id = 0;
+        uint32_t split_fork_id = 0; // this segment ends right after a learned culling dispatch (0: not)
     };
     std::vector<Segment> segments;
     // List slot 62 & raw-backing `gfxTextureReadback_Copy` texture readbacks recorded in this list: GPU copies into
@@ -994,6 +1003,9 @@ std::string format_map_wait_stats(const SubmitStats& s);
 RtManager::Stats rt_manager_stats_lockfree(const RtManager& rt) noexcept;
 std::string format_rt_manager_stats(const RtManager::Stats& s);
 std::string format_rt_manager_stats_lockfree(const RtManager& rt);
+std::string format_rt_diag(); // DIAGNOSTIC (perf-frametime)
+uint64_t diag_handoff_splits() noexcept; // DIAGNOSTIC (perf-frametime)
+inline thread_local uint64_t g_pipeline_stats_hash = 0; // DIAGNOSTIC (perf-frametime)
 
 // Vulkan format compatibility classes (Vulkan spec "Format Compatibility Classes"): each BC compression family is its
 // own class (e.g. BC3 != BC7, BC1 != BC4), while uncompressed color formats group by texel byte size.

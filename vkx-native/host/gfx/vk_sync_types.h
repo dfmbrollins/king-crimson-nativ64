@@ -231,6 +231,15 @@ struct SubmitBuffersState {
     std::vector<Image*> scratch_cpu_read_images;
     uint64_t family_bridge_value[kMaxQueues]{};
     VkSemaphore family_bridge[kMaxQueues]{};
+    // Split geometry's async prologues (perf-frametime, gate 28): forked onto the compute queue after the command
+    // buffer index `fork_at` (the culling segment's end) and joined before `join_at` (the stretch's segment).
+    struct SplitFork {
+        uint32_t fork_at = 0, join_at = 0;
+        VkCommandBuffer pre = VK_NULL_HANDLE;
+    };
+    std::vector<SplitFork> split_forks; // the batch being assembled
+    VkSemaphore split_sem[2]{};         // timelines: [0] graphics -> compute (fork), [1] compute -> graphics (join)
+    uint64_t split_sem_value[2]{};
 };
 
 // Submit-worker FIFO queue, park/unpark coordination, and sequence tracking.

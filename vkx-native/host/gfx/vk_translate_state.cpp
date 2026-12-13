@@ -650,6 +650,8 @@ void Translator::cmd_set_root_table(bool compute, uint32_t index, uint64_t handl
 
 void Translator::cmd_set_root_view(bool compute, uint32_t kind, uint32_t index, uint64_t va) {
     any_commands_ = true;
+    if (!compute && kind == 2u) // a graphics root UAV: draws may write through it (split geometry's async window)
+        split_gfx_root_uav_ = true;
     if (!compute)
         flush_cs_run_if_active();
     if (__builtin_expect(cur_sig_[compute] != nullptr, 1)) {
@@ -964,9 +966,13 @@ void DirectRecorder::cmd_set_render_pass_id(uint16_t pass_id) {
     impl_->cmd_set_render_pass_id(pass_id);
 }
 void DirectRecorder::cmd_barrier(const CmdBarrier& b) {
+    if (__builtin_expect(Translator::split_zerocut_mode(), 0))
+        impl_->split_note_barrier();
     impl_->cmd_barrier(b);
 }
 void DirectRecorder::cmd_image_barrier(const CmdImageBarrier& b) {
+    if (__builtin_expect(Translator::split_zerocut_mode(), 0))
+        impl_->split_note_barrier();
     impl_->cmd_image_barrier(b);
 }
 void DirectRecorder::cmd_note_card_writes(uint64_t va, uint64_t bytes) {

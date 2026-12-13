@@ -37,11 +37,12 @@ inline bool async_windows_conflict(const RtPlanInput& a, const RtPlanInput& b,
     for (const RtPlanAsyncOverlapWindow& w : async_windows) {
         if (w.overlap_last <= w.async_last)
             continue;
+        const uint32_t ov_first = (w.overlap_first == UINT32_MAX) ? w.async_first : w.overlap_first;
         const bool a_in_async = intervals_overlap(a.first_phase, a.last_phase, w.async_first, w.async_last);
         const bool b_in_async = intervals_overlap(b.first_phase, b.last_phase, w.async_first, w.async_last);
-        if (a_in_async && intervals_overlap(b.first_phase, b.last_phase, w.async_first, w.overlap_last))
+        if (a_in_async && intervals_overlap(b.first_phase, b.last_phase, ov_first, w.overlap_last))
             return true;
-        if (b_in_async && intervals_overlap(a.first_phase, a.last_phase, w.async_first, w.overlap_last))
+        if (b_in_async && intervals_overlap(a.first_phase, a.last_phase, ov_first, w.overlap_last))
             return true;
     }
     return false;

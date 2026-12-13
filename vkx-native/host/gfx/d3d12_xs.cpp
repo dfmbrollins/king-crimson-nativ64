@@ -1,3 +1,4 @@
+#include <thread>
 #include "diag/diag.h"
 #include "gfx/d3d12_xs_internal.h"
 #include "gfx/pipeline_capture.h"
@@ -665,8 +666,52 @@ GFX_MS_ABI int32_t device_set_frame_interval(XsDevice* self, void*, uint32_t per
 GFX_MS_ABI int32_t device_schedule_frame_event(XsDevice* self, uint32_t type, uint32_t offset, void*, uint32_t flags) {
     return self->pacing->schedule_frame_event(type, offset, flags);
 }
+namespace {
+// DIAGNOSTIC (perf-frametime): GFX_INJECT_STALL=<s>:<ms>[,<s>:<ms>...] blocks the game thread once at simulation
+// origin when the run clock passes <s>, reproducing a recorded hitch (benchmark walk replay only).
+struct InjectedStall {
+    double at_s;
+    uint32_t ms;
+};
+std::vector<InjectedStall> parse_injected_stalls() {
+    std::vector<InjectedStall> out;
+    if (const char* v = std::getenv("GFX_INJECT_STALL")) {
+        std::string text(v);
+        size_t pos = 0;
+        while (pos < text.size()) {
+            const size_t end = std::min(text.find(',', pos), text.size());
+            double at = 0;
+            unsigned ms = 0;
+            if (std::sscanf(text.substr(pos, end - pos).c_str(), "%lf:%u", &at, &ms) == 2 && at > 0 && ms > 0 &&
+                ms <= 5000)
+                out.push_back({at, ms});
+            pos = end + 1;
+        }
+    }
+    return out;
+}
+} // namespace
+void diag_maybe_inject_stall() {
+    static const std::vector<InjectedStall> stalls = parse_injected_stalls();
+    static std::mutex mu;
+    std::unique_lock<std::mutex> lk(mu);
+    static size_t next = 0;
+    if (next >= stalls.size())
+        return;
+    const double now_s = double(diag::now_us()) * 1e-6;
+    if (now_s < stalls[next].at_s)
+        return;
+    const uint32_t ms = stalls[next].ms;
+    std::fprintf(stderr, "[gfx] injected stall %u ms at %.3f s\n", ms, now_s);
+    ++next;
+    lk.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
 GFX_MS_ABI int32_t device_wait_frame_event(XsDevice* self, uint32_t type, uint32_t timeout, void*, uint32_t flags,
                                            uint64_t* token) {
+    if (type == 0)
+        diag_maybe_inject_stall(); // DIAGNOSTIC (perf-frametime)
     // Frame-rate cap pacing lives at simulation origin (phase 0x0b or blocking WaitFrameEventX(0)) whether Reflex is
     // on or off. When Reflex is active without phase 0x0b, vkLatencySleepNV handles the wait; when phase 0x0b already
     // owns sim-origin pacing, issue the token without double-sleeping; otherwise wait_frame_event(0) sleeps on the

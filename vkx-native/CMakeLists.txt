@@ -204,7 +204,13 @@ endforeach()
 add_custom_target(vkx_glsl DEPENDS ${VKX_GLSL_OUT})
 
 file(GLOB VKX_GFX_SOURCES CONFIGURE_DEPENDS ${G}/*.cpp ${G}/textures/*.cpp)
-list(REMOVE_ITEM VKX_GFX_SOURCES ${G}/vk_nvperf_sdk.cpp) # needs the Nsight Perf SDK
+# GPU counters (vk_nvperf_sdk.cpp) need the Nsight Perf SDK's headers: -DVKX_NVPERF_SDK_DIR=<extracted SDK> (NvPerf/include
+# and Samples/NvPerfUtility/include). The host library is dlopened at run time from VKX_NVPERF_LIB_DIR (GFX_NVPERF_DIR).
+set(VKX_NVPERF_SDK_DIR "" CACHE PATH "Nsight Perf SDK root (enables GFX_NVPERF counters)")
+set(VKX_NVPERF_LIB_DIR "" CACHE PATH "directory holding libnvperf_grfx_host.so (default for GFX_NVPERF_DIR)")
+if(NOT VKX_NVPERF_SDK_DIR)
+    list(REMOVE_ITEM VKX_GFX_SOURCES ${G}/vk_nvperf_sdk.cpp) # needs the Nsight Perf SDK
+endif()
 add_library(vkx_gfx OBJECT ${VKX_GFX_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_gfx.cpp
     ${H}/app/shipped.cpp ${H}/app/shipped_fill.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_storage.cpp
@@ -217,7 +223,15 @@ target_include_directories(vkx_gfx PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/glsl ${CM
                                            ${G}/translator/include ${CMAKE_CURRENT_SOURCE_DIR}/abi
                                            ${CMAKE_CURRENT_SOURCE_DIR}/abi/include ${CMAKE_CURRENT_SOURCE_DIR}/shim/app
                                            ${H}/app)
-target_compile_definitions(vkx_gfx PRIVATE HOST_GFX_NGX_PLATFORM="Linux_x86_64" HOST_GFX_HAVE_NVPERF=0)
+if(VKX_NVPERF_SDK_DIR)
+    target_compile_definitions(vkx_gfx PRIVATE HOST_GFX_NGX_PLATFORM="Linux_x86_64" HOST_GFX_HAVE_NVPERF=1
+                                               HOST_GFX_NVPERF_DEFAULT_DIR="${VKX_NVPERF_LIB_DIR}")
+    target_include_directories(vkx_gfx SYSTEM PRIVATE ${VKX_NVPERF_SDK_DIR}/NvPerf/include
+                               ${VKX_NVPERF_SDK_DIR}/NvPerf/include/linux-desktop-x64
+                               ${VKX_NVPERF_SDK_DIR}/Samples/NvPerfUtility/include)
+else()
+    target_compile_definitions(vkx_gfx PRIVATE HOST_GFX_NGX_PLATFORM="Linux_x86_64" HOST_GFX_HAVE_NVPERF=0)
+endif()
 target_link_libraries(vkx_gfx PUBLIC Vulkan::Headers PkgConfig::SDL3 PkgConfig::LIBZSTD)
 if(VKX_DLSS_SDK_DIR)
     target_compile_definitions(vkx_gfx PRIVATE HOST_GFX_HAVE_NGX_DLSS=1)

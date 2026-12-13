@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "diag/diag.h"
 
 #include <SDL3/SDL.h>
@@ -464,6 +465,13 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
             fp.layer_format_version = PipelineBinaryStore::kLayerFormatVersion;
             fp.device_enable_hash = device_enable_hash_;
             binary_store_.open(dir, fp);
+        }
+        // DIAGNOSTIC (perf-frametime): GFX_PROFILE_LAZY=1 keeps the store open (keys, aliases, first-draw deferral) but
+        // stops using pipeline binaries: restores fail over to compiling from SPIR-V (warm driver shader cache) and
+        // nothing is captured into the store.
+        if (const char* lazy = std::getenv("GFX_PROFILE_LAZY"); lazy && lazy[0] == '1' && caps_.pipeline_binary) {
+            caps_.pipeline_binary = false;
+            std::fprintf(stderr, "[gfx] profile-lazy: pipeline binaries off, startup restores off\n");
         }
     }
     mark("pipeline cache");

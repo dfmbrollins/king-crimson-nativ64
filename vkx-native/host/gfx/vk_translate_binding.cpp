@@ -208,6 +208,9 @@ void Translator::push_compute_span(RootBinder::PushSpan span, bool full) {
 void Translator::close_segment_command_buffers() {
     if (!cb_open_)
         return;
+    close_pass_label(); // DIAGNOSTIC (perf-frametime)
+    if (__builtin_expect(split_open_, 0))
+        split_finish(); // perf-frametime: never leave a prologue open past its segment
     ctx_.close_segment_marks(cmd_);
     if (vkEndCommandBuffer(cmd_) != VK_SUCCESS)
         stop_close("vkEndCommandBuffer failed at segment end");

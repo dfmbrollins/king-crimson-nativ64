@@ -240,6 +240,7 @@ GFX_MS_ABI int32_t queue_present_x(XsCommandQueue* self, uint32_t count, const D
             return VkDeviceContext::PresentSchedule{paced.seq, paced.target.not_before_ns};
         },
         [pacing, &ctx, token, authorized_ns](int32_t done_hr, bool shown, uint64_t present_q0_serial) {
+            ctx.low_latency().poll_deferred_enable(diag::now_us()); // DIAGNOSTIC (perf-frametime)
             const bool present_ok = (done_hr == kS_OK && shown);
             const bool coalesced_drop = (done_hr == kS_OK && !shown);
             const uint64_t auth_ns = authorized_ns->load(std::memory_order_acquire);
@@ -259,6 +260,30 @@ GFX_MS_ABI int32_t queue_present_x(XsCommandQueue* self, uint32_t count, const D
                     }
                 } else {
                     logf("[frames] %s\n", describe(window).c_str());
+                }
+                // DIAGNOSTIC (perf-frametime): GFX_DIAG_PERIODIC=1 prints cumulative wait and RT counters every window.
+                static const bool diag_periodic = [] {
+                    const char* v = std::getenv("GFX_DIAG_PERIODIC");
+                    return v && v[0] == '1';
+                }();
+                if (diag_periodic) {
+                    const SubmitStats st = ctx.stats();
+                    const auto u = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+                    logf("[gfx] waitdiag: frame=%llu slot74_waits=%llu slot74_xq=%llu sync_cell_waits=%llu "
+                         "in_batch_sync_cell=%llu frame_flag_waits=%llu sync_cell_signals=%llu marker_splits=%llu "
+                         "fixup_xq=%llu fixup_xq_elided=%llu fixup_async_reader=%llu fixup_async_elided=%llu "
+                         "rt_reader=%llu rt_consumer_elided=%llu tlas_pub_elided=%llu mem_waits=%llu mem_elided=%llu "
+                         "calls(fixup=%llu main=%llu merged=%llu present=%llu) handoff_splits=%llu\n",
+                         u(ctx.frame_number()), u(st.slot74_waits), u(st.slot74_cross_queue_waits),
+                         u(st.sync_cell_waits), u(st.in_batch_sync_cell_waits), u(st.frame_flag_waits),
+                         u(st.sync_cell_signals), u(st.marker_splits), u(st.fixup_cross_queue_waits),
+                         u(st.fixup_cross_queue_waits_elided), u(st.fixup_async_reader_waits),
+                         u(st.fixup_async_waits_elided), u(st.rt_reader_waits), u(st.rt_consumer_waits_elided),
+                         u(st.tlas_pub_waits_elided), u(st.mem_waits_total), u(st.mem_waits_elided), u(st.fixup_calls),
+                         u(st.main_calls), u(st.merged_calls), u(st.present_calls), u(diag_handoff_splits()));
+                    logf("[gfx] %s\n", format_rt_diag().c_str());
+                    if (const std::string rts = ctx.format_rt_stats_lockfree(); !rts.empty())
+                        logf("[gfx] rtstats: %s\n", rts.c_str());
                 }
                 static std::atomic<uint64_t> last_logged_enh_buf{0};
                 const uint64_t cur_enh_buf = ctx.barrier_census().enhanced_buffer;

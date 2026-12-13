@@ -73,6 +73,10 @@ struct PipelineEntry {
     std::once_flag
         gfx_link_once; // graphics: restores deferred PR/FS libraries and fast-links once for workers and draws
     std::atomic<bool> ready{false};
+    // Split geometry (perf-frametime): the twins (SplitTwin), published by split_ready once both pipelines exist.
+    std::shared_ptr<SplitTwin> split_twin;
+    std::atomic<bool> split_ready{false};
+    std::atomic<bool> split_started{false};
     std::atomic<bool> store_compiled{false};  // compute: compiled & persisted to store (restore may stay lazy)
     std::atomic<bool> urgent_dispatch{false}; // compute: promoted/needed by Close; keep VkPipeline resident
     std::atomic<bool> link_queued{false};     // graphics: submitted to PipelineScheduler (session or critical)

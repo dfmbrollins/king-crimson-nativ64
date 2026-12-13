@@ -65,6 +65,8 @@ pub struct Config {
     pub icon: Option<std::path::PathBuf>,
     /// HDR10 output, `VKX_HDR_*` (vkx.h 0.24): 0 auto, 1 on, 2 off.
     pub hdr: u32,
+    /// NVIDIA Reflex low-latency mode, `VKX_LOW_LATENCY_*` (vkx.h 0.27): 0 on, 1 off, 2 boost.
+    pub low_latency: u32,
     /// The screen to open on by connector name, full screen there (vkx.h 0.25).
     pub output: Option<String>,
     /// F7's frame capture folder and watched pixel (vkx.h 0.26); `None`: no capture.
@@ -95,6 +97,8 @@ pub const HUD_LEVELS: [&str; 4] = ["off", "fps", "frame", "full"];
 pub const HUD_CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 /// `NATIV64_VKX_HDR`'s values, in vkx.h's `VKX_HDR_*` order.
 pub const HDR_MODES: [&str; 3] = ["auto", "on", "off"];
+/// `NATIV64_VKX_REFLEX`'s values, in vkx.h's `VKX_LOW_LATENCY_*` order.
+pub const REFLEX_MODES: [&str; 3] = ["on", "off", "boost"];
 
 /// The overlay now (`vkx_hud`): its level and corner, the presents it drew on, the presents the
 /// shader-building line was on, whether that line is on, and the compiles running at the last
@@ -222,6 +226,7 @@ impl Default for Config {
             capture: None,
             icon: None,
             hdr: 0,
+            low_latency: 0,
             output: None,
             capture_frames: None,
         }
@@ -264,6 +269,7 @@ struct StartConfig {
     output_name: *const c_char,
     capture_dir: *const c_char,
     capture_watch: *const c_char,
+    low_latency: u32,
 }
 
 /// `VkxDeviceInfo` of `vkx.h`.
@@ -457,6 +463,7 @@ pub fn start(config: &Config) -> Result<(), String> {
         output_name: output.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         capture_dir: capture_dir.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         capture_watch: capture_watch.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        low_latency: config.low_latency,
     };
     keep_default_stop_signals();
     // SAFETY: `c` and the strings it points at live across the call.

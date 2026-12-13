@@ -405,6 +405,7 @@ struct Translator::Impl {
             pf.eo.loop_guard_faults = parts->loop_guard_faults;
             pf.eo.unwritten_sampler_faults = parts->unwritten_sampler_faults;
             pf.eo.mesh_capture = parts->mesh_capture;
+            pf.eo.mesh_split = parts->mesh_split;
             pf.eo.reuse_ray_query = parts->reuse_ray_query;
             pf.eo.auto_cbv_ubo = parts->auto_cbv_ubo;
             pf.eo.cbv_ubo_slots = parts->cbv_ubo_slots;
@@ -557,7 +558,8 @@ struct Translator::Impl {
         out.key[0] = hash64(in.container, facts_seed(0x7861746c, {in.payload,
                                                                   in.table_blocks,
                                                                   in.device_flushes_denormals,
-                                                                  in.mesh_capture,
+                                                                  // mesh_split 0 keeps every existing key
+                                                                  uint32_t(in.mesh_capture) | uint32_t(in.mesh_split) << 1,
                                                                   in.loop_guard,
                                                                   in.loop_guard_faults,
                                                                   in.program_id,
@@ -841,8 +843,11 @@ struct Translator::Impl {
         const bool eff_dual_buf_ssbo = !in.compute_shell && !in.batched_compute_dispatch && dual_auto_buf_ssbo;
         EmitInput parts;
         parts.shell = in.compute_shell ? Shell::compute : Shell::graphics;
-        parts.table_blocks = in.table_blocks && !in.compute_shell && !in.batched_compute_dispatch;
+        // Split phase 1 is batched like batched_compute_dispatch: the table blocks (push 80..119) are one draw's, so its
+        // uniform blocks load through each draw's own root arguments (perf-frametime).
+        parts.table_blocks = in.table_blocks && !in.compute_shell && !in.batched_compute_dispatch && in.mesh_split != 1;
         parts.mesh_capture = in.mesh_capture && !in.compute_shell;
+        parts.mesh_split = in.compute_shell ? 0 : in.mesh_split;
         parts.device_flushes_denormals = in.device_flushes_denormals;
         parts.device_fma = in.device_fma;
         parts.device_float16 = in.device_float16;

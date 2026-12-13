@@ -1,7 +1,10 @@
+#include <execinfo.h>
+#include <atomic>
 #include "gfx/native_binding_abi.h"
 #include "gfx/vk_translate_internal.h"
 
 namespace host::gfx::xlat_detail {
+__attribute__((noinline)) void split_ref_anchor() { asm volatile(""); }
 
 [[noreturn]] void stop_close(const char* fmt, uint64_t a, uint64_t b, uint64_t c) {
     char buf[512];
@@ -716,6 +719,9 @@ void Translator::end_rendering_slow() {
     active_dsv_ = nullptr;
     active_dsv_flags_ = 0;
     flush_crumb(); // a pass boundary ends a run of draws; run outside the render pass so full-mode barriers are valid
+    if (__builtin_expect(split_open_, 0) && split_seg_ == seg_idx_) {
+        split_finish(); // perf-frametime: the split stretch's render pass ended: record its prologue
+    }
 }
 
 void Translator::refresh_compute_info_slow() {

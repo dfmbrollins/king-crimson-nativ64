@@ -270,6 +270,72 @@ void VkDeviceContext::record_peer_batch_meta_locked(uint32_t vk_q, uint64_t vk_s
         frontiers_.recent_batch_last_recorded[vk_q] = vk_serial;
 }
 
+// DIAGNOSTIC (perf-frametime): GFX_WAIT_LOG writer, shared by main and fix-up submissions.
+namespace {
+std::mutex g_waitdiag_mu;
+FILE* g_waitdiag_file = nullptr;
+} // namespace
+
+void VkDeviceContext::waitdiag_flush() {
+    std::lock_guard<std::mutex> lk(g_waitdiag_mu);
+    if (g_waitdiag_file)
+        std::fflush(g_waitdiag_file);
+}
+
+void VkDeviceContext::waitdiag_write_line(uint64_t vk_serial, uint32_t vk_q, size_t segs, const char* flags,
+                                          const std::vector<VkSemaphoreSubmitInfo>& waits, const VkSemaphore* mem_sem,
+                                          const std::string& sigs, const uint64_t* peer_serial) {
+    std::lock_guard<std::mutex> lk(g_waitdiag_mu);
+    if (!g_waitdiag_file) {
+        g_waitdiag_file = std::fopen(std::getenv("GFX_WAIT_LOG"), "w");
+        if (!g_waitdiag_file)
+            return;
+        std::setvbuf(g_waitdiag_file, nullptr, _IOFBF, 1 << 20);
+    }
+    FILE* f = g_waitdiag_file;
+    std::fprintf(f, "%llu\t%u\t%llu\t%zu\t%s\t", static_cast<unsigned long long>(vk_serial), vk_q,
+                 static_cast<unsigned long long>(frame_number()), segs, flags);
+    for (const auto& w : waits) {
+        char name[24];
+        std::snprintf(name, sizeof name, "x");
+        for (uint32_t pq = 0; pq < vk_queue_count_; ++pq)
+            if (w.semaphore == timelines_[pq])
+                std::snprintf(name, sizeof name, "t%u", pq);
+        if (w.semaphore == sync_cells_.frame_flag_sem)
+            std::snprintf(name, sizeof name, "ff");
+        else if (mem_sem && w.semaphore == *mem_sem)
+            std::snprintf(name, sizeof name, "mem");
+        else
+            for (uint32_t ci = 0; ci < kSyncCellCount; ++ci)
+                if (w.semaphore == sync_cells_.sems[ci]) {
+                    std::snprintf(name, sizeof name, "c%u", ci);
+                    break;
+                }
+        std::fprintf(f, "%s>=%llu@%llx[", name, static_cast<unsigned long long>(w.value),
+                     static_cast<unsigned long long>(w.stageMask));
+        bool first = true;
+        for (size_t i = 0; i < waitdiag::t_adds.size(); ++i) {
+            const auto& a = waitdiag::t_adds[i];
+            if (a.vec != &waits || a.sem != w.semaphore)
+                continue;
+            std::fprintf(f, "%s%c%u", first ? "" : ",", a.file, a.line);
+            first = false;
+            if (i < waitdiag::t_add_reasons.size() && waitdiag::t_add_reasons[i].code) {
+                const auto& r = waitdiag::t_add_reasons[i];
+                std::fprintf(f, "{%c v=%llu img=%llu n=%u ov=%u pass=%llu-%llu unk=%d unb=%d}", r.code,
+                             static_cast<unsigned long long>(r.m_serial), static_cast<unsigned long long>(r.img_id),
+                             r.n_imgs, r.ov_pass, static_cast<unsigned long long>(r.m_pass_lo),
+                             static_cast<unsigned long long>(r.m_pass_hi), int(r.m_unknown), int(r.unbounded));
+            }
+        }
+        std::fprintf(f, "] ");
+    }
+    std::fprintf(f, "\t%s\tpeer", sigs.c_str());
+    for (uint32_t pq = 0; pq < vk_queue_count_; ++pq)
+        std::fprintf(f, " %llu", static_cast<unsigned long long>(peer_serial ? peer_serial[pq] : 0));
+    std::fprintf(f, "\n");
+}
+
 uint64_t VkDeviceContext::compute_handoff_peer_wait_serial_locked(uint32_t vk_q, uint32_t qi, uint64_t covered,
                                                                   const Image* const* imgs,
                                                                   size_t count) const noexcept {
@@ -285,6 +351,22 @@ uint64_t VkDeviceContext::compute_handoff_peer_wait_serial_locked(uint32_t vk_q,
     const uint64_t evicted = frontiers_.recent_batch_evicted_serial[qi];
     const uint64_t img_reader_s = frontiers_.last_image_reader_serial[qi];
     uint64_t need = 0;
+    // DIAGNOSTIC (perf-frametime): which rule set `need` (GFX_WAIT_LOG only; no behaviour change).
+    const bool why_on = waitdiag::enabled();
+    waitdiag::Reason why{};
+    why.n_imgs = uint32_t(count);
+    const auto note = [&](char code, uint64_t img_id, uint64_t m_serial) {
+        if (why_on) {
+            why.code = code;
+            why.img_id = img_id;
+            why.m_serial = m_serial;
+        }
+    };
+    const auto finish = [&](uint64_t result) -> uint64_t {
+        if (why_on)
+            waitdiag::t_reason = result ? why : waitdiag::Reason{};
+        return result;
+    };
 
     bool any_unplanned_buffer_alias = false;
     bool any_unplanned_image_alias = false;
@@ -298,16 +380,24 @@ uint64_t VkDeviceContext::compute_handoff_peer_wait_serial_locked(uint32_t vk_q,
         const Image* img = imgs[i];
         if (!img)
             continue;
-        if (img->last_direct_use_q_serial[qi] > need)
+        if (img->last_direct_use_q_serial[qi] > need) {
             need = img->last_direct_use_q_serial[qi];
-        if (img->last_handoff_q_serial[qi] > need)
+            note('D', img->image_id, need);
+        }
+        if (img->last_handoff_q_serial[qi] > need) {
             need = img->last_handoff_q_serial[qi];
+            note('D', img->image_id, need);
+        }
         if (img->rt_pool_shared_memory && img->rt_pool_backing) {
             img->rt_pool_backing->for_each_overlapping_member(img, [&](const Image* peer) {
-                if (peer->last_direct_use_q_serial[qi] > need)
+                if (peer->last_direct_use_q_serial[qi] > need) {
                     need = peer->last_direct_use_q_serial[qi];
-                if (peer->last_handoff_q_serial[qi] > need)
+                    note('D', peer->image_id, need);
+                }
+                if (peer->last_handoff_q_serial[qi] > need) {
                     need = peer->last_handoff_q_serial[qi];
+                    note('D', peer->image_id, need);
+                }
             });
         }
         if (!img->rt_pool_planned) {
@@ -315,6 +405,8 @@ uint64_t VkDeviceContext::compute_handoff_peer_wait_serial_locked(uint32_t vk_q,
                 any_unplanned_image_alias = true;
             else
                 any_unplanned_buffer_alias = true;
+            if (why_on)
+                why.img_id = img->image_id;
             continue;
         }
         if (img->rt_pool_peer_img_phases_bounded) {
@@ -333,21 +425,31 @@ uint64_t VkDeviceContext::compute_handoff_peer_wait_serial_locked(uint32_t vk_q,
             }
         }
     }
+    if (why_on)
+        why.unbounded = any_unbounded_img_phase || any_unbounded_buf_phase;
 
-    if (any_unplanned_buffer_alias)
-        return qs;
-    if (any_unplanned_image_alias && img_reader_s > need)
+    if (any_unplanned_buffer_alias) {
+        note('U', why.img_id, qs);
+        return finish(qs);
+    }
+    if (any_unplanned_image_alias && img_reader_s > need) {
         need = img_reader_s;
+        note('A', why.img_id, need);
+    }
 
     // Unrecorded serials on `qi` (e.g. standalone q0 fixups or synchronous run_now) fail closed.
-    if (qs > last_rec)
-        return qs;
+    if (qs > last_rec) {
+        note('R', 0, qs);
+        return finish(qs);
+    }
 
     // Ring entries evicted before `recent_batches[qi]` fail closed for serials > covered.
     if (evicted > covered) {
         const uint64_t ev_need = any_overlaps_buffer ? evicted : std::min(evicted, img_reader_s);
-        if (ev_need > need)
+        if (ev_need > need) {
             need = ev_need;
+            note('E', 0, need);
+        }
     }
 
     const uint32_t ring_n = frontiers_.recent_batch_count[qi];
@@ -356,23 +458,44 @@ uint64_t VkDeviceContext::compute_handoff_peer_wait_serial_locked(uint32_t vk_q,
         if (m.vk_serial <= covered || m.vk_serial <= need)
             continue;
         bool conflicts = false;
+        char code = 0;
         if (m.may_read_images) {
             if (m.has_unknown_pass || any_unbounded_img_phase ||
                 Image::phase_masks_overlap(m.pass_mask, union_img_phases)) {
                 conflicts = true;
+                code = 'I';
             }
         }
         if (!conflicts && any_overlaps_buffer && m.may_access_buffers) {
             if (m.has_unknown_pass || any_unbounded_buf_phase ||
                 Image::phase_masks_overlap(m.pass_mask, union_buf_phases)) {
                 conflicts = true;
+                code = 'B';
             }
         }
-        if (conflicts)
+        if (conflicts) {
             need = m.vk_serial;
+            if (why_on) {
+                note(code, 0, need);
+                why.m_unknown = m.has_unknown_pass;
+                why.m_pass_lo = 0xffff;
+                why.m_pass_hi = 0;
+                why.ov_pass = 0xffff;
+                const uint64_t* un = code == 'I' ? union_img_phases : union_buf_phases;
+                for (uint32_t pb = 0; pb < 256; ++pb) {
+                    if (m.pass_mask[pb >> 6] & (1ull << (pb & 63))) {
+                        if (why.m_pass_lo == 0xffff)
+                            why.m_pass_lo = pb;
+                        why.m_pass_hi = pb;
+                        if (why.ov_pass == 0xffff && (un[pb >> 6] & (1ull << (pb & 63))))
+                            why.ov_pass = pb;
+                    }
+                }
+            }
+        }
     }
 
-    return (need > covered) ? need : 0;
+    return finish((need > covered) ? need : 0);
 }
 
 bool VkDeviceContext::try_add_mem_timeline_wait_locked(uint32_t vk_q, std::vector<VkSemaphoreSubmitInfo>& out_waits,
@@ -853,6 +976,8 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
                                                                uint64_t& tlas_pub_waits_elided) {
     const uint32_t vk_q = batch.vk_q;
     submit_bufs_.scratch_cbs.clear();
+    submit_bufs_.split_forks.clear();
+    std::vector<std::pair<uint32_t, uint32_t>> split_fork_ends; // a culling segment's fork id -> the index after it
     bool last_compute = dedicated_compute() && vk_q != 0; // the family of the buffer appended last
     auto push_cb = [&](VkCommandBuffer cmd, bool compute) {
         const uint32_t i = uint32_t(submit_bufs_.scratch_cbs.size());
@@ -900,6 +1025,15 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
     // its builder resets and RT ops around it still do, in the same order.
     auto append_segment_cb = [&](const Recording::Segment& seg) {
         const uint8_t content = seg.cb_content;
+        struct ForkEnd { // a culling segment's fork point: after whatever this segment appends (perf-frametime)
+            const Recording::Segment& s;
+            std::vector<std::pair<uint32_t, uint32_t>>& ends;
+            std::vector<VkCommandBufferSubmitInfo>& cbs;
+            ~ForkEnd() {
+                if (__builtin_expect(s.split_fork_id != 0, 0))
+                    ends.push_back({s.split_fork_id, uint32_t(cbs.size())});
+            }
+        } fork_end{seg, split_fork_ends, submit_bufs_.scratch_cbs};
         if (seg.cb_skip) {
             if (seg.crumb_reset_slot != UINT32_MAX)
                 reset_breadcrumb_on_host(seg.crumb_reset_slot, seg.diag_rec_id);
@@ -908,6 +1042,17 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
             else
                 ++batch.cbs_elided_barrier;
             return;
+        }
+        if (__builtin_expect(seg.pre_cmd != VK_NULL_HANDLE, 0)) { // split geometry prologue (perf-frametime)
+            uint32_t fork_at = UINT32_MAX;
+            if (seg.pre_async)
+                for (const auto& [id, at] : split_fork_ends)
+                    if (id == seg.pre_fork_id)
+                        fork_at = at;
+            if (fork_at != UINT32_MAX && vk_q == 0 && dedicated_compute())
+                submit_bufs_.split_forks.push_back({fork_at, uint32_t(submit_bufs_.scratch_cbs.size()), seg.pre_cmd});
+            else
+                append(seg.pre_cmd, seg.pre_async ? true : seg.compute_family); // in line (async: an other-family run)
         }
         append(seg.cmd, seg.compute_family);
         switch (content & ~Recording::kSegCbBarrier) {
@@ -1569,6 +1714,8 @@ void VkDeviceContext::submit_admitted_batch_and_retire(AdmittedBatch& batch, Que
                                                        std::unique_lock<std::mutex>* streamed_order_lock) {
     ParkedItem& item = *batch.item;
     const uint32_t vk_q = batch.vk_q;
+    std::vector<vk_detail::SubmitBuffersState::SplitFork> forks = std::move(submit_bufs_.split_forks); // perf-frametime
+    submit_bufs_.split_forks.clear();
     const bool folded_fixup = batch.folded_fixup.active;
     const uint64_t fix_vk_serial = batch.folded_fixup.vk_serial;
     const uint64_t vk_serial = folded_fixup ? batch.folded_fixup.main_vk_serial : commit.vk_serial();
@@ -1708,6 +1855,25 @@ void VkDeviceContext::submit_admitted_batch_and_retire(AdmittedBatch& batch, Que
             entry.retired_cell_writes.push_back({cs.idx, cs.cell_va, cs.value, cs.eff_gen});
     }
 
+    if (__builtin_expect(waitdiag::enabled(), 0)) {
+        // DIAGNOSTIC (perf-frametime): one line per submission of an armed frame: its final waits, where each was
+        // added (and why, for hand-off waits), and the gfxGpuSync cells it signals.
+        if (profile_.armed.load(std::memory_order_relaxed)) {
+            std::string sigs;
+            for (const auto& cs : cell_signals)
+                if (cs.emit_vk_signal)
+                    sigs += "c" + std::to_string(cs.idx) + "=" + std::to_string(cs.sem_val) + " ";
+            char flags[8];
+            std::snprintf(flags, sizeof flags, "%d%d%d", int(batch.batch_may_read_rt), int(batch.batch_may_read_images),
+                          int(batch.batch_may_access_buffers));
+            waitdiag_write_line(vk_serial, vk_q, batch.segs.size(), flags, batch.sem_waits, &batch.mem_sync.timeline,
+                                sigs, batch.sync_cell_peer_serial);
+        } else {
+            waitdiag_flush();
+        }
+        waitdiag::t_adds.clear();
+        waitdiag::t_add_reasons.clear();
+    }
     const bool compute_only_queue = dedicated_compute() && vk_q != 0;
     uint64_t waited_peer[kMaxQueues]{};
     for (uint32_t pq = 0; pq < vk_queue_count_; ++pq) {
@@ -1777,7 +1943,7 @@ void VkDeviceContext::submit_admitted_batch_and_retire(AdmittedBatch& batch, Que
                 record_q0_submitted_waits_for_test(fix_job.info());
                 record_q0_submitted_waits_for_test(job.info());
             }
-            if (away.empty()) {
+            if (away.empty() && forks.empty()) {
                 if (dedicated_compute()) {
                     check_batch_waits(vk_q, fix_job.info(), true);
                     check_batch_waits(vk_q, job.info(), true);
@@ -1791,7 +1957,7 @@ void VkDeviceContext::submit_admitted_batch_and_retire(AdmittedBatch& batch, Que
                 if (dedicated_compute())
                     check_batch_waits(vk_q, fix_job.info(), true);
                 submitter_.post_on(queues_[vk_q], [this, vk_q, fix_job = std::move(fix_job), job = std::move(job),
-                                                   away = std::move(away)](VkQueue q) {
+                                                   away = std::move(away), forks = std::move(forks)](VkQueue q) {
                     TL_ZONE_B(submit, "vkQueueSubmit2 (family handoff)", submit);
                     TL_FLOW_IN(submit, "submission", job.flow);
                     if (fix_job.post_tsc)
@@ -1810,13 +1976,13 @@ void VkDeviceContext::submit_admitted_batch_and_retire(AdmittedBatch& batch, Que
                     }
                     if (job.post_tsc)
                         job.post_tsc->store(diag::tl::now(), std::memory_order_release);
-                    job.on_done(submit_family_batch(vk_q, job.info(), away));
+                    job.on_done(submit_split_forks(vk_q, job.info(), away, forks));
                     TL_FLOW_OUT(submit, "submission", job.flow);
                 });
             }
             return;
         }
-        if (away.empty()) {
+        if (away.empty() && forks.empty()) {
             if (vk_q == 0)
                 record_q0_submitted_waits_for_test(job.info());
             if (dedicated_compute())
@@ -1826,12 +1992,12 @@ void VkDeviceContext::submit_admitted_batch_and_retire(AdmittedBatch& batch, Que
             if (batch.split_after_signal && vk_queue_count_ > 1u)
                 submitter_.uncork();
         } else {
-            submitter_.post([this, vk_q, job = std::move(job), away = std::move(away)](VkQueue) {
+            submitter_.post([this, vk_q, job = std::move(job), away = std::move(away), forks = std::move(forks)](VkQueue) {
                 TL_ZONE_B(submit, "vkQueueSubmit2 (family handoff)", submit);
                 TL_FLOW_IN(submit, "submission", job.flow);
                 if (job.post_tsc)
                     job.post_tsc->store(diag::tl::now(), std::memory_order_release);
-                job.on_done(submit_family_batch(vk_q, job.info(), away));
+                job.on_done(submit_split_forks(vk_q, job.info(), away, forks));
                 TL_FLOW_OUT(submit, "submission", job.flow);
             });
         }
@@ -3054,6 +3220,9 @@ bool VkDeviceContext::try_submit_item(ParkedItem& item, bool allow_park) {
                             batch.folded_fixup.waited_peer[qi] = w.value;
                     }
                 }
+                if (__builtin_expect(waitdiag::enabled(), 0) && profile_.armed.load(std::memory_order_relaxed))
+                    waitdiag_write_line(fix_vk_serial, vk_q, 0, "FIX", fix_waits, &batch.mem_sync.timeline, "",
+                                        nullptr); // DIAGNOSTIC (perf-frametime)
                 const uint32_t fix_wait_count = uint32_t(fix_waits.size());
                 if (__builtin_expect(RuntimeInvariants::enabled() && fix_wait_count > 0, 0))
                     RuntimeInvariants::instance().on_queue_waits(vk_q, fix_waits.data(), fix_wait_count, timelines_,

@@ -1066,6 +1066,115 @@ VkResult VkDeviceContext::submit_family_batch(uint32_t home, VkSubmitInfo2 batch
     return vkQueueSubmit2(queues_[home], 1, &batch, VK_NULL_HANDLE);
 }
 
+// Split geometry's async prologues (perf-frametime, gate 28): the home (graphics) batch is cut at each fork (the
+// commands before it signal split_sem[0]) and each join (the commands from it wait split_sem[1] at the prologue's
+// value); each prologue runs on the other queue between the two. Other-family runs (`away`) keep their linear
+// bridge, as submit_family_batch's. The batch's own waits go with its first submission, its signals with its last.
+VkResult VkDeviceContext::submit_split_forks(uint32_t home, VkSubmitInfo2 batch, const std::vector<BufferRun>& away,
+                                             const std::vector<vk_detail::SubmitBuffersState::SplitFork>& forks) {
+    if (forks.empty() || home != 0 || !dedicated_compute())
+        return submit_family_batch(home, batch, away);
+    check_batch_waits(home, batch);
+    auto& sb = submit_bufs_;
+    for (int i = 0; i < 2; ++i)
+        if (!sb.split_sem[i]) {
+            VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+            ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
+            if (vkCreateSemaphore(device_, &ci, nullptr, &sb.split_sem[i]) != VK_SUCCESS)
+                stop_loudly("split geometry: vkCreateSemaphore (timeline) failed", 0);
+        }
+    const uint32_t other = 1;
+    struct Ev {
+        uint32_t at;
+        int kind; // 0 fork, 1 join, 2 other-family run (at one index: a fork before a join, so a join never waits on
+                  // a prologue not yet submitted)
+        uint32_t i;
+    };
+    std::vector<Ev> evs;
+    for (uint32_t k = 0; k < forks.size(); ++k) {
+        evs.push_back({forks[k].fork_at, 0, k});
+        evs.push_back({forks[k].join_at, 1, k});
+    }
+    for (uint32_t k = 0; k < away.size(); ++k)
+        evs.push_back({away[k].first, 2, k});
+    std::stable_sort(evs.begin(), evs.end(), [](const Ev& a, const Ev& b) { return a.at != b.at ? a.at < b.at : a.kind < b.kind; });
+    const VkCommandBufferSubmitInfo* commands = batch.pCommandBufferInfos;
+    const uint32_t count = batch.commandBufferInfoCount;
+    uint32_t cursor = 0;
+    std::vector<VkSemaphoreSubmitInfo> waits(batch.pWaitSemaphoreInfos,
+                                             batch.pWaitSemaphoreInfos + batch.waitSemaphoreInfoCount);
+    auto submit_home = [&](uint32_t end, const VkSemaphoreSubmitInfo* sig, uint32_t nsig) {
+        VkSubmitInfo2 b = batch;
+        b.commandBufferInfoCount = end - cursor;
+        b.pCommandBufferInfos = commands + cursor;
+        b.waitSemaphoreInfoCount = uint32_t(waits.size());
+        b.pWaitSemaphoreInfos = waits.data();
+        b.signalSemaphoreInfoCount = nsig;
+        b.pSignalSemaphoreInfos = sig;
+        ++direct_submit_calls_;
+        const VkResult r = vkQueueSubmit2(queues_[home], 1, &b, VK_NULL_HANDLE);
+        cursor = end;
+        waits.clear();
+        return r;
+    };
+    auto submit_other = [&](const VkCommandBufferSubmitInfo* cbs, uint32_t n, const VkSemaphoreSubmitInfo& wait,
+                            const VkSemaphoreSubmitInfo& sig) {
+        VkSubmitInfo2 o{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        o.waitSemaphoreInfoCount = 1;
+        o.pWaitSemaphoreInfos = &wait;
+        o.commandBufferInfoCount = n;
+        o.pCommandBufferInfos = cbs;
+        o.signalSemaphoreInfoCount = 1;
+        o.pSignalSemaphoreInfos = &sig;
+        ++direct_submit_calls_;
+        return vkQueueSubmit2(queues_[other], 1, &o, VK_NULL_HANDLE);
+    };
+    auto sem = [](VkSemaphore s, uint64_t v) {
+        return VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s, v,
+                                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    };
+    std::vector<uint64_t> joined(forks.size(), 0);
+    uint32_t forked_at = UINT32_MAX;
+    uint64_t fork_val = 0;
+    for (const Ev& e : evs) {
+        VkResult r = VK_SUCCESS;
+        if (e.kind == 0) { // fork: the commands before signal; the prologue waits for them on the compute queue
+            if (forked_at != e.at || cursor != e.at) {
+                const VkSemaphoreSubmitInfo s = sem(sb.split_sem[0], ++sb.split_sem_value[0]);
+                r = submit_home(e.at, &s, 1);
+                forked_at = e.at;
+                fork_val = s.value;
+            }
+            if (r == VK_SUCCESS) {
+                const VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, forks[e.i].pre, 0};
+                const VkSemaphoreSubmitInfo s = sem(sb.split_sem[1], ++sb.split_sem_value[1]);
+                r = submit_other(&cbi, 1, sem(sb.split_sem[0], fork_val), s);
+                joined[e.i] = s.value;
+            }
+        } else if (e.kind == 1) { // join: the commands from here wait for the prologue
+            if (!joined[e.i])
+                stop_loudly("split geometry: a join before its fork's prologue was submitted", 0);
+            if (cursor < e.at)
+                r = submit_home(e.at, nullptr, 0);
+            waits.push_back(sem(sb.split_sem[1], joined[e.i]));
+        } else { // an other-family run, bridged as submit_family_batch does
+            const auto [begin, end] = away[e.i];
+            const VkSemaphoreSubmitInfo s = sem(sb.family_bridge[home], ++sb.family_bridge_value[home]);
+            r = submit_home(begin, &s, 1);
+            if (r == VK_SUCCESS) {
+                const VkSemaphoreSubmitInfo back = sem(sb.family_bridge[home], ++sb.family_bridge_value[home]);
+                r = submit_other(commands + begin, end - begin, s, back);
+                cursor = end;
+                waits.push_back(back);
+            }
+        }
+        if (r != VK_SUCCESS)
+            return r;
+    }
+    return submit_home(count, batch.pSignalSemaphoreInfos, batch.signalSemaphoreInfoCount);
+}
+
 void VkDeviceContext::park_lane_item(ParkedItem& item, uint64_t cell_va, uint64_t datum) {
     register_parked_pending_writer(item);
     if (lane_park_.parked[item.lane].empty()) {
@@ -1201,6 +1310,24 @@ bool VkDeviceContext::marker_awaited_elsewhere(const Recording::Segment& seg, ui
             waits_on_cell(op.recs.data(), op.recs.size(), 0, 0, true, false))
             return true;
     return false;
+}
+
+// DIAGNOSTIC (perf-frametime): GFX_HANDOFF_SPLIT switch and counter.
+namespace {
+std::atomic<uint64_t> g_handoff_splits{0};
+bool handoff_split_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("GFX_HANDOFF_SPLIT");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+void note_handoff_split() noexcept {
+    g_handoff_splits.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace
+uint64_t diag_handoff_splits() noexcept {
+    return g_handoff_splits.load(std::memory_order_relaxed);
 }
 
 bool VkDeviceContext::admit_batch_segments(ParkedItem& item, uint32_t vk_q, bool allow_park, AdmittedBatch& batch) {
@@ -1380,6 +1507,49 @@ bool VkDeviceContext::admit_batch_segments(ParkedItem& item, uint32_t vk_q, bool
             }
             if (split_for_handoff)
                 break;
+        }
+        // DIAGNOSTIC (perf-frametime): GFX_HANDOFF_SPLIT=1 ends the batch before a list (or mid-list segment) whose
+        // RT-pool hand-offs need a peer-queue wait, so that wait no longer holds the earlier, independent lists of
+        // the batch (the same rule as the split before a segment's new cross-queue game wait below). The wait itself
+        // is computed unchanged for the next batch, which starts with this list.
+        if (handoff_split_enabled() && vk_queue_count_ > 1 && !batch.segs.empty()) {
+            thread_local std::vector<const Image*> split_imgs;
+            split_imgs.clear();
+            if (s == 0) {
+                for (size_t i = 0; i < rec->first_use.size(); ++i) {
+                    const Image* img = rec->first_use[i];
+                    if (!img->rt_pool_shared_memory || !needs_rt_pool_handoff(img))
+                        continue;
+                    bool overlaps_earlier = false;
+                    for (size_t j = 0; j < i; ++j) {
+                        if (overlaps_shared_pool(rec->first_use[j], img)) {
+                            overlaps_earlier = true;
+                            break;
+                        }
+                    }
+                    if (!overlaps_earlier)
+                        split_imgs.push_back(img);
+                }
+            }
+            for (const auto& eh : rec->segments[s].emitted_pool_handoffs)
+                if (eh.img)
+                    split_imgs.push_back(eh.img);
+            if (!split_imgs.empty()) {
+                bool needs_peer_wait = false;
+                for (uint32_t qi = 0; qi < vk_queue_count_ && !needs_peer_wait; ++qi) {
+                    if (qi == vk_q)
+                        continue;
+                    const uint64_t covered =
+                        std::max(frontiers_.last_waited_peer[vk_q][qi], batch.sync_cell_peer_serial[qi]);
+                    needs_peer_wait =
+                        compute_handoff_peer_wait_serial_locked(vk_q, qi, covered, split_imgs.data(), split_imgs.size()) != 0;
+                }
+                waitdiag::t_reason = {}; // this probe adds no wait
+                if (needs_peer_wait) {
+                    note_handoff_split();
+                    break;
+                }
+            }
         }
         auto& seg = rec->segments[s];
         for (const auto& cbv : seg.zrop_constant_buffers) {

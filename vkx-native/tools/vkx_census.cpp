@@ -35,6 +35,7 @@
 #include <blake3.h>
 #include <fcntl.h>
 #include <spirv-tools/libspirv.h>
+#include <unordered_map>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -190,10 +191,89 @@ struct Row {
     bool overridden = false;
     std::string key, label, stage, result, reason, detail, needs, valid;
     uint32_t payloads = 0, payload = 0, instructions = 0, words = 0;
+    uint32_t utof[3] = {}; // perf-frametime: utof_scan
+    uint32_t memw[3] = {}; // perf-frametime: mem_scan (stores, image writes, atomics to memory)
     double ms = 0;
 };
 
 } // namespace
+
+// perf-frametime: NVIDIA 620.85.02 folds OpConvertUToF(OpBitFieldSExtract(..)) into a signed conversion (PengVIn
+// split_utof). Counts OpConvertUToF whose operand is, through OpBitcast / OpCopyObject, an OpBitFieldSExtract result
+// [0], an OpShiftRightArithmetic result [1] or an OpSConvert result [2].
+static void utof_scan(const std::vector<uint32_t>& w, uint32_t out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    if (w.size() < 5)
+        return;
+    std::unordered_map<uint32_t, uint8_t> kind; // result id -> 1 sext-extract, 2 sra, 3 sconvert
+    std::unordered_map<uint32_t, uint32_t> alias; // bitcast / copy result -> source
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            break;
+        if ((op == 202 || op == 195 || op == 114) && n >= 4)
+            kind[w[i + 2]] = op == 202 ? 1 : op == 195 ? 2 : 3;
+        if ((op == 124 || op == 83) && n >= 4)
+            alias[w[i + 2]] = w[i + 3];
+        if (op == 112 && n >= 4) {
+            uint32_t src = w[i + 3];
+            for (int hop = 0; hop < 4 && !kind.count(src) && alias.count(src); ++hop)
+                src = alias[src];
+            if (const auto it = kind.find(src); it != kind.end())
+                ++out[it->second - 1];
+        }
+        i += n;
+    }
+}
+
+// perf-frametime: writes to memory a program can make: [0] OpStore through a StorageBuffer, PhysicalStorageBuffer,
+// Uniform (BufferBlock-style) or Image pointer, [1] OpImageWrite, [2] atomics on any pointer but Workgroup / Function /
+// Private (image atomics through OpImageTexelPointer included). Pointer classes come from OpTypePointer /
+// OpTypeUntypedPointerKHR / OpTypeForwardPointer through each id's result type.
+static void mem_scan(const std::vector<uint32_t>& w, uint32_t out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    if (w.size() < 5)
+        return;
+    std::unordered_map<uint32_t, uint32_t> sc, type_of;
+    auto is_type_decl = [](uint32_t op) { return (op >= 19 && op <= 39) || op == 322 || op == 4417 || op == 5341; };
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            break;
+        if ((op == 32 || op == 4417) && n >= 3)
+            sc[w[i + 1]] = w[i + 2];
+        else if (op == 39 && n >= 3)
+            sc[w[i + 1]] = w[i + 2];
+        else if (!is_type_decl(op) && n >= 3)
+            type_of[w[i + 2]] = w[i + 1];
+        i += n;
+    }
+    auto cls = [&](uint32_t ptr) -> int64_t {
+        const auto t = type_of.find(ptr);
+        if (t == type_of.end())
+            return -1;
+        const auto c = sc.find(t->second);
+        return c == sc.end() ? -1 : int64_t(c->second);
+    };
+    auto memory = [](int64_t c) { return c == 12 || c == 5349 || c == 2 || c == 11; };
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            break;
+        if (op == 62 && n >= 3 && memory(cls(w[i + 1])))
+            ++out[0];
+        else if (op == 99)
+            ++out[1];
+        else if (op == 228 && n >= 2) { // OpAtomicStore: pointer first
+            const int64_t c = cls(w[i + 1]);
+            if (c != 4 && c != 7 && c != 6) ++out[2];
+        } else if (((op >= 229 && op <= 242) || op == 6035 || op == 5614 || op == 5615) && n >= 4) {
+            const int64_t c = cls(w[i + 3]);
+            if (c != 4 && c != 7 && c != 6) ++out[2];
+        }
+        i += n;
+    }
+}
 
 int main(int argc, char** argv) {
     if (argc < 3) {
@@ -335,6 +415,8 @@ int main(int argc, char** argv) {
             } else {
                 r.result = "translated";
                 r.words = uint32_t(t.spirv.size());
+                utof_scan(t.spirv, r.utof);
+                mem_scan(t.spirv, r.memw);
                 if (!desc_dir.empty()) {
                     char name[32];
                     std::snprintf(name, sizeof name, "%016llx.desc", static_cast<unsigned long long>(r.fnv));
@@ -377,14 +459,14 @@ int main(int argc, char** argv) {
     FILE* out = std::fopen(out_path.c_str(), "w");
     if (!out)
         return 1;
-    std::fprintf(out, "key\tfnv\toverride\tlabel\tpayloads\tpayload\tstage\tresult\treason\tvalid\tinstructions\twords\tms\tneeds\tdetail\n");
+    std::fprintf(out, "key\tfnv\toverride\tlabel\tpayloads\tpayload\tstage\tresult\treason\tvalid\tinstructions\twords\tms\tneeds\tdetail\tutof_bfe\tutof_sra\tutof_sconv\tmem_stores\tmem_image_writes\tmem_atomics\n");
     std::map<std::string, size_t> by_result, by_stage, by_reason;
     size_t valid = 0, invalid = 0;
     for (const Row& r : rows) {
-        std::fprintf(out, "%s\t%016llx\t%s\t%s\t%u\t%u\t%s\t%s\t%s\t%s\t%u\t%u\t%.2f\t%s\t%s\n", r.key.c_str(),
+        std::fprintf(out, "%s\t%016llx\t%s\t%s\t%u\t%u\t%s\t%s\t%s\t%s\t%u\t%u\t%.2f\t%s\t%s\t%u\t%u\t%u\t%u\t%u\t%u\n", r.key.c_str(),
                      (unsigned long long)r.fnv, r.overridden ? "yes" : "no", clean(r.label).c_str(), r.payloads, r.payload, r.stage.c_str(), r.result.c_str(),
                      r.reason.c_str(), r.valid.c_str(), r.instructions, r.words, r.ms, r.needs.c_str(),
-                     r.detail.c_str());
+                     r.detail.c_str(), r.utof[0], r.utof[1], r.utof[2], r.memw[0], r.memw[1], r.memw[2]);
         ++by_result[r.result];
         if (r.result == "translated")
             ++by_stage[r.stage];
