@@ -338,18 +338,23 @@ class Compose(EngineHome):
             self.assertNotIn(light, env)
             self.assertEqual(env[triggers], "0")
 
-    def test_vkx_interface_is_opt_in_even_at_4k(self):
+    def test_vkx_interface_scales_by_default_and_remembers_off(self):
         var = "NATIV64_VKX_INTERFACE_PLANE"
         self.c.set_engine("vkx")
+        for resolution in ("1920x1080", "2560x1440", "3440x1440", "3840x2160"):
+            self.c.store.set("LARP_RESOLUTION", resolution)
+            self.assertEqual(self.c.compose(RUN).environ({var: "off"})[var], "on")
+        self.c.store.set(var, "off")
+        self.assertEqual(self.c.store.own().values[var], "off")
         self.assertEqual(self.c.compose(RUN).environ({var: "on"})[var], "off")
-        self.c.store.set("LARP_RESOLUTION", "3840x2160")
-        self.assertEqual(self.c.compose(RUN).environ({})[var], "off")
-        self.c.store.set(var, "on")
-        self.assertEqual(self.c.compose(RUN).environ({})[var], "on")
         self.c.set_engine("larp")
         self.assertNotIn(var, self.c.compose(RUN).environ({}))
+        self.c.set_engine("vkx")
+        self.assertEqual(self.c.compose(RUN).environ({})[var], "off")
+        self.c.store.defaults(engine="vkx")
+        self.assertEqual(self.c.compose(RUN).environ({})[var], "on")
 
-    def test_only_4k_vkx_profiles_enable_the_interface_plane(self):
+    def test_all_vkx_profiles_enable_interface_scaling(self):
         var = "NATIV64_VKX_INTERFACE_PLANE"
         self.c.set_engine("vkx")
         for p in load_profiles().values():
@@ -359,11 +364,10 @@ class Compose(EngineHome):
                 if p.changes_only:
                     self.assertNotIn(var, p.values)
                     continue
-                expected = "on" if "4K" in p.name else "off"
-                self.c.store.set(var, "off" if expected == "on" else "on")
+                self.c.store.set(var, "off")
                 self.c.load_preset(p.name)
                 env = self.c.compose(RUN).environ({})
-                self.assertEqual(env[var], expected)
+                self.assertEqual(env[var], "on")
                 self.assertEqual(env["NATIV64_XAPU_WORKER"], "1")
                 self.assertEqual(env["NATIV64_AUDIO_BUFFER_MS"], "40")
 

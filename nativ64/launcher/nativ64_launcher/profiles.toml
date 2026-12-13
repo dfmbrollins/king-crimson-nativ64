@@ -339,7 +339,7 @@ LARP_UPSCALER = "fsr4"
 LARP_UPSCALER_SCALE = "0.6666667"
 
 # vkx. Normal profiles leave graphics refresh, HDR and compute batching on Auto.
-# Only 4K output uses the separate 4K interface plane. The cap counts real frames.
+# All vkx profiles inherit menu and HUD scaling. The cap counts real frames.
 
 [[profile]]
 name = "vkx 1440p DLSS"
@@ -383,9 +383,8 @@ about = "Full 3840x2160 rendering and interface. The most demanding native optio
 base = { profile = "vkx 1080p native" }
 
 [profile.values]
-# Match the interface to the 4K output.
+# Keep native rendering and change only the output size.
 LARP_RESOLUTION = "3840x2160"
-NATIV64_VKX_INTERFACE_PLANE = "on"
 
 [[profile]]
 name = "vkx 1080p DLSS"
@@ -418,7 +417,6 @@ base = { profile = "vkx 1440p DLSS" }
 [profile.values]
 # Keep the internal pixel count close to native 1080p.
 LARP_RESOLUTION = "3840x2160"
-NATIV64_VKX_INTERFACE_PLANE = "on"
 LARP_UPSCALER_SCALE = "0.5"
 
 [[profile]]
@@ -537,9 +535,8 @@ about = "Native 3840x2160 rendering with a 4K interface. Try 4K FSR 4 (experimen
 base = { profile = "vkx AMD 1080p" }
 
 [profile.values]
-# Match the interface to the 4K output.
+# Keep native rendering and change only the output size.
 LARP_RESOLUTION = "3840x2160"
-NATIV64_VKX_INTERFACE_PLANE = "on"
 
 [[profile]]
 name = "vkx AMD 1080p FSR 3.1"
@@ -566,7 +563,7 @@ LARP_UPSCALER_SCALE = "0.6666667"
 [[profile]]
 name = "vkx AMD 4K FSR 4 (experimental)"
 engine = "vkx"
-about = "FSR 4 (experimental) Performance at 4K, with a 1080p scene and a separate 4K interface. Falls back to FSR 3.1."
+about = "FSR 4 (experimental) Performance at 4K, with a 1080p scene and a 4K interface. Falls back to FSR 3.1."
 base = { profile = "vkx AMD 4K" }
 
 [profile.values]

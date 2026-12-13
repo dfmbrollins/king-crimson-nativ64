@@ -86,7 +86,7 @@ fontconfig, GLib, libxcb, Wayland, xkbcommon, OpenSSL and the other libraries th
 image keeps each package's licence files in its `licenses/` folder; `--appimage-extract` unpacks
 them. Their source code is Arch Linux's, at the versions BUILD-INFO inside the image lists.
 
-## Optional rendering providers in 1.5.5
+## Optional rendering providers
 
 The binary release includes the unmodified Intel XeSS SDK 3.0.2 runtimes
 `libxess.dll` and `libxess_fg.dll`. See `licenses/Intel-XeSS-LICENSE.txt` and

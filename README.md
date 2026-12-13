@@ -5,9 +5,13 @@ services the game expects and renders through Vulkan. You don't need Wine, Proto
 at runtime. You do need your own unpacked game files. This repository contains no game files
 or instructions for obtaining or decrypting them.
 
-**1.5.5 brings AMD Radeon support to vkx.** The launcher now defaults to vkx on AMD and
-NVIDIA and keeps any engine you already chose. Radeon users can start at native resolution
-or try FSR, XeSS and experimental DLSS preset M. **larp** remains available on Play.
+**1.5.6 scales menus, the map and the HUD to fit your screen by default in vkx.**
+This fixes oversized menus at 1080p and 1440p without changing the game's render resolution.
+See [Menu and HUD scaling](#menu-and-hud-scaling) if you prefer the larger interface.
+
+**vkx is the default renderer on AMD Radeon and NVIDIA GeForce.** Radeon users can start
+at native resolution or try FSR, XeSS and experimental DLSS preset M. The launcher keeps
+your engine choice. **larp** remains available on Play.
 
 **GeForce RTX 30 and 40 series support is alpha.** An RTX 3060 reached gameplay but still
 crashed. We need [diagnostic logs](#rtx-30-and-40-series-reports) from both generations,
@@ -30,9 +34,9 @@ Recommended for most systems. It includes glibc, Python, PySide6, Qt and the Vul
 You still need your system's graphics driver. Install FUSE 3 for normal startup.
 
 ```sh
-sha256sum -c nativ64-linux-1.5.5-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.5.5-x86_64.AppImage
-./nativ64-linux-1.5.5-x86_64.AppImage
+sha256sum -c nativ64-linux-1.5.6-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.5.6-x86_64.AppImage
+./nativ64-linux-1.5.6-x86_64.AppImage
 ```
 
 Without FUSE, add `--appimage-extract-and-run` to the last command. Startup takes longer
@@ -45,9 +49,9 @@ loader, Python 3.11 or newer and PySide6 for the launcher window. Check glibc wi
 `ldd --version`. If it's older, use the AppImage or build from source.
 
 ```sh
-sha256sum -c nativ64-linux-1.5.5-x86_64.tar.zst.sha256
-tar --zstd -xf nativ64-linux-1.5.5-x86_64.tar.zst
-cd nativ64-linux-1.5.5-x86_64
+sha256sum -c nativ64-linux-1.5.6-x86_64.tar.zst.sha256
+tar --zstd -xf nativ64-linux-1.5.6-x86_64.tar.zst
+cd nativ64-linux-1.5.6-x86_64
 ./run.sh
 ```
 
@@ -75,7 +79,7 @@ session also lets vkx reuse pipeline descriptions recorded during that session. 
 existing shader cache when upgrading.**
 
 If the launcher won't open, run `./run.sh --self-check` or
-`./nativ64-linux-1.5.5-x86_64.AppImage --self-check`. This checks the package and lists
+`./nativ64-linux-1.5.6-x86_64.AppImage --self-check`. This checks the package and lists
 detected cards without reading game files. You only need one GPU vendor.
 
 ## Requirements
@@ -103,8 +107,7 @@ including laptops.
 
 Start without frame generation. Check the image and mouse response in a scene you can
 repeat, then change one setting at a time. The 28 vkx play profiles cap **rendered** frames
-at 60 FPS. This is a limit, not a performance estimate. Only the 4K profiles turn on the
-4K interface by default.
+at 60 FPS. This is a limit, not a performance estimate.
 
 ### AMD Radeon
 
@@ -199,6 +202,23 @@ Load the profile or turn on **Neural rendering** in **Settings > Graphics > vkx 
 | **F7** | Capture two frames of rendering details when **Frame capture** is enabled. |
 | **F10** | Release the mouse. Click the game window to capture it again. |
 | **F8** | Open the optional single-player cheats menu. |
+
+### Menu and HUD scaling
+
+Under **Settings > Graphics > vkx (experimental)**, look for **Menu and HUD scaling**.
+In 1.5.5 this was called **4K interface**. It controls the size of menus, the map and HUD,
+not the resolution of the game world.
+
+- **On: fit to screen** is the default for all vkx profiles. At 1080p and 1440p it scales
+  the 4K interface down to fit. You don't need a 4K display.
+- **Off: unscaled** keeps the original pixel sizes. Choose it if you prefer larger menus
+  and HUD elements at lower resolutions.
+
+At 3840×2160, On keeps the interface separate during frame generation. Without frame
+generation, both choices look the same at that resolution.
+
+Restart the game after changing this setting. You don't need to rerun Prepare. If an older
+saved preset switches scaling off, select On and save that preset again.
 
 ### Mouse and keyboard
 
@@ -341,7 +361,7 @@ bring back hitches. Don't add larp tuning variables to vkx profiles.
 ## Command-line options
 
 These examples use the tarball or a staged source build. With the AppImage, replace
-`./run.sh` with `./nativ64-linux-1.5.5-x86_64.AppImage`. Choose your engine on Play first.
+`./run.sh` with `./nativ64-linux-1.5.6-x86_64.AppImage`. Choose your engine on Play first.
 
 | Command | What it does |
 | --- | --- |

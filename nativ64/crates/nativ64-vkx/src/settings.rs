@@ -648,7 +648,7 @@ pub fn from_env_at(
     }
     s.hud.compile_notice = get("NATIV64_VKX_BUILD_NOTICE").as_deref().map(str::trim) != Some("off");
     s.breadcrumbs = pick("NATIV64_VKX_BREADCRUMBS", &BREADCRUMB_MODES, &mut s.notes);
-    s.interface_plane = pick("NATIV64_VKX_INTERFACE_PLANE", &["off", "on"], &mut s.notes) == 1;
+    s.interface_plane = pick("NATIV64_VKX_INTERFACE_PLANE", &["on", "off"], &mut s.notes) == 0;
     s.hdr = pick("NATIV64_VKX_HDR", &HDR_MODES, &mut s.notes);
     if rtx_compat && s.hdr == 0 { s.hdr = 2; }
     s
@@ -1105,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_keep_the_interface_in_the_display_buffer() {
+    fn defaults_match_the_renderer_switches() {
         let s = env(&[]);
         assert_eq!(s.dlss, Dlss::default());
         assert_eq!(
@@ -1113,11 +1113,7 @@ mod tests {
             (None, false, false, 0)
         );
         assert!(s.notes.is_empty());
-        let sw = s.switches();
-        // Old ABI clients request the separate plane by default. Our runner opts in.
-        let mut expected = Switches::default();
-        expected.interface_plane = 0;
-        assert_eq!(sw, expected);
+        assert_eq!(s.switches(), Switches::default());
     }
 
     #[test]
@@ -1194,7 +1190,7 @@ mod tests {
         assert_eq!(env(&[(zoom, "10")]).minimap_zoom, 10);
         for size in ["1920x1280", "3000x2000", "3840x2560"] {
             let sw = env(&[("LARP_RESOLUTION", size)]).switches();
-            assert_eq!((sw.ultrawide, sw.viewport_perspective, sw.interface_plane), (1, 1, 0));
+            assert_eq!((sw.ultrawide, sw.viewport_perspective, sw.interface_plane), (1, 1, 1));
         }
         for size in [(1920,1200), (1920,1080), (3843,2562), (1200,800)] { assert!(!ultrawide_size(size)); }
     }
@@ -1473,17 +1469,17 @@ mod tests {
     }
 
     #[test]
-    fn interface_plane_is_opt_in_and_preserves_native_display() {
+    fn interface_plane_defaults_on_and_preserves_native_display() {
         let var = "NATIV64_VKX_INTERFACE_PLANE";
-        assert_eq!(env(&[]).switches().interface_plane, 0);
-        assert_eq!(env(&[("LARP_RESOLUTION", "3840x2160")]).switches().interface_plane, 0);
+        assert_eq!(env(&[]).switches().interface_plane, 1);
+        assert_eq!(env(&[("LARP_RESOLUTION", "3840x2160")]).switches().interface_plane, 1);
         for (value, wanted) in [("on", 1), ("off", 0)] {
             let sw = env(&[(var, value), ("LARP_RESOLUTION", "5120x1440")]).switches();
             assert_eq!(sw.interface_plane, wanted);
             assert_eq!((sw.display_width, sw.display_height, sw.ultrawide), (5120, 1440, 1));
         }
         let s = env(&[(var, "maybe")]);
-        assert_eq!(s.switches().interface_plane, 0);
+        assert_eq!(s.switches().interface_plane, 1);
         assert!(s.notes.iter().any(|n| n.contains("NATIV64_VKX_INTERFACE_PLANE=maybe")));
     }
 

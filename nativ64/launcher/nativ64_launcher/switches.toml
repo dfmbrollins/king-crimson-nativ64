@@ -1263,12 +1263,12 @@ engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx (experimental)"
-label = "4K interface"
-description = "Draw menus and the HUD at 4K and scale them to fit. At 4K, keep them separate during frame generation. Only the built-in 4K profiles turn this on."
-default = "off"
+label = "Menu and HUD scaling"
+description = "Fit menus, the map and HUD to your screen without changing game resolution. Off can make them too large at 1080p or 1440p. At 4K, On keeps the interface separate during frame generation. Restart to apply."
+default = "on"
 choices = [
-  { value = "on", label = "On" },
-  { value = "off", label = "Off" },
+  { value = "on", label = "On: fit to screen" },
+  { value = "off", label = "Off: unscaled" },
 ]
 
 [[switch]]

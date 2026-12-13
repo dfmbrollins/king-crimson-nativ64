@@ -26,7 +26,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.5.5`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.5.6`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The window has a sidebar on the left. Under Game are Play and Settings. Under
@@ -212,7 +212,7 @@ turns the launcher's settings into vkx's device setup and its rule switches.
 | DLSS preset | The same render preset |
 | DLSS model folders | The same NGX model folders |
 | Output resolution | vkx's display size. A wide size also turns on its ultrawide layout, with the HUD centred in 16:9 |
-| 4K interface (`NATIV64_VKX_INTERFACE_PLANE`) | Off by default. Only the built-in 4K profiles turn it on. At 3840x2160, On keeps the HUD separate during frame generation. At other sizes, On draws menus and the HUD at 4K and scales them to fit. |
+| Menu and HUD scaling (`NATIV64_VKX_INTERFACE_PLANE`) | **Off: unscaled** can make the 4K interface look too large at 1080p or 1440p. Choose **On: fit to screen** and restart to scale menus, the map and HUD without changing the game resolution. At 3840x2160, On separates the interface during frame generation. Without frame generation, both choices look the same at 4K. |
 | Frame-rate cap | The game's frame-rate limit, paced through Reflex. Above 30 it also turns on the shared port's high frame-rate fixes: the game clock keeps its carried milliseconds, and motion, AI, rope, water and lighting steps follow time |
 | Window, Window size, Screen | Fullscreen, or the window's size. A named screen means full screen on it |
 | DSP sound level, DSP sound computed | The same. vkx runs use larp's XMA decoder and DSP convolutions for nativ64's sound, as larp runs do |
@@ -646,7 +646,8 @@ RTX 30 cards can use the DLSS + XeFG or FSR 3.1 + FG profiles instead. Radeon al
 XeSS + XeFG and experimental DLSS M + DLSS-G. Only one generator runs at a time.
 
 The cap is 60 rendered frames per second, not a guaranteed frame rate. Profiles use Medium
-except **vkx 4K DLSS Quality**, which uses High. Only 4K profiles enable the 4K interface.
+except **vkx 4K DLSS Quality**, which uses High. **Menu and HUD scaling** defaults to On
+for both AMD and NVIDIA at every resolution. Older saved presets can still select Off.
 **vkx 1440p DLAA** runs at native scale with ray reconstruction. **vkx 1440p DLSS 5** also
 needs the neural rendering file.
 
@@ -656,7 +657,7 @@ come with NVIDIA's DLSS SDK (github.com/NVIDIA/DLSS, folder `lib/Linux_x86_64/re
 `/usr/share/nvidia/ngx`, or to a folder of your own and type that folder into **DLSS model search path**.
 Without them vkx turns DLSS off for the run, says so in the log, and the game's own upscaler runs.
 
-**GeForce RTX 30 and 40 series support is alpha in 1.5.5.** We reached gameplay on an
+**GeForce RTX 30 and 40 series support is alpha in 1.5.6.** We reached gameplay on an
 RTX 3060, but that test was not stable throughout. We need more reports from both generations.
 Use the normal GeForce play profiles. With the automatic settings,
 vkx selects Translated shaders, disables compute batching, uses Compatibility graphics

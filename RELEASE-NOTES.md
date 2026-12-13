@@ -1,5 +1,17 @@
 # Release notes
 
+## 1.5.6
+
+**Menus, the map and the HUD now fit your screen by default in vkx.** This fixes the oversized interface at 1080p and 1440p on both AMD and NVIDIA. The game world still renders at your chosen resolution.
+
+- Renamed **4K interface** to **Menu and HUD scaling** under **Settings > Graphics > vkx (experimental)**. You don't need a 4K screen to use it.
+- **On: fit to screen** is the default for all vkx profiles. Choose **Off: unscaled** if you prefer the larger interface at lower resolutions. Restart the game to apply changes. No shader cache rebuild is needed for this setting.
+- At 3840×2160, On keeps the interface separate during frame generation. Without frame generation, both choices look the same at 4K.
+
+If a saved preset from 1.5.5 turns scaling off, choose On and save the preset again. The larp renderer is unchanged.
+
+**RTX 30 and 40 series support is still alpha.** Please keep sending logs from `vkx RTX 30/40 diagnostics`, including successful runs. Load the profile, run **Prepare**, then **Play**. Click **Zip logs for a report** before starting another run. Review the ZIP before attaching it to an issue with your GPU, driver, RAM, ReBAR status and how far you got.
+
 ## 1.5.5
 
 **We need logs from GeForce RTX 30 and 40 series users, especially runs with the `vkx RTX 30/40 diagnostics` profile.** This is a full 1.5.5 release. Support for these two GPU generations is **alpha**. An RTX 3060 reached gameplay, but it did not stay stable. We need reports from more cards, including laptops and full-ReBAR systems.

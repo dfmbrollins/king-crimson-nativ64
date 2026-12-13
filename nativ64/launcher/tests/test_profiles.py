@@ -80,8 +80,7 @@ class TheFile(unittest.TestCase):
             self.assertFalse(snap["extra"], name)
             self.assertEqual(v["LARP_FRAME_RATE"], "60", name)
             self.assertEqual(v["NATIV64_XAPU_WORKER"], "1", name)
-            self.assertEqual(v.get("NATIV64_VKX_INTERFACE_PLANE", "off") == "on",
-                             v["LARP_RESOLUTION"] == "3840x2160", name)
+            self.assertNotIn("NATIV64_VKX_INTERFACE_PLANE", v, name)
             sr = v.get("LARP_UPSCALER", "off")
             dlss = v.get("NATIV64_VKX_DLSS_FG", "off")
             motion = v.get("NATIV64_VKX_MOTION_FG", "off")
