@@ -1,3 +1,5 @@
+#include <string>
+#include <optional>
 #include "gfx/rt_registry.h"
 
 #include "diag/diag.h"
@@ -9,6 +11,7 @@
 #include <cstdlib>
 
 namespace host::gfx {
+bool read_async_pass_file(uint64_t (&out)[4]); // vk_submit_batch.cpp (M3)
 
 namespace {
 
@@ -798,6 +801,72 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
             const char* v = std::getenv("GFX_RT_POOL_BACKWARD_WINDOWS");
             return v && v[0] == '1';
         }();
+        // perf-frametime M3 (GFX_RT_POOL_ASYNC_EXCLUDE, on unless =0): a member alive during an async pass (the planner's
+        // async overlap windows, plus the passes earlier runs saw make a pool hand-off wait) never shares bytes, so no target handed to the
+        // graphics queue can have an aliasing peer alive while async work that might touch it is in flight (the
+        // hand-off rule's alias-peer waits). Ceiling GFX_RT_POOL_ASYNC_EXCLUDE_MAX_MB (default 1024): above it the rule
+        // is skipped and logged.
+        {
+            static const bool async_exclude = [] {
+                const char* v = std::getenv("GFX_RT_POOL_ASYNC_EXCLUDE"); // Milestone 3: on unless =0
+                return !(v && v[0] == '0');
+            }();
+            if (async_exclude) {
+                static const uint64_t ceiling = [] {
+                    const char* v = std::getenv("GFX_RT_POOL_ASYNC_EXCLUDE_MAX_MB");
+                    const long n = v ? std::strtol(v, nullptr, 10) : 0;
+                    return uint64_t(n > 0 ? n : 1024) << 20;
+                }();
+                // the async passes: this title's planner overlap windows (kTitleViAsyncOverlapWindows), the mask
+                // earlier runs learned (async_passes.txt beside the pipeline store), and what this run has seen so far
+                // (empty at load, when the pool is planned)
+                uint64_t am[4], live[4], saved[4];
+                ctx->async_pass_mask(live);
+                const bool have_saved = read_async_pass_file(saved);
+                uint64_t win[4] = {};
+                for (const RtPlanAsyncOverlapWindow& w : kTitleViAsyncOverlapWindows)
+                    for (uint32_t pb = w.async_first; pb <= w.async_last && pb < 256; ++pb)
+                        win[pb >> 6] |= 1ull << (pb & 63);
+                for (int w = 0; w < 4; ++w)
+                    am[w] = win[w] | saved[w] | live[w];
+                uint32_t n_win = 0, n_saved = 0, n_live = 0;
+                for (int w = 0; w < 4; ++w) {
+                    n_win += uint32_t(__builtin_popcountll(win[w]));
+                    n_saved += uint32_t(__builtin_popcountll(saved[w] & ~win[w]));
+                    n_live += uint32_t(__builtin_popcountll(live[w] & ~win[w] & ~saved[w]));
+                }
+                std::fprintf(stderr, "[gfx] rtplan: async passes from planner windows %u, saved file %s (+%u), live (+%u)\n",
+                             n_win, have_saved ? "read" : "absent", n_saved, n_live);
+                std::string passes;
+                for (uint32_t pb = 0; pb < 256; ++pb)
+                    if (am[pb >> 6] & (1ull << (pb & 63)))
+                        passes += (passes.empty() ? "" : ",") + std::to_string(pb);
+                uint64_t ex_bytes = 0;
+                uint32_t ex_n = 0;
+                std::vector<size_t> ex;
+                for (size_t ii = 0; ii < plan_inputs.size(); ++ii) {
+                    const RtPlanInput& t = plan_inputs[ii];
+                    if (!t.has_lifetime || t.first_phase > t.last_phase)
+                        continue;
+                    bool alive = false;
+                    for (uint32_t pb = t.first_phase; pb <= t.last_phase && pb < 256 && !alive; ++pb)
+                        alive = (am[pb >> 6] >> (pb & 63)) & 1u;
+                    if (alive) {
+                        ex.push_back(ii);
+                        ex_bytes += t.size;
+                        ++ex_n;
+                    }
+                }
+                const bool apply = ex_bytes <= ceiling && !passes.empty();
+                if (apply)
+                    for (size_t ii : ex)
+                        plan_inputs[ii].no_share = true;
+                std::fprintf(stderr, "[gfx] rtplan: pool=%u async exclusion %s: async passes [%s], %u members %.1f MiB "
+                                     "(ceiling %.0f MiB)\n",
+                             pool_index, apply ? "on" : "SKIPPED", passes.c_str(), ex_n, ex_bytes / 1048576.0,
+                             ceiling / 1048576.0);
+            }
+        }
         const uint64_t gran = ctx->buffer_image_granularity();
         const uint32_t dev_local_mask = ctx->device_local_memory_type_mask();
         std::span<const RtPlanAsyncOverlapWindow> windows = kTitleViAsyncOverlapWindows;
@@ -838,6 +907,43 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
                 std::fclose(f);
             }
         }
+        // perf-frametime gate 56: GFX_RT_POOL_NO_SHARE=1 gives every member its own bytes (no aliasing, so vkx's
+        // alias-peer hand-off waits have nothing to order); the sharing plan is kept only so the A/B's phase A
+        // (GFX_WAIT_AB) can still apply its alias metadata in the hand-off rule
+        static const bool no_share = [] {
+            const char* v = std::getenv("GFX_RT_POOL_NO_SHARE");
+            return v && v[0] == '1';
+        }();
+        std::optional<RtPlanResult> legacy;
+        if (no_share) {
+            legacy = plan;
+            RtPlanResult ns = plan;
+            std::vector<uint64_t> cursor(ns.groups.size(), 0);
+            for (size_t pi = 0; pi < ns.placements.size(); ++pi) {
+                RtPlanPlacement& pl = ns.placements[pi];
+                pl.shares_memory = false;
+                pl.alias_input_indices.clear();
+                if (pl.dedicated || pl.group_index >= ns.groups.size())
+                    continue;
+                const uint64_t al = std::max<uint64_t>(std::max<uint64_t>(plan_inputs[pi].alignment, 1u), gran);
+                uint64_t& c = cursor[pl.group_index];
+                pl.offset = rt_plan_align_up(c, al);
+                c = pl.offset + pl.size;
+            }
+            uint64_t heap = 0;
+            for (size_t g = 0; g < ns.groups.size(); ++g) {
+                ns.groups[g].planned_bytes = rt_plan_align_up(cursor[g], gran);
+                heap += ns.groups[g].planned_bytes;
+            }
+            ns.aliased_heap_bytes = heap;
+            ns.total_planned_bytes = heap + ns.dedicated_bytes;
+            ns.total_shared_pairs = 0;
+            ns.non_aliased_image_count += ns.aliased_image_count;
+            ns.aliased_image_count = 0;
+            std::fprintf(stderr, "[gfx] rtplan: pool=%u no-share: %.1f MiB (sharing plan %.1f MiB)\n", pool_index,
+                         ns.total_planned_bytes / 1048576.0, plan.total_planned_bytes / 1048576.0);
+            plan = std::move(ns);
+        }
         const char* bad = nullptr;
         if (!verify_rt_pool_plan(plan_inputs, plan, gran, &bad, kTitleViSubSchedules, windows)) {
             char msg[256];
@@ -848,7 +954,7 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
         RtActivePoolState active{};
         active.pool_index = pool_index;
         active.ctx = ctx;
-        ctx->bind_rt_pool_plan(plan, bind_items, active);
+        ctx->bind_rt_pool_plan(plan, bind_items, active, legacy ? &*legacy : nullptr);
         active.plan = std::move(plan);
 
         {

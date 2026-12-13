@@ -984,8 +984,8 @@ void VkDeviceContext::flush_and_prepare_fixups(AdmittedBatch& batch, Retire& ent
         fixup.has_arena_writes = true;
     // Only q0 drains deferred buffer-descriptor null tombstones so async compute queues (q1..q4) never spawn
     // standalone q0 fixups behind in-flight graphics batches solely to zero freed descriptor slots.
-    if (batch.vk_q == 0 && __builtin_expect(heaps_.has_pending_buffer_nulls(), 0))
-        heaps_.take_pending_gpu_buffer_nulls(fixup.buffer_nulls);
+    if (batch.vk_q == 0)
+        fixup_take_buffer_nulls(fixup); // M3: timeline-held nulls (GFX_FIXUP_NULL_DEFER), else vkx's own drain
     if (!fixup.buffer_nulls.empty())
         fixup.has_buffer_nulls = true;
     if (__builtin_expect(placed_census_enabled(), 0))
@@ -1222,8 +1222,8 @@ void VkDeviceContext::flush_and_prepare_fixups(AdmittedBatch& batch, Retire& ent
         fixup.has_arena_writes = true;
     // Only q0 drains deferred buffer-descriptor null tombstones so async compute queues (q1..q4) never spawn
     // standalone q0 fixups behind in-flight graphics batches solely to zero freed descriptor slots.
-    if (batch.vk_q == 0 && __builtin_expect(heaps_.has_pending_buffer_nulls(), 0))
-        heaps_.take_pending_gpu_buffer_nulls(fixup.buffer_nulls);
+    if (batch.vk_q == 0)
+        fixup_take_buffer_nulls(fixup); // M3: timeline-held nulls (GFX_FIXUP_NULL_DEFER), else vkx's own drain
     if (!fixup.buffer_nulls.empty())
         fixup.has_buffer_nulls = true;
     flushing_vk_queue_.store(UINT32_MAX, std::memory_order_release);

@@ -780,7 +780,7 @@ void Translator::zc_record_prologue(uint64_t pos) {
         Recording::ProfileOp op{};
         op.kind = Recording::kProfileList;
         op.dim0 = seg_idx_;
-        op.dim1 = 0x5917; // the split prologue
+        op.dim1 = (wait_ab() && !ab_phase_b(rec_->closed_frame)) ? 0x5916 : 0x5917; // the split prologue (GFX_WAIT_AB: A tagged apart)
         op.ts_begin = prof_q;
         op.ts_end = q1;
         op.pass_id = cur_pass_id_;
@@ -973,7 +973,7 @@ void Translator::split_before_op(int kind, const char* what) {
                           (uint64_t(cur_pass_id_) * 0xbf58476d1ce4e5b9ull) ^ 0xfd00000000000000ull) | 1u;
             // armed: the prologue goes in inside the draw's own handling, after prepare_work_op settled the segment
             // (a split owed after DLSS, an RT op or a signal; deferred barriers): zc_first_draw_prologue
-            zc_fd_fire_ = ab_phase_b(rec_->closed_frame) && pos_armed(zc_fd_key_);
+            zc_fd_fire_ = split_phase_on(rec_->closed_frame) && pos_armed(zc_fd_key_);
         }
     } else if (zc_fd_fire_) {
         zc_fd_fire_ = false; // the first draw was not a mesh ExecuteIndirect: no first-draw prologue in this list
@@ -1045,7 +1045,7 @@ void Translator::split_after_dispatch() {
         }
         zc_run_key_ = key;
         zc_last_disp_sig_ = zc_sig_;
-        if (!ab_phase_b(rec_->closed_frame))
+        if (!split_phase_on(rec_->closed_frame))
             return;
         if (zc_pending_) { // a cluster of dispatches after an armed position: the prologue goes in after the last of them
             zc_pending_ = pos_armed(zc_sig_) || zc_pending_sig_ == zc_sig_;
@@ -1102,7 +1102,7 @@ bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
     if (!(info_.split && info_.mesh && c->max_count == 1u && !c->count_address && stride >= 12u && !capturing_ &&
           !sentinel_on_ && statistics_queries_ == 0 && !compute_family_ && rec_ != nullptr))
         return false;
-    if (!ab_phase_b(rec_->closed_frame))
+    if (!split_phase_on(rec_->closed_frame))
         return false;
     note_twin(info_.split);
     if (zc_take(*info_.split))

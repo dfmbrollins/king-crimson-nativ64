@@ -1,3 +1,4 @@
+#include <map>
 #include <fcntl.h>
 #include <time.h>
 
@@ -15,6 +16,8 @@
 #include "gfx/textures/streamed_texture_manager.h"
 #include "gfx/translate.h"
 #include "gfx/vk_backend.h"
+#include "gfx/ab_toggle.h"
+#include "gfx/d3d12_xs.h"
 #include "gfx/xg_layout.h"
 #include "threads/guest_thread.h"
 
@@ -190,6 +193,178 @@ void VkDeviceContext::record_q0_submitted_waits_for_test(const VkSubmitInfo2& in
     }
 }
 
+// perf-frametime gate 56: the A/B phase of the batch being admitted (its first segment's recording frame; 0: unknown,
+// the device's frame counter then)
+thread_local uint32_t t_wait_ab_frame = 0;
+
+bool VkDeviceContext::wait_narrow_now() const noexcept {
+    if (!wait_ab())
+        return true;
+    return ab_phase_b(t_wait_ab_frame ? t_wait_ab_frame : uint32_t(frame_number()));
+}
+
+// M3: the learned async passes, written beside the pipeline store (<dir of pipelines.capture>/async_passes.txt) the
+// moment a new one appears (a bench run ends by _exit), atomically (tmp + rename), merged with what the file held, so
+// the next load's RT-pool plan already excludes them. One pass number per line.
+std::string async_pass_file_path() {
+    const std::string& cap = runtime_config().pipeline_capture_path;
+    if (cap.empty())
+        return {};
+    const size_t slash = cap.find_last_of('/');
+    return (slash == std::string::npos ? std::string(".") : cap.substr(0, slash)) + "/async_passes.txt";
+}
+
+bool read_async_pass_file(uint64_t (&out)[4]) {
+    for (int w = 0; w < 4; ++w)
+        out[w] = 0;
+    const std::string path = async_pass_file_path();
+    FILE* f = path.empty() ? nullptr : std::fopen(path.c_str(), "r");
+    if (!f)
+        return false;
+    unsigned v;
+    while (std::fscanf(f, "%u", &v) == 1)
+        if (v < 256)
+            out[v >> 6] |= 1ull << (v & 63);
+    std::fclose(f);
+    return true;
+}
+
+void VkDeviceContext::persist_async_pass_mask() const {
+    const std::string path = async_pass_file_path();
+    if (path.empty())
+        return;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    uint64_t m[4];
+    read_async_pass_file(m);
+    for (int w = 0; w < 4; ++w)
+        m[w] |= conflict_pass_mask_[w].load(std::memory_order_acquire);
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f)
+        return;
+    for (uint32_t pb = 0; pb < 256; ++pb)
+        if (m[pb >> 6] & (1ull << (pb & 63)))
+            std::fprintf(f, "%u\n", pb);
+    const bool ok = std::fflush(f) == 0;
+    std::fclose(f);
+    if (ok)
+        std::rename(tmp.c_str(), path.c_str());
+}
+
+void VkDeviceContext::async_pass_mask(uint64_t (&out)[4]) const noexcept {
+    for (int w = 0; w < 4; ++w)
+        out[w] = async_pass_mask_[w].load(std::memory_order_acquire);
+}
+
+// M3 (GFX_FIXUP_NULL_DEFER=1): buffer-descriptor nulls are held, stamped with every async queue's submitted serial,
+// and go into a fix-up only once all those serials completed - no async reader of the old descriptor can still be in
+// flight, so the fix-up needs no wait for them (FixupPlan::nulls_matured). Without the switch, or in the A/B's
+// phase A, every held and new null goes in at once with vkx's own global wait. A hold older than 120 frames or larger
+// than 16384 entries also goes in with the wait (counted; expected 0).
+void VkDeviceContext::fixup_take_buffer_nulls(FixupPlan& fixup) {
+    static const bool on = [] {
+        const char* v = std::getenv("GFX_FIXUP_NULL_DEFER"); // Milestone 3: on unless =0
+        return !(v && v[0] == '0');
+    }();
+    if (!on) {
+        if (__builtin_expect(heaps_.has_pending_buffer_nulls(), 0))
+            heaps_.take_pending_gpu_buffer_nulls(fixup.buffer_nulls);
+        return;
+    }
+    std::vector<DescriptorHeapStore::PendingGpuBufferNull> fresh;
+    if (heaps_.has_pending_buffer_nulls())
+        heaps_.take_pending_gpu_buffer_nulls(fresh);
+    std::lock_guard<std::mutex> lk(null_hold_mu_);
+    const uint64_t f = frame_number();
+    for (auto& n : fresh) {
+        NullHold h{n, {}, f};
+        for (uint32_t qi = 0; qi < kMaxQueues; ++qi)
+            h.stamp[qi] = qi < vk_queue_count_ ? q_submitted_[qi].load(std::memory_order_acquire) : 0;
+        null_hold_.push_back(h);
+    }
+    if (null_hold_.empty())
+        return;
+    if (null_hold_.size() > null_ctr_[2].load(std::memory_order_relaxed))
+        null_ctr_[2].store(null_hold_.size(), std::memory_order_relaxed);
+    const bool narrow = wait_narrow_now();
+    // partition pressure: a held null keeps its slot, so above 90% of any buffer partition everything held goes in now
+    // (with vkx's wait) and the slots return to the allocator
+    bool pressure = false;
+    for (int k = 0; k < 4 && !pressure; ++k) {
+        const DescriptorHeapStore::BufferPartitionStats ps = heaps_.buffer_partition_stats(NativeBufferViewKind(k + 1));
+        pressure = ps.capacity && uint64_t(ps.live) * 10u > uint64_t(ps.capacity) * 9u;
+    }
+    const bool fallback = pressure || null_hold_.size() > 16384u || f > null_hold_.front().frame + 120u;
+    if (!narrow || fallback) {
+        for (auto& h : null_hold_)
+            fixup.buffer_nulls.push_back(h.n);
+        null_ctr_[fallback && narrow ? 1 : 3].fetch_add(null_hold_.size(), std::memory_order_relaxed);
+        null_hold_.clear();
+        return;
+    }
+    uint64_t done[kMaxQueues];
+    for (uint32_t qi = 0; qi < kMaxQueues; ++qi)
+        done[qi] = qi < vk_queue_count_ ? q_completed_[qi].load(std::memory_order_acquire) : 0;
+    size_t keep = 0, moved = 0;
+    for (size_t i = 0; i < null_hold_.size(); ++i) {
+        bool matured = true;
+        for (uint32_t qi = 1; qi < vk_queue_count_; ++qi)
+            if (done[qi] < null_hold_[i].stamp[qi])
+                matured = false;
+        if (matured) {
+            fixup.buffer_nulls.push_back(null_hold_[i].n);
+            ++moved;
+        } else {
+            null_hold_[keep++] = null_hold_[i];
+        }
+    }
+    null_hold_.resize(keep);
+    if (moved) {
+        fixup.nulls_matured = true;
+        const uint64_t prev = null_ctr_[0].fetch_add(moved, std::memory_order_relaxed);
+        if ((prev + moved) / 20000u != prev / 20000u)
+            std::fprintf(stderr, "[gfx] M3 null hold: frame %llu matured %llu fallback %llu peak held %llu waited %llu\n",
+                         static_cast<unsigned long long>(f), static_cast<unsigned long long>(prev + moved),
+                         static_cast<unsigned long long>(null_ctr_[1].load()),
+                         static_cast<unsigned long long>(null_ctr_[2].load()),
+                         static_cast<unsigned long long>(null_ctr_[3].load()));
+    }
+}
+
+bool VkDeviceContext::fixup_nulls_may_drain() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("GFX_FIXUP_NULL_DEFER");
+        return v && v[0] == '1';
+    }();
+    if (!on || !wait_narrow_now())
+        return true;
+    bool idle = true;
+    for (uint32_t qi = 1; qi < vk_queue_count_; ++qi)
+        if (q_completed_[qi].load(std::memory_order_acquire) < q_submitted_[qi].load(std::memory_order_acquire))
+            idle = false;
+    const uint64_t f = frame_number();
+    if (idle) {
+        null_defer_first_frame_ = 0;
+        wait_ctr_[1].fetch_add(1, std::memory_order_relaxed);
+        return true; // no async batch in flight: the null write cannot race a reader (its wait is already signalled)
+    }
+    if (!null_defer_first_frame_)
+        null_defer_first_frame_ = f;
+    if (f >= null_defer_first_frame_ + 8u) { // never starve: after 8 frames, vkx's own waited null write
+        null_defer_first_frame_ = 0;
+        wait_ctr_[2].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    wait_ctr_[0].fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+void VkDeviceContext::wait_epoch_on_present() noexcept {
+    for (uint32_t qi = 0; qi < kMaxQueues; ++qi)
+        wait_epoch_serial_[qi].store(q_submitted_[qi].load(std::memory_order_acquire), std::memory_order_release);
+}
+
 void VkDeviceContext::append_fixup_async_reader_waits_locked(FixupPlan& fixup,
                                                              std::vector<VkSemaphoreSubmitInfo>& out_waits) {
     // Any surviving coalesced descriptor rebind carrying a producer timeline dependency (e.g. StreamedTextureManager's
@@ -229,11 +404,32 @@ void VkDeviceContext::append_fixup_async_reader_waits_locked(FixupPlan& fixup,
             ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
             : batch_consumer_wait_stages(/*compute_only_batch=*/false, caps_.native_rt, caps_.native_rt_maintenance1);
     const bool need_global = fixup.needs_global_peer_wait();
+    const uint64_t waits_before = fixup.fixup_reader_waits; // gate 55 diagnostic
+    static const bool arena_epoch_on = [] {
+        const char* v = std::getenv("GFX_FIXUP_ARENA_EPOCH"); // Milestone 3: on unless =0
+        return !(v && v[0] == '0');
+    }();
+    const bool has_arena = fixup.has_arena_writes || !fixup.arena_writes.empty();
+    const bool arena_epoch = arena_epoch_on && has_arena && wait_narrow_now();
+    const bool other_global = fixup.has_aliased_buffer_init || fixup.has_aliased_buffer_stale ||
+                              fixup.prepared.has_card_written_source ||
+                              ((fixup.has_buffer_nulls || !fixup.buffer_nulls.empty()) && !fixup.nulls_matured);
+    const bool image_wait = fixup.has_aliased_init || fixup.has_aliased_stale || fixup.has_published_init ||
+                            fixup.has_visible_redetile || !fixup.rebinds.empty();
+    if (has_arena && arena_epoch_on)
+        wait_ctr_[arena_epoch ? 3 : 4].fetch_add(1, std::memory_order_relaxed);
     for (uint32_t qi = 1; qi < vk_queue_count_; ++qi) {
         const uint64_t qs = q_submitted_[qi].load(std::memory_order_acquire);
         if (qs == 0)
             continue;
-        const uint64_t need_s = need_global ? qs : frontiers_.last_image_reader_serial[qi];
+        uint64_t need_s = need_global ? qs : frontiers_.last_image_reader_serial[qi];
+        if (arena_epoch) {
+            // gate 56 arena-epoch: the game's CPU overwrites (arena writes) wait only for async work submitted before
+            // this frame began (a same-frame overlap would be a race on the console too); every other trigger as
+            // before (other global ones: the latest serial; image ones: the last image reader)
+            const uint64_t ep = std::min(qs, wait_epoch_serial_[qi].load(std::memory_order_acquire));
+            need_s = std::max({other_global ? qs : uint64_t(0), ep, image_wait ? frontiers_.last_image_reader_serial[qi] : uint64_t(0)});
+        }
         if (need_s == 0 || need_s <= frontiers_.last_waited_peer[0][qi]) {
             ++fixup.fixup_reader_waits_elided;
             continue;
@@ -242,6 +438,127 @@ void VkDeviceContext::append_fixup_async_reader_waits_locked(FixupPlan& fixup,
             out_waits, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, timelines_[qi], need_s, peer_wait_stage, 0});
         ++fixup.fixup_reader_waits;
     }
+    static const bool fixup_diag = [] { // gate 55 counters: GFX_FIXUP_DIAG=1 only
+        const char* v = std::getenv("GFX_FIXUP_DIAG");
+        return v && v[0] == '1';
+    }();
+    if (__builtin_expect(fixup_diag, 0))
+        fixup_wait_diag(fixup, need_global, waits_before);
+}
+
+// DIAGNOSTIC (gate 56): the wait log's flags for a fix-up submission: FIX:<triggers>:<A|B>
+std::string VkDeviceContext::fixup_diag_label(const FixupPlan& fixup) const {
+    std::string l = "FIX:";
+    const bool fl[8] = {fixup.has_aliased_init, fixup.has_aliased_stale,
+                        fixup.has_aliased_buffer_init || fixup.has_aliased_buffer_stale, fixup.has_published_init,
+                        fixup.has_visible_redetile, fixup.prepared.has_card_written_source,
+                        fixup.has_arena_writes || !fixup.arena_writes.empty(),
+                        fixup.has_buffer_nulls || !fixup.buffer_nulls.empty()};
+    static const char* const k[8] = {"ai", "as", "ab", "pi", "rd", "gs", "ar", "nu"};
+    bool any = false;
+    for (int i = 0; i < 8; ++i)
+        if (fl[i]) {
+            l += std::string(any ? "+" : "") + k[i];
+            any = true;
+        }
+    if (!fixup.rebinds.empty()) {
+        uint32_t k[4] = {}; // gate 57: publish, null, mip swap, replacement
+        for (const PendingDescriptorRebind& rb : fixup.rebinds)
+            ++k[rb.is_publish ? 0 : !rb.image ? 1 : (rb.old_image && rb.wait_semaphore != VK_NULL_HANDLE) ? 2 : 3];
+        char t[64];
+        std::snprintf(t, sizeof t, "rb(p%u,n%u,m%u,r%u)", k[0], k[1], k[2], k[3]);
+        l += std::string(any ? "+" : "") + t;
+    }
+    l += wait_narrow_now() ? ":B" : ":A";
+    return l;
+}
+
+// DIAGNOSTIC (perf-frametime, gate 55): which triggers the fix-ups that actually wait on async queues carry. Passive
+// counters, printed every 2000 waiting fix-ups; no behaviour change.
+void VkDeviceContext::fixup_wait_diag(const FixupPlan& fixup, bool need_global, uint64_t waits_before) {
+    if (fixup.fixup_reader_waits == waits_before)
+        return;
+    struct Ctr {
+        std::mutex mu;
+        uint64_t n = 0, global = 0, f[8] = {}, arena_n = 0, arena_bytes = 0, nulls = 0, rb[4] = {}, stale_imgs = 0,
+                 stale_pool = 0, stale_placed = 0, stale_streamed = 0, init_imgs = 0, init_pool = 0;
+        std::map<std::string, uint64_t> combo;
+    };
+    static Ctr c;
+    // f: 0 aliased image init, 1 aliased image stale, 2 aliased buffer init/stale, 3 published init, 4 visible
+    // redetile, 5 GPU-written source, 6 arena writes, 7 buffer nulls; rb: 0 publish, 1 null write, 2 in-place mip swap
+    // (image, old image, producer wait: the deferrable kind), 3 other replacement
+    const bool fl[8] = {fixup.has_aliased_init, fixup.has_aliased_stale,
+                        fixup.has_aliased_buffer_init || fixup.has_aliased_buffer_stale, fixup.has_published_init,
+                        fixup.has_visible_redetile, fixup.prepared.has_card_written_source,
+                        fixup.has_arena_writes || !fixup.arena_writes.empty(),
+                        fixup.has_buffer_nulls || !fixup.buffer_nulls.empty()};
+    static const char* const kNames[8] = {"alias_img_init", "alias_img_stale", "alias_buf", "published_init",
+                                          "visible_redetile", "gpu_source", "arena", "nulls"};
+    std::string combo;
+    for (int i = 0; i < 8; ++i)
+        if (fl[i])
+            combo += std::string(combo.empty() ? "" : "+") + kNames[i];
+    if (!fixup.rebinds.empty())
+        combo += std::string(combo.empty() ? "" : "+") + "rebinds";
+    if (combo.empty())
+        combo = "none";
+    std::lock_guard<std::mutex> lk(c.mu);
+    ++c.n;
+    c.global += need_global ? 1u : 0u;
+    for (int i = 0; i < 8; ++i)
+        c.f[i] += fl[i] ? 1u : 0u;
+    c.arena_n += fixup.arena_writes.size();
+    for (const auto& w : fixup.arena_writes)
+        c.arena_bytes += w.len;
+    c.nulls += fixup.buffer_nulls.size();
+    for (const PendingDescriptorRebind& rb : fixup.rebinds)
+        ++c.rb[rb.is_publish ? 0 : !rb.image ? 1 : (rb.old_image && rb.wait_semaphore != VK_NULL_HANDLE) ? 2 : 3];
+    for (const Image* img : fixup.stale) {
+        ++c.stale_imgs;
+        c.stale_pool += img->rt_pool_shared_memory ? 1u : 0u;
+        c.stale_placed += img->rt_pool_is_placed_alias ? 1u : 0u;
+        c.stale_streamed += img->streamed_managed ? 1u : 0u;
+    }
+    for (const Image* img : fixup.to_init) {
+        ++c.init_imgs;
+        c.init_pool += (img->rt_pool_shared_memory || img->rt_pool_is_placed_alias) ? 1u : 0u;
+    }
+    ++c.combo[combo];
+    if (c.n % 2000u != 0u)
+        return;
+    std::string top;
+    std::vector<std::pair<uint64_t, std::string>> v;
+    for (const auto& [k, n] : c.combo)
+        v.push_back({n, k});
+    std::sort(v.rbegin(), v.rend());
+    for (size_t i = 0; i < v.size() && i < 12; ++i)
+        top += " " + v[i].second + "=" + std::to_string(v[i].first);
+    DescriptorHeapStore::BufferPartitionStats ps[4];
+    for (int k = 0; k < 4; ++k)
+        ps[k] = heaps_.buffer_partition_stats(NativeBufferViewKind(k + 1));
+    std::fprintf(stderr,
+                 "[gfx] fixup wait diag: frame %llu waiting fix-ups %llu (global %llu); triggers alias_img_init %llu "
+                 "alias_img_stale %llu alias_buf %llu published_init %llu visible_redetile %llu gpu_source %llu arena "
+                 "%llu (%llu writes, %llu bytes) nulls %llu (%llu slots); rebinds publish %llu null %llu mipswap %llu "
+                 "other %llu; stale images %llu (rt-pool %llu, placed alias %llu, streamed %llu); init images %llu "
+                 "(pool/alias %llu); gate 56: nulls deferred %llu drained-idle %llu forced %llu, arena narrowed %llu kept %llu; "
+                 "M3 null hold: matured %llu fallback %llu peak held %llu waited %llu; buffer slots live/peak/capacity "
+                 "ssbo-ro %u/%u/%u ssbo-rw %u/%u/%u utexel %u/%u/%u stexel %u/%u/%u; combos:%s\n",
+                 static_cast<unsigned long long>(frame_number()), (unsigned long long)c.n, (unsigned long long)c.global,
+                 (unsigned long long)c.f[0], (unsigned long long)c.f[1], (unsigned long long)c.f[2],
+                 (unsigned long long)c.f[3], (unsigned long long)c.f[4], (unsigned long long)c.f[5],
+                 (unsigned long long)c.f[6], (unsigned long long)c.arena_n, (unsigned long long)c.arena_bytes,
+                 (unsigned long long)c.f[7], (unsigned long long)c.nulls, (unsigned long long)c.rb[0],
+                 (unsigned long long)c.rb[1], (unsigned long long)c.rb[2], (unsigned long long)c.rb[3],
+                 (unsigned long long)c.stale_imgs, (unsigned long long)c.stale_pool, (unsigned long long)c.stale_placed,
+                 (unsigned long long)c.stale_streamed, (unsigned long long)c.init_imgs, (unsigned long long)c.init_pool,
+                 (unsigned long long)wait_ctr_[0].load(), (unsigned long long)wait_ctr_[1].load(),
+                 (unsigned long long)wait_ctr_[2].load(), (unsigned long long)wait_ctr_[3].load(),
+                 (unsigned long long)wait_ctr_[4].load(), (unsigned long long)null_ctr_[0].load(),
+                 (unsigned long long)null_ctr_[1].load(), (unsigned long long)null_ctr_[2].load(),
+                 (unsigned long long)null_ctr_[3].load(), ps[0].live, ps[0].peak, ps[0].capacity, ps[1].live, ps[1].peak,
+                 ps[1].capacity, ps[2].live, ps[2].peak, ps[2].capacity, ps[3].live, ps[3].peak, ps[3].capacity, top.c_str());
 }
 
 void VkDeviceContext::record_peer_batch_meta_locked(uint32_t vk_q, uint64_t vk_serial, const uint64_t (&pass_mask)[4],
@@ -249,6 +566,15 @@ void VkDeviceContext::record_peer_batch_meta_locked(uint32_t vk_q, uint64_t vk_s
                                                     bool may_access_buffers) noexcept {
     if (vk_q >= kMaxQueues || vk_serial == 0)
         return;
+    if (vk_q != 0) { // M3: the passes async work runs (the RT-pool planner's async exclusion)
+        bool grew = false;
+        for (int w = 0; w < 4; ++w)
+            if (pass_mask[w]) {
+                const uint64_t old = async_pass_mask_[w].fetch_or(pass_mask[w], std::memory_order_acq_rel);
+                grew |= (old | pass_mask[w]) != old;
+            }
+        (void)grew;
+    }
     constexpr uint32_t kCap = vk_detail::QueueFrontierState::kPeerBatchRingCap;
     const uint32_t head = frontiers_.recent_batch_head[vk_q];
     if (frontiers_.recent_batch_count[vk_q] == kCap) {
@@ -336,6 +662,85 @@ void VkDeviceContext::waitdiag_write_line(uint64_t vk_serial, uint32_t vk_q, siz
     std::fprintf(f, "\n");
 }
 
+// DIAGNOSTIC (perf-frametime gate 57, GFX_HANDOFF_LOG=1): which handed-off RT-pool images make a peer batch conflict
+// (their own aliasing peers' phases meet the batch's passes), by first overlapping pass; with their sizes and the pool
+// images that share their bytes. Passive; a summary on stderr every 3000 conflicts.
+bool VkDeviceContext::handoff_log_on() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("GFX_HANDOFF_LOG");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+void VkDeviceContext::handoff_log_conflict(const Image* const* imgs, size_t count, const uint64_t (&pass_mask)[4],
+                                           bool may_read_images, bool may_access_buffers, bool unknown_pass) const {
+    struct E {
+        uint64_t bytes = 0, n = 0, peers = 0, peer_bytes = 0;
+        char code = 0;
+        uint32_t first = 0, last = 0;
+    };
+    static std::mutex mu;
+    static std::map<std::pair<uint32_t, uint64_t>, E> agg; // (overlapping pass, image id)
+    static uint64_t events = 0, unknown = 0;
+    std::lock_guard<std::mutex> lk(mu);
+    ++events;
+    unknown += unknown_pass ? 1u : 0u;
+    for (size_t i = 0; i < count; ++i) {
+        const Image* img = imgs[i];
+        if (!img || !img->rt_pool_planned)
+            continue;
+        for (int kind = 0; kind < 2; ++kind) { // 0 image peers, 1 buffer peers
+            const uint64_t* ph = kind ? img->rt_pool_peer_buf_phases : img->rt_pool_peer_img_phases;
+            if (kind ? !(img->rt_pool_overlaps_buffer && may_access_buffers) : !may_read_images)
+                continue;
+            uint32_t ov = 0xffff;
+            for (uint32_t pb = 0; pb < 256 && ov == 0xffff; ++pb)
+                if ((pass_mask[pb >> 6] & ph[pb >> 6]) & (1ull << (pb & 63)))
+                    ov = pb;
+            if (ov == 0xffff)
+                continue;
+            E& e = agg[{ov, img->image_id}];
+            if (!e.n) {
+                e.bytes = img->memory_bytes;
+                e.code = kind ? 'B' : 'I';
+                if (img->rt_pool_backing)
+                    img->rt_pool_backing->for_each_overlapping_member(img, [&](const Image* peer) {
+                        ++e.peers;
+                        e.peer_bytes += peer->memory_bytes;
+                    });
+            }
+            ++e.n;
+        }
+    }
+    if (events % 3000u != 0u)
+        return;
+    std::map<uint32_t, std::pair<uint64_t, uint64_t>> by_ov; // images, bytes
+    for (const auto& [k, e] : agg) {
+        by_ov[k.first].first += 1;
+        by_ov[k.first].second += e.bytes;
+    }
+    std::string s;
+    char b[200];
+    for (const auto& [ov, v] : by_ov) {
+        std::snprintf(b, sizeof b, " pass %u: %llu images %.1f MiB;", ov, (unsigned long long)v.first, v.second / 1048576.0);
+        s += b;
+    }
+    std::fprintf(stderr, "[gfx] handoff diag: conflicts %llu (unknown pass %llu); by overlapping pass:%s\n",
+                 (unsigned long long)events, (unsigned long long)unknown, s.c_str());
+    std::vector<std::pair<uint64_t, std::pair<uint32_t, uint64_t>>> top;
+    for (const auto& [k, e] : agg)
+        top.push_back({e.n, k});
+    std::sort(top.rbegin(), top.rend());
+    for (size_t i = 0; i < top.size() && i < 40; ++i) {
+        const E& e = agg[top[i].second];
+        std::fprintf(stderr, "[gfx] handoff diag:   pass %u img %llu %c %.2f MiB hits %llu, shares bytes with %llu pool "
+                             "images (%.1f MiB)\n", top[i].second.first, (unsigned long long)top[i].second.second, e.code,
+                     e.bytes / 1048576.0, (unsigned long long)e.n, (unsigned long long)e.peers,
+                     e.peer_bytes / 1048576.0);
+    }
+}
+
 uint64_t VkDeviceContext::compute_handoff_peer_wait_serial_locked(uint32_t vk_q, uint32_t qi, uint64_t covered,
                                                                   const Image* const* imgs,
                                                                   size_t count) const noexcept {
@@ -409,17 +814,24 @@ uint64_t VkDeviceContext::compute_handoff_peer_wait_serial_locked(uint32_t vk_q,
                 why.img_id = img->image_id;
             continue;
         }
-        if (img->rt_pool_peer_img_phases_bounded) {
+        // gate 56: in the A/B's phase A the sharing plan's alias metadata (memory is the no-share plan's either way)
+        const bool lg = img->rt_legacy_valid && wait_ab() && !wait_narrow_now();
+        const bool img_bounded = lg ? img->rt_legacy_img_bounded : img->rt_pool_peer_img_phases_bounded;
+        const uint64_t* img_ph = lg ? img->rt_legacy_img_phases : img->rt_pool_peer_img_phases;
+        const bool ovl_buf = lg ? img->rt_legacy_overlaps_buffer : img->rt_pool_overlaps_buffer;
+        const bool buf_bounded = lg ? img->rt_legacy_buf_bounded : img->rt_pool_peer_buf_phases_bounded;
+        const uint64_t* buf_ph = lg ? img->rt_legacy_buf_phases : img->rt_pool_peer_buf_phases;
+        if (img_bounded) {
             for (int w = 0; w < 4; ++w)
-                union_img_phases[w] |= img->rt_pool_peer_img_phases[w];
+                union_img_phases[w] |= img_ph[w];
         } else {
             any_unbounded_img_phase = true;
         }
-        if (img->rt_pool_overlaps_buffer) {
+        if (ovl_buf) {
             any_overlaps_buffer = true;
-            if (img->rt_pool_peer_buf_phases_bounded) {
+            if (buf_bounded) {
                 for (int w = 0; w < 4; ++w)
-                    union_buf_phases[w] |= img->rt_pool_peer_buf_phases[w];
+                    union_buf_phases[w] |= buf_ph[w];
             } else {
                 any_unbounded_buf_phase = true;
             }
@@ -475,6 +887,19 @@ uint64_t VkDeviceContext::compute_handoff_peer_wait_serial_locked(uint32_t vk_q,
         }
         if (conflicts) {
             need = m.vk_serial;
+            { // M3: the async passes that really make a handed-off pool image wait (persisted for the next load's plan)
+                const uint64_t* un = code == 'I' ? union_img_phases : union_buf_phases;
+                bool grew = false;
+                for (int w = 0; w < 4; ++w)
+                    if (const uint64_t bits = m.pass_mask[w] & un[w]) {
+                        const uint64_t old = conflict_pass_mask_[w].fetch_or(bits, std::memory_order_acq_rel);
+                        grew |= (old | bits) != old;
+                    }
+                if (__builtin_expect(grew, 0))
+                    persist_async_pass_mask();
+            }
+            if (__builtin_expect(handoff_log_on(), 0))
+                handoff_log_conflict(imgs, count, m.pass_mask, m.may_read_images, m.may_access_buffers, m.has_unknown_pass);
             if (why_on) {
                 note(code, 0, need);
                 why.m_unknown = m.has_unknown_pass;
@@ -623,6 +1048,7 @@ void VkDeviceContext::submit_standalone_q0_fixup(AdmittedBatch& batch, Retire& e
     const uint32_t fix_frame = batch.seg_frames.empty()
                                    ? uint32_t(batch.item ? batch.item->enqueue_frame : frame_number())
                                    : batch.seg_frames[0];
+    t_wait_ab_frame = fix_frame; // gate 56
     if (streamed_init_cb != VK_NULL_HANDLE || fix != VK_NULL_HANDLE) {
         if (const uint32_t s = fb.stamp(GpuRun::Fixup, fix_frame, 0); s != UINT32_MAX)
             if (VkCommandBuffer cb = fb.cb(s, false))
@@ -1104,6 +1530,7 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
     const bool have_prerecorded = (tls_prerecorded_main.owner == this && tls_prerecorded_main.batch == &batch);
     const uint32_t frame0 = batch.seg_frames.empty() ? uint32_t(batch.item ? batch.item->enqueue_frame : frame_number())
                                                      : batch.seg_frames[0];
+    t_wait_ab_frame = frame0; // gate 56
     bracket(GpuRun::List, frame0); // the batch's start
     // gpu_op's query resets (they touch only its own queries, so their place among the leading buffers is free): in
     // the first run, whatever it turns out to be.
@@ -3221,7 +3648,7 @@ bool VkDeviceContext::try_submit_item(ParkedItem& item, bool allow_park) {
                     }
                 }
                 if (__builtin_expect(waitdiag::enabled(), 0) && profile_.armed.load(std::memory_order_relaxed))
-                    waitdiag_write_line(fix_vk_serial, vk_q, 0, "FIX", fix_waits, &batch.mem_sync.timeline, "",
+                    waitdiag_write_line(fix_vk_serial, vk_q, 0, fixup_diag_label(fixup).c_str(), fix_waits, &batch.mem_sync.timeline, "",
                                         nullptr); // DIAGNOSTIC (perf-frametime)
                 const uint32_t fix_wait_count = uint32_t(fix_waits.size());
                 if (__builtin_expect(RuntimeInvariants::enabled() && fix_wait_count > 0, 0))

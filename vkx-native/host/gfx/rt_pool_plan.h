@@ -23,6 +23,7 @@ struct RtPlanInput {
     uint64_t alignment = 1;
     uint32_t memory_type_bits = 0;
     bool requires_dedicated = false;
+    bool no_share = false; // perf-frametime M3: never shares bytes (alive during async work: GFX_RT_POOL_ASYNC_EXCLUDE)
 };
 
 struct RtPlanPlacement {

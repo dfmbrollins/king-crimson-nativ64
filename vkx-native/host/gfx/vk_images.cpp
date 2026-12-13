@@ -989,7 +989,7 @@ Image* VkDeviceContext::create_image_placed_alias_nonsparse(const D3D12ResourceD
 }
 
 void VkDeviceContext::bind_rt_pool_plan(const RtPlanResult& plan, std::vector<RtPoolBindItem>& items,
-                                        RtActivePoolState& out_state) {
+                                        RtActivePoolState& out_state, const RtPlanResult* legacy) {
     const uint64_t gran = buffer_image_granularity();
     out_state.group_backings.clear();
     out_state.group_backings.reserve(plan.groups.size());
@@ -1206,6 +1206,35 @@ void VkDeviceContext::bind_rt_pool_plan(const RtPlanResult& plan, std::vector<Rt
                 }
                 img->rt_pool_peer_img_phases_bounded = img_bounded;
                 img->rt_pool_peer_buf_phases_bounded = buf_bounded;
+            }
+            if (legacy && i < legacy->placements.size()) { // gate 56: the sharing plan's alias metadata (phase A)
+                const RtPlanPlacement& lp = legacy->placements[i];
+                img->rt_legacy_valid = true;
+                img->rt_legacy_overlaps_buffer = false;
+                img->rt_legacy_img_bounded = img->rt_legacy_buf_bounded = true;
+                std::memset(img->rt_legacy_img_phases, 0, sizeof(img->rt_legacy_img_phases));
+                std::memset(img->rt_legacy_buf_phases, 0, sizeof(img->rt_legacy_buf_phases));
+                if (lp.shares_memory)
+                    for (size_t peer_idx : lp.alias_input_indices) {
+                        if (peer_idx >= items.size()) {
+                            img->rt_legacy_img_bounded = img->rt_legacy_buf_bounded = false;
+                            break;
+                        }
+                        const RtPoolBindItem& peer = items[peer_idx];
+                        const bool peer_ok =
+                            peer.has_lifetime && peer.first_phase <= peer.last_phase && peer.last_phase < 256u;
+                        if (peer.is_buffer) {
+                            img->rt_legacy_overlaps_buffer = true;
+                            if (peer_ok)
+                                Image::set_phase_range_bits(img->rt_legacy_buf_phases, peer.first_phase, peer.last_phase);
+                            else
+                                img->rt_legacy_buf_bounded = false;
+                        } else if (peer_ok) {
+                            Image::set_phase_range_bits(img->rt_legacy_img_phases, peer.first_phase, peer.last_phase);
+                        } else {
+                            img->rt_legacy_img_bounded = false;
+                        }
+                    }
             }
             img->memory_class = memory::MemClass::Target;
             img->memory_alloc_kind = CensusAllocKind::RtPoolPlanned;

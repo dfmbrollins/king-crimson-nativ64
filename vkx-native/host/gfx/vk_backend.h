@@ -521,7 +521,12 @@ class VkDeviceContext {
     Image* create_image_rt_pool_deferred(const D3D12ResourceDesc& desc, std::string& why);
     Image* create_image_placed_alias_nonsparse(const D3D12ResourceDesc& desc, uint64_t va, uint64_t backing_bytes,
                                                std::string& why);
-    void bind_rt_pool_plan(const RtPlanResult& plan, std::vector<RtPoolBindItem>& items, RtActivePoolState& out_state);
+    void bind_rt_pool_plan(const RtPlanResult& plan, std::vector<RtPoolBindItem>& items, RtActivePoolState& out_state,
+                           const RtPlanResult* legacy = nullptr); // legacy: gate 56 phase-A alias metadata
+    // M3: every pass an async-queue batch has run so far (the RT-pool planner's async exclusion)
+    void async_pass_mask(uint64_t (&out)[4]) const noexcept;
+    void persist_async_pass_mask() const; // M3: the conflict-pass mask, written beside the pipeline store when it grows
+    mutable std::atomic<uint64_t> conflict_pass_mask_[4]{}; // M3: async passes that made a pool hand-off wait
     void unregister_rt_pool_buffers(std::span<const uint64_t> vas,
                                     std::span<const std::pair<uint64_t, uint64_t>> ranges = {});
     void retire_pooled_buffer(RtPooledBuffer* buf);
@@ -1321,6 +1326,30 @@ class VkDeviceContext {
     VkCommandBuffer record_profile_resets_locked(const AdmittedBatch& batch, uint32_t vk_q, uint64_t vk_serial);
     void flush_and_prepare_fixups(AdmittedBatch& batch, Retire& entry);
     void append_fixup_async_reader_waits_locked(FixupPlan& fixup, std::vector<VkSemaphoreSubmitInfo>& out_waits);
+    void fixup_wait_diag(const FixupPlan& fixup, bool need_global, uint64_t waits_before); // gate 55 diagnostic
+    // perf-frametime gate 56: async-wait narrowing (GFX_FIXUP_NULL_DEFER, GFX_FIXUP_ARENA_EPOCH; A/B with GFX_WAIT_AB)
+    bool wait_narrow_now() const noexcept;
+    std::string fixup_diag_label(const FixupPlan& fixup) const; // gate 56 wait-log label
+    static bool handoff_log_on() noexcept; // gate 57 diagnostic
+    void handoff_log_conflict(const Image* const* imgs, size_t count, const uint64_t (&pass_mask)[4], bool may_read_images,
+                              bool may_access_buffers, bool unknown_pass) const;     // narrowing applies to the batch being admitted (always without the A/B)
+    bool fixup_nulls_may_drain() noexcept;     // null-defer: drain pending buffer nulls only with every peer idle
+    void wait_epoch_on_present() noexcept;     // arena-epoch: peer serials submitted before this frame began
+    std::atomic<uint64_t> wait_epoch_serial_[kMaxQueues]{};
+    // M3: every pass a batch on an async queue (q1..) has run (from the peer-batch pass masks the hand-off rule uses)
+    std::atomic<uint64_t> async_pass_mask_[4]{};
+    // M3 timeline null deferral: buffer nulls held until every async queue completed what it had submitted at hold time
+    struct NullHold {
+        DescriptorHeapStore::PendingGpuBufferNull n;
+        uint64_t stamp[kMaxQueues];
+        uint64_t frame;
+    };
+    std::mutex null_hold_mu_;
+    std::vector<NullHold> null_hold_;
+    std::atomic<uint64_t> null_ctr_[4]{}; // 0 released matured, 1 fallback, 2 peak held, 3 waited (phase A/legacy)
+    void fixup_take_buffer_nulls(FixupPlan& fixup);
+    uint64_t null_defer_first_frame_ = 0;
+    std::atomic<uint64_t> wait_ctr_[8]{}; // 0 nulls deferred, 1 nulls drained idle, 2 nulls forced, 3 arena narrowed, 4 arena kept
     // DIAGNOSTIC (perf-frametime): GFX_WAIT_LOG writer (vk_submit_batch.cpp).
     void waitdiag_write_line(uint64_t vk_serial, uint32_t vk_q, size_t segs, const char* flags,
                              const std::vector<VkSemaphoreSubmitInfo>& waits, const VkSemaphore* mem_sem,

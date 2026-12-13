@@ -35,4 +35,16 @@ inline bool ab_phase_b(uint64_t frame) noexcept {
     return b;
 }
 
+// GFX_WAIT_AB=1 (perf-frametime gate 56): the A/B toggle applies to the async-wait narrowing (phase B narrowed,
+// phase A vkx's own rules), split geometry runs in both phases, and its phase-A prologues carry the profile tag 0x5916
+// so the analysis still finds phase B by its 0x5917 spans (tools/g25ab.py).
+inline bool wait_ab() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("GFX_WAIT_AB");
+        return e && *e == '1';
+    }();
+    return on;
+}
+inline bool split_phase_on(uint64_t frame) noexcept { return ab_phase_b(frame) || wait_ab(); }
+
 } // namespace host::gfx

@@ -212,7 +212,8 @@ RtPlanResult plan_rt_pool(std::span<const RtPlanInput> inputs, uint64_t buffer_i
     for (size_t i = 0; i < inputs.size(); ++i) {
         const RtPlanInput& t = inputs[i];
         const bool invalid_interval = !t.has_lifetime || t.first_phase > t.last_phase;
-        const bool needs_dedicated = t.requires_dedicated || invalid_interval || t.size == 0 || t.memory_type_bits == 0;
+        const bool needs_dedicated =
+            t.requires_dedicated || t.no_share || invalid_interval || t.size == 0 || t.memory_type_bits == 0;
         if (needs_dedicated) {
             RtPlanPlacement& pl = res.placements[i];
             pl.offset = 0;
