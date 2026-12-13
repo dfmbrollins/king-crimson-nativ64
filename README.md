@@ -1,19 +1,33 @@
 # nativ64 for Linux
 
-This repository builds a native Linux port of an Xbox Series title from source. The title's
-own x86-64 code runs as a Linux process. Wine, Proton and virtual machines are not involved.
-This repository does not hold game files and it does not explain how to get or decrypt them.
+nativ64 runs an Xbox Series title's x86-64 code directly on Linux. It supplies the system
+services the game expects and renders through Vulkan. You don't need Wine, Proton or a VM
+at runtime. You do need your own unpacked game files. This repository contains no game files
+or instructions for obtaining or decrypting them.
 
-**1.5.5** is a full release. GeForce RTX 30 and 40 series support is **alpha**.
-See [Tested on](#tested-on) and [Known issues](#known-issues).
+**1.5.5 brings AMD Radeon support to vkx.** The launcher now defaults to vkx on AMD and
+NVIDIA and keeps any engine you already chose. Radeon users can start at native resolution
+or try FSR, XeSS and experimental DLSS preset M. **larp** remains available on Play.
+
+**GeForce RTX 30 and 40 series support is alpha.** An RTX 3060 reached gameplay but still
+crashed. We need [diagnostic logs](#rtx-30-and-40-series-reports) from both generations,
+including successful runs. Use a normal GeForce profile for play.
+
+[Quick start](#quick-start) · [Choose a profile](#choosing-settings-for-your-hardware) ·
+[Controls](#launcher-and-in-game-controls) · [Known issues](#known-issues) ·
+[Report a problem](#reporting-a-problem) · [Build from source](#build-from-source) ·
+[Release notes](RELEASE-NOTES.md)
 
 ## Quick start
 
-Use the release AppImage or the tarball. You do not need `build.sh` unless you are building from
-source.
+Download the **AppImage** or **tarball** from the repository's **Releases** page, along
+with its matching `.sha256` file. Run the commands for **one** package in the download
+folder. If the checksum check fails, stop and download both files again.
 
-The AppImage includes glibc, Python, PySide6 and the Vulkan loader. Install your graphics
-driver and FUSE (`fuse3`), then download the AppImage and its `.sha256` file. Run:
+### AppImage
+
+Recommended for most systems. It includes glibc, Python, PySide6, Qt and the Vulkan loader.
+You still need your system's graphics driver. Install FUSE 3 for normal startup.
 
 ```sh
 sha256sum -c nativ64-linux-1.5.5-x86_64.AppImage.sha256
@@ -21,737 +35,442 @@ chmod +x nativ64-linux-1.5.5-x86_64.AppImage
 ./nativ64-linux-1.5.5-x86_64.AppImage
 ```
 
-It opens the launcher. Skip to **Choose game folder** below. Every option of `run.sh` works on the AppImage
-too, for example `./nativ64-linux-1.5.5-x86_64.AppImage --self-check`.
+Without FUSE, add `--appimage-extract-and-run` to the last command. Startup takes longer
+because the AppImage unpacks itself first.
 
-The tarball needs glibc 2.44 or newer, Python 3.11 and PySide6 from your distribution:
+### Tarball
 
-1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
+Use this if you prefer an unpacked folder. You need glibc 2.44 or newer, a current Vulkan
+loader, Python 3.11 or newer and PySide6 for the launcher window. Check glibc with
+`ldd --version`. If it's older, use the AppImage or build from source.
 
-   ```sh
-   sha256sum -c nativ64-linux-1.5.5-x86_64.tar.zst.sha256
-   tar -xf nativ64-linux-1.5.5-x86_64.tar.zst
-   cd nativ64-linux-1.5.5-x86_64
-   ```
+```sh
+sha256sum -c nativ64-linux-1.5.5-x86_64.tar.zst.sha256
+tar --zstd -xf nativ64-linux-1.5.5-x86_64.tar.zst
+cd nativ64-linux-1.5.5-x86_64
+./run.sh
+```
 
-2. Run `./run.sh` to open the launcher. It opens on **Play**. Use the sidebar for settings.
-   - On **Play**, click **Choose game folder…** and pick the folder that contains
-     `MicrosoftGame.config`. The launcher remembers it (it writes `game_dir` to
-     `~/.config/nativ64-launcher/config.toml` for you).
-   - Choose a profile for your card and screen, then **Load**. The launcher defaults to **vkx**
-     on AMD and NVIDIA cards. If you already chose an
-     engine on **Play**, the launcher keeps your choice. See [Two engines](#two-engines).
-   - **Prepare** (Settings > Advanced) builds the shader cache ahead of play — optional, and it
-     reduces first-run stutter. Prepare again after changing cards.
-   - **Saves** (Settings > Advanced) imports saves from a Wine prefix.
-   - Choose your graphics card, upscaler, render scale and frame cap in **Settings**.
-   - Press **Play**.
+### First launch
 
-   Optionally run `./run.sh --self-check` first: it lists the NVIDIA and AMD cards it found and
-   checks the package without reading any game files. One vendor is enough.
+1. On **Play**, click **Choose game folder…**. Select the folder containing
+   `MicrosoftGame.config` and the executable it names.
+2. Select **vkx (experimental)** and your **Graphics card**. Pick a profile below and
+   click **Load**. The launcher filters the list by engine, card and installed components.
 
-DLSS 5 neural rendering needs your own `nvngx_dlssnr.dll` drop-in; see
-[DLSS 5 neural rendering](#dlss-5-neural-rendering-drop-in).
+   | Card | Start with | What to expect |
+   | --- | --- | --- |
+   | AMD Radeon | `vkx AMD 1080p` | Native 1080p, Translated shaders, no frame generation |
+   | GeForce RTX 50 series | `vkx 1440p DLSS` | DLSS Quality with ray reconstruction and Custom shaders when available |
+   | GeForce RTX 30 or 40 series | `vkx 1080p native` | Native 1080p with automatic compatibility settings |
 
-See [hardware settings](#choosing-settings-for-your-hardware), [Reporting a problem](#reporting-a-problem)
-or [Known issues](#known-issues). To compile the port yourself, see [Build from source](#build-from-source).
+3. Open **Prepare** in the sidebar and click **Prepare**. This optional step builds the
+   shader cache without starting the game. It can take a while on the first run. Skipping
+   it moves more compilation into startup and play.
+4. Return to **Play** and click **Play**. The first launch can still take several minutes.
+   Watch the shader count in the corner for progress.
+
+Run Prepare again after changing cards, drivers or shader sources. Running it after a play
+session also lets vkx reuse pipeline descriptions recorded during that session. **Keep your
+existing shader cache when upgrading.**
+
+If the launcher won't open, run `./run.sh --self-check` or
+`./nativ64-linux-1.5.5-x86_64.AppImage --self-check`. This checks the package and lists
+detected cards without reading game files. You only need one GPU vendor.
+
+## Requirements
+
+- x86-64 Linux, a CPU with the x86-64-v3 instruction set including AVX2, and a Wayland or
+  Xorg session. The launcher uses systemd to limit memory use. Audio uses PipeWire or PulseAudio.
+- A GPU with mesh shaders, fragment shader barycentrics and hardware ray tracing, plus a
+  current Vulkan driver. For vkx, check for Vulkan 1.4 and `VK_EXT_descriptor_heap`.
+  On Radeon, use Mesa RADV. Detecting a card doesn't guarantee driver support.
+- We recommend **16 GB of VRAM and 32 GB of system RAM**. These are guidelines, not hard
+  cutoffs. With less memory, start at 1080p without frame generation. Diagnostic profiles
+  can use considerably more RAM than play profiles.
+
+Version 1.5.5 fixes a crash on CPUs without the `CLWB` instruction. It doesn't remove the
+x86-64-v3 requirement.
+
+### Tested on
+
+We tested on a Radeon RX 9070 XT with Mesa RADV 26.3.2 and a GeForce RTX 5090 with driver
+620.85.02, on CachyOS with KDE Plasma and Wayland. The RTX 3060 tests were separate and
+showed that RTX 30/40 support still needs work. We welcome reports from other cards,
+including laptops.
+
+## Choosing settings for your hardware
+
+Start without frame generation. Check the image and mouse response in a scene you can
+repeat, then change one setting at a time. The 28 vkx play profiles cap **rendered** frames
+at 60 FPS. This is a limit, not a performance estimate. Only the 4K profiles turn on the
+4K interface by default.
+
+### AMD Radeon
+
+| Output | Native | Upscaling |
+| --- | --- | --- |
+| 1080p | `vkx AMD 1080p` | `vkx AMD 1080p FSR 3.1` |
+| 1440p | `vkx AMD 1440p` | `vkx AMD 1440p FSR 4 (experimental)` or `vkx AMD 1440p XeSS` |
+| 4K | `vkx AMD 4K` | `vkx AMD 4K FSR 4 (experimental)` or `vkx AMD 4K XeSS` |
+
+At 1440p, the FSR and XeSS profiles use Quality scale. At 4K, the FSR profile renders a
+1080p scene and XeSS renders a 1440p scene. For experimental Radeon DLSS, try
+`vkx AMD 1440p DLSS M` without generation first.
+
+The release includes the FSR, Intel and Radeon runtimes. If FSR 4 (experimental) or XeSS
+can't process a frame, vkx can fall back to FSR 3.1. Press **F9** to see which upscaler
+actually ran. A **pending** label means the selected upscaler hasn't processed a frame yet.
+
+On supported drivers, vkx enables AMD Anti-Lag 2 by default when frame generation is off.
+
+### NVIDIA GeForce
+
+| Output | Native | Upscaling |
+| --- | --- | --- |
+| 1080p | `vkx 1080p native` | `vkx 1080p DLSS` uses Quality scale without ray reconstruction |
+| 1440p | `vkx 1440p native` | `vkx 1440p DLSS` uses Quality with ray reconstruction. Try `vkx 1440p DLSS Balanced` to reduce GPU load. |
+| 4K | `vkx 4K native` | `vkx 4K DLSS` renders at 1080p. `vkx 4K DLSS Quality` renders at 1440p with High settings. |
+
+For native 1440p with anti-aliasing and ray reconstruction, try `vkx 1440p DLAA`.
+The release includes the NVIDIA libraries for DLSS upscaling, ray reconstruction and
+frame generation. Only [DLSS 5 neural rendering](#dlss-5-neural-rendering-drop-in) needs
+an extra file.
+
+**RTX 30 and 40 series:** Leave **Graphics state refresh**, **Compute batching** and **HDR**
+on Auto. vkx uses Compatibility refresh, Translated shaders, SDR and indirect dispatch checks.
+The three shader fixes for vehicle lights, wind and water apply only to these generations.
+No special play profile or Extra variables are needed.
+
+Keep Resizable BAR enabled when available. With full ReBAR, vkx uses the normal VRAM path.
+On supported RTX 30/40 systems with a small BAR, vkx can use system RAM for bulk uploads
+instead. That costs RAM and can reduce performance.
+
+### Frame generation
+
+Frame generation is experimental. It adds displayed frames between rendered ones without
+speeding up the simulation. If the camera feels delayed, turn generation off and compare
+**rendered FPS** in [History](#performance-recording) before trying a different generator.
+
+| Card | Profiles with frame generation |
+| --- | --- |
+| Radeon, AMD FSR | `vkx AMD 1440p FSR 4 (experimental) + FG 2x`, `vkx AMD 4K FSR 4 (experimental) + FG 2x` |
+| Radeon, Intel XeFG | `vkx AMD 1440p XeSS + XeFG 2x` |
+| Radeon, experimental DLSS-G | `vkx AMD 1440p DLSS M + DLSS-G 2x` |
+| GeForce, including RTX 30 | `vkx 1440p DLSS + XeFG 2x`, `vkx 1080p FSR 3.1 + FG 2x` |
+| RTX 40 and 50, NVIDIA generation | `vkx 1440p DLSS + FG 2x`, `vkx 4K DLSS + FG 2x` |
+| RTX 50 only, NVIDIA generation | `vkx 4K DLSS + FG 3x` |
+
+You can also select **Motion 2x** under **Frame interpolation**. It uses depth and motion
+vectors. AMD FSR generation adds optical flow. Choose one generator at a time. The launcher
+turns off NVIDIA Smooth Motion for runs with vkx frame generation without changing your
+saved preference.
+
+### Custom shaders
+
+Only a **GeForce RTX 50 series** model can use Custom or Mixed shaders. Select the specific
+model rather than a generic `NVIDIA` filter. Custom uses the bundled pack in `lib/vkx-shaders/`
+and translates missing programs. **Mixed (compute only)** translates the graphics stages and
+uses custom compute shaders. Run Prepare after switching.
+
+Every other card uses **Translated** for both Prepare and Play, even if an old preset names
+a custom folder. **Compute batching** on Auto disables batching with Translated shaders to
+avoid square shadows. If you see square shadows with Custom, try **Disabled** and restart
+in the same scene. You don't need to rerun Prepare for that change.
+
+### DLSS 5 neural rendering (drop-in)
+
+The RTX 50 profile `vkx 1440p DLSS 5` needs your own unmodified `nvngx_dlssnr.dll`,
+build `310.9.16.0`. It isn't bundled. The runner checks the file's SHA-256 and rejects
+other builds. Put it in one of these locations:
+
+- AppImage or tarball: `~/.local/share/nativ64/dlss-nr/` or `$XDG_DATA_HOME/nativ64/dlss-nr/`
+  if you set `XDG_DATA_HOME`.
+- Unpacked tarball only: `lib/dlss-nr/` in the release folder.
+
+Load the profile or turn on **Neural rendering** in **Settings > Graphics > vkx (experimental)**.
+
+## Launcher and in-game controls
+
+| Key in vkx | Action |
+| --- | --- |
+| **F9** | Cycle the performance overlay. |
+| **Shift+F7** | Start or stop a performance recording, up to 30 seconds. |
+| **F7** | Capture two frames of rendering details when **Frame capture** is enabled. |
+| **F10** | Release the mouse. Click the game window to capture it again. |
+| **F8** | Open the optional single-player cheats menu. |
+
+### Mouse and keyboard
+
+**Settings > Controls > Direct mouse camera** is on by default in vkx. Mouse movement
+controls the camera directly instead of simulating a right stick. Restart after changing it.
+In menus, click to select and scroll to move through a list. On the pause map, drag to pan
+and scroll to zoom. **Button prompts** can show keyboard bindings or PlayStation symbols.
+
+### Controllers
+
+Click **Detect controllers** on Play or in **Settings > Controls**. Pick a controller or
+choose **Automatic**. Rumble defaults to On. DualSense and DualSense Edge adaptive triggers
+and light bar default to **Game controlled**. They need write access to the controller's
+`hidraw` device. Bluetooth lighting can still fail even when rumble and triggers work.
+
+### Display and sound
+
+- Choose a matching **Resolution** for 3:2 or ultrawide displays. The ultrawide HUD stays
+  centered in a 16:9 area by default. **Screen edge** placement is experimental.
+- **Minimap zoom** runs from 1 to 10. Level 5 keeps the original zoom. Under **Graphics >
+  Effects**, you can turn off vignette, depth of field and heat haze separately. Restart
+  after changing these settings.
+- **Display > Window and overlays > Perf HUD background transparency** ranges from 0% to
+  100%. The default is 10%. Text and graphs stay visible even at 100%.
+- vkx play profiles decode Opus on a worker thread. **Sound and game > Audio buffer**
+  defaults to 40 ms. Try 60 ms if sound crackles or 30 ms to reduce audio delay.
+
+### Performance recording
+
+Press **Shift+F7** during the scene you want to measure. Open **History > Performance** to
+compare rendered and presented FPS, inspect stutters or export CSV or JSON. These timings
+measure submissions to the display queue, not the full delay from input to the screen.
+
+**Developer > Performance history** optionally keeps the last minute of timings for each run.
+After 16 saved runs, move older histories out of the performance folder to resume automatic
+recording. Manual Shift+F7 recordings still work.
+
+### Saves and cheats
+
+Open **Saves** in the sidebar to import a save from a Wine prefix. Preview the source and
+destination before replacing anything. The launcher backs up native saves before import.
+Use **Restore** on the same page to recover the earlier copy.
+
+To use single-player cheats, enable **Settings > Sound and game > Cheats** before starting.
+Press **F8** in vkx or use the last page of larp's **F10** menu. Navigate with the arrows,
+Enter and Escape. **Some changes, including money, can persist in a save.**
+
+### Owned products
+
+The **Owned products** page starts empty. Enter Store product IDs for add-ons you own,
+one per line or separated by commas, then click **Save product IDs**. Both engines use this
+local list. The launcher supplies no IDs and doesn't install or download content.
+
+## Reporting a problem
+
+### RTX 30 and 40 series reports
+
+**Please send logs from `vkx RTX 30/40 diagnostics`, even if the run succeeds.** This is
+the first profile to use for black screens, crashes, freezes or missing graphics on these
+cards. It runs at native 1080p in SDR without frame generation.
+
+1. On **Play**, select **vkx** and **NVIDIA**. Choose `vkx RTX 30/40 diagnostics` and
+   click **Load**. You don't need to add any Extra variables.
+2. Run **Prepare**, then **Play**. Keep the shader cache. Try the same save or scene.
+3. After the run, **before starting another**, click **Zip logs for a report** on Play.
+   Review the ZIP and attach it to the relevant issue or open a new one.
+4. Include your GPU model, driver version, system RAM, ReBAR status, how long you played,
+   how far you got and what happened. Then load your normal play profile again.
+
+Use `vkx RTX 30/40 shader diagnostics` **only for a follow-up** if the first log is
+inconclusive. Run Prepare again and repeat the same scene. The extra shader and synchronization
+checks can change the result and use much more memory. If the first profile runs out of RAM,
+try your normal play profile with **Settings > Developer > GPU breadcrumbs > Full** instead.
+
+### Other reports
+
+- **Radeon:** load `vkx AMD diagnostics`. **Other GeForce cards:** load `vkx diagnostics`.
+  Under larp, use `AMD diagnostics` or `NVIDIA diagnostics`.
+- **Distorted audio:** keep your usual profile and enable **Sound and game > Audio clipping
+  diagnostics**. Note when the distortion starts. The meter logs levels, not audio.
+- **Stops while streaming geometry:** enable **Developer > GPU resource history** with
+  your normal profile. This changes batching and can affect timing.
+
+Restart, reproduce once and zip the logs before another run. Turn off the extra checks or
+reload your play profile afterwards. The two targeted checks are off in normal play.
+
+**Preview issue report** lets you review and copy the report. Opening the issue form does
+not upload anything. The ZIP masks your username and home path and excludes saves,
+screenshots and your owned product list. Review it before attaching it yourself.
+
+## Known issues
+
+| Symptom | What to try |
+| --- | --- |
+| Black menus or missing graphics on RTX 30/40 | Leave **Graphics state refresh** on Auto. Collect [diagnostics](#rtx-30-and-40-series-reports), then try larp. |
+| `ReBAR placement failed` before the first frame | Keep full ReBAR enabled if available. The small-BAR fallback doesn't cover every allocation failure. Try larp if startup still fails. |
+| Square shadows | Check [Compute batching](#custom-shaders). Remove conflicting Extra variables before testing. |
+| Hitches on the first visit to a scene | Run Prepare again after playing. A driver may still need to build new pipelines during play. |
+| Stutters with FSR 4 (experimental) | Select FSR 3.1 directly to compare without the model. |
+| Stretched HUD at the edges of an ultrawide display | Return to the centered HUD layout. |
+| X11 window problems | We haven't tested gameplay on a real Xorg session. On Wayland, remove any forced X11 backend. |
+
+## Two engines
+
+**vkx** translates console D3D12 commands and shaders directly to Vulkan. New renderer
+work targets vkx. **larp** converts the commands to standard D3D12 and uses vkd3d-proton as
+a native Linux library. Neither engine launches Proton.
+
+Switch engines on **Play**. The launcher remembers your choice and keeps separate profile
+lists. If vkx is unavailable, the launcher selects larp. Load a matching profile after
+switching. The following settings and memory observations apply to **larp only**.
+
+### larp fallback profiles
+
+| Output | Game upscaler | Native | DLSS or FSR |
+| --- | --- | --- | --- |
+| GeForce 1080p | `NVIDIA 1080p` | `NVIDIA 1080p native` | `NVIDIA 1080p DLSS` |
+| GeForce 1440p | `NVIDIA 1440p` | `NVIDIA 1440p native` | `NVIDIA 1440p DLSS` |
+| GeForce 4K | `NVIDIA 4K` | No preset | `NVIDIA 4K DLSS` |
+| Radeon 1080p | `AMD 1080p` | `AMD 1080p native` | `AMD 1080p FSR` |
+| Radeon 1440p | `AMD 1440p` | `AMD 1440p native` | `AMD 1440p FSR` |
+| Radeon 4K | `AMD 4K` | No preset | `AMD 4K FSR` |
+
+larp has no native 4K preset because we saw texture smearing above a 2560×1440 render,
+including at wider ultrawide resolutions. **vkx does have native 4K profiles.** On larp,
+the plain 16:9 profiles use the game's own upscaler. The DLSS and FSR profiles use native
+scale at 1080p and Quality at 1440p and 4K.
+
+### Graphics memory and RAM
+
+In larp tests, the RX 9070 XT used 14.8 GB of VRAM at 1440p. The plain `AMD 4K` profile
+could exhaust its 16 GB budget. Use `AMD 4K FSR` or a 1440p profile instead. On the RTX 5090,
+we measured 13 to 17.5 GB of VRAM across resolutions.
+
+The larp play profiles keep pipelines in RAM to reduce first-use hitches. We saw 13 to
+22 GB of system RAM in most runs and up to 31 GB in long sessions. On a 32 GB system,
+try removing `LARP_KEEP_ALL=1` from **Extra variables** if memory runs short. This can
+bring back hitches. Don't add larp tuning variables to vkx profiles.
+
+## Command-line options
+
+These examples use the tarball or a staged source build. With the AppImage, replace
+`./run.sh` with `./nativ64-linux-1.5.5-x86_64.AppImage`. Choose your engine on Play first.
+
+| Command | What it does |
+| --- | --- |
+| `./run.sh --self-check` | Check the package without reading game files. |
+| `./run.sh --check --game-dir /path/to/game` | Check imports without executing game code. The folder override applies to this call only. |
+| `./run.sh --presets` | List profiles for the selected engine. |
+| `./run.sh --print-env` | Inspect settings for the next run. |
+| `./run.sh --prepare` | Build the cache without starting the game. |
+| `./run.sh --play` | Start without the launcher window. |
+| `./run.sh --zip-logs` | Pack the latest run's logs. |
+| `./run.sh --help` | List all options. |
+
+To change profiles, run the command for **one** card. `--load-preset` and `--card` save
+your choice even with `--print-env`.
+
+- Radeon: `./run.sh --load-preset "vkx AMD 1080p" --card amd --print-env`
+- GeForce: `./run.sh --load-preset "vkx 1440p DLSS" --card nvidia --print-env`
+
+### Settings, caches and updates
+
+| Default location | Contents |
+| --- | --- |
+| `~/.config/nativ64-launcher/` | Settings, presets and `config.toml` |
+| `~/.cache/nativ64/vkx-pipelines/` | vkx pipeline cache and recorded descriptions |
+| `~/.local/state/nativ64-launcher/` | Run logs, history and `larp-cache/` |
+| `~/.local/share/nativ64/` | Saves, backups and optional local runtimes |
+
+The folder picker writes `game_dir` to `config.toml`. Leave `card_amd` and `card_nvidia`
+unset unless you need to distinguish multiple cards from the same vendor. The launcher
+uses Linux DRM and, when available, libdrm's `amdgpu.ids` to distinguish Radeon models
+that share a PCI ID. The source repository's `nativ64/docs/launcher.md` covers manual card
+selection, controller options, save imports and troubleshooting.
+
+In **Help**, click **Check for updates**. Stable releases are the default. Select **Include
+prereleases** to see test builds. Downloads and installation are manual. Unpack a new
+tarball beside the old one or download the new AppImage. Settings, caches and saves live
+outside the installation. Run `--install-desktop-entry` again if the launcher path changes.
 
 ## How it works
 
+`nativ64-run` maps the Windows PE executable, links its imports and handles exceptions.
+The CPU runs the game's own instructions. Rust implementations supply memory, threads,
+files, input, audio and console services. The engine handles the graphics commands.
+
 ```mermaid
 flowchart TD
-    files["Title files"] --> loader["nativ64-run<br/>loads the executable"]
-    loader --> title["Title code<br/>as a Linux process"]
-    title --> host["System services<br/>sound, input, files, threads"]
-    title --> engine{"Engine"}
-    engine -->|"vkx (default)"| vkx["vkx<br/>console D3D12 straight to Vulkan"]
-    engine -->|"larp (fallback)"| larp["larp<br/>Xbox D3D12 to D3D12"]
-    larp --> vkd3d["vkd3d-proton<br/>D3D12 to Vulkan"]
+    files["Game files"] --> loader["nativ64-run"]
+    loader --> title["Game code running on Linux"]
+    title --> host["System services: files, threads, input, sound"]
+    title --> engine{"Renderer"}
+    engine -->|"vkx, default"| vkx["Console D3D12 to Vulkan"]
+    engine -->|"larp, fallback"| larp["Console D3D12 to standard D3D12"]
+    larp --> vkd3d["vkd3d-proton"]
     vkx --> gpu["Vulkan driver and GPU"]
     vkd3d --> gpu
 ```
 
-An Xbox Series title is an x86-64 executable in the Windows PE format. A PC processor runs
-its code directly. What a PC lacks is everything around it: the console's system libraries,
-its version of Direct3D 12 and its GPU.
-
-1. **Loader.** `nativ64-run` (Rust, in `nativ64/`) maps the executable, links its imports and
-   handles exceptions the way Windows does.
-2. **System services.** The Xbox and Windows functions the title calls are written for Linux
-   in Rust: memory, threads, files, the C runtime, input, audio and the Xbox-specific APIs.
-3. **Renderer.** The title draws with the console's Direct3D 12 and ships shaders compiled for
-   the console's AMD GPU. Two renderers handle this. **vkx** (in `vkx-native/`, donated by the
-   shared port's author) translates the console's commands and shaders straight to Vulkan; it
-   is the default on AMD and NVIDIA. **larp** (in `larp-native/`) turns them into
-   standard Direct3D 12. See [Two engines](#two-engines).
-4. **Direct3D 12 on Vulkan (larp).** [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)
-   is built as an ordinary Linux library with a few patches of ours (`patches/vkd3d-proton/`)
-   and turns Direct3D 12 into Vulkan. vkx skips this step and draws Vulkan directly.
-5. **Window and sound.** The window is a Wayland surface, or an X11 window on an Xorg
-   session (`native-d3d12/dxgi-wayland`). Sound goes to PipeWire or PulseAudio.
-
-The Python and Qt launcher loads presets, prepares the shader cache and starts runs.
-
-## Two engines
-
-The port has two renderers. Choose the engine on **Play**; the choice is saved.
-
-- **vkx** translates console D3D12 directly to Vulkan. It is the default for all detected
-  or configured AMD and NVIDIA cards. The driver still needs to support the required Vulkan features.
-- **larp** runs standard D3D12 through vkd3d-proton. Choose it on Play if vkx does not work
-  on your system. The launcher selects larp automatically if it finds no supported card or
-  the installed runner lacks vkx.
-
-The launcher remembers your explicit choice. Select **Graphics card** before choosing a profile.
-Play and Settings show profiles for the selected engine and card vendor. On AMD, vkx hides NVIDIA NGX controls,
-Smooth Motion and NVIDIA checkpoints. Switching cards alone preserves your NVIDIA settings.
-
-On Radeon, select **vkx (experimental)** on Play. Choose `vkx AMD 1080p`, `vkx AMD 1440p`
-or `vkx AMD 4K`, then click **Load** and **Prepare**.
-Start at 1080p. These profiles select AMD, use Translated shaders at native resolution,
-cap the frame rate at 60 and disable compute batching to avoid square shadows. We tested the
-Radeon path on an RX 9070 XT with Mesa RADV 26.3.2. The driver needs `VK_EXT_descriptor_heap`.
-Run Prepare again after switching cards or shader sources.
-
-With vkx, choose **FSR 3.1** or **FSR 4 (experimental)** under **Graphics > Upscaler**.
-Both work with Translated shaders. FSR 4 (experimental) falls back to FSR 3.1 if the model files or required
-driver features are missing. Leave **Upscaler render scale** at Default for Quality.
-
-The release bundles the Intel and Radeon runtimes below. Source builds require a separate
-provider installation. The public source tree contains the integration code, not the models.
-
-**Intel XeSS** appears when the runner recognizes `libxess.dll` in `lib/xess/` or
-`$XDG_DATA_HOME/nativ64/xess/`. If XeSS cannot process a frame, vkx falls back to
-FSR 3.1. The performance overlay shows the selected upscaler as pending until the first
-frame uses it. After that it shows the upscaler that processed the frame.
-
-Under **Frame interpolation**, **Motion 2x** uses depth and motion vectors.
-**AMD FSR 2x** adds optical flow and requires a build with GPUOpen frame generation.
-**Intel XeFG 2x** needs both `libxess_fg.dll` and `xefg-vulkan.bin` in `lib/xefg/`
-or `$XDG_DATA_HOME/nativ64/xefg/`. The runner checks both files. If `XDG_DATA_HOME`
-is unset, the default is `~/.local/share`.
-
-On Radeon, **DLSS preset M** and **DLSS-G 2x** require separate native components.
-The launcher looks for `lib/d4r/` and `lib/radeon-fg/` beside the runner, each with a
-`SHA256SUMS` file. Only use installations you trust. The launcher loads the Radeon
-frame generation layer for Play only. A missing component hides its option.
-
-These experimental options use software pacing. XeFG also accepts DLSS upscaling.
-Choosing XeFG switches off DLSS frame generation for that run. When vkx generates frames,
-the launcher disables NVIDIA Smooth Motion without changing your saved choice. If controls
-feel delayed, turn off both generators and check the rendered frame rate in History.
-On supported Radeon drivers, AMD Anti-Lag 2 defaults to On when interpolation is off.
-
-For a 3:2 display, choose a matching output under **Resolution**. **Minimap zoom** changes the
-map inside the radar in 10% steps. Level 5 keeps the original zoom. Restart after changing either.
-
-Press **Shift+F7** in vkx to start or stop recording frame times. Recording stops after 30 seconds.
-Open **History > Performance** to compare rendered and total presented FPS, check for stutters
-or export the intervals as CSV or JSON. These times measure submissions to the display queue, not monitor
-scanout. **F7** alone still captures two frames of rendering details when Frame capture is on.
-
-**Developer > Performance history** saves the last minute of presentation timings.
-The recorder checkpoints about once a second. After 16 saved runs, move older histories
-out of the performance folder to resume automatic recording. Manual recording still works.
-Simulation-to-GPU timing does not measure the whole delay from input to the screen.
-
-In **Help**, choose **Check for updates** to check stable releases. Select **Include
-prereleases** to see those too. Downloads and installation are manual. On **Play**,
-**Preview issue report** shows the report before you copy it. Opening the issue form sends
-no log data. Review the log archive before attaching it yourself.
-
-The vkx play profiles decode Opus audio on a worker thread. **Sound and game > Audio buffer**
-defaults to 40 ms. Try 60 ms if sound crackles, or 30 ms to reduce audio delay.
-
-Choose a native profile for 1080p, 1440p or 4K to compare image quality and input response
-without an external upscaler. On Radeon the native profiles are `vkx AMD 1080p`,
-`vkx AMD 1440p` and `vkx AMD 4K`. The launcher shows built-ins for your selected GPU
-and filters out profiles that need unavailable XeSS, XeFG, GPUOpen or Radeon DLSS components.
-
-| Goal | GeForce | Radeon |
-| --- | --- | --- |
-| Lower GPU load at 1080p | vkx 1080p DLSS | vkx AMD 1080p FSR 3.1 |
-| 1440p Quality | vkx 1440p DLSS | vkx AMD 1440p FSR 4 (experimental) or XeSS |
-| 4K from a 1080p scene | vkx 4K DLSS | vkx AMD 4K FSR 4 (experimental) |
-| 4K from a 1440p scene | vkx 4K DLSS Quality | vkx AMD 4K XeSS |
-
-Start without frame generation. If controls feel responsive, try a matching **FG 2x** profile.
-NVIDIA frame generation requires RTX 40 or 50 series. The 4K 3x profile requires RTX 50.
-RTX 30 cards can use the DLSS + XeFG or FSR 3.1 + FG profiles instead. Radeon also offers
-XeSS + XeFG and experimental DLSS M + DLSS-G. Only one generator runs at a time.
-
-The cap is 60 rendered frames per second, not a guaranteed frame rate. Profiles use Medium
-except **vkx 4K DLSS Quality**, which uses High. Only 4K profiles enable the 4K interface.
-**vkx 1440p DLAA** runs at native scale with ray reconstruction. **vkx 1440p DLSS 5** also
-needs the neural rendering file. See [DLSS 5](#dlss-5-neural-rendering-drop-in).
-
-In **Settings > Graphics > Effects**, turn off **Vignette** to remove dark edges and the screen
-colour gradient, **Depth of field** to remove focus blur, or **Heat haze** to remove hot-air
-distortion. Restart the game to apply changes. All three default to On.
-
-Under **Settings > Graphics > vkx (experimental)**:
-
-- **NVIDIA Reflex** defaults to On. Off can increase input lag. On + Boost requests higher GPU clocks.
-- **Space generated frames** is an experiment for uneven motion with DLSS frame generation.
-  It defaults to Off and has no effect without generated frames.
-- **Custom shader stages** defaults to All available on GeForce RTX 50-series cards. With Custom shaders selected,
-  **Mixed (compute only)** keeps custom compute shaders and translates the graphics stages
-  together. Run Prepare after switching.
-
-- **Shaders** defaults to Custom on GeForce RTX 50-series cards. All other cards use Translated.
-  **Compute batching** defaults to Auto, which allows batching
-  with Custom shaders and disables it with Translated. If you see square shadows with Custom,
-  try **Disabled** and restart in the same scene. Extra variables take priority over the
-  dropdown. You don't need to rerun Prepare for this test.
-- **Graphics state refresh** defaults to Auto. This selects Compatibility on GeForce RTX 30
-  and 40 series and Off elsewhere. Full refreshes shader parameters before the current draw.
-- **Indirect dispatch validation** skips and logs excessive work counts. It can affect batching
-  and leave objects missing. Leave it off for normal play.
-- **Guard indirect dispatches** defaults to Auto, on for GeForce RTX 30 and 40 series only.
-  It skips compute work if a group count exceeds 65,535 on any
-  axis. It keeps batching available. For a comparison with validation, turn validation off first.
-- **Guard descriptor indices** redirects out-of-range indices to slot zero. **Check heap reads**
-  compares offsets and buffer lengths when custom shaders read the descriptor heap. The log
-  records the first mismatch and a count for each category. Either option can trigger a rebuild.
-- **Skip compaction for dynamic geometry** can increase video memory use. It leaves static
-  geometry alone.
-- With **Translated** shaders, **Stop on long shader loops** and **Stop on unwritten samplers**
-  identify the program and instruction in the log. They can interrupt play. Leave them off
-  unless you are troubleshooting.
-
-**GeForce RTX 30 and 40 series support is alpha in 1.5.5.** We reached gameplay on an
-RTX 3060, but that test was not stable throughout. We need more reports from both generations.
-Use the normal GeForce play profiles. With the automatic settings,
-vkx selects Translated shaders, disables compute batching, uses Compatibility graphics
-refresh and SDR, and checks indirect dispatch dimensions. No special play profile is needed.
-
-Keep Resizable BAR enabled if available. On GeForce RTX 30 and 40 series, vkx can use
-system RAM for bulk uploads when the driver exposes only a small BAR. That can cost
-performance and memory. Cards with full ReBAR keep the normal VRAM path. You do not need
-to delete your shader cache.
-
-**4K interface** is off by default. Only the built-in 4K profiles turn it on.
-At 3840x2160, On keeps the HUD separate during frame generation. At other sizes, turn it on
-under **Graphics > vkx** to draw menus and the HUD at 4K and scale them to fit. To try HDR on
-a Wayland desktop, set **HDR** to **On**. Auto and Off leave window selection to SDL.
-
-After playing, run **Prepare** again to reuse the pipeline descriptions recorded during play.
-The log shows how many descriptions matched and how many stages still used default settings.
-
-### Custom shaders
-
-Only GeForce RTX 50-series cards can use Custom and Mixed. Other cards use Translated for
-Play and Prepare, even if a saved profile or Extra variables specify a custom folder.
-A generic device filter such as `NVIDIA` also uses Translated. Select the specific RTX model
-to enable Custom. Switching cards keeps your saved shader folder.
-
-**Shaders = Custom** loads the bundled shaders from `lib/vkx-shaders/`.
-Set **Shaders = Translated** to
-make vkx translate every program itself instead. Without the pack vkx also translates
-everything.
-
-### DLSS 5 neural rendering (drop-in)
-
-vkx can use NVIDIA's DLSS 5 neural rendering library. The release does not bundle
-`nvngx_dlssnr.dll`: it is NVIDIA's proprietary binary with no redistribution licence. Place
-your own copy — the unmodified 310.9.16.0 build from a game you own — in `lib/dlss-nr/` of the
-unpacked release, or in `~/.local/share/nativ64/dlss-nr/` (the only place for it with the
-AppImage, which is read-only). The runner loads only that known
-build (it checks the SHA-256) and refuses any other file. Turn on **Neural rendering** under
-Graphics > vkx, or load `vkx 1440p DLSS 5`. The Play page notes when Neural rendering is on
-and no file is found. The other DLSS features (SR, FG, ray reconstruction) use the feature
-libraries bundled in `lib/dlss/` (from the NVIDIA DLSS SDK), so they work out of the box under
-both vkx and larp — no drop-in and no system model folder needed.
-
-## Launcher and in-game controls
-
-The launcher and the game window show version 1.5.5 in their titles. Load a hardware
-preset on Play, or choose each setting yourself in Settings. The Help page opens the local guide.
-F9 shows frame rate, frame time, GPU load and memory. In vkx, **Display > Window and
-overlays > Perf HUD background transparency** adjusts the background from 0% (opaque) to
-100% (transparent). The default is 10%. Text and graphs stay visible. F10 opens larp's settings and
-releases the mouse. To use single-player cheats, enable **Settings > Sound and game > Cheats**
-and restart. Press F8 in vkx or use the last page of the F10 menu in larp. Move with the
-arrows, press Enter to select and Escape to go back. Money changes can persist in a save.
-It offers health, wanted level, weather, clock, money and vehicle controls.
-
-### More vkx profiles
-
-The launcher only lists presets available for your GPU and installed runtimes.
-
-- `vkx 1440p DLSS`
-- `vkx 1080p native`
-- `vkx 1440p native`
-- `vkx 4K native`
-- `vkx 1080p DLSS`
-- `vkx 1440p DLSS Balanced`
-- `vkx 4K DLSS`
-- `vkx 4K DLSS Quality`
-- `vkx 1440p DLAA`
-- `vkx 1440p DLSS + FG 2x`
-- `vkx 4K DLSS + FG 2x`
-- `vkx 4K DLSS + FG 3x`
-- `vkx 1440p DLSS + XeFG 2x`
-- `vkx 1080p FSR 3.1 + FG 2x`
-- `vkx AMD 1080p FSR 3.1`
-- `vkx AMD 1440p FSR 4 (experimental)`
-- `vkx AMD 4K FSR 4 (experimental)`
-- `vkx AMD 1440p XeSS`
-- `vkx AMD 4K XeSS`
-- `vkx AMD 1440p DLSS M`
-- `vkx AMD 1440p FSR 4 (experimental) + FG 2x`
-- `vkx AMD 4K FSR 4 (experimental) + FG 2x`
-- `vkx AMD 1440p XeSS + XeFG 2x`
-- `vkx AMD 1440p DLSS M + DLSS-G 2x`
-- `vkx RTX 30/40 diagnostics`
-- `vkx RTX 30/40 shader diagnostics`
-
-## Tested on
-
-- NVIDIA GeForce RTX 5090 (driver 620.85.02) and AMD Radeon RX 9070 XT (Mesa radv), in one
-  machine
-- AMD Ryzen 9 9950X3D2, 192 GB of RAM
-- CachyOS, KDE Plasma on Wayland
-
-## Requirements
-
-- For the AppImage: nothing beyond the graphics driver and FUSE. For the tarball: glibc 2.44 or
-  newer, so a rolling distribution. Building from source has no such limit.
-- Your own copy of the title, unpacked: the folder that holds its `MicrosoftGame.config` and
-  the executable that file names.
-- x86-64 Linux with a Wayland or Xorg session. systemd is used to cap a run's memory.
-  The X11 libraries are loaded only when the X11 window is used, so a Wayland-only system
-  doesn't need them.
-- A Vulkan GPU with current drivers, Shader Model 6.6 mesh shaders, barycentrics and DirectX
-  ray tracing (DXR). For diagnostics only, `LARP_ALLOW_NO_RT=1` bypasses the DXR check.
-  It does not bypass the mesh shader or barycentrics checks.
-- PipeWire or PulseAudio.
-- Tarball and source build only: Python 3.11 or newer for the launcher, and PySide6 for its
-  window. The command line works without PySide6.
-  - Arch/CachyOS: `sudo pacman -S pyside6`
-  - Fedora: `sudo dnf install python3-pyside6`
-  - Debian/Ubuntu: `sudo apt install python3-pyside6.qtwidgets`
-  - Other distributions: `python3 -m pip install --user PySide6`
-- 16 GB of graphics memory and 32 GB of RAM or more. See
-  [Graphics memory and RAM](#graphics-memory-and-ram).
-
-## Use the release
-
-The AppImage and the tarball hold the same port. The AppImage adds what the tarball leaves to
-your system: glibc 2.44, Python with PySide6 and the Qt libraries, and the Vulkan loader (some
-distributions ship one too old for the port's Vulkan 1.4 calls). Your graphics driver is still
-the system's. The AppImage mounts itself with FUSE when it starts. Without FUSE, start it with
-`--appimage-extract-and-run`, which unpacks it to a temporary folder first and is slower.
-
-A tarball built on the tested system needs glibc 2.44 or newer, so it runs only on rolling distributions
-such as Arch, CachyOS or openSUSE Tumbleweed. `ldd --version` shows your glibc. On anything
-older, use the AppImage or build from source.
-
-Follow the [quick start](#quick-start) to set up the launcher.
-
-Run everything from the unpacked folder. To update, unpack the new tarball next to the old
-one, or download the new AppImage. Settings, caches and saves live in your home folder, so the
-new version keeps them. `--install-desktop-entry` adds the launcher to your desktop's menu;
-from the AppImage the entry starts the AppImage file, so after moving or replacing it, run
-`--install-desktop-entry` again from the new one.
-
-`--self-check` reads no game files. It checks that the binaries start, that every library
-they need is found, and that the Vulkan loader, a Vulkan driver, display libraries and the launcher
-are there. [RELEASE-NOTES.md](RELEASE-NOTES.md) lists what changed and what is known to break.
-
-The tarball carries everything the port needs apart from glibc, the graphics driver and the
-Vulkan loader: nativ64-run, vkd3d-proton, dxil-spirv, the DirectX Shader Compiler library and
-the C++ runtime it was built with (used only when the system's is older).
-
-## Point it at your game files
-
-Tell the launcher where the game folder is. On **Play**, click **Choose game folder…** and pick
-the folder with `MicrosoftGame.config`; the launcher writes `game_dir` to
-`~/.config/nativ64-launcher/config.toml` for you and re-checks the files. You can also write that
-file by hand:
-
-```toml
-game_dir = "/path/to/the/game"   # the folder with MicrosoftGame.config
-```
-
-The launcher detects NVIDIA and AMD cards through Linux DRM. For Radeon RX models that
-share a PCI device ID, it checks the revision in libdrm's `amdgpu.ids` when available.
-Run `./run.sh --self-check` to see the detected names. The launcher's "Graphics card" setting chooses between
-them. Leave `card_nvidia` and `card_amd` unset unless you have several cards from the
-same vendor. To pick a particular one, give part of its name in the same file:
-
-```toml
-card_nvidia = "RTX 4080"
-card_amd = "RX 7900"
-```
-
-For an AMD card the text must appear both in the Vulkan device name (`vulkaninfo --summary`)
-and in the PCI name (`lspci`).
-
-`--game-dir DIR` on the command line overrides `game_dir` for one call.
-
-## Command-line options
-
-```
-./run.sh --load-preset "NVIDIA 1080p"   # or "AMD 1080p", or a DLSS or FSR preset
-./run.sh --check                       # loads the executable, runs none of it, opens no window
-./run.sh --prepare                     # translates the shaders ahead of time (optional)
-./run.sh                               # the launcher's window; press Play
-```
-
-`./run.sh --play` starts a run without the window. `./run.sh --help` lists every option.
-
-Settings live in `~/.config/nativ64-launcher/`, caches and run logs in
-`~/.local/state/nativ64-launcher/`, saves in `~/.local/share/nativ64/`.
-`./run.sh --zip-logs` packs the newest run's logs for a bug report, with your user name
-masked. [nativ64/docs/launcher.md](nativ64/docs/launcher.md) describes the launcher in full.
-
-## Choosing settings for your hardware
-
-Pick the row for your screen. Each preset selects the named graphics card, opens fullscreen,
-reports a Series X console to the game and sets a 60 fps cap. For another card, follow the [card selection instructions](#point-it-at-your-game-files).
-
-| Output | NVIDIA, game upscaler | NVIDIA, DLSS | AMD, game upscaler | AMD, FSR |
-| --- | --- | --- | --- | --- |
-| 1920x1080 | `NVIDIA 1080p` | `NVIDIA 1080p DLSS` | `AMD 1080p` | `AMD 1080p FSR` |
-| 2560x1440 | `NVIDIA 1440p` | `NVIDIA 1440p DLSS` | `AMD 1440p` | `AMD 1440p FSR` |
-| 3840x2160 | `NVIDIA 4K` | `NVIDIA 4K DLSS` | `AMD 4K` | `AMD 4K FSR` |
-
-Resolution sets the output size, including the swap chain. Loading a preset starts from the
-switch defaults. The plain presets leave Upscaler off, so the game renders at two thirds of
-each output dimension and upscales the result on a 16:9 screen.
-
-For full resolution at 1080p or 1440p, set **Render scale (upscaler off)** to **Native
-(full resolution)** (`LARP_NATIVE_RENDER=1`) and restart. TAA2 still smooths edges. The
-matching profiles are `NVIDIA 1080p native`, `NVIDIA 1440p native`, `AMD 1080p native` and
-`AMD 1440p native`.
-
-For an ultrawide screen, set Resolution to 2560x1080, 3440x1440 or 5120x1440. The scene
-fills the screen and the HUD stays in a centered 16:9 area at its normal size. Radar
-placement **Screen edge** moves the HUD out to the screen edges instead. It is experimental:
-now and then a piece of the HUD comes out stretched for a frame.
-
-The DLSS and FSR presets use Native scale at 1080p and Quality at 1440p and 4K. The built-in play
-profiles leave NVIDIA Smooth Motion off. You can enable it under Graphics.
-
-### Why there is no 4K native profile
-
-Native rendering above 2560x1440 can smear textures, with or without Smooth Motion.
-At 4K the game normally draws 2560x1440 and upscales. Some players still see faint ghosting
-at that setting. The cause is unknown. To help track it down, larp logs render targets that
-match the lower resolution when native rendering is on. For 4K, try `NVIDIA 4K DLSS` or
-`AMD 4K FSR`.
-
-Ultrawide hits the same problem. The game draws ultrawide at full resolution, so 3440x1440
-and 5120x1440 go over the limit and smear. 2560x1080 stays under it but hasn't been played
-yet. Until this is fixed, ultrawide at 3440x1440 or wider is not recommended.
-
-### Upscalers
-
-Start with the plain preset to use the game's own upscaler. DLSS is experimental and needs
-an NVIDIA RTX card; the release bundles the NGX feature libraries in `lib/dlss`, so no system
-model folder is needed. The AMD FSR profiles select **FSR 4 (experimental)**. The release includes the sidecar and its model and shader files. If the
-sidecar cannot use your GPU or the current frame, larp switches to native FSR 3.1. Look for
-`FSR backend:` in the run log. Select **FSR 3.1** to use it directly, including on the
-packed RGB9E5 output. Leave sharpening off for FSR 4 (experimental).
-
-An upscaler can cost more GPU time than the game's own pass at the same render scale.
-With DLSS or FSR selected, choose MVFG and a multiplier for motion-vector frame generation.
-It does not change the simulation rate and is separate from NVIDIA Smooth Motion.
-
-Upscaler render
-scale sets the fraction of each output dimension to draw. Larp rounds the result to a
-16-pixel grid. Native (1.0) uses DLAA or FSR for anti-aliasing only. The other scales are
-Ultra quality (0.77), Quality (0.667), Balanced (0.58), Performance (0.5) and Ultra
-performance (0.333).
-
-Frame-rate cap defaults to 30 fps in the game. Play tests used a 60 fps cap. Try 30 or 40
-on a slower CPU. The 120 and 240 fps caps also shorten the game clock's smallest step.
-Neither has been tried.
-
-The play presets use `no_descriptor_heap` to avoid a path that drew red lines on NVIDIA
-and deformed mouths on AMD. They also enable XMA audio, decode Opus on its own thread and honor the game's thread
-priorities. Linux chooses which CPUs run the threads. To restore the game's CPU masks, turn on
-**Apply the title's thread affinity** (`NATIV64_THREAD_AFFINITY=1`).
-The game is told about all of the PC's processors but one, at most 31, the most its processor
-mask can take. **Processors the game sees** (`NATIV64_CPU_LIMIT`) sets another count, from 1 to 31.
-
-The Sound and game page has a group of fixes for running above 30 fps and for bugs the
-console version also has. Frame-rate fixes (swimming, ropes, the game timer, loading
-deadlines), water that steps on the game's 30 Hz tick, GI probe budgets that follow frame
-time, a render thread that wakes on the GPU's signal and a skipped per-frame cache flush are
-on unless you turn them off. **Game bug fixes** (17 of them: animals, AI stalls, weather, GPS,
-turrets) is off in a fresh launcher and on in every play preset. If water ever freezes, turn
-off **Water steps at 30 Hz** and tell us where it happened.
-
-| Extra variable in each play preset | What it does |
-| --- | --- |
-| `LARP_KEEP_ALL=1` | Keeps graphics pipelines in RAM for their first draw to avoid a hitch. This takes about 11 GB. |
-| `LARP_NULL_RETURNED_SLOTS=1` | Clears each returned view slot with a matching null descriptor so it no longer points at the old resource. |
-| `LARP_HOLD_RELEASED_S=60` | Keeps released game textures for up to 60 seconds so late reads can still see their contents. |
-| `LARP_HOLD_HEAPS_S=600` | Keeps empty streamed texture heaps mapped for up to 600 seconds so late reads don't hit unmapped memory. |
-| `LARP_HOLD_RELEASED_MB=6144` | Native presets only. Holds up to 6 GB of released textures instead of 2 GB, a test against texture flashing at native 1440p. |
-| `LARP_QUAD_VARIANT_STRICT=1` | Skips a draw if its quad mask variant isn't ready rather than drawing it unmasked. |
-
-### Window system
-
-The runner opens a Wayland window when `WAYLAND_DISPLAY` is set and falls back to X11 when
-only `DISPLAY` is set, or when the Wayland connection fails. To pick one yourself, set
-`NATIV64_WINDOW_BACKEND=wayland` or `x11`. An explicit choice never falls back to the other.
-The game has not been tested on a real Xorg session.
-
-### Mouse and keyboard
-
-The desktop pointer disappears over the game window without being captured. Set
-`NATIV64_CURSOR=show` to keep it visible.
-
-**Settings > Controls > Direct mouse camera** is on by default for vkx. Restart the game
-after changing it. This sends mouse movement to the camera instead of
-simulating the right stick. Click the window to capture the mouse. F10 releases it.
-Mouse movement also picks a slot on
-the weapon wheel. Hold Shift while moving to sprint. In a vehicle, the movement keys are gas,
-brake and steering. Menus get a pointer: click an item to pick it, scroll to move through a
-list. On the pause map, drag to pan and scroll to zoom around the pointer.
-
-Both engines support **Button prompts**. Choose **Keyboard** for the bound keys or
-**PlayStation** for PlayStation symbols. Animated prompts keep their original icons.
-
-### Controllers
-
-Click **Detect controllers** in Settings. Pick a pad to save it for Play, or choose
-Automatic to clear your choice. If the saved pad is absent, Play tries another matching
-pad without erasing your preference. Run `./run.sh --list-pads` to see which backend
-found each pad. `--detect-controllers` lists selection keys; `--controller KEY` saves one.
-Automatic tries SDL3 or SDL2, then Linux joystick and event devices. If a Steam Controller
-moves the desktop pointer, choose a gamepad layout in Steam.
-
-**Gamepad rumble** defaults to **On**. On a DualSense or DualSense Edge, **DualSense adaptive
-triggers** and **DualSense light bar** default to **Game controlled**. Change each separately
-under Settings > Controls. The triggers and light bar need write access to the selected pad's
-`hidraw` device. You can also choose a fixed light bar colour. Game-controlled lighting resets
-to dim blue on normal exit.
-
-### Owned products
-
-Start with the base game or enter the Store product IDs of your own add-ons under
-**Owned products** in the sidebar. Separate IDs with commas or use one per line. Click
-**Save product IDs** before your next launch. Both engines use this local list. The launcher
-ships no IDs, does not download content and never asks for a password or purchase key.
-
-### Import saves from a Wine prefix
-
-Open Saves and scan for upstream larp saves. Start with the known locations; use **Scan
-more drives** if the prefix lives on another mount. The importer converts the last
-complete version or an older loose save into a native container. Check the destination
-and preview the import before allowing replacement. The launcher backs up the native saves;
-use Restore on the Saves page if you need the earlier copy.
-
-```
-./run.sh --import-saves                  # list candidates
-./run.sh --import-saves --scan-deep      # include mounted drives
-./run.sh --import-saves /path/to/source --dry-run
-```
-
-### Graphics memory and RAM
-
-These numbers are peaks from play runs on the two tested cards. Larp keeps texture memory up
-to a target just under the driver's budget, so the amount it uses grows with the card.
-
-| Card memory | What the runs used | Advice |
-| --- | --- | --- |
-| 32 GB (RTX 5090) | 13 to 17.5 GB at 1080p, 1440p and 4K | Any preset |
-| 16 GB (RX 9070 XT) | 14.8 GB at 1440p with or without FSR | 1080p or 1440p, or 4K with FSR or DLSS |
-| 16 GB (RX 9070 XT) | 14.5 GB at 4K without FSR, at the card's limit | Avoid `AMD 4K` on a 16 GB card |
-| Less than 16 GB | Not tested | Start with a 1080p preset |
-
-When the card runs short, larp drops the holds that protect textures the game has released
-but may still read. On a 16 GB AMD card, use
-`AMD 4K FSR` or a 1440p preset instead of `AMD 4K`.
-
-With the presets' `LARP_KEEP_ALL=1`, the game process used 13 to 22 GB of RAM in most runs
-and up to 31 GB in long ones. `NATIV64_MEMORY_MAX` caps a run at 48 GB by default.
-
-- 64 GB of RAM: use the presets as they are.
-- 32 GB: remove `LARP_KEEP_ALL=1` from Extra variables. That saves about 11 GB. Expect more
-  hitches the first time the game uses a pipeline. Not tested.
-- Less than 32 GB: not tested.
-
-### Optional pipeline settings
-
-1.1.0 adds three switches from upstream larp. All are off unless you add them to Extra variables.
-
-| Variable | What it does |
-| --- | --- |
-| `LARP_PIPELINE_WAIT_MS=8 LARP_PIPELINE_WAIT_MULTI_DROP=1` | When a mesh draw's pipeline isn't ready, skip the draw instead of waiting, again on later frames until the pipeline is ready. This cuts the long driving hitches but some geometry can be missing for a few frames. |
-| `LARP_WARM_MANIFEST=on` | Remembers which pipelines the driver already has cached, so later starts skip building them again. `verify` builds them anyway and checks the record. The record is tied to the exact vkd3d-proton build and driver version. |
-| `LARP_PIPELINE_WORKER_BOOST=1` | Raises a pipeline worker's priority while the game waits on it. It doesn't lower it again when the job ends. |
-
-None of these has been tried in play yet.
-
-Extra variables override the dropdowns. If a saved preset has `LARP_FRAME_RATE=60` on its
-extra line, remove it before changing the cap.
-
-A cold start can take about 12 minutes. On the tested machine, Prepare translated the shaders
-in about 63 seconds on 32 threads. The driver still builds pipelines on the first run. The
-game accepts input once they're ready. Later runs reuse the cached shaders and pipelines.
-
-## Reporting a problem
-
-You can enable one check at a time without loading a profile. For distorted audio, enable
-**Sound and game > Audio clipping diagnostics**. For a streaming geometry stop, enable
-**Developer > GPU resource history**. Restart the game, reproduce the problem and zip the logs.
-
-On **Play**, load `vkx AMD diagnostics` for Radeon or `vkx diagnostics` for NVIDIA.
-Under larp use `AMD diagnostics` or `NVIDIA diagnostics`.
-
-Select **vkx** and **NVIDIA** to see both RTX 30/40 diagnostics profiles, even on a 50-series
-card. For crashes, freezes, black screens or missing graphics, use **vkx RTX 30/40 diagnostics**
-first. Reproduce the problem once and zip the logs on Play. This profile uses native 1080p
-SDR without frame generation. It records full GPU breadcrumbs, NVIDIA checkpoints,
-resource history, hardware probes and frame history. It also enables memory checks, indirect
-validation, hang detection and optional F7 capture. No manual Extra variables are needed.
-
-Use **vkx RTX 30/40 shader diagnostics** only if the first log is inconclusive or someone
-asks for a shader trace. Run Prepare first, then repeat the same scene.
-It adds descriptor, loop and sampler checks and requests Vulkan synchronization validation
-where available. These checks can change the symptom, recompile shaders and use much more
-RAM. If memory is tight, try Full breadcrumbs alone with your normal play settings.
-Return to a play profile after collecting logs.
-
-Send the run's `title.log` or use `./run.sh --zip-logs` to pack the logs without saves or
-screenshots. Load your play profile again afterwards.
-
-## Known issues
-
-- **Black menus or missing graphics on some RTX 30/40 cards.** Leave Graphics state refresh
-  on Auto. If that does not help, select **larp** on Play. See [Two engines](#two-engines).
-- **ReBAR placement failed at startup.** We reproduced this on an RTX 4090 with driver 595.84
-  before the first frame. Graphics state refresh cannot fix this startup error. Use larp.
-- FSR 4 (experimental) builds its fixed model pipelines during loading instead of on the
-  first upscaled frame. Occasional hitches remain. Select FSR 3.1 to skip the sidecar.
-- The X11 backend has not had a game run on real Xorg. On a Wayland session, remove an
-  explicit `NATIV64_WINDOW_BACKEND=x11` to let the runner try Wayland first.
-- Screen-edge HUD placement can stretch some elements. Switch back to the centered layout.
-- Native render scale smears textures above a 2560x1440 render: 4K native and ultrawide at
-  3440x1440 or wider. See [Why there is no 4K native profile](#why-there-is-no-4k-native-profile).
-- The shader cache key changed. Run Prepare or let the first start rebuild the cache.
-
-- Driving can hitch for up to about a second. In the logged runs the longest hitches were the
-  game waiting for a pipeline that another thread was still building. Some hitches remain
-  when the title meets a pipeline for the first time. `LARP_PIPELINE_WAIT_MULTI_DROP` (see
-  [Optional pipeline settings](#optional-pipeline-settings)) trades those waits for missing
-  geometry.
-- `AMD 4K` (4K without FSR) runs the 16 GB RX 9070 XT out of graphics memory. Use
-  `AMD 4K FSR`, `AMD 1440p` or `AMD 1440p FSR` on 16 GB cards.
-- Only the two cards listed under [Tested on](#tested-on) have been tried. Other cards,
-  smaller amounts of RAM and other distributions may have problems.
-
 ## Build from source
 
-`./build.sh check` lists any missing tool with its package name on Arch, Fedora and
-Debian/Ubuntu. You need Rust (rustup, or Rust 1.88 or newer from your distribution), a C and
-C++ compiler, meson, ninja, cmake, glslang, `widl` (Arch: `wine`, Fedora: `wine-devel`,
-Debian/Ubuntu: `wine64-tools`), Vulkan and zlib development headers, git, curl, Python 3.11 and binutils.
-For the vkx renderer you also need clang, glslc, and the SDL3, libzstd and liburing development
-packages.
+You don't need to build from source to use a release. From the repository root:
 
-```
-git clone <this repository>
-cd <its folder>
-./build.sh
+```sh
+./build.sh check
+JOBS=8 ./build.sh
 ./run.sh --self-check
+./run.sh
 ```
 
-`build.sh` does this, and a second run redoes only what changed:
+`./build.sh check` lists missing tools and package names for Arch, Fedora and Debian/Ubuntu.
+You'll need Rust via rustup or a recent system toolchain, C and C++ compilers including
+Clang, Meson, Ninja, CMake, Git, curl, binutils, Python 3.11+, glslang, glslc, `spirv-val`,
+`widl`, and development packages for Vulkan, SDL3, zlib, zstd and liburing. Some distributions
+package `widl` with Wine. It's a build tool, not a runtime dependency. The GUI needs PySide6.
 
-1. installs the pinned Rust toolchain (`rust-toolchain.toml`) with rustup, or checks yours;
-2. downloads the `windows` Rust crates from crates.io and applies
-   `native-d3d12/patches/windows-rs/`;
-3. clones vkd3d-proton at a pinned commit with its submodules, applies
-   `patches/vkd3d-proton/` and builds `prefix-player` for play and `prefix-diag2` for diagnostics.
-   Use `--vkd3d all` for the other builds the launcher offers;
-4. builds dxil-spirv from vkd3d-proton's submodule;
-5. fetches larp's replacement shaders (HLSL) from upstream larp at a pinned commit and checks
-   them against the pinned git tree id;
-6. downloads the DirectX Shader Compiler release v1.9.2609 (checksum pinned), which compiles
-   those shaders;
-7. reads the Linux NGX headers and static library from [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS)
-   at v310.9.16, and the FSR 3.1.6 sources from [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
-   at v2.4.0. It checks both tag commits. DXC compiles the FSR shader permutations;
-8. builds vkx with clang, NGX and GPUOpen frame generation. This needs `spirv-val` from SPIRV-Tools;
-9. builds `nativ64-run` with larp, vkx and offline product entry, and a second one with larp's
-   diagnostics (`--no-diagnostics` skips it);
-10. builds the FSR 4 (experimental) sidecar with CMake and runs its CPU tests;
-11. stages everything with the launcher in `build/stage`, laid out as the release.
+`build.sh` checks or installs the pinned Rust toolchain, patches the Windows bindings,
+builds vkd3d-proton and dxil-spirv, and fetches the pinned larp replacement shaders and DXC.
+It builds vkx with NGX and GPUOpen frame generation, builds both engines into the runner,
+and tests the FSR sidecar. It stages the result in `build/stage/` without reading game files.
+Run `./build.sh --help` for local dependency overrides, `--vkd3d` variants and `--no-diagnostics`.
 
-Options and variables: `./build.sh --help`. `JOBS=8` limits parallel jobs,
-`CARGO_TARGET_DIR` moves cargo's output, `VKD3D_SRC` uses a local vkd3d-proton clone,
-`LARP_SRC` a local larp clone and `DXC` an existing Linux dxc.
-For a rebuild with existing provider files, set `NATIV64_PROVIDER_STAGE` to a trusted directory
-containing `xess`, `xefg`, `d4r` and `radeon-fg`, each with its `SHA256SUMS`. Point
-`NATIV64_PROVIDER_NOTICES` at the matching license folder. Set `NATIV64_RELEASE_PROJECT` at
-build time to the project HTTPS URL to enable the optional release and issue links.
-Set `LARP_DLSS_SDK` to a DLSS checkout
-and `LARP_FSR_SDK` to `Kits/FidelityFX` in a FidelityFX checkout to build without fetching either SDK.
-The build bundles the DLSS feature libraries (SR/FG/RR) from the DLSS SDK into `lib/dlss`. DLSS 5's
-`nvngx_dlssnr.dll` is a user drop-in and is never staged. The build never downloads or reads game files.
+### Optional build inputs
 
-The public source does not generate the FSR 4 (experimental) shader and model binaries.
-Unpack this version's release and set `LARP_FSR4_ASSETS` to the absolute path of its
-`lib/fsr4/assets` directory before running `./build.sh`. The build verifies those files and
-stages them beside the sidecar. Without them the source build still supports FSR 3.1.
-Packaging requires the complete runtime set, not the SDK DLL or the extraction workspace.
+The source tree contains the integrations, not every runtime file in a release. To reuse
+matching files from a trusted unpacked release, set these variables **before** building:
 
-The custom shader pack is a build input too. Set `NATIV64_VKX_SHADERS` to a folder of the
-donated renderer's built shaders (`<hash>.spv` and `.desc`) to stage them in `lib/vkx-shaders/`.
-Without it the release still runs vkx, which translates every program itself. The public source
-does not hold the pack. The DLSS 5 neural rendering DLL is never staged: it is a user drop-in
-(see [DLSS 5 neural rendering](#dlss-5-neural-rendering-drop-in)), and `package.sh` refuses it.
+| Variable | Input |
+| --- | --- |
+| `LARP_FSR4_ASSETS` | Absolute path to `lib/fsr4/assets/` for FSR 4 (experimental). Without the models, use FSR 3.1. |
+| `NATIV64_VKX_SHADERS` | `lib/vkx-shaders/` with paired `.spv` and `.desc` files. Without the pack, vkx translates shaders. |
+| `NATIV64_PROVIDER_STAGE` | Parent of `xess/`, `xefg/`, `d4r/` and `radeon-fg/`, each with `SHA256SUMS`. In a release this is `nativ64/target/larp/release/lib/`. |
+| `NATIV64_PROVIDER_NOTICES` | Matching licence directory, required when staging those four providers. |
+| `NATIV64_RELEASE_PROJECT` | Project HTTPS URL for update checks and issue links. |
 
-`./package.sh` makes the release tarball in `dist/` from `build/stage`. It bundles the
-libraries the binaries need that are not part of glibc, the graphics driver or the Vulkan
-loader, and it refuses to package a file that holds a path of the build machine.
-
-`./appimage.sh` then makes the AppImage in `dist/` from the tree `package.sh` left in
-`build/package`. It copies the build machine's glibc, Python with PySide6, the Qt libraries and
-plugins the launcher uses, and the Vulkan loader into the image. It needs `mksquashfs`
-(squashfs-tools) and Python with PySide6, and it downloads the AppImage runtime
-([type2-runtime](https://github.com/AppImage/type2-runtime)) at a pinned checksum, or takes it
-from `APPIMAGE_RUNTIME`.
+The build stages DLSS SR, FG and ray reconstruction from the NVIDIA SDK. It never stages
+`nvngx_dlssnr.dll`. Packaging requires the complete `LARP_FSR4_ASSETS` set even though a
+source build can run without it. Run `./package.sh` for the tarball, then `./appimage.sh`
+for the AppImage. Both use generic x86-64 Arch packages for bundled system libraries rather than
+copying the build machine's libraries. The AppImage step requires `mksquashfs`. Both outputs
+go in `dist/`. See [licences](LICENSES.md) before redistributing binaries.
 
 ## Repository layout
 
-| Folder | What it is |
+| Folder | Contents |
 | --- | --- |
-| `nativ64/` | The loader, the system services (`crates/nativ64`, `nativ64-gpu`, `nativ64-loader`), the glue to larp (`crates/nativ64-larp`) and to vkx (`crates/nativ64-vkx`), and the launcher |
-| `vkx-native/` | The donated direct-Vulkan renderer (vkx), built into `libvkx.a` by its own CMake |
-| `larp-native/` | The larp crates nativ64 builds, ported to Linux. larp's replacement shaders are fetched by `build.sh` |
-| `native-d3d12/` | `dxgi-wayland` (DXGI on Wayland or X11) and the patches to the `windows` crates |
-| `patches/vkd3d-proton/` | Our vkd3d-proton patches: `diag2` (diagnostics and pipeline statistics), `scratch-counts`, `bigheap` |
-| `fsr4-sidecar/` | Vulkan provider source for FSR 4 (experimental) |
-| `scripts/run-title.sh` | Starts `nativ64-run` on the title; the launcher calls it |
-| `build.sh`, `package.sh`, `run.sh`, `packaging/` | Build, release and run scripts |
+| `nativ64/` | Rust loader, system services, renderer bindings and Python/Qt launcher |
+| `vkx-native/` | Direct Vulkan renderer and shader translator, built as `libvkx.a` |
+| `larp-native/` | Linux port of the larp renderer |
+| `native-d3d12/` | Window integration and patches for the Windows bindings |
+| `patches/vkd3d-proton/` | Patches for larp's D3D12 backend |
+| `fsr4-sidecar/` | Vulkan provider for FSR 4 (experimental) |
+| `scripts/`, `packaging/` | Runtime wrappers, dependencies and release files |
 
 ## Licences
 
-Larp and the code copied from it use GPL-3.0-or-later. Other components keep their own
-licences. NGX is proprietary. The vkx renderer is donated code and the DLSS 5 neural rendering
-DLL is NVIDIA's, never bundled. See [LICENSES.md](LICENSES.md) before distributing a binary.
+Larp and code copied from it use GPL-3.0-or-later. Other components retain their own
+licences. NGX is proprietary. See [LICENSES.md](LICENSES.md) for component terms and notices.
 
 ## Credits
 
 - **Nyutt** for the local shadow atlas and reflection hit-distance fixes in PRs #11 and #12.
 - **Rollins** for the frame generation fixes.
 - **byte** for the initial GeForce RTX 30 and 40 series progress.
-
-- [Ybucaille/nativ64](https://github.com/Ybucaille/nativ64), where the loader and system
-  services started.
+- [Ybucaille/nativ64](https://github.com/Ybucaille/nativ64) for the original loader and system services.
+- The author of the shared C++ port for the vkx renderer, translator, host core and custom shaders.
 - [VIctory](https://github.com/Marvisak/VIctory) and its forks, and
-  [larp](https://github.com/gamingwithhomie/larp) with its contributors and its AMD fork. The
-  renderer is their work, ported to Linux.
-- The author of the shared C++ port, who donated the vkx renderer and its built shaders. vkx
-  adapts their renderer, translator and host core; the custom shader pack is their work.
+  [larp](https://github.com/gamingwithhomie/larp), its contributors and its AMD fork for the larp renderer.
 - [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) and
   [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv).
 - Microsoft's [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler) and
   AMD's [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator).
+
+Thanks to everyone who tested builds, shared logs and helped narrow down problems across different hardware.
