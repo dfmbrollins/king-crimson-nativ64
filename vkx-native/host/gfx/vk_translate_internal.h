@@ -978,6 +978,7 @@ class Translator final : public NativeRootViewResolver {
         VkBuffer pool_buf = VK_NULL_HANDLE;
         bool reset_flagged = false; // a slot's job carries the pool-header reset (its first draw)
         bool phase_b = false;       // gate 47: the A/B phase it was recorded in (per-phase telemetry)
+        bool arena = false;         // gate 61: its records go to the record arena (not a slab)
         std::vector<ZcSlot> slots;
         alignas(8) uint8_t push_ref[kPushDataBytes];
     };
@@ -989,6 +990,8 @@ class Translator final : public NativeRootViewResolver {
     bool zc_pending_ = false;       // an armed position's run is open: the prologue goes in when the run ends
     uint64_t zc_pending_sig_ = 0;
     bool zc_img_written_ = false;   // a draw writing images (no buffers) ran since the prologue
+    uint32_t zc_win_draws_ = 0;     // gate 61: draws since the prologue (each writes its render targets)
+    bool split_dirty_rt_ = false;   // gate 61: the window ended by the render-target barrier rule
     bool zc_first_op_ = true;       // the recording's first draw is still to come (first-draw positions)
     uint64_t zc_fd_key_ = 0;        // this list's first-draw position (no dispatch before it, no render pass open), or 0
     bool zc_fd_fire_ = false;       // that position is armed: the first draw's handler records the prologue

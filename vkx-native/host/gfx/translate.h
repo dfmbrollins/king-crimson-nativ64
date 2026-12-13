@@ -215,6 +215,17 @@ uint32_t pipeline_root_key(const void* com_pso);
 // A pipeline's cache entry (lives as long as the device; null for none) and its description (hash, programs, name).
 const void* pipeline_entry_of(const void* com_pso);
 std::string describe_pipeline_entry(const void* entry);
+// perf-frametime gate 61: what a graphics program may write (d3d12_pipelines_graphics.cpp): 2 nothing, 1 image writes
+// only, 0 buffer stores / atomics, -1 not known yet (asked for first); stats: programs known, jobs queued, translated,
+// failed, learned from builds, dropped (queue bound).
+int program_write_level(uint64_t hash) noexcept;
+void program_write_note(uint64_t hash, const std::vector<uint32_t>& spirv);
+void program_write_stats(uint64_t out[7]) noexcept;
+bool program_write_claim(uint64_t hash);     // not known nor queued: now queued (true)
+bool program_write_is_wanted(uint64_t hash); // a split window asked for it
+size_t program_write_take_wanted(std::vector<uint64_t>& out); // the programs split windows asked for, not known yet
+void program_write_done(uint64_t hash, const std::vector<uint32_t>* spirv, const std::vector<uint32_t>* extra);
+void program_write_queue_stats(uint64_t jobs, uint64_t dropped) noexcept;
 // The root signature a pipeline was created with, when it is of that kind (compute or graphics): its own table extents,
 // whatever signature a list binds beside it.
 const RootLayout* pipeline_root_layout(const void* com_pso, bool compute);

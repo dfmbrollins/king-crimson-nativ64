@@ -115,6 +115,12 @@ class VkDeviceContext {
     void persistent_scratch_classes(uint32_t count[6], uint32_t in_use[6], uint64_t* trims = nullptr) const;
     // A slab whose prologue took no draw (so never writes it) goes back before the recording resets.
     void persistent_scratch_return_early(VkBuffer buffer);
+    // gate 61 (M4A): the split-geometry record arena, shared by every zero-cut prologue (vk_device_aux.cpp)
+    VkBuffer split_record_arena(Recording& rec, uint64_t min_bytes, uint64_t& device_address, uint64_t& capacity,
+                                bool* grew = nullptr);
+    void split_arena_stats(uint64_t& bytes, uint64_t& growths, uint32_t& retired_alive) const;
+    vk_detail::DeviceScratchSlab* create_device_slab(uint64_t cap, const char* what);
+    void destroy_device_slab(vk_detail::DeviceScratchSlab* s);
     static constexpr uint64_t kPersistentSlabBytes = 64ull << 20;   // split pools: the largest size class
     static constexpr uint64_t kPersistentMinSlabBytes = 4ull << 20; // the smallest
     // gate 48: 44 MiB between 32 and 64 (g47c: every steady position peaked under 40 MiB; +1/16 headroom fits 44)

@@ -54,6 +54,9 @@ struct VkDeviceContext::DeviceAuxState {
     // clears every fresh allocation with a copy engine).
     std::mutex persist_mutex;
     std::vector<vk_detail::DeviceScratchSlab*> persist_slabs;
+    vk_detail::DeviceScratchSlab* arena = nullptr;              // gate 61: the split-geometry record arena (current)
+    std::vector<vk_detail::DeviceScratchSlab*> arena_retired;   // superseded arenas recordings still hold
+    std::atomic<uint64_t> arena_growths{0};
     std::atomic<uint64_t> persist_allocs{0}, persist_bytes{0}, persist_refusals{0}, persist_early{0}, persist_trims{0};
 
     std::mutex depth_copy_mutex;
@@ -246,6 +249,125 @@ void VkDeviceContext::release_device_scratch(DeviceScratchSlab* slab) {
     }
 }
 
+// A device-local, device-addressed buffer of `cap` bytes (pure VRAM preferred), for the split-geometry pools.
+vk_detail::DeviceScratchSlab* VkDeviceContext::create_device_slab(uint64_t cap, const char* what) {
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = cap;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    gpu_memory_.card().share_between_queues(bci);
+    auto* s = new DeviceScratchSlab();
+    s->capacity = cap;
+    if (vkCreateBuffer(device_, &bci, nullptr, &s->buffer) != VK_SUCCESS)
+        stop_loudly(what, 0);
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, s->buffer, &req);
+    bool allocated = false;
+    for (int pass = 0; pass < 2 && !allocated; ++pass)
+        for (uint32_t i = 0; i < mem_props_.memoryTypeCount && !allocated; ++i) {
+            const VkMemoryPropertyFlags f = mem_props_.memoryTypes[i].propertyFlags;
+            if (!(req.memoryTypeBits & (1u << i)) || !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                continue;
+            if (pass == 0 && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+                continue; // pure VRAM first
+            VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+            afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &afi};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = i;
+            if (gpu_memory_.card().allocate(memory::MemClass::Internal, ai, &s->memory) == VK_SUCCESS) {
+                s->memory_props = f;
+                allocated = true;
+            }
+        }
+    if (!allocated || vkBindBufferMemory(device_, s->buffer, s->memory, 0) != VK_SUCCESS)
+        stop_loudly(what, 0);
+    VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, s->buffer};
+    s->device_address = vkGetBufferDeviceAddress(device_, &bdai);
+    return s;
+}
+
+void VkDeviceContext::destroy_device_slab(vk_detail::DeviceScratchSlab* s) {
+    if (s->buffer)
+        vkDestroyBuffer(device_, s->buffer, nullptr);
+    if (s->memory)
+        gpu_memory_.card().free(s->memory);
+    delete s;
+}
+
+// Gate 61 (M4A): the split-geometry record arena. One buffer that every zero-cut prologue on the graphics queue points
+// its records at: each prologue's first barrier (ALL_COMMANDS -> compute, same queue) finishes every earlier command
+// (the previous prologue's copy-mesh draws, which read their records, included) before its phase 1 writes, and its
+// batch prep resets the pool header, so the records of one prologue never outlive the next. Every direct list goes
+// through lane 0, the one lane on the graphics queue, in submission order, and a recording's segments go in in order,
+// so no other list's prologue runs between a prologue and its draws.
+// The arena only grows: a request larger than the current one makes a new current arena of `min_bytes`; the old one is
+// destroyed when no recording that recorded its address is left (each recording holds it until its reset, so a closed
+// list executed again, without a Reset, still finds its own arena).
+VkBuffer VkDeviceContext::split_record_arena(Recording& rec, uint64_t min_bytes, uint64_t& device_address,
+                                             uint64_t& capacity, bool* grew) {
+    DeviceScratchSlab* a = nullptr;
+    DeviceScratchSlab* dead = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
+        a = device_aux_->arena;
+    }
+    if (!a || a->capacity < min_bytes) {
+        DeviceScratchSlab* fresh = create_device_slab(min_bytes, "out of device memory for the split-geometry record arena");
+        fresh->in_flight = 1; // current
+        std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
+        DeviceScratchSlab* old = device_aux_->arena;
+        if (old && old->capacity >= min_bytes) { // another thread grew it meanwhile
+            dead = fresh;
+        } else {
+            device_aux_->arena = fresh;
+            device_aux_->arena_growths.fetch_add(1, std::memory_order_relaxed);
+            if (old) {
+                old->in_flight = 0; // superseded
+                if (!old->lent_refs) {
+                    auto& v = device_aux_->arena_retired;
+                    v.erase(std::remove(v.begin(), v.end(), old), v.end());
+                    dead = old;
+                } else
+                    device_aux_->arena_retired.push_back(old);
+            }
+            if (grew)
+                *grew = true;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
+        a = device_aux_->arena;
+        ++a->lent_refs;
+    }
+    if (dead)
+        destroy_device_slab(dead);
+    rec.on_reset.push_back([this, a] {
+        DeviceScratchSlab* gone = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
+            if (--a->lent_refs == 0 && !a->in_flight) { // superseded and no recording left that recorded it
+                auto& v = device_aux_->arena_retired;
+                v.erase(std::remove(v.begin(), v.end(), a), v.end());
+                gone = a;
+            }
+        }
+        if (gone)
+            destroy_device_slab(gone);
+    });
+    device_address = a->device_address;
+    capacity = a->capacity;
+    return a->buffer;
+}
+
+void VkDeviceContext::split_arena_stats(uint64_t& bytes, uint64_t& growths, uint32_t& retired_alive) const {
+    std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
+    bytes = device_aux_->arena ? device_aux_->arena->capacity : 0;
+    growths = device_aux_->arena_growths.load(std::memory_order_relaxed);
+    retired_alive = uint32_t(device_aux_->arena_retired.size());
+}
+
 VkBuffer VkDeviceContext::recording_persistent_scratch(Recording& rec, uint64_t bytes, uint64_t& offset,
                                                        uint64_t& device_address, uint64_t* capacity) {
     // gate 47/48: size classes (4, 8, 16, 32, 44, 64 MiB), freed only under cap pressure (a steady demand allocates nothing)
@@ -318,40 +440,7 @@ VkBuffer VkDeviceContext::recording_persistent_scratch(Recording& rec, uint64_t 
         return VK_NULL_HANDLE;
     }
     if (!slab) {
-        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bci.size = cap;
-        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                    VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        gpu_memory_.card().share_between_queues(bci);
-        auto* s = new DeviceScratchSlab();
-        s->capacity = cap;
-        if (vkCreateBuffer(device_, &bci, nullptr, &s->buffer) != VK_SUCCESS)
-            stop_loudly("out of memory for a split-geometry pool slab", 0);
-        VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(device_, s->buffer, &req);
-        bool allocated = false;
-        for (int pass = 0; pass < 2 && !allocated; ++pass)
-            for (uint32_t i = 0; i < mem_props_.memoryTypeCount && !allocated; ++i) {
-                const VkMemoryPropertyFlags f = mem_props_.memoryTypes[i].propertyFlags;
-                if (!(req.memoryTypeBits & (1u << i)) || !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-                    continue;
-                if (pass == 0 && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-                    continue; // pure VRAM first
-                VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-                afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &afi};
-                ai.allocationSize = req.size;
-                ai.memoryTypeIndex = i;
-                if (gpu_memory_.card().allocate(memory::MemClass::Internal, ai, &s->memory) == VK_SUCCESS) {
-                    s->memory_props = f;
-                    allocated = true;
-                }
-            }
-        if (!allocated || vkBindBufferMemory(device_, s->buffer, s->memory, 0) != VK_SUCCESS)
-            stop_loudly("out of device memory for a split-geometry pool slab", 0);
-        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, s->buffer};
-        s->device_address = vkGetBufferDeviceAddress(device_, &bdai);
+        DeviceScratchSlab* s = create_device_slab(cap, "split-geometry pool slab");
         s->in_flight = 1;
         slab = s;
         std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
@@ -428,6 +517,11 @@ void VkDeviceContext::destroy_device_scratch_pool() {
         std::lock_guard<std::mutex> lock(device_aux_->persist_mutex);
         dead.insert(dead.end(), device_aux_->persist_slabs.begin(), device_aux_->persist_slabs.end());
         device_aux_->persist_slabs.clear();
+        dead.insert(dead.end(), device_aux_->arena_retired.begin(), device_aux_->arena_retired.end());
+        device_aux_->arena_retired.clear();
+        if (device_aux_->arena)
+            dead.push_back(device_aux_->arena);
+        device_aux_->arena = nullptr;
     }
     for (DeviceScratchSlab* s : dead) {
         if (s->buffer)

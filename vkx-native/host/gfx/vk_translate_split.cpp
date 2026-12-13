@@ -10,6 +10,25 @@
 // first record and the emitted count in its InstanceRecord), phase 1 (one compute dispatch per group), and a compute ->
 // mesh barrier. The copy-mesh draws read their records with the original draws' own indirect arguments, in the
 // original order, so the render pass's draw order is unchanged.
+//
+// ---- The split engine's ABI (frozen at gate 61, perf-frametime; what a twin source must produce and what the
+// scheduler, record arena and batch prep rely on; a pack-ABI phase 1 or a pull-model copy-mesh keeps all of it) ----
+// SplitTwin (translate.h): phase1 (a compute pipeline), copy (a mesh+pixel pipeline), words (record words per vertex
+//   channel set), p1_key (twins with equal keys share slots: equal phase-1 SPIR-V), reads_images (phase 1 has an image
+//   instruction: the window hazard rules), ms_hash (the mesh program it replaces).
+// BatchPrepJob (64 B, below; one per slot, up to 64 in the first 4 KiB of the prologue's jobs chunk): +0 the slot's
+//   indirect argument addresses (one u64 per draw), +8 its InstanceRecord table, +16 its workgroup map, +24 the
+//   compacted dispatch (the map's first 256 B), +32 the prologue's counter block, +40 draws, +44 wave groups, +48 index
+//   entries (max_wg), +52 compact mode (2: split), +56 the record pool's data words, +60 1 = this job resets the pool
+//   header.
+// InstanceRecord (128 B, xlat::batched_cs; one per draw): +0 res_base, +8 smp_base, +16 the root arguments P[0..11],
+//   +64 dispatch, +80 the console group counts, +96 the draw's first flat group, +100 the groups the run emitted (batch
+//   prep), +104 the record pool's address, +112 the slot's index table.
+// Phase 1's push block: the graphics block the draws see (heap bases, global words at 120, zero span at 128), with
+//   argument dwords 0-5 (bytes 16..39) = the InstanceRecord table, the workgroup map (+256), the index table.
+// Record pool (arena or slab): word 0 the bump counter, 1 its capacity in data words, 2-3 counters, data from byte 64;
+//   a meshlet's record is 1 + np + nv * S words (allocation word, primitive words, S recorded channels per vertex),
+//   bump-allocated by phase 1; a group that does not fit draws with the program's own body (copy-mesh mode 3: exact).
 #include "gfx/vk_translate_internal.h"
 #include "gfx/ab_toggle.h"
 
@@ -21,6 +40,202 @@
 #include <algorithm>
 #include <array>
 #include <unordered_set>
+#include <unordered_map>
+#include <string>
+#include "gfx/d3d12_xs.h"
+
+// ---- Program write facts (gate 61): what a graphics program may write, from the SPIR-V vkx actually runs for it
+// (translated or pack): 2 no memory writes, 1 image writes only (no buffer stores, no atomics), 0 any buffer store or
+// atomic, or a write through a pointer the scan cannot classify. Keyed by program hash (a program's memory writes do not
+// depend on how its stage is configured), the lowest level any of its translations had. Learned from a cold build's
+// own translations and, for pipelines a warm load restores without translating, by a low-priority background job in
+// the pipeline layer (d3d12_pipelines_graphics.cpp; the programs a split window asked about first); kept beside the
+// pipeline store (<dir>/program_writes.txt, one "hash level" line each, appended and flushed as learned). A program not
+// known (yet) counts as a writer.
+namespace host::gfx {
+namespace {
+int spirv_write_level(const std::vector<uint32_t>& w) {
+    const size_t n = w.size();
+    if (n < 5)
+        return 0;
+    std::unordered_map<uint32_t, uint32_t> ptr_sc, val_sc; // pointer type -> storage class; pointer value -> class
+    // StorageBuffer, PhysicalStorageBuffer, Uniform, CrossWorkgroup, Generic, Image (texel pointers): memory others
+    // can see. Function, Private, Workgroup, Input, Output, task payload: not.
+    auto mem = [](uint32_t sc) { return sc == 12 || sc == 5349 || sc == 2 || sc == 5 || sc == 8 || sc == 11; };
+    auto writes_mem = [&](uint32_t ptr) {
+        const auto it = val_sc.find(ptr);
+        return it == val_sc.end() || mem(it->second); // unclassified: a writer
+    };
+    auto annotation = [](uint32_t op) {
+        return (op >= 5 && op <= 8) || (op >= 10 && op <= 17) || (op >= 71 && op <= 75) || op == 331 || op == 332 ||
+               op == 5632 || op == 5633;
+    };
+    int level = 2;
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        if (!len || i + len > n)
+            return 0;
+        const uint32_t* o = w.data() + i;
+        if (op == 32 || op == 39 || op == 4417) { // OpTypePointer, OpTypeForwardPointer, OpTypeUntypedPointerKHR
+            if (len >= 3)
+                ptr_sc[o[1]] = o[2];
+        } else if (!annotation(op)) {
+            if (op == 62 || op == 63 || op == 64 || op == 228 || op == 319) { // store, copy memory, atomic store, flag clear
+                if (len < 2 || writes_mem(o[1]))
+                    return 0;
+            } else if ((op >= 229 && op <= 242) || op == 318 || op == 5614 || op == 5615 || op == 6035) { // atomics
+                if (len < 4 || writes_mem(o[3]))
+                    return 0;
+            } else if (op == 99) { // OpImageWrite
+                level = 1;
+            }
+            if (len >= 3) { // a result typed by a pointer type: a pointer value of that class
+                const auto it = ptr_sc.find(o[1]);
+                if (it != ptr_sc.end())
+                    val_sc[o[2]] = it->second;
+            }
+        }
+        i += len;
+    }
+    return level;
+}
+
+struct WriteFacts {
+    std::mutex mu;
+    bool loaded = false;
+    std::unordered_map<uint64_t, int8_t> level;
+    std::unordered_set<uint64_t> queued, wanted;
+    FILE* out = nullptr;
+    uint64_t translated = 0, failed = 0, from_builds = 0, jobs = 0, dropped = 0;
+};
+WriteFacts& wf() {
+    static WriteFacts* f = new WriteFacts(); // never destroyed (the worker may outlive statics at exit)
+    return *f;
+}
+std::string write_facts_path() {
+    const std::string& cap = runtime_config().pipeline_capture_path;
+    if (cap.empty())
+        return {};
+    const size_t slash = cap.find_last_of('/');
+    return (slash == std::string::npos ? std::string(".") : cap.substr(0, slash)) + "/program_writes.txt";
+}
+void write_facts_load_locked(WriteFacts& f) {
+    if (f.loaded)
+        return;
+    f.loaded = true;
+    const std::string path = write_facts_path();
+    if (path.empty())
+        return;
+    if (FILE* in = std::fopen(path.c_str(), "r")) {
+        char line[64];
+        while (std::fgets(line, sizeof line, in)) {
+            char* end = nullptr;
+            const uint64_t h = std::strtoull(line, &end, 16);
+            if (end == line || !h)
+                continue;
+            const long l = std::strtol(end, nullptr, 10);
+            if (l < 0 || l > 2)
+                continue;
+            auto [it, fresh] = f.level.emplace(h, int8_t(l));
+            if (!fresh && l < it->second)
+                it->second = int8_t(l);
+        }
+        std::fclose(in);
+    }
+    f.out = std::fopen(path.c_str(), "a");
+    std::fprintf(stderr, "[gfx] program write facts: %zu programs from %s\n", f.level.size(), path.c_str());
+}
+void write_fact_note_locked(WriteFacts& f, uint64_t hash, int lvl) {
+    auto [it, fresh] = f.level.emplace(hash, int8_t(lvl));
+    if (!fresh) {
+        if (lvl >= it->second)
+            return;
+        it->second = int8_t(lvl);
+    }
+    if (f.out) {
+        std::fprintf(f.out, "%016llx %d\n", static_cast<unsigned long long>(hash), lvl);
+        std::fflush(f.out); // a bench run ends by _exit
+    }
+}
+} // namespace
+
+int program_write_level(uint64_t hash) noexcept {
+    WriteFacts& f = wf();
+    std::lock_guard<std::mutex> lk(f.mu);
+    write_facts_load_locked(f);
+    const auto it = f.level.find(hash);
+    if (it != f.level.end())
+        return it->second;
+    if (f.queued.count(hash))
+        f.wanted.insert(hash);
+    return -1;
+}
+void program_write_note(uint64_t hash, const std::vector<uint32_t>& spirv) {
+    if (spirv.empty())
+        return;
+    const int lvl = spirv_write_level(spirv);
+    WriteFacts& f = wf();
+    std::lock_guard<std::mutex> lk(f.mu);
+    write_facts_load_locked(f);
+    write_fact_note_locked(f, hash, lvl);
+    ++f.from_builds;
+}
+bool program_write_claim(uint64_t hash) {
+    WriteFacts& f = wf();
+    std::lock_guard<std::mutex> lk(f.mu);
+    write_facts_load_locked(f);
+    if (f.level.count(hash) || f.queued.count(hash))
+        return false;
+    f.queued.insert(hash);
+    return true;
+}
+bool program_write_is_wanted(uint64_t hash) {
+    WriteFacts& f = wf();
+    std::lock_guard<std::mutex> lk(f.mu);
+    return f.wanted.count(hash) != 0;
+}
+size_t program_write_take_wanted(std::vector<uint64_t>& out) {
+    WriteFacts& f = wf();
+    std::lock_guard<std::mutex> lk(f.mu);
+    out.assign(f.wanted.begin(), f.wanted.end());
+    return out.size();
+}
+void program_write_done(uint64_t hash, const std::vector<uint32_t>* spirv, const std::vector<uint32_t>* extra) {
+    int lvl = -1;
+    if (spirv && !spirv->empty()) {
+        lvl = spirv_write_level(*spirv);
+        if (extra && !extra->empty())
+            lvl = std::min(lvl, spirv_write_level(*extra));
+    }
+    WriteFacts& f = wf();
+    std::lock_guard<std::mutex> lk(f.mu);
+    f.queued.erase(hash);
+    f.wanted.erase(hash);
+    if (lvl >= 0) {
+        write_fact_note_locked(f, hash, lvl);
+        ++f.translated;
+    } else {
+        ++f.failed; // stays unknown: a writer
+    }
+}
+void program_write_queue_stats(uint64_t jobs, uint64_t dropped) noexcept {
+    WriteFacts& f = wf();
+    std::lock_guard<std::mutex> lk(f.mu);
+    f.jobs = jobs;
+    f.dropped = dropped;
+}
+void program_write_stats(uint64_t out[7]) noexcept {
+    WriteFacts& f = wf();
+    std::lock_guard<std::mutex> lk(f.mu);
+    out[6] = f.wanted.size(); // asked for by a split window, not translated yet
+    out[0] = f.level.size();
+    out[1] = f.jobs;
+    out[2] = f.translated;
+    out[3] = f.failed;
+    out[4] = f.from_builds;
+    out[5] = f.dropped;
+}
+} // namespace host::gfx
 
 namespace host::gfx::xlat_detail {
 
@@ -87,6 +302,7 @@ struct BatchPrepJob {
     uint32_t wave_size;
 };
 static_assert(sizeof(BatchPrepJob) == 64u);
+static_assert(64u * sizeof(BatchPrepJob) <= 4096u);
 
 } // namespace
 
@@ -286,9 +502,53 @@ void note_twin(const SplitTwin* t) {
     for (const SplitTwin* x : g_twins)
         if (x->p1_key == t->p1_key)
             return;
-    if (g_twins.size() < 16)
+    if (g_twins.size() < 256) // gate 61: a registry (was 16); prologues reserve slots per position (g_pos_twins)
         g_twins.push_back(t);
 }
+// Gate 61: per position, the phase-1 layouts its prologues served or missed (a draw left whole for want of a slot of
+// its layout teaches the position); a position with a set reserves slots for those layouts only. Under g_twin_mu.
+std::unordered_map<uint64_t, std::vector<uint64_t>> g_pos_twins;
+void pos_twin_learn_locked(uint64_t pos, uint64_t key) {
+    auto& v = g_pos_twins[pos];
+    if (std::find(v.begin(), v.end(), key) == v.end())
+        v.push_back(key);
+}
+// Gate 61: per layout, the most groups one prologue's slot of it emitted (InstanceRecord +100, read at reset): the
+// slot's index table is sized from it (x1.25, at least 1024 entries) instead of the fixed 256 draws x 64.
+std::unordered_map<uint64_t, uint32_t> g_layout_groups; // under g_twin_mu
+// Gate 61: the record arena (VkDeviceContext::split_record_arena): GFX_SPLIT_ARENA=0 keeps the slabs; GFX_ARENA_AB=1
+// gives phase A the slabs and phase B the arena. Sized from what arena prologues reached: start GFX_SPLIT_ARENA_MB
+// (64), then 1.25x the largest end any reached (16 MiB steps), x1.5 after an overflow, at most GFX_SPLIT_ARENA_MAX_MB
+// (512).
+bool split_arena_on(bool phase_b) {
+    static const bool on = [] {
+        const char* e = std::getenv("GFX_SPLIT_ARENA");
+        return !(e && *e == '0');
+    }();
+    return on && (!arena_ab() || phase_b);
+}
+uint64_t arena_env_mb(const char* name, long dflt, long lo, long hi) {
+    const char* e = std::getenv(name);
+    const long n = e ? std::strtol(e, nullptr, 10) : 0;
+    return uint64_t(n >= lo && n <= hi ? n : dflt) << 20;
+}
+uint64_t arena_max_bytes() {
+    static const uint64_t v = arena_env_mb("GFX_SPLIT_ARENA_MAX_MB", 512, 64, 2048);
+    return v;
+}
+std::atomic<uint64_t> g_arena_want{0};
+std::atomic<uint32_t> g_arena_hw_words{0};
+std::atomic<uint64_t> g_arena_prologues{0}, g_arena_ovf_prologues{0};
+std::atomic<uint64_t> g_ovf_steady[2], g_ovf_steady_groups[2]; // steady-state overflowing prologues / groups, per phase
+std::atomic<uint64_t> g_slots_ph[2];                          // slots reserved, per phase
+std::atomic<uint64_t> g_rt_windows[2], g_rt_draws[2];         // render-target barrier rule: windows ended, draws whole
+uint64_t arena_round(uint64_t b) { return std::min<uint64_t>(arena_max_bytes(), (b + (16ull << 20) - 1) & ~((16ull << 20) - 1)); }
+// Gate 61: the program write facts cross-checked against GFX_SPLIT_STOREFREE / GFX_SPLIT_NOBUFWRITE, per program:
+// agree, the scan stricter (or unknown), the scan more permissive than the files (the decision takes the stricter).
+std::mutex g_xc_mu;
+std::unordered_map<uint64_t, int8_t> g_xc; // hash -> 0 agree, 1 scan stricter, 2 scan permissive
+std::vector<uint64_t> g_xc_permissive;
+std::atomic<uint64_t> g_xc_unknown_hits{0};
 // Positions: the dispatch-history signature (zc_sig_) right after the last dispatch before a stretch whose draws had no
 // prologue; a prologue is pre-recorded after a dispatch whose signature is one of them (so only in the recording, and
 // at the place, that had split draws there).
@@ -334,7 +594,8 @@ void acc_sample(uint32_t frame) {
         g_acc_first_frame = frame;
     g_acc_frame = frame;
 }
-constexpr uint32_t kZcMaxSlots = 24;
+constexpr uint32_t kZcMaxSlots = 64; // gate 61 (was 24): the jobs chunk's first 4 KiB holds 64 BatchPrepJobs
+constexpr uint32_t kZcArgsInJobs = 29; // argument tables in the jobs chunk itself (4 KiB + 29 x 2 KiB < its meta block)
 // Per position: prologues that took draws / took none; a position whose prologues never take a draw is retired.
 std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> g_pos_use;
 // First-draw positions (gate 42): keyed by the list's first draw's pipeline and pass, so a list the game does not reuse
@@ -373,11 +634,14 @@ std::string cov_phase_text(int ph) {
 // truncated, so not measured) raises the class one step and makes that class the position's floor, so each boundary
 // overflows at most once. A position not measured yet: 16 MiB (gate 47b).
 constexpr size_t kZcCtrOff = RootTableArena::kChunkBytes - 64u, kZcMetaOff = RootTableArena::kChunkBytes - 128u;
+static_assert(4096u + kZcArgsInJobs * 2048u <= kZcMetaOff);
 struct ZcMeta {
     uint64_t pos;
     uint32_t cls, phase_b;
-    uint32_t frame; // gate 47c (passive): the recording frame it was lent in
+    uint32_t frame;     // gate 47c (passive): the recording frame it was lent in
+    uint32_t arena_mib; // gate 61: the record arena's size it used (0: a slab)
 };
+static_assert(sizeof(ZcMeta) <= 64);
 // Gate 47c passive histogram (no behavior change). Steady state = recorded at least kZcSteadyAfter frames after the first
 // prologue. Bytes written per used prologue (non-overflowing; bins <4, 4-8, 8-16, 16-24, 24-32, 32-40, 40-48, 48-64
 // MiB) warm-up / steady; prologues that overflowed; frames a used prologue's slab is held (recording frame at reset less
@@ -449,6 +713,31 @@ void zc_fold(const uint8_t* chunk) {
     g_ph[ph][3].fetch_add(w[0], std::memory_order_relaxed);
     g_ph[ph][4].fetch_add(w[4], std::memory_order_relaxed);
     g_ph[ph][6].fetch_add(1, std::memory_order_relaxed);
+    {   // gate 61: steady-state overflow per phase; the arena's size from what its prologues reached
+        const uint32_t first = g_zc_first_frame.load(std::memory_order_relaxed);
+        if (w[3] && w[4] && first && m.frame >= first + kZcSteadyAfter) {
+            g_ovf_steady[ph].fetch_add(1, std::memory_order_relaxed);
+            g_ovf_steady_groups[ph].fetch_add(w[4], std::memory_order_relaxed);
+        }
+        if (m.arena_mib) {
+            if (w[4]) { // its end was truncated: one step up
+                g_arena_ovf_prologues.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t up = arena_round(uint64_t(m.arena_mib) * 3u / 2u << 20);
+                uint64_t cur = g_arena_want.load(std::memory_order_relaxed);
+                while (up > cur && !g_arena_want.compare_exchange_weak(cur, up, std::memory_order_relaxed)) {
+                }
+            } else if (w[3]) {
+                uint32_t hw = g_arena_hw_words.load(std::memory_order_relaxed);
+                while (w[5] > hw && !g_arena_hw_words.compare_exchange_weak(hw, w[5], std::memory_order_relaxed)) {
+                }
+                const uint64_t need = arena_round((64u + uint64_t(w[5]) * 4u) * 5u / 4u);
+                uint64_t cur = g_arena_want.load(std::memory_order_relaxed);
+                while (need > cur && !g_arena_want.compare_exchange_weak(cur, need, std::memory_order_relaxed)) {
+                }
+            }
+            return; // an arena prologue: no slab class to size
+        }
+    }
     if (!m.pos || m.cls >= VkDeviceContext::kPersistentClasses)
         return;
     auto class_for = [](uint32_t words) {
@@ -505,15 +794,18 @@ std::string cov_text() {
 void Translator::zc_retire() {
     if (!zc_.active)
         return;
-    if (!zc_.used_draws && zc_.pool_buf) // no draw: the prologue never writes its pool, the slab can go back now
+    if (!zc_.used_draws && zc_.pool_buf && !zc_.arena) // no draw: the prologue never writes its pool, the slab can go back now
         ctx_.persistent_scratch_return_early(zc_.pool_buf);
     {
         std::unordered_map<uint64_t, uint32_t> n;
         for (const ZcSlot& s : zc_.slots)
             n[s.twin->p1_key] += s.n;
         std::lock_guard<std::mutex> lock(g_twin_mu);
-        for (const auto& [k, v] : n)
+        for (const auto& [k, v] : n) {
             g_layout_peak[k] = std::max(g_layout_peak[k], v);
+            if (v && zc_.pos)
+                pos_twin_learn_locked(zc_.pos, k); // gate 61: the layouts this position serves
+        }
     }
     if (zc_.used_draws)
         g_ph[zc_.phase_b ? 1 : 0][1].fetch_add(1, std::memory_order_relaxed);
@@ -543,11 +835,32 @@ void Translator::zc_retire() {
 }
 
 void Translator::split_note_barrier() {
-    if (zc_.active && !split_cull_dirty_ && zc_img_written_) { // an image-writing draw, then a barrier: ordered now
+    if (!zc_.active || split_cull_dirty_)
+        return;
+    if (zc_img_written_) { // an image-writing draw, then a barrier: ordered now
         split_cull_dirty_ = true;
         g_dirty_why[0].fetch_add(1, std::memory_order_relaxed);
         note_culprit("barrier after an image-writing draw (phase 1 reads images)");
+        return;
     }
+    // Gate 61: every draw writes its render targets, and a barrier after one may make them readable to a later draw of
+    // the window, whose phase 1 already ran at the prologue: while an active phase 1 reads images, a barrier after any
+    // draw of the window ends it (GFX_SPLIT_RT_BARRIER=0: off, the earlier rule).
+    static const bool rt_rule = [] {
+        const char* e = std::getenv("GFX_SPLIT_RT_BARRIER");
+        return !(e && *e == '0');
+    }();
+    if (!rt_rule || !zc_win_draws_)
+        return;
+    bool images = false;
+    for (const ZcSlot& sl : zc_.slots)
+        images |= sl.twin->reads_images;
+    if (!images)
+        return;
+    split_cull_dirty_ = true;
+    split_dirty_rt_ = true;
+    g_rt_windows[zc_.phase_b ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+    note_culprit("barrier after a draw (render-target writes; phase 1 reads images)");
 }
 
 int Translator::zc_store_free(const void* pso) {
@@ -555,20 +868,38 @@ int Translator::zc_store_free(const void* pso) {
         return zc_sf_level_;
     zc_sf_pso_ = pso;
     const std::string d = describe_pipeline(pso); // "PS 0x... (n bytes), MS 0x... (n bytes) root key ..."
+    // gate 61: the level is the program write facts' (program_write_level, from the SPIR-V vkx runs; unknown: a
+    // writer); the hash files, when given, are a cross-check and can only make it stricter
     const auto& sf = storefree_set();
     const auto& nb = nobufwrite_set();
-    bool any = false, all_sf = true, all_nb = true;
+    const bool files = !sf.empty() || !nb.empty();
+    bool any = false;
+    int scan = 2, file = 2;
     for (size_t i = 0; (i = d.find(" 0x", i)) != std::string::npos; i += 3) {
         if (i < 2 || d[i - 1] != 'S' || std::string_view("VPMGHDA").find(d[i - 2]) == std::string_view::npos)
             continue; // only a stage's program ("VS 0x", "PS 0x", ...), not the pipeline's own hash or root key
         any = true;
         const uint64_t h = std::strtoull(d.c_str() + i + 3, nullptr, 16);
-        if (!sf.count(h))
-            all_sf = false;
-        if (!sf.count(h) && !nb.count(h))
-            all_nb = false;
+        const int l = program_write_level(h);
+        const int fl = sf.count(h) ? 2 : nb.count(h) ? 1 : 0;
+        scan = std::min(scan, l < 0 ? 0 : l);
+        file = std::min(file, fl);
+        if (l < 0) {
+            g_xc_unknown_hits.fetch_add(1, std::memory_order_relaxed);
+        } else if (files) {
+            const int8_t v = int8_t(l == fl ? 0 : l < fl ? 1 : 2);
+            std::lock_guard<std::mutex> lock(g_xc_mu);
+            auto [it, fresh] = g_xc.emplace(h, v);
+            if (fresh && v == 2) {
+                if (g_xc_permissive.size() < 8)
+                    g_xc_permissive.push_back(h);
+                std::fprintf(stderr, "[gfx] split geometry: write facts more permissive than the files for program "
+                                     "%016llx (scan %d, files %d): the files' level is used\n",
+                             static_cast<unsigned long long>(h), l, fl);
+            }
+        }
     }
-    zc_sf_level_ = !any ? 0 : all_sf ? 2 : all_nb ? 1 : 0;
+    zc_sf_level_ = !any ? 0 : files ? std::min(scan, file) : scan;
     return zc_sf_level_;
 }
 
@@ -584,6 +915,15 @@ void Translator::zc_record_prologue(uint64_t pos) {
     {
         std::lock_guard<std::mutex> lock(g_twin_mu);
         twins = g_twins;
+        const auto it = pos ? g_pos_twins.find(pos) : g_pos_twins.end();
+        if (it != g_pos_twins.end() && !it->second.empty()) { // gate 61: only the layouts this position served
+            std::vector<const SplitTwin*> mine;
+            for (const SplitTwin* t : twins)
+                if (std::find(it->second.begin(), it->second.end(), t->p1_key) != it->second.end())
+                    mine.push_back(t);
+            if (!mine.empty())
+                twins.swap(mine);
+        }
     }
     if (twins.empty())
         return;
@@ -624,6 +964,8 @@ void Translator::zc_record_prologue(uint64_t pos) {
     zc_retire();
     zc_ = {};
     zc_img_written_ = false;
+    zc_win_draws_ = 0;
+    split_dirty_rt_ = false;
     zc_.pos = pos;
     zc_.phase_b = ab_phase_b(rec_->closed_frame);
     const int ph = zc_.phase_b ? 1 : 0;
@@ -638,8 +980,22 @@ void Translator::zc_record_prologue(uint64_t pos) {
             cls = it->second.cls;
     }
     uint64_t pool_off = 0, pool_cap = 0;
-    const VkBuffer pool_buf = ctx_.recording_persistent_scratch(*rec_, VkDeviceContext::persistent_class_bytes(cls),
-                                                                pool_off, zc_.pool_bda, &pool_cap);
+    VkBuffer pool_buf = VK_NULL_HANDLE;
+    zc_.arena = split_arena_on(zc_.phase_b);
+    if (zc_.arena) { // gate 61: the record arena (vk_device_aux.cpp: why every prologue may reuse it)
+        uint64_t want = g_arena_want.load(std::memory_order_relaxed);
+        if (!want) {
+            static const uint64_t start = arena_env_mb("GFX_SPLIT_ARENA_MB", 64, 16, 2048);
+            uint64_t zero = 0;
+            g_arena_want.compare_exchange_strong(zero, arena_round(start), std::memory_order_relaxed);
+            want = g_arena_want.load(std::memory_order_relaxed);
+        }
+        pool_buf = ctx_.split_record_arena(*rec_, want, zc_.pool_bda, pool_cap);
+        g_arena_prologues.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        pool_buf = ctx_.recording_persistent_scratch(*rec_, VkDeviceContext::persistent_class_bytes(cls), pool_off,
+                                                     zc_.pool_bda, &pool_cap);
+    }
     if (!pool_buf) {
         zc_ = {};
         g_ph[ph][2].fetch_add(1, std::memory_order_relaxed);
@@ -657,7 +1013,8 @@ void Translator::zc_record_prologue(uint64_t pos) {
         const uint32_t fr = rec_->closed_frame;
         uint32_t expect = 0;
         g_zc_first_frame.compare_exchange_strong(expect, fr ? fr : 1u, std::memory_order_relaxed);
-        const ZcMeta m{pos, zc_class_of(pool_cap), zc_.phase_b ? 1u : 0u, fr};
+        const ZcMeta m{pos, zc_.arena ? VkDeviceContext::kPersistentClasses : zc_class_of(pool_cap),
+                       zc_.phase_b ? 1u : 0u, fr, zc_.arena ? uint32_t(pool_cap >> 20) : 0u};
         std::memcpy(zc_.jobs_cpu + kZcMetaOff, &m, sizeof m);
     }
     rec_->on_reset.push_back([&arena, jobs_chunk] {
@@ -665,19 +1022,37 @@ void Translator::zc_record_prologue(uint64_t pos) {
         arena.give_back(jobs_chunk);
     });
     const uint64_t jobs_bda = arena.gpu(jobs_chunk);
-    const uint32_t max_wg = split_index_entries(256);
+    // gate 61: each slot's emitted groups (InstanceRecord +100 of its first draw) read at reset, before its chunk goes
+    // back (this callback runs before the slots' own), size that layout's index tables from then on
+    auto seen = std::make_shared<std::vector<std::pair<const uint8_t*, uint64_t>>>();
+    rec_->on_reset.push_back([seen] {
+        std::lock_guard<std::mutex> lock(g_twin_mu);
+        for (const auto& [rec0, key] : *seen) {
+            uint32_t g = 0;
+            std::memcpy(&g, rec0 + 100, 4);
+            if (g && g <= 65535u) {
+                uint32_t& pk = g_layout_groups[key];
+                pk = std::max(pk, g);
+            }
+        }
+    });
     struct SlotCmd {
         VkBuffer map_buf;
         uint64_t map_off;
     };
     std::vector<SlotCmd> cmds;
     uint32_t pair_chunk = 0;
-    std::vector<uint32_t> per(twins.size(), 1u);
+    std::vector<uint32_t> per(twins.size(), 1u), entries(twins.size(), split_index_entries(256));
     {
         std::lock_guard<std::mutex> lock(g_twin_mu);
-        for (size_t t = 0; t < twins.size(); ++t) // room for 1.25x the most draws a prologue gave this layout
+        for (size_t t = 0; t < twins.size(); ++t) { // room for 1.25x the most draws a prologue gave this layout
             per[t] = std::clamp<uint32_t>((g_layout_peak[twins[t]->p1_key] * 5u / 4u + 255u) / 256u, 1u, 6u);
+            const auto g = g_layout_groups.find(twins[t]->p1_key); // gate 61: index tables sized from measured groups
+            if (g != g_layout_groups.end())
+                entries[t] = std::clamp<uint32_t>(g->second * 5u / 4u + 64u, 1024u, 65535u);
+        }
     }
+    uint32_t args_chunk = 0;
     for (size_t ti = 0; ti < twins.size(); ++ti)
         for (uint32_t k = 0; k < per[ti] && zc_.slots.size() < kZcMaxSlots; ++k) {
             const SplitTwin* t = twins[ti];
@@ -690,8 +1065,19 @@ void Translator::zc_record_prologue(uint64_t pos) {
             }
             s.inst_cpu = arena.cpu(pair_chunk) + size_t(i % 2u) * 32768u;
             s.inst_bda = arena.gpu(pair_chunk) + uint64_t(i % 2u) * 32768u;
-            s.args_cpu = reinterpret_cast<uint64_t*>(zc_.jobs_cpu + 4096 + size_t(i) * 2048);
-            s.args_bda = jobs_bda + 4096 + uint64_t(i) * 2048;
+            if (i < kZcArgsInJobs) { // argument tables: 2 KiB a slot, in the jobs chunk, then in chunks of 32 (gate 61)
+                s.args_cpu = reinterpret_cast<uint64_t*>(zc_.jobs_cpu + 4096 + size_t(i) * 2048);
+                s.args_bda = jobs_bda + 4096 + uint64_t(i) * 2048;
+            } else {
+                const uint32_t j = i - kZcArgsInJobs;
+                if (j % 32u == 0u) {
+                    args_chunk = arena.take();
+                    rec_->on_reset.push_back([&arena, ch = args_chunk] { arena.give_back(ch); });
+                }
+                s.args_cpu = reinterpret_cast<uint64_t*>(arena.cpu(args_chunk) + size_t(j % 32u) * 2048);
+                s.args_bda = arena.gpu(args_chunk) + uint64_t(j % 32u) * 2048;
+            }
+            const uint32_t max_wg = entries[ti];
             uint64_t idx_off = 0, map_off = 0;
             ctx_.recording_indirect_scratch(*rec_, uint64_t(max_wg) * 4u, idx_off, s.idx_bda);
             const VkBuffer map_buf = ctx_.recording_indirect_scratch(*rec_, 256u + uint64_t(max_wg) * 8u, map_off, s.map_bda);
@@ -702,7 +1088,9 @@ void Translator::zc_record_prologue(uint64_t pos) {
             std::memcpy(zc_.jobs_cpu + size_t(i) * sizeof(BatchPrepJob), &job, sizeof job);
             cmds.push_back({map_buf, map_off});
             zc_.slots.push_back(s);
+            seen->push_back({s.inst_cpu, t->p1_key});
         }
+    g_slots_ph[zc_.phase_b ? 1 : 0].fetch_add(zc_.slots.size(), std::memory_order_relaxed);
     std::memcpy(zc_.push_ref, binder_->push_block_data(false), sizeof zc_.push_ref);
     {   // no graphics block yet in this recording: the heap bases and global words of the writer dispatch's block
         uint64_t bases[2];
@@ -780,7 +1168,7 @@ void Translator::zc_record_prologue(uint64_t pos) {
         Recording::ProfileOp op{};
         op.kind = Recording::kProfileList;
         op.dim0 = seg_idx_;
-        op.dim1 = (wait_ab() && !ab_phase_b(rec_->closed_frame)) ? 0x5916 : 0x5917; // the split prologue (GFX_WAIT_AB: A tagged apart)
+        op.dim1 = (split_both_phases() && !ab_phase_b(rec_->closed_frame)) ? 0x5916 : 0x5917; // the split prologue (GFX_WAIT_AB: A tagged apart)
         op.ts_begin = prof_q;
         op.ts_end = q1;
         op.pass_id = cur_pass_id_;
@@ -836,6 +1224,49 @@ void Translator::zc_record_prologue(uint64_t pos) {
                      "(first-draw %zu, retired %zu; first-draw prologues %llu, used %llu)\n",
                      cov_text().c_str(), g_pos.size(), g_fd_pos.size(), g_fd_banned.size(),
                      static_cast<unsigned long long>(g_fd_prologues), static_cast<unsigned long long>(g_fd_used));
+        {   // gate 61 (M4A) telemetry
+            uint64_t ab = 0, ag = 0, wfs[7];
+            uint32_t aret = 0;
+            ctx_.split_arena_stats(ab, ag, aret);
+            program_write_stats(wfs);
+            size_t ntw, nsets;
+            {
+                std::lock_guard<std::mutex> l2(g_twin_mu);
+                ntw = g_twins.size();
+                nsets = g_pos_twins.size();
+            }
+            size_t xa = 0, xs = 0, xp = 0;
+            std::string ex;
+            {
+                std::lock_guard<std::mutex> l3(g_xc_mu);
+                for (const auto& [h, v] : g_xc)
+                    (v == 0 ? xa : v == 1 ? xs : xp)++;
+                char hb[24];
+                for (uint64_t h : g_xc_permissive) {
+                    std::snprintf(hb, sizeof hb, " %016llx", static_cast<unsigned long long>(h));
+                    ex += hb;
+                }
+            }
+            auto A = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+            const double pa = double(std::max<uint64_t>(1, g_ph[0][0].load())), pb = double(std::max<uint64_t>(1, g_ph[1][0].load()));
+            std::fprintf(stderr, "[gfx] split geometry (M4A): frame %u; arena %.0f MiB (growths %llu, superseded alive %u, "
+                                 "high-water %.2f MiB, prologues %llu, overflowed %llu); steady overflow A %llu (groups %llu) "
+                                 "B %llu (groups %llu); refused (cap) A %llu B %llu; twins %zu, positions with twin sets %zu, "
+                                 "slots a prologue A %.2f B %.2f; render-target barrier rule: windows A %llu B %llu, draws "
+                                 "whole A %llu B %llu; write facts: known %llu pending %llu parked %llu translated %llu failed %llu from "
+                                 "builds %llu dropped %llu, unknown lookups %llu; vs files: agree %zu stricter %zu "
+                                 "permissive %zu%s\n",
+                         g_acc_frame, ab / 1048576.0, static_cast<unsigned long long>(ag), aret,
+                         g_arena_hw_words.load() * 4.0 / 1048576.0, A(g_arena_prologues), A(g_arena_ovf_prologues),
+                         A(g_ovf_steady[0]), A(g_ovf_steady_groups[0]), A(g_ovf_steady[1]), A(g_ovf_steady_groups[1]),
+                         A(g_ph[0][2]), A(g_ph[1][2]), ntw, nsets, g_slots_ph[0].load() / pa, g_slots_ph[1].load() / pb,
+                         A(g_rt_windows[0]), A(g_rt_windows[1]), A(g_rt_draws[0]), A(g_rt_draws[1]),
+                         static_cast<unsigned long long>(wfs[0]), static_cast<unsigned long long>(wfs[6]),
+                         static_cast<unsigned long long>(wfs[1]),
+                         static_cast<unsigned long long>(wfs[2]), static_cast<unsigned long long>(wfs[3]),
+                         static_cast<unsigned long long>(wfs[4]), static_cast<unsigned long long>(wfs[5]),
+                         A(g_xc_unknown_hits), xa, xs, xp, ex.empty() ? "" : (" [permissive:" + ex + "]").c_str());
+        }
         if (g_acc_prologues % 3000u != 0u) // the per-phase, slab and histogram lines (cumulative): every 3000 prologues
             return;
         uint32_t cc[6], cu[6];
@@ -978,6 +1409,8 @@ void Translator::split_before_op(int kind, const char* what) {
     } else if (zc_fd_fire_) {
         zc_fd_fire_ = false; // the first draw was not a mesh ExecuteIndirect: no first-draw prologue in this list
     }
+    if (kind == 0 && zc_.active)
+        ++zc_win_draws_; // gate 61: draws of the window (render-target writers) for the barrier rule
     if (split_cull_seg_ == UINT32_MAX || split_cull_dirty_)
         return;
     if (kind == 2) {
@@ -1125,6 +1558,12 @@ bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
                   : !layout ? 3
                   : !room   ? 4
                             : 1;
+        }
+        if (why == 1 && split_dirty_rt_)
+            g_rt_draws[ab_phase_b(rec_->closed_frame) ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+        if (why == 3 && zc_.pos) { // gate 61: the position learns this layout
+            std::lock_guard<std::mutex> lock(g_twin_mu);
+            pos_twin_learn_locked(zc_.pos, info_.split->p1_key);
         }
         std::lock_guard<std::mutex> lock(g_cov_mu);
         ++g_whole_why[info_.split->ms_hash][why];

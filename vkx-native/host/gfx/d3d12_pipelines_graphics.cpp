@@ -8,6 +8,14 @@
 #include <algorithm>
 #include <cstdlib>
 #include <thread>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace host::gfx {
 
@@ -158,6 +166,8 @@ MonoGraphicsOutcome build_or_restore_mono_graphics(XsDevice* dev, PipelineEntry&
                           (t[i].refusal.empty() ? "" : ": " + t[i].refusal));
         if (t[i].stage != n.stage)
             return refuse(std::string("the translation of the ") + n.name + " is of another stage");
+        if (static const bool sg = std::getenv("GFX_SPLIT_GEOMETRY") != nullptr; sg)
+            program_write_note(n.ref->hash_fnv1a, t[i].spirv); // perf-frametime gate 61
         if (t[i].needs_uniform_control_flow && !dev->ctx->supports_uniform_control_flow())
             return refuse(std::string("the translation of the ") + n.name +
                           " needs VK_KHR_shader_subgroup_uniform_control_flow, which this device lacks");
@@ -294,6 +304,106 @@ MonoGraphicsOutcome build_or_restore_mono_graphics(XsDevice* dev, PipelineEntry&
     out.persisted = persisted;
     return out;
 }
+
+// ---------------------------------------------------------------- program write facts: the background job (gate 61/62)
+// (the table and the SPIR-V scan: vk_translate_split.cpp) For pipelines a warm load restores without translating:
+// lazily. At creation a program whose write level is not known is parked (one copy of its bytes per program, at most
+// 256 MiB in all; past that it stays unknown, a writer); only when a split window asks about it (program_write_level of
+// an unknown program marks it wanted) does one low-priority thread translate it (no driver compile), learn its level and
+// free its bytes. Programs no window asks about are never translated.
+namespace {
+struct ParkedProgram {
+    XsDevice* dev = nullptr;
+    ProgramStage stage;
+    bool mesh = false, gs = false;
+    std::vector<uint8_t> bytes;
+};
+struct WriteFactQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool worker = false;
+    std::unordered_map<uint64_t, ParkedProgram> parked;
+    uint64_t bytes = 0, dropped = 0;
+};
+WriteFactQueue& wfq() {
+    static WriteFactQueue* q = new WriteFactQueue();
+    return *q;
+}
+bool split_geometry_on() {
+    static const bool on = std::getenv("GFX_SPLIT_GEOMETRY") != nullptr;
+    return on;
+}
+void write_fact_worker() {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 15);
+    WriteFactQueue& q = wfq();
+    std::vector<uint64_t> wanted;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(q.mu);
+            q.cv.wait_for(lk, std::chrono::milliseconds(200));
+        }
+        if (!program_write_take_wanted(wanted))
+            continue;
+        for (uint64_t h : wanted) {
+            ParkedProgram p;
+            {
+                std::lock_guard<std::mutex> lk(q.mu);
+                const auto it = q.parked.find(h);
+                if (it == q.parked.end())
+                    continue; // not parked (dropped): stays unknown
+                p = std::move(it->second);
+                q.bytes -= p.bytes.size();
+                q.parked.erase(it);
+            }
+            TranslationContext tc = make_translation_context(p.dev);
+            configure_stage_translation(tc, p.stage, vertex_translation_payload(p.mesh, p.gs), false);
+            ProgramTranslation t;
+            const bool ok = find_translation(h, p.bytes.data(), p.bytes.size(), tc, t);
+            program_write_done(h, ok ? &t.spirv : nullptr, ok ? &t.rect_stage : nullptr);
+        }
+        std::lock_guard<std::mutex> lk(q.mu);
+        program_write_queue_stats(q.parked.size(), q.dropped);
+    }
+}
+// At a graphics pipeline's creation (every path): park its programs whose write level is not known yet.
+void request_write_facts(XsDevice* dev, const GraphicsPipelineDesc& desc) {
+    if (!split_geometry_on())
+        return;
+    const std::pair<const ShaderProgramRef*, ProgramStage> st[] = {
+        {&desc.vs, ProgramStage::Vertex}, {&desc.hs, ProgramStage::Hull},     {&desc.ds, ProgramStage::Domain},
+        {&desc.gs, ProgramStage::Geometry}, {&desc.ps, ProgramStage::Pixel}, {&desc.ms, ProgramStage::Mesh}};
+    WriteFactQueue& q = wfq();
+    std::lock_guard<std::mutex> lk(q.mu);
+    bool any = false;
+    for (const auto& [ref, stage] : st) {
+        if (!ref->present() || q.parked.count(ref->hash_fnv1a))
+            continue;
+        if (q.bytes + ref->size_bytes > (256ull << 20)) { // bounded: past it the program stays unknown (a writer)
+            ++q.dropped;
+            continue;
+        }
+        if (!program_write_claim(ref->hash_fnv1a))
+            continue; // known, or already parked
+        ParkedProgram p;
+        p.dev = dev;
+        p.stage = stage;
+        p.mesh = desc.ms.present();
+        p.gs = desc.gs.present();
+        const auto* b = static_cast<const uint8_t*>(ref->guest_ptr);
+        p.bytes.assign(b, b + ref->size_bytes);
+        q.bytes += ref->size_bytes;
+        q.parked.emplace(ref->hash_fnv1a, std::move(p));
+        any = true;
+    }
+    if (!any)
+        return;
+    program_write_queue_stats(q.parked.size(), q.dropped);
+    if (!q.worker) {
+        q.worker = true;
+        std::thread(write_fact_worker).detach();
+    }
+}
+} // namespace
 
 // ---------------------------------------------------------------- split geometry twins (perf-frametime)
 // GFX_SPLIT_GEOMETRY=<mesh program hash>[,<hash>...]: for a mesh pipeline of one of those programs, build in the
@@ -767,6 +877,7 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
         if (desc.as.present())
             return refuse("an amplification program (subobject 0x17): the game ships none (q66), so the layer builds "
                           "no task stage");
+        request_write_facts(dev, desc); // perf-frametime gate 61: split geometry's zero-cut hazard rule
         if (mesh) {
             if (desc.vs.present() || desc.hs.present() || desc.ds.present() || desc.gs.present())
                 return refuse("a mesh program with a vertex, hull, domain or geometry program");
@@ -886,6 +997,8 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
                               (t[i].refusal.empty() ? "" : ": " + t[i].refusal));
             if (t[i].stage != n.stage)
                 return refuse(std::string("the translation of the ") + n.name + " is of another stage");
+            if (static const bool sg = std::getenv("GFX_SPLIT_GEOMETRY") != nullptr; sg)
+            program_write_note(n.ref->hash_fnv1a, t[i].spirv); // perf-frametime gate 61
             if (t[i].needs_uniform_control_flow && !dev->ctx->supports_uniform_control_flow())
                 return refuse(std::string("the translation of the ") + n.name +
                               " needs VK_KHR_shader_subgroup_uniform_control_flow, which this device lacks");

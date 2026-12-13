@@ -45,6 +45,16 @@ inline bool wait_ab() noexcept {
     }();
     return on;
 }
-inline bool split_phase_on(uint64_t frame) noexcept { return ab_phase_b(frame) || wait_ab(); }
+// GFX_ARENA_AB=1 (perf-frametime gate 61): split geometry runs in both phases; phase A's zero-cut prologues take
+// persistent slabs, phase B's the record arena; phase-A prologues are tagged 0x5916 as under GFX_WAIT_AB.
+inline bool arena_ab() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("GFX_ARENA_AB");
+        return e && *e == '1';
+    }();
+    return on;
+}
+inline bool split_both_phases() noexcept { return wait_ab() || arena_ab(); }
+inline bool split_phase_on(uint64_t frame) noexcept { return ab_phase_b(frame) || split_both_phases(); }
 
 } // namespace host::gfx
