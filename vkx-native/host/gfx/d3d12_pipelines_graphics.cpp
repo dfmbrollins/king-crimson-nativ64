@@ -430,13 +430,30 @@ bool split_geometry_wants(uint64_t ms_hash) {
     return std::find(hashes.begin(), hashes.end(), ms_hash) != hashes.end();
 }
 
-void start_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry, const GraphicsPipelineDesc& desc) {
-    if (!desc.ms.present() || !desc.ps.present() || !split_geometry_wants(desc.ms.hash_fnv1a))
-        return;
-    if (entry->split_started.exchange(true))
-        return;
-    std::shared_ptr<SavedGraphicsDesc> saved = make_saved_graphics_desc(desc);
-    std::thread([dev, entry, saved] {
+uint32_t split_auto_max_inflight() {
+    static const uint32_t v = [] {
+        const char* e = std::getenv("GFX_SPLIT_AUTO_MAX_INFLIGHT");
+        const long n = e ? std::strtol(e, nullptr, 10) : 0;
+        return n >= 1 && n <= 16 ? uint32_t(n) : 2u;
+    }();
+    return v;
+}
+bool split_auto_on() {
+    static const bool on = [] {
+        if (!std::getenv("GFX_SPLIT_GEOMETRY"))
+            return false;
+        const char* e = std::getenv("GFX_SPLIT_AUTO"); // gate 63: opt-in (=1); measured -0.017 ms as built
+        return e && *e == '1';
+    }();
+    return on;
+}
+struct SplitAutoState;
+SplitAutoState& sas();
+void split_auto_verdict(uint64_t ms, uint64_t ps, bool ok, uint32_t inflight);
+// The twins' build (both pipelines, in the background): listed twins (GFX_SPLIT_GEOMETRY) always, automatic ones
+// (gate 63) when the footprint law and the write facts allow (else the verdict is kept and nothing is compiled).
+void build_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry,
+                      const std::shared_ptr<SavedGraphicsDesc>& saved, bool auto_twin) {
         const GraphicsPipelineDesc& d = saved->desc;
         auto fail = [&](const std::string& why) {
             std::fprintf(stderr, "[gfx] split twin for MS %016llx (%s): %s\n",
@@ -468,6 +485,42 @@ void start_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry
         if (!copy.split_record_words || copy.split_record_words != p1.split_record_words)
             return fail("record layouts disagree (" + std::to_string(copy.split_record_words) + " vs " +
                         std::to_string(p1.split_record_words) + " words)");
+        {   // gate 63 (M4B): the footprint law's meshlets in flight (49,152 B / (max vertices x 4 B x recorded channels
+            // + max primitives x 3 B + shared memory)) and the mesh program's own writes; automatic twins need <= the
+            // knob (GFX_SPLIT_AUTO_MAX_INFLIGHT, default 2) and no memory writes at all
+            const uint32_t chans = p1.split_record_words > 129u ? (p1.split_record_words - 129u) / 128u : 0u;
+            const uint64_t foot = uint64_t(copy.mesh_max_vertices) * 4u * chans + uint64_t(copy.mesh_max_primitives) * 3u +
+                                  copy.shared_bytes;
+            const uint32_t inflight = foot ? uint32_t(49152u / foot) : 99u;
+            int lvl = program_write_level(d.ms.hash_fnv1a);
+            if (lvl < 0) { // not known yet: the program's own translation tells
+                ProgramTranslation orig;
+                mc.mesh_split = 0;
+                if (find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, orig)) {
+                    program_write_note(d.ms.hash_fnv1a, orig.spirv);
+                    lvl = program_write_level(d.ms.hash_fnv1a);
+                }
+                mc.mesh_split = 1;
+            }
+            const bool native = copy.native_abi || p1.native_abi;
+            const bool ok = !native && lvl == 2 && inflight <= split_auto_max_inflight();
+            char why[160];
+            std::snprintf(why, sizeof why, "%u in flight (%u channels, %u/%u vertices/primitives, %u B shared), writes %d%s",
+                          inflight, chans, copy.mesh_max_vertices, copy.mesh_max_primitives, copy.shared_bytes, lvl,
+                          native ? ", native ABI" : "");
+            if (auto_twin) {
+                split_auto_verdict(d.ms.hash_fnv1a, d.ps.hash_fnv1a, ok, inflight);
+                if (!ok) {
+                    std::fprintf(stderr, "[gfx] split auto: MS %016llx PS %016llx not eligible: %s\n",
+                                 static_cast<unsigned long long>(d.ms.hash_fnv1a),
+                                 static_cast<unsigned long long>(d.ps.hash_fnv1a), why);
+                    return;
+                }
+            }
+            std::fprintf(stderr, "[gfx] split twin %s: MS %016llx PS %016llx %s\n", auto_twin ? "auto" : "listed",
+                         static_cast<unsigned long long>(d.ms.hash_fnv1a), static_cast<unsigned long long>(d.ps.hash_fnv1a),
+                         why);
+        }
         HeapGraphicsPipeline hp;
         hp.mesh = true;
         hp.desc = &d;
@@ -489,6 +542,7 @@ void start_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry
         twin->copy = cp;
         twin->words = p1.split_record_words;
         twin->ms_hash = d.ms.hash_fnv1a;
+        twin->auto_twin = auto_twin;
         twin->p1_key = 0xcbf29ce484222325ull;
         for (uint32_t w : p1.spirv)
             twin->p1_key = (twin->p1_key ^ w) * 0x100000001b3ull;
@@ -504,12 +558,148 @@ void start_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry
         }
         entry->split_twin = std::move(twin);
         entry->split_ready.store(true, std::memory_order_release);
-        std::fprintf(stderr, "[gfx] split twin ready: MS %016llx PS %016llx, record %u words, built in %.0f ms (%s)\n",
-                     static_cast<unsigned long long>(d.ms.hash_fnv1a), static_cast<unsigned long long>(d.ps.hash_fnv1a),
-                     p1.split_record_words,
+        std::fprintf(stderr, "[gfx] split twin ready%s: MS %016llx PS %016llx, record %u words, frame %llu, built in %.0f ms (%s)\n",
+                     auto_twin ? " (auto)" : "", static_cast<unsigned long long>(d.ms.hash_fnv1a),
+                     static_cast<unsigned long long>(d.ps.hash_fnv1a), p1.split_record_words,
+                     static_cast<unsigned long long>(dev->ctx->frame_number()),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                      entry->identity.c_str());
-    }).detach();
+}
+
+// ---- Automatic split twins (gate 63, M4B; GFX_SPLIT_AUTO=1, off by default: g63_m4b measured -0.017 ms gpu_busy) ----
+// A mesh+pixel pipeline not listed: its verdict (split_auto.txt beside the pipeline store: "ms ps eligible inflight",
+// rewritten atomically, tmp + rename, whenever a verdict is new) decides at creation: eligible, its twins build at once
+// (background); not eligible, never; unknown, its description is kept and its twins are built once it is bound in 3
+// frames (Translator::split_auto_note_bind -> split_auto_hook), on two low-priority threads.
+struct SplitAutoState {
+    std::mutex mu;
+    bool loaded = false;
+    std::unordered_map<std::string, std::pair<bool, uint32_t>> verdict; // "ms ps" -> (eligible, in flight)
+    std::condition_variable cv;
+    std::deque<std::pair<std::shared_ptr<PipelineEntry>, std::shared_ptr<SavedGraphicsDesc>>> jobs;
+    XsDevice* dev = nullptr;
+    int workers = 0;
+};
+SplitAutoState& sas() {
+    static SplitAutoState* s = new SplitAutoState();
+    return *s;
+}
+std::string split_auto_path() {
+    const std::string& cap = runtime_config().pipeline_capture_path;
+    if (cap.empty())
+        return {};
+    const size_t slash = cap.find_last_of('/');
+    return (slash == std::string::npos ? std::string(".") : cap.substr(0, slash)) + "/split_auto.txt";
+}
+std::string split_auto_key(uint64_t ms, uint64_t ps) {
+    char b[40];
+    std::snprintf(b, sizeof b, "%016llx %016llx", static_cast<unsigned long long>(ms), static_cast<unsigned long long>(ps));
+    return b;
+}
+void split_auto_load_locked(SplitAutoState& s) {
+    if (s.loaded)
+        return;
+    s.loaded = true;
+    const std::string path = split_auto_path();
+    if (FILE* f = path.empty() ? nullptr : std::fopen(path.c_str(), "r")) {
+        char ms[24], ps[24];
+        int ok = 0;
+        unsigned n = 0;
+        while (std::fscanf(f, "%20s %20s %d %u", ms, ps, &ok, &n) == 4)
+            s.verdict[std::string(ms) + " " + ps] = {ok != 0, n};
+        std::fclose(f);
+    }
+    std::fprintf(stderr, "[gfx] split auto: %zu verdicts from %s\n", s.verdict.size(), path.c_str());
+}
+void split_auto_verdict(uint64_t ms, uint64_t ps, bool ok, uint32_t inflight) {
+    SplitAutoState& s = sas();
+    std::lock_guard<std::mutex> lk(s.mu);
+    split_auto_load_locked(s);
+    auto [it, fresh] = s.verdict.emplace(split_auto_key(ms, ps), std::make_pair(ok, inflight));
+    if (!fresh)
+        return;
+    const std::string path = split_auto_path();
+    if (path.empty())
+        return;
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f)
+        return;
+    for (const auto& [k, v] : s.verdict)
+        std::fprintf(f, "%s %d %u\n", k.c_str(), v.first ? 1 : 0, v.second);
+    const bool good = std::fflush(f) == 0;
+    std::fclose(f);
+    if (good)
+        std::rename(tmp.c_str(), path.c_str());
+}
+void split_auto_worker() {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+    SplitAutoState& s = sas();
+    for (;;) {
+        std::pair<std::shared_ptr<PipelineEntry>, std::shared_ptr<SavedGraphicsDesc>> job;
+        XsDevice* dev;
+        {
+            std::unique_lock<std::mutex> lk(s.mu);
+            s.cv.wait(lk, [&] { return !s.jobs.empty(); });
+            job = std::move(s.jobs.front());
+            s.jobs.pop_front();
+            dev = s.dev;
+        }
+        build_split_twin(dev, job.first, job.second, true);
+    }
+}
+void split_auto_enqueue(XsDevice* dev, std::shared_ptr<PipelineEntry> entry, std::shared_ptr<SavedGraphicsDesc> saved) {
+    if (entry->split_started.exchange(true))
+        return;
+    SplitAutoState& s = sas();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.dev = dev;
+    s.jobs.emplace_back(std::move(entry), std::move(saved));
+    while (s.workers < 2) {
+        ++s.workers;
+        std::thread(split_auto_worker).detach();
+    }
+    s.cv.notify_one();
+}
+// Translator::split_auto_note_bind: the pipeline was bound in its 3rd frame
+void split_auto_hook(const void* com_pso) {
+    const auto* p = static_cast<const XsPipelineState*>(com_pso);
+    if (!p || !p->entry || p->entry->split_started.load(std::memory_order_acquire))
+        return;
+    std::shared_ptr<SavedGraphicsDesc> saved = std::atomic_load(&p->entry->split_saved);
+    if (saved)
+        split_auto_enqueue(p->dev, p->entry, std::move(saved));
+}
+const bool g_split_auto_hook_set = split_auto_on() ? (set_split_auto_hook(&split_auto_hook), true) : false;
+
+void start_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry, const GraphicsPipelineDesc& desc) {
+    if (!desc.ms.present() || !desc.ps.present())
+        return;
+    if (!split_geometry_wants(desc.ms.hash_fnv1a)) {
+        if (!split_auto_on() || entry->split_started.load(std::memory_order_acquire))
+            return;
+        int known = -1; // 1 eligible, 0 not, -1 no verdict yet
+        {
+            SplitAutoState& s = sas();
+            std::lock_guard<std::mutex> lk(s.mu);
+            split_auto_load_locked(s);
+            const auto it = s.verdict.find(split_auto_key(desc.ms.hash_fnv1a, desc.ps.hash_fnv1a));
+            if (it != s.verdict.end())
+                known = it->second.first ? 1 : 0;
+        }
+        if (known == 0)
+            return;
+        std::shared_ptr<SavedGraphicsDesc> saved = make_saved_graphics_desc(desc);
+        if (known == 1)
+            split_auto_enqueue(dev, entry, std::move(saved)); // eligible in an earlier run: build now
+        else
+            std::atomic_store(&entry->split_saved, std::move(saved)); // built once bound in 3 frames
+        return;
+    }
+    if (entry->split_started.exchange(true))
+        return;
+    std::shared_ptr<SavedGraphicsDesc> saved = make_saved_graphics_desc(desc);
+    std::thread([dev, entry, saved] { build_split_twin(dev, entry, saved, false); }).detach();
 }
 } // namespace
 

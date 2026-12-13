@@ -218,6 +218,11 @@ void program_write_done(uint64_t hash, const std::vector<uint32_t>* spirv, const
         ++f.failed; // stays unknown: a writer
     }
 }
+namespace {
+SplitAutoHook g_split_auto_hook = nullptr; // gate 63: set by the pipeline layer
+}
+void set_split_auto_hook(SplitAutoHook hook) noexcept { g_split_auto_hook = hook; }
+SplitAutoHook split_auto_hook_fn() noexcept { return g_split_auto_hook; }
 void program_write_queue_stats(uint64_t jobs, uint64_t dropped) noexcept {
     WriteFacts& f = wf();
     std::lock_guard<std::mutex> lk(f.mu);
@@ -560,8 +565,28 @@ bool pos_armed(uint64_t p) {
     std::lock_guard<std::mutex> lock(g_pos_mu);
     return g_pos.count(p) != 0;
 }
-void pos_learn(uint64_t p, uint32_t pass) {
+// Gate 63: positions a listed twin's draw taught (g_pos_six) vs only automatic twins' (phase A records no prologue at
+// those under GFX_AUTO_AB); automatic-only positions whose phase-B prologues average too few meshlets are retired for
+// good (g_pos_auto_banned). Under g_pos_mu.
+std::unordered_set<uint64_t> g_pos_six, g_pos_auto_banned;
+std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> g_pos_auto_win; // pos -> (groups, prologues) this window
+uint64_t g_auto_groups = 0, g_auto_prologues = 0, g_auto_retired = 0;
+uint32_t split_auto_min_groups() {
+    static const uint32_t v = [] {
+        const char* e = std::getenv("GFX_SPLIT_AUTO_MIN_GROUPS");
+        const long n = e ? std::strtol(e, nullptr, 10) : -1;
+        return n >= 0 && n <= 100000 ? uint32_t(n) : 40u;
+    }();
+    return v;
+}
+std::atomic<uint64_t> g_cls_cov[2][2][2]; // [phase][automatic][split, whole]
+std::atomic<uint64_t> g_rt_draws_cls[2];  // render-target barrier rule: draws whole, [automatic]
+void pos_learn(uint64_t p, uint32_t pass, bool auto_origin = false) {
     std::lock_guard<std::mutex> lock(g_pos_mu);
+    if (!auto_origin)
+        g_pos_six.insert(p);
+    else if (g_pos_auto_banned.count(p) && !g_pos_six.count(p))
+        return;
     if (!g_pos.count(p) && g_pos.size() < 8192) {
         g_pos.insert(p);
         if (g_pos.size() <= 64u || g_pos.size() % 256u == 0u)
@@ -595,7 +620,9 @@ void acc_sample(uint32_t frame) {
     g_acc_frame = frame;
 }
 constexpr uint32_t kZcMaxSlots = 64; // gate 61 (was 24): the jobs chunk's first 4 KiB holds 64 BatchPrepJobs
-constexpr uint32_t kZcArgsInJobs = 29; // argument tables in the jobs chunk itself (4 KiB + 29 x 2 KiB < its meta block)
+constexpr uint32_t kZcMinFreeChunks = 96; // gate 63: fewer free root-table chunks than this: no prologue (draws whole)
+std::atomic<uint32_t> g_rt_free_low{UINT32_MAX};
+std::atomic<uint64_t> g_rt_low_skips{0};
 // Per position: prologues that took draws / took none; a position whose prologues never take a draw is retired.
 std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> g_pos_use;
 // First-draw positions (gate 42): keyed by the list's first draw's pipeline and pass, so a list the game does not reuse
@@ -634,7 +661,7 @@ std::string cov_phase_text(int ph) {
 // truncated, so not measured) raises the class one step and makes that class the position's floor, so each boundary
 // overflows at most once. A position not measured yet: 16 MiB (gate 47b).
 constexpr size_t kZcCtrOff = RootTableArena::kChunkBytes - 64u, kZcMetaOff = RootTableArena::kChunkBytes - 128u;
-static_assert(4096u + kZcArgsInJobs * 2048u <= kZcMetaOff);
+
 struct ZcMeta {
     uint64_t pos;
     uint32_t cls, phase_b;
@@ -713,6 +740,26 @@ void zc_fold(const uint8_t* chunk) {
     g_ph[ph][3].fetch_add(w[0], std::memory_order_relaxed);
     g_ph[ph][4].fetch_add(w[4], std::memory_order_relaxed);
     g_ph[ph][6].fetch_add(1, std::memory_order_relaxed);
+    if (m.pos && m.phase_b) { // gate 63: automatic-only positions, phase B prologues only
+        std::lock_guard<std::mutex> lock(g_pos_mu);
+        if (!g_pos_six.count(m.pos) && g_pos.count(m.pos)) {
+            g_auto_groups += w[3];
+            ++g_auto_prologues;
+            auto& a = g_pos_auto_win[m.pos];
+            a.first += w[3];
+            if (++a.second >= 32u) {
+                if (a.first < 32ull * split_auto_min_groups()) {
+                    g_pos.erase(m.pos);
+                    g_fd_pos.erase(m.pos);
+                    g_pos_auto_banned.insert(m.pos);
+                    ++g_auto_retired;
+                    std::fprintf(stderr, "[gfx] split auto: retired position %016llx (%.1f meshlets a prologue over 32)\n",
+                                 static_cast<unsigned long long>(m.pos), a.first / 32.0);
+                }
+                g_pos_auto_win.erase(m.pos);
+            }
+        }
+    }
     {   // gate 61: steady-state overflow per phase; the arena's size from what its prologues reached
         const uint32_t first = g_zc_first_frame.load(std::memory_order_relaxed);
         if (w[3] && w[4] && first && m.frame >= first + kZcSteadyAfter) {
@@ -911,10 +958,19 @@ void Translator::zc_record_prologue(uint64_t pos) {
     flush_cs_run_if_active(); // the writer dispatch itself in the buffer first (a held / batched dispatch)
     if (rendering_ || compute_family_)
         return;
+    const bool autos = auto_twins_on(rec_->closed_frame);
+    if (!autos && pos) { // gate 63: phase A records no prologue at a position only automatic twins taught
+        std::lock_guard<std::mutex> lock(g_pos_mu);
+        if (!g_pos_six.count(pos))
+            return;
+    }
     std::vector<const SplitTwin*> twins;
     {
         std::lock_guard<std::mutex> lock(g_twin_mu);
         twins = g_twins;
+        if (!autos)
+            twins.erase(std::remove_if(twins.begin(), twins.end(), [](const SplitTwin* t) { return t->auto_twin; }),
+                        twins.end());
         const auto it = pos ? g_pos_twins.find(pos) : g_pos_twins.end();
         if (it != g_pos_twins.end() && !it->second.empty()) { // gate 61: only the layouts this position served
             std::vector<const SplitTwin*> mine;
@@ -959,8 +1015,18 @@ void Translator::zc_record_prologue(uint64_t pos) {
         }
     }
     acc_sample(rec_->closed_frame);
-    ensure_cb_open();
     RootTableArena& arena = ctx_.root_tables();
+    {   // gate 63: never exhaust the root-table arena (its exhaustion is a fatal stop): no prologue when it runs low
+        const uint32_t fc = arena.free_chunks();
+        uint32_t lo = g_rt_free_low.load(std::memory_order_relaxed);
+        while (fc < lo && !g_rt_free_low.compare_exchange_weak(lo, fc, std::memory_order_relaxed)) {
+        }
+        if (fc < kZcMinFreeChunks) {
+            g_rt_low_skips.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    ensure_cb_open();
     zc_retire();
     zc_ = {};
     zc_img_written_ = false;
@@ -1017,13 +1083,8 @@ void Translator::zc_record_prologue(uint64_t pos) {
                        zc_.phase_b ? 1u : 0u, fr, zc_.arena ? uint32_t(pool_cap >> 20) : 0u};
         std::memcpy(zc_.jobs_cpu + kZcMetaOff, &m, sizeof m);
     }
-    rec_->on_reset.push_back([&arena, jobs_chunk] {
-        zc_fold(arena.cpu(jobs_chunk));
-        arena.give_back(jobs_chunk);
-    });
-    const uint64_t jobs_bda = arena.gpu(jobs_chunk);
-    // gate 61: each slot's emitted groups (InstanceRecord +100 of its first draw) read at reset, before its chunk goes
-    // back (this callback runs before the slots' own), size that layout's index tables from then on
+    // gate 61: each slot's emitted groups (InstanceRecord +100 of its first draw) read at reset, before any chunk goes
+    // back (this callback runs before the prologue's other reset callbacks), size that layout's index tables from then on
     auto seen = std::make_shared<std::vector<std::pair<const uint8_t*, uint64_t>>>();
     rec_->on_reset.push_back([seen] {
         std::lock_guard<std::mutex> lock(g_twin_mu);
@@ -1036,47 +1097,60 @@ void Translator::zc_record_prologue(uint64_t pos) {
             }
         }
     });
+    rec_->on_reset.push_back([&arena, jobs_chunk] {
+        zc_fold(arena.cpu(jobs_chunk));
+        arena.give_back(jobs_chunk);
+    });
+    const uint64_t jobs_bda = arena.gpu(jobs_chunk);
     struct SlotCmd {
         VkBuffer map_buf;
         uint64_t map_off;
     };
     std::vector<SlotCmd> cmds;
-    uint32_t pair_chunk = 0;
-    std::vector<uint32_t> per(twins.size(), 1u), entries(twins.size(), split_index_entries(256));
+
+    std::vector<uint32_t> per(twins.size(), 1u), entries(twins.size(), split_index_entries(256)), caps(twins.size(), 64u);
     {
         std::lock_guard<std::mutex> lock(g_twin_mu);
         for (size_t t = 0; t < twins.size(); ++t) { // room for 1.25x the most draws a prologue gave this layout
-            per[t] = std::clamp<uint32_t>((g_layout_peak[twins[t]->p1_key] * 5u / 4u + 255u) / 256u, 1u, 6u);
+            const uint32_t peak = g_layout_peak[twins[t]->p1_key];
+            per[t] = std::clamp<uint32_t>((peak * 5u / 4u + 255u) / 256u, 1u, 6u);
+            if (peak) // gate 63: draws a slot takes, 1.25x the layout's peak over its slots (a full slot raises the peak)
+                caps[t] = std::clamp<uint32_t>((peak * 5u / 4u + per[t] - 1u) / per[t] + 4u, 16u, 256u);
             const auto g = g_layout_groups.find(twins[t]->p1_key); // gate 61: index tables sized from measured groups
             if (g != g_layout_groups.end())
                 entries[t] = std::clamp<uint32_t>(g->second * 5u / 4u + 64u, 1024u, 65535u);
         }
     }
-    uint32_t args_chunk = 0;
+    // gate 63: slots' InstanceRecords (128 B a draw) and argument tables (8 B a draw), sized by their caps, packed
+    // into the jobs chunk after its jobs (4 KiB .. its meta block), then into further chunks
+    size_t sub_off = 4096, sub_end = kZcMetaOff;
+    uint8_t* sub_cpu = zc_.jobs_cpu;
+    uint64_t sub_gpu = jobs_bda;
+    auto sub_alloc = [&](size_t bytes, uint8_t*& cpu, uint64_t& gpu) {
+        bytes = (bytes + 127u) & ~size_t(127u);
+        if (sub_off + bytes > sub_end) {
+            const uint32_t ch = arena.take();
+            rec_->on_reset.push_back([&arena, ch] { arena.give_back(ch); });
+            sub_cpu = arena.cpu(ch);
+            sub_gpu = arena.gpu(ch);
+            sub_off = 0;
+            sub_end = RootTableArena::kChunkBytes;
+        }
+        cpu = sub_cpu + sub_off;
+        gpu = sub_gpu + sub_off;
+        sub_off += bytes;
+    };
     for (size_t ti = 0; ti < twins.size(); ++ti)
         for (uint32_t k = 0; k < per[ti] && zc_.slots.size() < kZcMaxSlots; ++k) {
             const SplitTwin* t = twins[ti];
             ZcSlot s{};
             s.twin = t;
             const uint32_t i = uint32_t(zc_.slots.size());
-            if (i % 2u == 0u) { // two slots a chunk: 256 InstanceRecords (32 KiB) each
-                pair_chunk = arena.take();
-                rec_->on_reset.push_back([&arena, ch = pair_chunk] { arena.give_back(ch); });
-            }
-            s.inst_cpu = arena.cpu(pair_chunk) + size_t(i % 2u) * 32768u;
-            s.inst_bda = arena.gpu(pair_chunk) + uint64_t(i % 2u) * 32768u;
-            if (i < kZcArgsInJobs) { // argument tables: 2 KiB a slot, in the jobs chunk, then in chunks of 32 (gate 61)
-                s.args_cpu = reinterpret_cast<uint64_t*>(zc_.jobs_cpu + 4096 + size_t(i) * 2048);
-                s.args_bda = jobs_bda + 4096 + uint64_t(i) * 2048;
-            } else {
-                const uint32_t j = i - kZcArgsInJobs;
-                if (j % 32u == 0u) {
-                    args_chunk = arena.take();
-                    rec_->on_reset.push_back([&arena, ch = args_chunk] { arena.give_back(ch); });
-                }
-                s.args_cpu = reinterpret_cast<uint64_t*>(arena.cpu(args_chunk) + size_t(j % 32u) * 2048);
-                s.args_bda = arena.gpu(args_chunk) + uint64_t(j % 32u) * 2048;
-            }
+            s.cap = caps[ti];
+            sub_alloc(size_t(s.cap) * sizeof(batched_cs::InstanceRecord), s.inst_cpu, s.inst_bda);
+            uint8_t* acpu = nullptr;
+            sub_alloc(size_t(s.cap) * 8u, acpu, s.args_bda);
+            s.args_cpu = reinterpret_cast<uint64_t*>(acpu);
             const uint32_t max_wg = entries[ti];
             uint64_t idx_off = 0, map_off = 0;
             ctx_.recording_indirect_scratch(*rec_, uint64_t(max_wg) * 4u, idx_off, s.idx_bda);
@@ -1267,6 +1341,30 @@ void Translator::zc_record_prologue(uint64_t pos) {
                          static_cast<unsigned long long>(wfs[4]), static_cast<unsigned long long>(wfs[5]),
                          A(g_xc_unknown_hits), xa, xs, xp, ex.empty() ? "" : (" [permissive:" + ex + "]").c_str());
         }
+        {   // gate 63 (M4B) telemetry
+            size_t nauto = 0, npos_auto = 0;
+            {
+                std::lock_guard<std::mutex> l2(g_twin_mu);
+                for (const SplitTwin* t : g_twins)
+                    nauto += t->auto_twin ? 1u : 0u;
+            }
+            for (uint64_t p : g_pos) // (g_pos_mu held)
+                npos_auto += g_pos_six.count(p) ? 0u : 1u;
+            auto C = [](int ph, int cl, int k) { return double(g_cls_cov[ph][cl][k].load(std::memory_order_relaxed)); };
+            auto pct = [&](int ph, int cl) { return 100.0 * C(ph, cl, 0) / std::max(1.0, C(ph, cl, 0) + C(ph, cl, 1)); };
+            std::fprintf(stderr, "[gfx] split geometry (M4B): frame %u; automatic twins in use %zu; coverage A listed %.1f%% "
+                                 "(%.0f/%.0f), B listed %.1f%% (%.0f/%.0f), B automatic %.1f%% (%.0f/%.0f); render-target "
+                                 "rule draws whole: listed %llu automatic %llu; automatic-only positions active %zu, "
+                                 "retired %llu, phase-B prologues sampled %llu, meshlets a prologue %.1f; root-table chunks free low-water %u, "
+                                 "prologues skipped for low chunks %llu\n",
+                         g_acc_frame, nauto, pct(0, 0), C(0, 0, 0), C(0, 0, 0) + C(0, 0, 1), pct(1, 0), C(1, 0, 0),
+                         C(1, 0, 0) + C(1, 0, 1), pct(1, 1), C(1, 1, 0), C(1, 1, 0) + C(1, 1, 1),
+                         static_cast<unsigned long long>(g_rt_draws_cls[0].load()),
+                         static_cast<unsigned long long>(g_rt_draws_cls[1].load()), npos_auto,
+                         static_cast<unsigned long long>(g_auto_retired), static_cast<unsigned long long>(g_auto_prologues),
+                         double(g_auto_groups) / std::max<uint64_t>(1, g_auto_prologues), g_rt_free_low.load(),
+                         static_cast<unsigned long long>(g_rt_low_skips.load()));
+        }
         if (g_acc_prologues % 3000u != 0u) // the per-phase, slab and histogram lines (cumulative): every 3000 prologues
             return;
         uint32_t cc[6], cu[6];
@@ -1336,7 +1434,7 @@ bool Translator::zc_take(const SplitTwin& twin) {
     if (std::memcmp(blk, zc_.push_ref, 16) != 0 || std::memcmp(blk + 120, zc_.push_ref + 120, kPushDataBytes - 120) != 0)
         return false;
     for (const ZcSlot& s : zc_.slots)
-        if (s.twin->p1_key == twin.p1_key && s.n < 256u)
+        if (s.twin->p1_key == twin.p1_key && s.n < s.cap)
             return true;
     return false;
 }
@@ -1344,7 +1442,7 @@ bool Translator::zc_take(const SplitTwin& twin) {
 void Translator::zc_add_draw(const SplitTwin& twin, uint64_t ind_bda, uint64_t out_push[2]) {
     for (size_t i = 0; i < zc_.slots.size(); ++i) {
         ZcSlot& s = zc_.slots[i];
-        if (s.twin->p1_key != twin.p1_key || s.n >= 256u)
+        if (s.twin->p1_key != twin.p1_key || s.n >= s.cap)
             continue;
         batched_cs::InstanceRecord r{};
         uint64_t tables[5];
@@ -1368,6 +1466,7 @@ void Translator::zc_add_draw(const SplitTwin& twin, uint64_t ind_bda, uint64_t o
         out_push[0] = s.inst_bda + uint64_t(s.n - 1) * sizeof r;
         out_push[1] = 0;
         cov_note(twin.ms_hash, true, zc_.phase_b);
+        g_cls_cov[zc_.phase_b ? 1 : 0][twin.auto_twin ? 1 : 0][0].fetch_add(1, std::memory_order_relaxed);
         if (zc_.used_draws++ == 0) {
             std::lock_guard<std::mutex> lock(g_acc_mu);
             ++g_acc_used_prologues;
@@ -1521,6 +1620,36 @@ void Translator::split_cull_cut() {
 
 // Zero-cut: whether this split-eligible draw takes a slot; if not, it stays whole and the position of the last learned
 // writer before it is learned (a prologue goes there from the next frames).
+// Gate 63: a mesh pipeline without twins was bound: in its 3rd frame the pipeline layer builds its automatic twins
+// (if eligible). Counted per pipeline object; a recording thread remembers the ones already handed over.
+namespace {
+std::mutex g_auto_bind_mu;
+std::unordered_map<const void*, std::pair<uint32_t, uint32_t>> g_auto_binds; // pso -> (last frame, frames)
+}
+void Translator::split_auto_note_bind() {
+    const SplitAutoHook hook = split_auto_hook_fn();
+    if (!hook || !rec_)
+        return;
+    thread_local std::unordered_set<const void*> done;
+    const void* pso = st_.pso;
+    if (done.count(pso))
+        return;
+    const uint32_t fr = rec_->closed_frame;
+    bool fire = false;
+    {
+        std::lock_guard<std::mutex> lock(g_auto_bind_mu);
+        auto& e = g_auto_binds[pso];
+        if (e.first != fr) {
+            e.first = fr;
+            fire = ++e.second == 3u;
+        }
+        if (e.second >= 3u)
+            done.insert(pso);
+    }
+    if (fire)
+        hook(pso);
+}
+
 // The list's first draw, a mesh ExecuteIndirect at an armed first-draw position: its prologue, recorded after the draw's
 // prepare_work_op and before the draw opens a render pass (gate 42).
 void Translator::zc_first_draw_prologue() {
@@ -1537,6 +1666,9 @@ bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
         return false;
     if (!split_phase_on(rec_->closed_frame))
         return false;
+    const bool autot = info_.split->auto_twin;
+    if (autot && !auto_twins_on(rec_->closed_frame)) // GFX_AUTO_AB phase A: automatic twins draw whole, untracked
+        return false;
     note_twin(info_.split);
     if (zc_take(*info_.split))
         return true;
@@ -1549,7 +1681,7 @@ bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
             for (const ZcSlot& sl : zc_.slots)
                 if (sl.twin->p1_key == info_.split->p1_key) {
                     layout = true;
-                    room |= sl.n < 256u;
+                    room |= sl.n < sl.cap;
                 }
             why = split_cull_dirty_ ? 1
                   : (std::memcmp(blk, zc_.push_ref, 16) != 0 ||
@@ -1559,8 +1691,20 @@ bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
                   : !room   ? 4
                             : 1;
         }
-        if (why == 1 && split_dirty_rt_)
+        if (why == 1 && split_dirty_rt_) {
             g_rt_draws[ab_phase_b(rec_->closed_frame) ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+            g_rt_draws_cls[autot ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+        }
+        g_cls_cov[ab_phase_b(rec_->closed_frame) ? 1 : 0][autot ? 1 : 0][1].fetch_add(1, std::memory_order_relaxed);
+        if (why == 4) { // gate 63: its slots were full: the layout's peak grows to 1.25x what they held (once a prologue)
+            uint32_t held = 0;
+            for (const ZcSlot& sl : zc_.slots)
+                if (sl.twin->p1_key == info_.split->p1_key)
+                    held += sl.cap;
+            std::lock_guard<std::mutex> lock(g_twin_mu);
+            uint32_t& pk = g_layout_peak[info_.split->p1_key];
+            pk = std::max(pk, std::min<uint32_t>(held + held / 4u + 1u, 6u * 256u));
+        }
         if (why == 3 && zc_.pos) { // gate 61: the position learns this layout
             std::lock_guard<std::mutex> lock(g_twin_mu);
             pos_twin_learn_locked(zc_.pos, info_.split->p1_key);
@@ -1569,7 +1713,7 @@ bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
         ++g_whole_why[info_.split->ms_hash][why];
     }
     if (zc_last_disp_sig_ && (!zc_.active || split_cull_dirty_)) // no clean prologue: one after the last dispatch next time
-        pos_learn(zc_last_disp_sig_, cur_pass_id_);
+        pos_learn(zc_last_disp_sig_, cur_pass_id_, autot);
     else if (!zc_last_disp_sig_ && zc_fd_key_ && !zc_.active) { // no dispatch in the list: one at its first draw
         bool learn;
         {
@@ -1579,7 +1723,7 @@ bool Translator::zc_draw(const CmdExecuteIndirect* c, uint32_t stride) {
                 g_fd_pos.insert(zc_fd_key_);
         }
         if (learn)
-            pos_learn(zc_fd_key_, cur_pass_id_);
+            pos_learn(zc_fd_key_, cur_pass_id_, autot);
     }
     std::lock_guard<std::mutex> lock(g_acc_mu);
     ++g_acc_whole;

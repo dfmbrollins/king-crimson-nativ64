@@ -62,6 +62,7 @@ struct RootEntry {
 
 struct DeferredGplLink;
 struct GplCache;
+struct SavedGraphicsDesc;
 
 struct PipelineEntry {
     uint64_t hash = 0;
@@ -77,6 +78,8 @@ struct PipelineEntry {
     std::shared_ptr<SplitTwin> split_twin;
     std::atomic<bool> split_ready{false};
     std::atomic<bool> split_started{false};
+    // gate 63 (M4B): an automatic split candidate's description, kept until it is bound in 3 frames (atomic access)
+    std::shared_ptr<SavedGraphicsDesc> split_saved;
     std::atomic<bool> store_compiled{false};  // compute: compiled & persisted to store (restore may stay lazy)
     std::atomic<bool> urgent_dispatch{false}; // compute: promoted/needed by Close; keep VkPipeline resident
     std::atomic<bool> link_queued{false};     // graphics: submitted to PipelineScheduler (session or critical)

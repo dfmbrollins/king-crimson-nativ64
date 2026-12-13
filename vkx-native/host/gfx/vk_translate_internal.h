@@ -968,6 +968,7 @@ class Translator final : public NativeRootViewResolver {
         uint64_t inst_bda = 0, args_bda = 0, map_bda = 0, idx_bda = 0;
         uint64_t* args_cpu = nullptr;
         uint32_t n = 0;
+        uint32_t cap = 256; // gate 63: draws it takes (its InstanceRecord and argument table sizes)
     };
     struct ZcPrologue {
         bool active = false;
@@ -1561,8 +1562,11 @@ class Translator final : public NativeRootViewResolver {
             st_.dirty |= kDirtyPsoDyn;
             if (st_.pso)
                 note_seg_pipeline_use(false, info_.uses_rt);
+            if (st_.pso && info_.mesh && !info_.split)
+                split_auto_note_bind(); // gate 63: an automatic split candidate's use
         }
     }
+    void split_auto_note_bind();
     __attribute__((noinline)) void bind_changed(bool compute);
     uint64_t last_pushed_zero_span_addr_ = 0;
     // The native binding ABI's heap-words SSBO index (push byte 176, native_binding_abi.h) for the bound resource heap:

@@ -317,7 +317,13 @@ struct SplitTwin {
     VkPipeline copy = VK_NULL_HANDLE;
     uint32_t words = 0;
     uint64_t ms_hash = 0;
+    bool auto_twin = false; // perf-frametime gate 63: an automatic twin (not listed in GFX_SPLIT_GEOMETRY)
 };
+// perf-frametime gate 63: the pipeline layer's hook for automatic split twins: the translator calls it when a mesh
+// pipeline without twins is bound in its 3rd frame (vk_translate_split.cpp keeps it; d3d12_pipelines_graphics.cpp sets it).
+using SplitAutoHook = void (*)(const void* com_pso);
+void set_split_auto_hook(SplitAutoHook hook) noexcept;
+SplitAutoHook split_auto_hook_fn() noexcept;
 
 // What a draw needs of its pipeline, read once per pipeline change (Translator::draw).
 struct PipelineDrawInfo {

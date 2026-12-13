@@ -54,7 +54,16 @@ inline bool arena_ab() noexcept {
     }();
     return on;
 }
-inline bool split_both_phases() noexcept { return wait_ab() || arena_ab(); }
+// GFX_AUTO_AB=1 (perf-frametime gate 63): split geometry in both phases; automatic twins in phase B only.
+inline bool auto_ab() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("GFX_AUTO_AB");
+        return e && *e == '1';
+    }();
+    return on;
+}
+inline bool split_both_phases() noexcept { return wait_ab() || arena_ab() || auto_ab(); }
+inline bool auto_twins_on(uint64_t frame) noexcept { return !auto_ab() || ab_phase_b(frame); }
 inline bool split_phase_on(uint64_t frame) noexcept { return ab_phase_b(frame) || split_both_phases(); }
 
 } // namespace host::gfx
