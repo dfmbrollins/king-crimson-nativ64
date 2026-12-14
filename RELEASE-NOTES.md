@@ -1,5 +1,12 @@
 # Release notes
 
+## 1.6.1
+
+- vkx: the game no longer closes when you put on a diving suit while carrying a bag.
+- Frame generation now works on Radeon desktops that list the BGRA8 screen format first. On those
+  desktops vkx skipped every generated frame in SDR, so FSR, XeFG, DLSS-G, Motion and ANR frame
+  generation added nothing. vkx now picks RGBA8 when the desktop offers it. HDR is unchanged.
+
 ## 1.6.0
 
 ### Rendering

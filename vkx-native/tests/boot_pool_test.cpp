@@ -121,6 +121,15 @@ int main() {
         check(blas_vk_build_flags(2, fetch, true) == blas_vk_build_flags(2, fetch), "static BLAS unchanged");
     }
     {
+        // Issue 23: a refit named a meshlet IB whose 12-byte header the game had already cleared. Only an all-zero
+        // header becomes an empty geometry; a partly zero header stays an error.
+        using host::gfx::rage_meshlet_header_is_zero;
+        check(rage_meshlet_header_is_zero(0, 0, 0), "cleared meshlet IB header is zero");
+        check(!rage_meshlet_header_is_zero(0x20000, 0, 0) && !rage_meshlet_header_is_zero(0, 1, 0) &&
+              !rage_meshlet_header_is_zero(0, 0, 1) && !rage_meshlet_header_is_zero(5, 1802, 900),
+              "partly zero or valid meshlet IB header is not zero");
+    }
+    {
         using namespace host::gfx;
         const RtPlanInput items[] = {{1, false, true, 6, 6, 4096, 256, 1}, {2, false, true, 8, 8, 4096, 256, 1}};
         const RtPlanAsyncOverlapWindow base[] = {{8, 8, 10}}, extended[] = {{8, 8, 10, 6}};

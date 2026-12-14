@@ -650,10 +650,12 @@ VkSurfaceFormatKHR select_swapchain_surface_format(const std::vector<VkSurfaceFo
                     return f;
         }
     }
-    for (const auto& f : formats)
-        if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-            f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-            return f;
+    // RGBA8 first: it is the format frame generation writes, so a present queue without graphics can still take
+    // generated frames (vk_present_produce direct_fg_supported). Some compositors list BGRA8 first (issue 22).
+    for (VkFormat pref : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM})
+        for (const auto& f : formats)
+            if (f.format == pref && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+                return f;
     return formats[0];
 }
 

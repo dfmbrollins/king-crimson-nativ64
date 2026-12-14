@@ -5,9 +5,11 @@ services the game expects and renders through Vulkan. You don't need Wine, Proto
 at runtime. You do need your own unpacked game files. This repository contains no game files
 or instructions for obtaining or decrypting them.
 
-**1.6.0** always translates shaders with compute batching on, adds **Safe Vulkan Paths**,
-**VSync**, ANR frame generation and a starting-weather choice, and the launcher finds and exports
-saves on its own. See the [release notes](RELEASE-NOTES.md).
+**1.6.1** stops the game closing when you put on a diving suit while carrying a bag. Frame
+generation now also works on Radeon desktops where it made no frames. **1.6.0** always translates
+shaders with compute batching on, adds **Safe Vulkan Paths**, **VSync**, ANR frame generation and
+a starting-weather choice, and the launcher finds and exports saves on its own. See the
+[release notes](RELEASE-NOTES.md).
 
 **vkx is the default renderer on AMD Radeon and NVIDIA GeForce.** Radeon users can start
 at native resolution or try FSR, XeSS and experimental DLSS preset M. The launcher keeps
@@ -35,9 +37,9 @@ Recommended for most systems. It includes glibc, Python, PySide6, Qt and the Vul
 You still need your system's graphics driver. Install FUSE 3 for normal startup.
 
 ```sh
-sha256sum -c nativ64-linux-1.6.0-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.6.0-x86_64.AppImage
-./nativ64-linux-1.6.0-x86_64.AppImage
+sha256sum -c nativ64-linux-1.6.1-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.6.1-x86_64.AppImage
+./nativ64-linux-1.6.1-x86_64.AppImage
 ```
 
 Without FUSE, add `--appimage-extract-and-run` to the last command. Startup takes longer
@@ -50,9 +52,9 @@ loader, Python 3.11 or newer and PySide6 for the launcher window. Check glibc wi
 `ldd --version`. If it's older, use the AppImage or build from source.
 
 ```sh
-sha256sum -c nativ64-linux-1.6.0-x86_64.tar.zst.sha256
-tar --zstd -xf nativ64-linux-1.6.0-x86_64.tar.zst
-cd nativ64-linux-1.6.0-x86_64
+sha256sum -c nativ64-linux-1.6.1-x86_64.tar.zst.sha256
+tar --zstd -xf nativ64-linux-1.6.1-x86_64.tar.zst
+cd nativ64-linux-1.6.1-x86_64
 ./run.sh
 ```
 
@@ -82,7 +84,7 @@ shader cache and prepare again** on Prepare clears vkx's compiled pipelines and 
 then rebuilds every pipeline your runs have recorded.
 
 If the launcher won't open, run `./run.sh --self-check` or
-`./nativ64-linux-1.6.0-x86_64.AppImage --self-check`. This checks the package and lists
+`./nativ64-linux-1.6.1-x86_64.AppImage --self-check`. This checks the package and lists
 detected cards without reading game files. You only need one GPU vendor.
 
 ## Requirements
@@ -394,7 +396,7 @@ bring back hitches. Don't add larp tuning variables to vkx profiles.
 ## Command-line options
 
 These examples use the tarball or a staged source build. With the AppImage, replace
-`./run.sh` with `./nativ64-linux-1.6.0-x86_64.AppImage`. Choose your engine on Play first.
+`./run.sh` with `./nativ64-linux-1.6.1-x86_64.AppImage`. Choose your engine on Play first.
 
 | Command | What it does |
 | --- | --- |

@@ -318,6 +318,25 @@ void interface_plane_checks() {
 
 // A single synthetic .text section. Exercise the real binder and finish path, including a host that
 // declines the budget writes after a successful match. No stub or image code runs.
+void swapchain_format_checks() {
+    // Issue 22: a compositor that lists BGRA8 before RGBA8 got a BGRA8 swapchain, and frame generation skipped every
+    // frame with reason=unsupported_format when the present queue had no graphics. SDR now prefers RGBA8.
+    const VkColorSpaceKHR srgb = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    const auto pick = [](std::vector<VkSurfaceFormatKHR> f, bool hdr) {
+        return host::gfx::select_swapchain_surface_format(f, hdr).format;
+    };
+    check("swapchain prefers RGBA8 when BGRA8 is listed first",
+          pick({{VK_FORMAT_B8G8R8A8_UNORM, srgb}, {VK_FORMAT_R8G8B8A8_UNORM, srgb}}, false) == VK_FORMAT_R8G8B8A8_UNORM);
+    check("swapchain keeps RGBA8 when it is listed first",
+          pick({{VK_FORMAT_R8G8B8A8_UNORM, srgb}, {VK_FORMAT_B8G8R8A8_UNORM, srgb}}, false) == VK_FORMAT_R8G8B8A8_UNORM);
+    check("swapchain takes BGRA8 when RGBA8 is not offered",
+          pick({{VK_FORMAT_B8G8R8A8_SRGB, srgb}, {VK_FORMAT_B8G8R8A8_UNORM, srgb}}, false) == VK_FORMAT_B8G8R8A8_UNORM);
+    check("HDR still prefers A2B10G10R10",
+          pick({{VK_FORMAT_B8G8R8A8_UNORM, srgb}, {VK_FORMAT_R8G8B8A8_UNORM, srgb},
+                {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT}}, true) ==
+              VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+}
+
 void interface_budget_checks() {
     using namespace host::app::fw_settings_offset;
     constexpr uint32_t budget = 0x700, pool = budget - 0x1cf;
@@ -701,6 +720,7 @@ int main() {
     preset_fields_checks();
     interface_plane_checks();
     interface_budget_checks();
+    swapchain_format_checks();
     release_small_slab();
     free_mip_block();
     std::printf("%s: %d failed\n", failures ? "FAIL" : "PASS", failures);

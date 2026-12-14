@@ -127,7 +127,15 @@ struct RageMeshletIbInfo {
     uint32_t vertex_refs = 0;
     uint64_t payload_bytes = 0;
     uint64_t exact_bytes = 0;
+    // Set when the probe fails because the header was readable and all three words were zero. The game can refit a
+    // BLAS whose geometry still names an index buffer it has already cleared (issue 23: putting on a diving suit
+    // while carrying a bag). The BLAS batch then builds that geometry with no triangles instead of stopping.
+    bool zero_header = false;
 };
+// True when a readable RAGE meshlet IB header is entirely zero: cleared memory, not a corrupt header.
+constexpr bool rage_meshlet_header_is_zero(uint32_t w0, uint32_t triangles, uint32_t vertex_refs) noexcept {
+    return w0 == 0u && triangles == 0u && vertex_refs == 0u;
+}
 bool probe_rage_meshlet_ib(memory::GpuMemory& gm, uint64_t ib_va, uint32_t requested_prims, RageMeshletIbInfo& out,
                            std::string& why);
 

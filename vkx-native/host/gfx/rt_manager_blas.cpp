@@ -290,6 +290,7 @@ bool probe_rage_meshlet_ib(memory::GpuMemory& gm, uint64_t ib_va, uint32_t reque
     const uint32_t triangles = hdr[1];
     const uint32_t vertex_refs = hdr[2];
     if (clusters == 0 || triangles == 0 || vertex_refs == 0) {
+        out.zero_header = rage_meshlet_header_is_zero(count_flags, triangles, vertex_refs);
         why = "invalid RAGE meshlet IB header at " + format_hex(ib_va) + " (w0=" + format_hex(count_flags) +
               " clusters=" + std::to_string(clusters) + " triangles=" + std::to_string(triangles) +
               " vertex_refs=" + std::to_string(vertex_refs) + ")";
@@ -941,7 +942,30 @@ RtOpResult RtManager::record_blas_batch_locked(VkCommandBuffer cmd, const RtOpPa
                     if (!ib_dev) {
                         RageMeshletIbInfo mib{};
                         std::string mib_why;
-                        if (!probe_rage_meshlet_ib(gm, t.index_buffer_va, prims, mib, mib_why)) {
+                        const bool mib_ok = probe_rage_meshlet_ib(gm, t.index_buffer_va, prims, mib, mib_why);
+                        if (!mib_ok && mib.zero_header) {
+                            // A zeroed header names no triangles. Build this geometry empty: the changed signature
+                            // turns a refit into a full build, so the other geometries keep their new positions.
+                            static std::atomic<uint32_t> logged_zero{0};
+                            if (logged_zero.fetch_add(1, std::memory_order_relaxed) < 16)
+                                DIAG(gpu_bvh_anomaly,
+                                     "kind=meshlet_ib_zero_header stage=submit dest=%#llx geom=%zu prims=%u "
+                                     "ib=%#llx refit=%d action=empty_geometry",
+                                     static_cast<unsigned long long>(desc.dest_va), gi, prims,
+                                     static_cast<unsigned long long>(t.index_buffer_va), int(current_op_is_refit));
+                            vg.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+                            vg.geometry.triangles.sType =
+                                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+                            vg.geometry.triangles.vertexFormat = shape.vertex_format;
+                            vg.geometry.triangles.vertexStride = shape.vertex_stride;
+                            vg.geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+                            ri.primitiveCount = 0;
+                            batch_geoms.push_back(vg);
+                            batch_ranges.push_back(ri);
+                            batch_guest_meta.push_back({0u, t.vertex_format, t.index_format});
+                            continue;
+                        }
+                        if (!mib_ok) {
                             const char* kind = desc.is_rebuild_from_geometry ? "rehydrate" :
                                                current_op_is_refit ? "refit" : want_update ? "rebuild" : "build";
                             const std::string context = " for BLAS " + format_hex(desc.dest_va) +
