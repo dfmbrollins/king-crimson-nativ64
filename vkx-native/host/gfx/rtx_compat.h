@@ -24,6 +24,20 @@ constexpr bool affected(uint32_t vendor, std::string_view name) noexcept {
            model[2] <= '9' && model[3] == '0';
 }
 
+// Only the opt-in frame generator extends the GeForce list to Blackwell.
+// This must not change which adapters take the compatibility paths above.
+constexpr bool anr_supported(uint32_t vendor, std::string_view name) noexcept {
+    if (vendor == 0x1002 || affected(vendor, name)) return true;
+    if (vendor != 0x10de) return false;
+    if (name.starts_with("NVIDIA ")) name.remove_prefix(7);
+    if (!name.starts_with("GeForce RTX 50")) return false;
+    name.remove_prefix(14);
+    auto suffix = name.substr(0, name.find(' '));
+    if (suffix.ends_with("Ti")) suffix.remove_suffix(2);
+    else if (suffix.ends_with('D')) suffix.remove_suffix(1);
+    return suffix.size() == 2 && suffix[0] >= '1' && suffix[0] <= '9' && suffix[1] == '0';
+}
+
 // A limited CPU-visible aperture is not a full BAR. Only use the host twin
 // for that case, never in response to an unrelated allocation or driver error.
 constexpr bool host_twin(bool compatible, uint64_t bar, uint64_t local, bool cached_coherent, bool placed,

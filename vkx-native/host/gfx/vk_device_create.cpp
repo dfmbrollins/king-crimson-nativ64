@@ -1,4 +1,5 @@
 #include "gfx/radeon_fg.h"
+#include "gfx/rtx_compat.h"
 #include "gfx/wayland_game.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -1353,12 +1354,16 @@ bool VkDeviceContext::create_instance_and_device() {
     // VK_NV_device_diagnostic_checkpoints is opt-in via GFX_FAULT_CHECKPOINTS=1.
     bool device_fault_ext = false;
     VkPhysicalDeviceFaultFeaturesEXT fault_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    fault_vendor_binary_ = false;
     if (has_device_extension(phys_, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fault_feat};
         vkGetPhysicalDeviceFeatures2(phys_, &have);
         if (fault_feat.deviceFault == VK_TRUE) {
             device_fault_ext = true;
-            fault_feat.deviceFaultVendorBinary = VK_FALSE;
+            // The vendor binary is NVIDIA's GPU crash dump (Nsight Graphics opens it). Only with the RTX 30/40 probe:
+            // it costs driver-side tracking.
+            fault_vendor_binary_ = config_.fault.nv_diagnostics && fault_feat.deviceFaultVendorBinary == VK_TRUE;
+            fault_feat.deviceFaultVendorBinary = fault_vendor_binary_ ? VK_TRUE : VK_FALSE;
             fault_feat.pNext = f2.pNext;
             f2.pNext = &fault_feat;
             dev_exts.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
@@ -1368,6 +1373,29 @@ bool VkDeviceContext::create_instance_and_device() {
         config_.fault.checkpoints && has_device_extension(phys_, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (nv_checkpoints_ext)
         dev_exts.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    // RTX 30/40 probe: the driver's own diagnostics (automatic checkpoints, resource tracking, shader debug info and
+    // shader error reporting), which feed VK_EXT_device_fault and its vendor binary.
+    VkPhysicalDeviceDiagnosticsConfigFeaturesNV nv_diag_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV};
+    VkDeviceDiagnosticsConfigCreateInfoNV nv_diag_ci{VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV};
+    nv_diagnostics_enabled_ = false;
+    if (config_.fault.nv_diagnostics && has_device_extension(phys_, VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &nv_diag_feat};
+        vkGetPhysicalDeviceFeatures2(phys_, &have);
+        if (nv_diag_feat.diagnosticsConfig == VK_TRUE) {
+            nv_diag_feat.pNext = f2.pNext;
+            f2.pNext = &nv_diag_feat;
+            nv_diag_ci.flags = VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV |
+                               VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV |
+                               VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV |
+                               VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV;
+            dev_exts.push_back(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME);
+            nv_diagnostics_enabled_ = true;
+        }
+    }
+    if (config_.fault.nv_diagnostics)
+        DIAG_ALWAYS(gpu_device, "type=nv_diagnostics enabled=%d vendor_binary=%d", nv_diagnostics_enabled_,
+                    fault_vendor_binary_);
     VkPhysicalDeviceAddressBindingReportFeaturesEXT abr{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT};
     if (fault_diag && addr_messenger_ &&
@@ -1380,6 +1408,34 @@ bool VkDeviceContext::create_instance_and_device() {
             abr.pNext = f2.pNext;
             f2.pNext = &abr;
             dev_exts.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+        }
+    }
+
+    // ANR's portable kernels use 16-bit uniform storage. Its packed GeForce
+    // path also declares shared float atomics. Do not change other profiles.
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT anr_atomic{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+    if (config_.anr_worker) {
+        if (!rtx_compat::anr_supported(phys_props_.vendorID, phys_props_.deviceName)) {
+            DIAG(gpu_init_failed, "type=anr_unsupported_adapter");
+            return false;
+        }
+        const bool packed = phys_props_.vendorID == 0x10de;
+        if (packed && !has_device_extension(phys_, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME)) return false;
+        VkPhysicalDeviceVulkan11Features supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+                                                  packed ? &anr_atomic : nullptr};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &supported};
+        vkGetPhysicalDeviceFeatures2(phys_, &query);
+        if (!supported.uniformAndStorageBuffer16BitAccess || !f12.shaderFloat16 ||
+            (packed && (!anr_atomic.shaderSharedFloat32Atomics || !anr_atomic.shaderSharedFloat32AtomicAdd))) {
+            DIAG(gpu_init_failed, "type=anr_shader_features");
+            return false;
+        }
+        f11.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+        if (packed) {
+            anr_atomic = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT, f2.pNext};
+            anr_atomic.shaderSharedFloat32Atomics = anr_atomic.shaderSharedFloat32AtomicAdd = VK_TRUE;
+            f2.pNext = &anr_atomic;
+            dev_exts.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
         }
     }
 
@@ -1761,6 +1817,10 @@ bool VkDeviceContext::create_instance_and_device() {
     dci2.pQueueCreateInfos = families;
     dci2.enabledExtensionCount = uint32_t(dev_exts.size());
     dci2.ppEnabledExtensionNames = dev_exts.data();
+    if (nv_diagnostics_enabled_) {
+        nv_diag_ci.pNext = dci2.pNext;
+        dci2.pNext = &nv_diag_ci;
+    }
     VkResult create_r = vkCreateDevice(phys_, &dci2, nullptr, &device_);
     if (create_r == VK_ERROR_NOT_PERMITTED_KHR && try_high_prio) {
         for (uint32_t k = 0; k < fam_count; ++k)

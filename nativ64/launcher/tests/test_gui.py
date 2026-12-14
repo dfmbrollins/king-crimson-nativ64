@@ -45,59 +45,228 @@ class Window(TempHome):
         close_window(self.w)
         super().tearDown()
 
-    def test_save_import_discovers_on_open_previews_and_cancels_a_drive_scan(self):
+    def test_import_scans_both_phases_live_preview_keeps_selection_cancel_and_rescan(self):
         from nativ64_launcher.larp_saves import Hit
-        from nativ64_launcher.save_import_dialog import ImportDialog
+        older = Hit('Bottles', self.home / 'older', 3, 10)
+        newer = Hit('Proton 42', self.home / 'newer', 1, 100)
+        phases, threads = [], []
+        release = threading.Event()
 
-        entered = threading.Event()
-        newer, older = Path('/prefix/new'), Path('/prefix/old')
-        def discover(walk, progress, cancelled):
-            if walk:
-                entered.set()
+        def discover(walk, checked, cancelled):
+            threads.append(threading.current_thread())
+            phases.append(walk)
+            if not walk:
+                checked(str(self.home / 'known'))
+                yield older
+            elif len(phases) == 2:
+                checked(str(self.home / 'drive'))
+                while not cancelled() and not release.wait(.01):
+                    pass
+                if not cancelled():
+                    checked(str(self.home / 'drive/second'))
+                    yield older  # Found again on the drive, not a second set.
+                    yield newer
                 while not cancelled():
                     time.sleep(.005)
-            else:
-                yield Hit('Bottles', older, 3, 10)
-                yield Hit('Proton 42', newer, 1, 100)
 
         importer = Mock()
         importer.discover.side_effect = discover
-        threads = []
         results = iter([(True, 'Slot: would import'), (True, 'Slot: would overwrite'),
                         (False, 'Import failed; Backup: /save/copy')])
+
         def run(*args):
             threads.append(threading.current_thread())
             return next(results)
+
         importer.run.side_effect = run
-        dialog = ImportDialog(importer)
+        dialog = gui.ImportDialog(importer)
+        dialog.show()
         try:
-            self.assertTrue(pump(lambda: not dialog.scanning))
-            self.assertEqual(dialog.sources.count(), 2)
-            self.assertIsNone(dialog.sources.currentData())
-            self.assertFalse(dialog.preview.isEnabled())
-            dialog.sources.setCurrentIndex(dialog.sources.findData(str(newer)))
-            self.assertIn('Proton 42', dialog.sources.currentText())
-            self.assertFalse(dialog.apply.isEnabled())
+            self.assertTrue(pump(lambda: dialog.sources.count() == 1 and 'drive' in dialog.checking.text()))
+            self.assertEqual(phases, [False, True])
+            self.assertTrue(dialog.progress.isVisible())
+            self.assertEqual((dialog.progress.minimum(), dialog.progress.maximum()), (0, 0))
+            self.assertEqual(dialog.checking.text(), 'Checking ~/drive…')
+            self.assertEqual(dialog.counts.text(), '2 folders checked, 1 save set found')
+            self.assertTrue(dialog.sources.isEnabled())
+            self.assertFalse(dialog.rescan.isEnabled())
+            self.assertEqual(dialog.sources.currentData(), str(older.path))
+            self.assertTrue(dialog.preview.isEnabled())
             dialog.preview.click()
-            self.assertTrue(pump(lambda: not dialog.scanning))
+            self.assertTrue(pump(dialog.apply.isEnabled))
+            self.assertTrue(dialog.scanning)
+            importer.run.assert_called_with(older.path, True, False, None, ANY)
+            release.set()
+            self.assertTrue(pump(lambda: dialog.sources.count() == 2))
+            self.assertEqual(dialog.sources.itemData(0), str(newer.path))
+            self.assertEqual(dialog.sources.currentData(), str(older.path))
+            self.assertEqual(dialog.counts.text(), '3 folders checked, 2 save sets found')
             self.assertTrue(dialog.apply.isEnabled())
-            importer.run.assert_called_with(newer, True, False, None, ANY)
+            dialog.stop.click()
+            self.assertTrue(pump(lambda: not dialog.scanning))
+            self.assertFalse(dialog.progress.isVisible())
+            self.assertEqual(dialog.sources.count(), 2)
+            self.assertTrue(dialog.apply.isEnabled())
+            self.assertIn('would import', dialog.report.toPlainText())
             dialog.overwrite.click()
             self.assertFalse(dialog.apply.isEnabled())
             dialog.preview.click()
-            self.assertTrue(pump(lambda: not dialog.scanning))
+            self.assertTrue(pump(dialog.apply.isEnabled))
             dialog.apply.click()
             self.assertTrue(pump(lambda: not dialog.scanning))
-            importer.run.assert_called_with(newer, False, True, None, ANY)
-            self.assertEqual(len(threads), 3)
-            self.assertNotIn(threading.current_thread(), threads)
+            importer.run.assert_called_with(older.path, False, True, None, ANY)
             self.assertIn('Import failed', dialog.status.text())
             self.assertIn('Backup:', dialog.report.toPlainText())
-            dialog.deep.click()
-            self.assertTrue(entered.wait(2))
+            self.assertEqual(dialog.rescan.text(), 'Scan again')
+            dialog.rescan.click()
+            self.assertTrue(pump(lambda: not dialog.scanning))
+            self.assertEqual(phases, [False, True, False, True])
+            self.assertEqual(dialog.sources.count(), 1)
+            self.assertEqual(dialog.sources.currentData(), str(older.path))
+            self.assertEqual(dialog.counts.text(), '1 folder checked, 1 save set found')
+            self.assertNotIn(threading.current_thread(), threads)
+        finally:
+            dialog.request_cancel()
+            release.set()
+            pump(lambda: not dialog.scanning)
+            close_window(dialog)
+
+    def test_import_cancel_in_known_phase_keeps_hits_and_skips_drive_walk(self):
+        from nativ64_launcher.larp_saves import Hit
+        importer = Mock()
+
+        def discover(walk, checked, cancelled):
+            yield Hit('Wine', self.home / 'prefix', 1, 20)
+            while not cancelled():
+                time.sleep(.005)
+            raise ValueError('Cancelled')
+
+        importer.discover.side_effect = discover
+        dialog = gui.ImportDialog(importer)
+        try:
+            self.assertTrue(pump(lambda: dialog.sources.count() == 1))
             dialog.stop.click()
             self.assertTrue(pump(lambda: not dialog.scanning))
+            self.assertEqual(importer.discover.call_count, 1)
             self.assertIn('cancelled', dialog.status.text())
+            self.assertTrue(dialog.preview.isEnabled())
+            self.assertEqual(dialog.sources.currentData(), str(self.home / 'prefix'))
+        finally:
+            dialog.request_cancel()
+            pump(lambda: not dialog.scanning)
+            close_window(dialog)
+
+    def test_apply_during_drive_scan_stops_search_before_install(self):
+        from nativ64_launcher.larp_saves import Hit
+        importer = Mock()
+        stopped = threading.Event()
+
+        def discover(walk, checked, cancelled):
+            if not walk:
+                yield Hit('Wine', self.home / 'prefix', 1, 20)
+            else:
+                while not cancelled():
+                    time.sleep(.005)
+                stopped.set()
+
+        def run(source, preview, overwrite, config, cancelled):
+            if preview:
+                return True, 'Slot: would import'
+            return stopped.is_set() and not cancelled(), 'Slot: imported'
+
+        importer.discover.side_effect = discover
+        importer.run.side_effect = run
+        dialog = gui.ImportDialog(importer)
+        try:
+            self.assertTrue(pump(lambda: dialog.sources.count() == 1))
+            dialog.sources.setCurrentIndex(0)
+            dialog.preview.click()
+            self.assertTrue(pump(dialog.apply.isEnabled))
+            dialog.apply.click()
+            self.assertTrue(pump(lambda: not dialog.scanning))
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(dialog.status.text(), 'Import finished')
+        finally:
+            dialog.request_cancel()
+            pump(lambda: not dialog.scanning)
+            close_window(dialog)
+
+    def test_choose_folder_interrupts_automatic_scan_without_losing_live_hits(self):
+        from nativ64_launcher.larp_saves import Hit
+        importer = Mock()
+        selected = self.root / 'picked'
+        ended = threading.Event()
+
+        def discover(walk, progress, cancelled, folder=None):
+            if folder:
+                if not ended.is_set() or cancelled():
+                    raise ValueError('Previous walk still active')
+                yield Hit('Chosen folder', folder, 2, 10)
+            elif walk:
+                while not cancelled():
+                    time.sleep(.005)
+                ended.set()
+            else:
+                yield Hit('Wine', self.home / 'prefix', 1, 100)
+
+        importer.discover.side_effect = discover
+        dialog = gui.ImportDialog(importer)
+        try:
+            self.assertTrue(pump(lambda: dialog.sources.count() == 1 and importer.discover.call_count == 2))
+            with patch.object(QtWidgets.QFileDialog, 'getExistingDirectory', return_value=str(selected)):
+                dialog.browse.click()
+            self.assertTrue(pump(lambda: not dialog.scanning))
+            self.assertEqual(dialog.sources.count(), 2)
+            self.assertEqual(dialog.sources.currentData(), str(selected))
+            self.assertTrue(dialog.preview.isEnabled())
+        finally:
+            dialog.request_cancel()
+            pump(lambda: not dialog.scanning)
+            close_window(dialog)
+
+    def test_browse_prefix_inspects_sources_and_selects_only_match_without_id_box(self):
+        from nativ64_launcher.larp_saves import Hit
+        importer = Mock()
+        folder = self.root / 'prefix'
+        hit = Hit('Chosen folder', folder / 'data/title/saves', 2, 200)
+        importer.discover.side_effect = [[], [], [hit]]
+        dialog = gui.ImportDialog(importer)
+        try:
+            self.assertTrue(pump(lambda: not dialog.scanning))
+            self.assertIn('No saves found', dialog.status.text())
+            self.assertIn('mounted drives', dialog.status.text())
+            self.assertIn('Choose folder', dialog.status.text())
+            self.assertFalse(any(not w.isReadOnly() for w in dialog.findChildren(QtWidgets.QPlainTextEdit)))
+            with patch.object(QtWidgets.QFileDialog, 'getExistingDirectory', return_value=str(folder)):
+                dialog.browse.click()
+            self.assertTrue(pump(lambda: not dialog.scanning))
+            self.assertEqual(importer.discover.call_args.kwargs['folder'], folder)
+            self.assertEqual(dialog.sources.currentData(), str(hit.path))
+            self.assertIn('2 saves', dialog.sources.currentText())
+            dialog._result(True, True, 'Slot: skipped (exists)')
+            self.assertIn('Nothing to import', dialog.status.text())
+            self.assertTrue(dialog.preview.isEnabled())
+            self.assertFalse(dialog.apply.isEnabled())
+        finally:
+            close_window(dialog)
+
+    def test_export_dialog_selects_zip_or_larp_destination(self):
+        exporter = Mock()
+        exporter.run.return_value = 'Exported 2 saves'
+        dialog = gui.ExportDialog(exporter, self.w)
+        try:
+            with patch.object(QtWidgets.QFileDialog, 'getSaveFileName', return_value=(str(self.root / 'test'), '')):
+                dialog.portable.click()
+            self.assertTrue(pump(lambda: not dialog.scanning))
+            exporter.run.assert_called_with(self.root / 'test.zip', True, ANY, family='larp')
+            self.assertIn('Exported 2 saves', dialog.status.text())
+            self.assertEqual(dialog.family.count(), 3)
+            for family in ('larp', 'Victory', 'VictoryX'):
+                dialog.family.setCurrentIndex(dialog.family.findData(family))
+                with patch.object(QtWidgets.QFileDialog, 'getExistingDirectory', return_value=str(self.root)):
+                    dialog.folder.click()
+                self.assertTrue(pump(lambda: not dialog.scanning))
+                exporter.run.assert_called_with(self.root, False, ANY, family=family)
         finally:
             close_window(dialog)
 
@@ -150,7 +319,7 @@ class Window(TempHome):
                     self.assertGreaterEqual(b.width(), b.sizeHint().width(), (nav.tabText(i), b.text()))
 
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.5.6")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.6.0")
 
     def test_choose_game_folder_writes_config_and_rechecks(self):
         game = self.root / "picked"

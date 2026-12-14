@@ -1,4 +1,5 @@
 #include "gfx/radeon_fg.h"
+#include "gfx/anr_fg.h"
 #include "gfx/rtx_compat.h"
 #include "gfx/wayland_game.h"
 #include "diag/diag.h"
@@ -135,6 +136,7 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
     gpu_memory_.slot2_checking().set_desc_image_resolver(&VkDeviceContext::resolve_slot2_desc_image_cb, this);
     render_sanity_sentinel_.configure(this, checking_mode());
     batch_exclusion_seen.store(false, std::memory_order_relaxed);
+    held_indirect_scaled_seen.store(false, std::memory_order_relaxed);
     cs_inst_.override_flag.store(config_.diag.no_compute_batch ? 0 : -1, std::memory_order_relaxed);
     if (config_.diag.indirect_sentinel &&
         !indirect_sentinel_.init(*this, config_.diag.indirect_sentinel_max_groups,
@@ -146,6 +148,12 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
         DIAG_ALWAYS(gpu_device, "type=recording_probe reemit=0x%03x late_reset=%d compute_batch=%d indirect_sentinel=%d",
                     config_.diag.draw_reemit, config_.diag.late_draw_reset, instance_compute_runs_enabled(),
                     indirect_sentinel_.enabled());
+    if (config_.diag.compute_reemit || config_.diag.null_table_zero_span || config_.diag.push_history ||
+        config_.fault.nv_diagnostics || config_.diag.proven_paths)
+        DIAG_ALWAYS(gpu_device, "type=push_probes proven_paths=%d native_ssbo=%d compute_reemit=%d "
+                    "null_table_zero_span=%d push_history=%d nv_diagnostics=%d", config_.diag.proven_paths,
+                    native_buffer_caps().supports_native_ssbo(), config_.diag.compute_reemit,
+                    config_.diag.null_table_zero_span, config_.diag.push_history, nv_diagnostics_enabled_);
     if (config_.diag.indirect_guard || config_.diag.descriptor_guard || config_.diag.heap_watch ||
         config_.rt.no_update_compaction || config_.diag.no_batch_shader)
         DIAG_ALWAYS(gpu_device, "type=dispatch_controls guard=%d descriptor_guard=%d heap_watch=%d "
@@ -546,7 +554,7 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
                 dlss_fg_multi_frame_count_max_ = radeon_fg_->max_generated();
                 DIAG_ALWAYS(gpu_device, "type=radeon_dlssg multiplier=2 pacing=software");
             }
-        } else if (config_.motion_fg && !config_.intel_fg) {
+        } else if (config_.motion_fg && !config_.intel_fg && !config_.anr_worker) {
             dlss_fg_active_ = true;
             dlss_fg_multi_frame_count_ = dlss_fg_multi_frame_count_max_ = 1;
             DIAG_ALWAYS(gpu_device, "type=%s multiplier=2 pacing=software", config_.amd_fg ? "amd_fg" : "motion_fg");
@@ -557,6 +565,26 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
     if (config_.dlss_sr_mode != DlssSrMode::Off || config_.dlss_fg_mode != DlssFgMode::Off || config_.dlss_nr) {
         init_ngx_dlss();
         mark("NGX DLSS");
+    }
+    if (config_.anr_worker && !dlss_sr_active_) {
+        std::fprintf(stderr, "vkx: ANR FG requires an active upscaler\n");
+        shutdown();
+        return false;
+    }
+    if (config_.anr_worker) {
+        std::string why;
+        auto anr = start_anr(config_.anr_worker, instance_, phys_, device_, why);
+        if (!anr || anr->maximum < config_.anr_generated) {
+            std::fprintf(stderr, "vkx: ANR FG unavailable: %s\n", anr ? "unsupported multiplier" : why.c_str());
+            shutdown();
+            return false;
+        }
+        radeon_fg_ = RadeonFgRuntime::from_anr(std::move(anr), device_, vkCmdPipelineBarrier);
+        dlss_fg_active_ = true;
+        dlss_fg_multi_frame_count_ = config_.anr_generated;
+        dlss_fg_multi_frame_count_max_ = radeon_fg_->max_generated();
+        DIAG_ALWAYS(gpu_device, "type=anr_fg multiplier=%u pacing=%s", config_.anr_generated + 1,
+                    config_.display.fg_pacing ? "software" : "off");
     }
     if (config_.intel_fg && dlss_sr_active_) {
         dlss_fg_active_ = true;
@@ -917,6 +945,7 @@ void VkDeviceContext::shutdown() {
         destroy_nr_resources();
         destroy_rt_local_shadow_unpack_resources();
         present_->perf_hud_draw.destroy(*this);
+        present_->interface_snapshot.reset();
         present_->interface_plane_draw.destroy(*this);
         destroy_present_ring();
         destroy_swapchain();

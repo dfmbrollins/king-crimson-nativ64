@@ -150,6 +150,7 @@ static DISPATCH: Mutex<()> = Mutex::new(());
 /// The existing render-phase creation hook brackets session startup. Don't
 /// admit picks again until a reader *after* creation publishes a player.
 pub(crate) fn session_loading(loading: bool) {
+    if loading { script::session_started(); }
     if !PLACED.load(Ordering::Acquire) { return; }
     let dispatch = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();

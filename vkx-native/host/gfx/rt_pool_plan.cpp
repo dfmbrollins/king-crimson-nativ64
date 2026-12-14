@@ -24,6 +24,8 @@ inline bool sub_schedules_conflict(const RtPlanInput& a, const RtPlanInput& b,
     for (const RtPlanSubSchedule& sched : sub_schedules) {
         const bool a_carried = a.first_phase < sched.entry_phase && a.last_phase >= sched.entry_phase;
         const bool b_carried = b.first_phase < sched.entry_phase && b.last_phase >= sched.entry_phase;
+        if (sched.carried_keep_contents && (a_carried || b_carried))
+            return true;
         if (a_carried && overlaps_any_range(b, sched.active_ranges))
             return true;
         if (b_carried && overlaps_any_range(a, sched.active_ranges))

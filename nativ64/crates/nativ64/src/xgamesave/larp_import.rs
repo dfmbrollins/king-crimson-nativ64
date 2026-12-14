@@ -1,10 +1,10 @@
-//! Read upstream larp saves without migrating, repairing or pruning the source.
+//! Convert between native and upstream larp saves without changing the source.
 //! Conversion can only write to a new staging directory. The launcher owns the
 //! backup and installation of staged files into the live save folder.
 use super::{bad, commit, container_path, provider_path, valid_container_name, Source, QUOTA};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -27,18 +27,26 @@ fn decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok().filter(|s| !s.contains('\0'))
 }
 
+fn upstream_escape(name: &str, limit: usize) -> String {
+    let mut text = String::new();
+    for b in name.bytes() {
+        if text.len() >= limit {
+            break;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
+            text.push(b as char);
+        } else {
+            text.push_str(&format!("%{b:02X}"));
+        }
+    }
+    text
+}
+
 fn upstream_folder(name: &str) -> String {
-    let mut prefix = String::new();
+    let mut prefix = upstream_escape(name, 100);
     let mut hash = 0xcbf29ce484222325u64;
     for b in name.bytes() {
         hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
-        if prefix.len() < 100 {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
-                prefix.push(b as char);
-            } else {
-                prefix.push_str(&format!("%{b:02X}"));
-            }
-        }
     }
     prefix.truncate(100);
     format!("{prefix}~{hash:016x}")
@@ -450,27 +458,31 @@ fn target_provider(source: &str, opts: &Options, only_source: bool) -> io::Resul
     if is_default {
         return Err(need_choice());
     }
+    // A named Windows provider already carries its ID. Use the spelling from
+    // the game for its own GUID, or the unique existing native spelling.
+    if let Some(own) = opts.configs.iter().find_map(|s| s.strip_prefix("default=")) {
+        if own.eq_ignore_ascii_case(source) {
+            return checked(own);
+        }
+    }
     let candidate = checked(source)?;
-    let mut exact = false;
+    let mut existing = None;
     if let Some(native) = opts.native {
         let user = native.join(format!("{:016X}", crate::xuser::XUID));
         if user.try_exists()? {
             for (folder, _) in dirs(&user)? {
-                if super::unescape(&folder)
-                    .is_some_and(|id| id.eq_ignore_ascii_case(source.as_bytes()))
+                if let Some(id) =
+                    super::unescape(&folder).filter(|id| id.eq_ignore_ascii_case(source.as_bytes()))
                 {
-                    if candidate.file_name() != Some(folder.as_ref()) {
+                    if existing.is_some() {
                         return Err(need_choice());
                     }
-                    exact = true;
+                    existing = Some(provider_path(Path::new(""), Some(&id)));
                 }
             }
         }
     }
-    if exact || !source.chars().any(|c| c.is_alphabetic()) {
-        return Ok(candidate);
-    }
-    Err(need_choice())
+    Ok(existing.unwrap_or(candidate))
 }
 
 // Use payload sizes from the native reader, not the length of the encoded file.
@@ -528,7 +540,9 @@ fn convert(
     let saves = saves.canonicalize()?;
     if id.len() != 8
         || !id.bytes().all(|b| b.is_ascii_hexdigit())
-        || saves.file_name().is_none_or(|n| n != "saves")
+        || saves
+            .file_name()
+            .is_none_or(|n| !n.eq_ignore_ascii_case("saves"))
         || !saves
             .parent()
             .and_then(Path::file_name)
@@ -640,6 +654,162 @@ fn convert(
         }
     }
     Ok(out)
+}
+
+// Write only the committed v1 layout. Names in the manifest are data, never
+// path components. The launcher publishes the entire staging tree at once.
+fn write_version(root: &Path, dir: &Path, mut file: File, c: &super::Contents) -> io::Result<()> {
+    let mut manifest = Vec::new();
+    let mut field = |bytes: &[u8]| -> io::Result<()> {
+        if bytes.contains(&0)
+            || std::str::from_utf8(bytes).is_err()
+            || bytes.len() > 1 << 20
+            || manifest.len() + 4 + bytes.len() > MANIFEST_LIMIT as usize
+        {
+            return Err(bad("save names cannot be represented in a larp manifest"));
+        }
+        manifest.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        manifest.extend_from_slice(bytes);
+        Ok(())
+    };
+    field(c.name.as_bytes())?;
+    field(c.display.as_bytes())?;
+    super::make_dirs(root, dir)?;
+    let version = dir.join("v1");
+    fs::create_dir(&version)?;
+    let modified = file.metadata()?.modified()?;
+    for (i, blob) in c.blobs.iter().enumerate() {
+        field(&blob.name)?;
+        let mut out = File::create_new(version.join(i.to_string()))?;
+        file.seek(SeekFrom::Start(blob.offset))?;
+        if io::copy(&mut (&mut file).take(blob.size), &mut out)? != blob.size {
+            return Err(bad("short native save"));
+        }
+        out.sync_all()?;
+    }
+    let mut out = File::create_new(version.join("manifest"))?;
+    out.write_all(&manifest)?;
+    out.set_modified(modified)?;
+    out.sync_all()?;
+    super::sync_dir(&version)?;
+    super::sync_dir(dir)
+}
+
+fn export(id: &str, native: &Path, stage: &Path) -> io::Result<usize> {
+    if id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad("invalid title ID"));
+    }
+    let native = native.canonicalize()?;
+    if stage
+        .parent()
+        .ok_or_else(|| bad("missing staging parent"))?
+        .canonicalize()?
+        .starts_with(&native)
+    {
+        return Err(bad("staging inside native saves"));
+    }
+    let xuid = format!("{:016X}", crate::xuser::XUID);
+    let user = native.join(&xuid);
+    let tree = Tree {
+        root: &native,
+        exclude: None,
+        device: Some(native.metadata()?.dev()),
+    };
+    if !tree.directory(&user)? {
+        return Err(bad("not a native user directory"));
+    }
+    fs::create_dir(stage)?;
+    let own = format!("00000000-0000-0000-0000-0000{}", id.to_ascii_lowercase());
+    let mut providers = HashSet::new();
+    let mut count = 0;
+    for entry in fs::read_dir(&user)? {
+        let provider = entry?.path();
+        if !tree.directory(&provider)? {
+            continue;
+        }
+        let name = provider
+            .file_name()
+            .unwrap()
+            .to_str()
+            .ok_or_else(|| bad("invalid provider"))?;
+        // All upstream providers use the caller's exact SCID. Only an absent
+        // or empty ID opens `default`; the game's zero-GUID ID is not empty.
+        let config = if name == "~none" {
+            "default".to_owned()
+        } else {
+            let bytes = super::unescape(name).ok_or_else(|| bad("invalid provider"))?;
+            let id = String::from_utf8(bytes).map_err(|_| bad("invalid provider ID"))?;
+            let encoded = upstream_escape(&id, 256);
+            if id.contains('\0') || encoded.len() > 255 || super::escape(id.as_bytes()) != name {
+                return Err(bad("unsupported native provider ID"));
+            }
+            encoded
+        };
+        // A normal import maps default to the title ID. Do not publish a
+        // pair that would merge those providers on its way back.
+        let alias = if config.eq_ignore_ascii_case("default") {
+            &own
+        } else {
+            &config
+        };
+        let mut pending = vec![provider.clone()];
+        let mut usage = 0;
+        let mut first = true;
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|s| s == super::LEVEL) {
+                    if !tree.directory(&path)?
+                        || path.strip_prefix(&provider).unwrap().components().count() > 3
+                    {
+                        return Err(bad("invalid native save directory"));
+                    }
+                    pending.push(path);
+                    continue;
+                }
+                if !path.extension().is_some_and(|s| s == super::SAVED) {
+                    continue;
+                }
+                let file = tree.regular(&path)?;
+                let c = super::contents_from_file(file.try_clone()?)?;
+                if !valid_container_name(c.name.as_bytes())
+                    || container_path(&provider, &c.name) != path
+                    || c.blobs.windows(2).any(|pair| pair[0].name >= pair[1].name)
+                {
+                    return Err(bad("invalid native container name, path or blob table"));
+                }
+                usage += c.size();
+                if usage > QUOTA {
+                    return Err(bad("native provider exceeds quota"));
+                }
+                if first && !providers.insert(alias.to_ascii_lowercase()) {
+                    return Err(bad("native providers overlap on Windows; use ZIP instead"));
+                }
+                first = false;
+                let out = stage
+                    .join(&xuid)
+                    .join(&config)
+                    .join(upstream_folder(&c.name));
+                write_version(stage, &out, file, &c)?;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return Err(bad("no native saves to export"));
+    }
+    Ok(count)
+}
+
+pub fn export_args(args: &[String]) -> io::Result<()> {
+    let [id, native, flag, stage] = args else {
+        return Err(bad("expected TITLEID NATIVE --stage DIR"));
+    };
+    if flag != "--stage" {
+        return Err(bad("expected --stage"));
+    }
+    let count = export(id, Path::new(native), Path::new(stage))?;
+    writeln!(io::stdout(), "larp-export-2 {count}")
 }
 
 /// Private launcher protocol: header then NUL-terminated fields. Names may contain newlines.
@@ -855,7 +1025,12 @@ mod tests {
         fs::create_dir_all(tmp.join(provider.parent().unwrap()).join("~none")).unwrap();
         assert!(target_provider("default", &opts, false).is_err());
         assert_eq!(target_provider(id, &opts, false).unwrap(), provider);
-        assert!(target_provider(&id.to_uppercase(), &opts, false).is_err());
+        assert_eq!(
+            target_provider(&id.to_uppercase(), &opts, false).unwrap(),
+            provider
+        );
+        fs::create_dir_all(provider_path(&tmp, Some(id.to_uppercase().as_bytes()))).unwrap();
+        assert!(target_provider(id, &opts, false).is_err());
         opts.configs = vec![id];
         assert_eq!(
             target_provider(&id.to_uppercase(), &opts, false).unwrap(),
@@ -873,6 +1048,113 @@ mod tests {
                 provider_path(Path::new(""), Some(native.as_bytes()))
             );
         }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn export_then_import_preserves_native_files_and_manifest_time() {
+        let tmp = std::env::temp_dir().join(format!("larp-export-{}", std::process::id()));
+        let native = tmp.join("native");
+        let own = "00000000-0000-0000-0000-0000abcd1234";
+        let mut files = vec![];
+        let time = UNIX_EPOCH + std::time::Duration::new(1_234_567, 333);
+        fs::create_dir_all(&native).unwrap();
+        for (config, name) in [
+            (own, "Slot.One".to_owned()),
+            ("Sc.Id", format!("Dir/{}", "A".repeat(125))),
+        ] {
+            let rel = container_path(
+                &provider_path(Path::new(""), Some(config.as_bytes())),
+                &name,
+            );
+            let dest = native.join(&rel);
+            commit(
+                &native,
+                &dest,
+                &name,
+                "Display ☂",
+                &[
+                    (b"B.l/ob", Source::New(b"\xff\x00")),
+                    (b"empty", Source::New(b"")),
+                ],
+                None,
+            )
+            .unwrap();
+            File::open(&dest).unwrap().set_modified(time).unwrap();
+            files.push(rel);
+        }
+        let upstream = tmp.join("abcd1234/saves");
+        fs::create_dir(upstream.parent().unwrap()).unwrap();
+        assert_eq!(export("ABCD1234", &native, &upstream).unwrap(), 2);
+        assert!(export("ABCD1234", &native, &upstream).is_err());
+        let user = upstream.join("0009000000000001");
+        assert!(user.join("Sc%2EId").is_dir());
+        assert!(!user.join("default").exists());
+        let folder = user.join(own).join(upstream_folder("Slot.One")).join("v1");
+        assert_eq!(fs::read(folder.join("0")).unwrap(), b"\xff\x00");
+        assert_eq!(fs::read(folder.join("1")).unwrap(), b"");
+        let restored = tmp.join("restored");
+        let mapping = format!("default={own}");
+        let opts = Options {
+            configs: vec![&mapping],
+            ..Default::default()
+        };
+        assert_eq!(
+            target_provider(&own.to_ascii_uppercase(), &opts, false).unwrap(),
+            files[0].parent().unwrap()
+        );
+        let rows = convert("ABCD1234", &upstream, Some(&restored), &opts).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.result.is_ok()));
+        for rel in files {
+            assert_eq!(
+                fs::read(native.join(&rel)).unwrap(),
+                fs::read(restored.join(&rel)).unwrap()
+            );
+            assert_eq!(
+                restored.join(&rel).metadata().unwrap().modified().unwrap(),
+                time
+            );
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn export_uses_default_for_a_missing_configuration() {
+        let tmp = std::env::temp_dir().join(format!("larp-export-none-{}", std::process::id()));
+        let native = tmp.join("native");
+        fs::create_dir_all(&native).unwrap();
+        let path = provider_path(&native, None).join("slot.sav");
+        commit(&native, &path, "slot", "", &[], None).unwrap();
+        let stage = tmp.join("saves");
+        assert_eq!(export("12345678", &native, &stage).unwrap(), 1);
+        assert!(stage
+            .join("0009000000000001/default")
+            .join(upstream_folder("slot"))
+            .join("v1/manifest")
+            .is_file());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn export_rejects_bad_files_aliases_and_windows_collisions() {
+        let tmp = std::env::temp_dir().join(format!("larp-export-errors-{}", std::process::id()));
+        let native = tmp.join("native");
+        let dir = provider_path(&native, None);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slot.sav");
+        fs::write(&path, b"broken").unwrap();
+        assert!(export("12345678", &native, &tmp.join("broken")).is_err());
+        assert!(export("12345678", &native, &native.join("nested")).is_err());
+        fs::remove_file(&path).unwrap();
+        let other =
+            provider_path(&native, Some(b"00000000-0000-0000-0000-000012345678")).join("slot.sav");
+        commit(&native, &other, "slot", "", &[], None).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(export("12345678", &native, &tmp.join("linked")).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::copy(&other, &path).unwrap();
+        assert!(export("12345678", &native, &tmp.join("collision")).is_err());
         fs::remove_dir_all(tmp).unwrap();
     }
 

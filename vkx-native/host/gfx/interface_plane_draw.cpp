@@ -22,8 +22,9 @@ struct Push {
     float tap[2];
     uint32_t encoding;
     float white;
+    uint32_t generating;
 };
-static_assert(sizeof(Push) == 48);
+static_assert(sizeof(Push) == 52);
 
 VkImageMemoryBarrier2 barrier(VkImage image, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 src_stage,
                               VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
@@ -303,6 +304,7 @@ bool InterfacePlaneDraw::record(VkDeviceContext& ctx, VkCommandBuffer cmd, const
     push.tap[1] = shrunk ? 0.25f * pixel_v : 0.0f;
     push.encoding = uint32_t(target.encoding);
     push.white = target.white;
+    push.generating = plane.generating;
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
     const VkDescriptorImageInfo image{VK_NULL_HANDLE, plane.view, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};

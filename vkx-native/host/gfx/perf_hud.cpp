@@ -539,7 +539,9 @@ void PerfHud::layout(PerfHudLevel level, uint32_t width, uint32_t height) {
             }
             if (st.frame_gen > 1) {
                 std::snprintf(buf, sizeof buf, "%u\xc3\x97", st.frame_gen);
-                line("Frame Gen", buf, short_number(s.rendered_fps) + " FPS rendered");
+                std::string how = st.frame_gen_name;
+                how += (how.empty() ? "" : " \xc2\xb7 ") + short_number(s.rendered_fps) + " FPS rendered";
+                line("Frame Gen", buf, how);
             }
         }
         if (st.vram_used || st.ram_used) {

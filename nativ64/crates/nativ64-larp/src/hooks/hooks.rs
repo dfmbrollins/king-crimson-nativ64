@@ -852,10 +852,12 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     install_session_boundary(blake3_hex, base, phases_created);
 }
 
-pub(super) fn vkx_cheats(blake3_hex: &str, base: usize, digest: [u8; 32]) {
+/// The cheat hooks under vkx: with `menu` the Cheats page too, without it only the script tick
+/// a start weather needs (`NATIV64_WEATHER`).
+pub(super) fn vkx_cheats(blake3_hex: &str, base: usize, digest: [u8; 32], menu: bool) {
     install_session_boundary(blake3_hex, base, vkx_session_created);
     if SESSION_BOUNDARY.load(Ordering::Acquire) {
-        larp_hle::cheats::switch_on();
+        if menu { larp_hle::cheats::switch_on(); }
         cheats(blake3_hex, base, Some(digest));
     }
 }

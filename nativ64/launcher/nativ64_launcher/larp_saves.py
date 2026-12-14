@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import os
-from itertools import chain
 from contextlib import ExitStack
 import re
 import subprocess
@@ -20,6 +19,22 @@ from .core import larp_binary
 
 
 PROTOCOL = 'larp-import-4'
+
+# All three use the same XGameSave containers. VictoryX's launcher keeps
+# its game data apart from the standalone runtime's earlier store.
+FAMILY_PATHS = {'larp': ('larp', 'data'), 'Victory': ('victory', 'data'),
+                'VictoryX': ('VictoryX', 'game', 'data')}
+DATA_PATHS = (*FAMILY_PATHS.items(), ('VictoryX', ('VictoryX', 'data')))
+DATA_ENV = {f'{family.upper()}_DATA_DIR': family for family in FAMILY_PATHS}
+SHARED_FORMAT = ' / '.join(FAMILY_PATHS)
+
+
+def data_family(data):
+    parts = tuple(p.lower() for p in data.parts[-3:])
+    for family, suffix in DATA_PATHS:
+        if parts[-len(suffix):] == tuple(p.lower() for p in suffix):
+            return family
+    return None
 
 
 @dataclass(frozen=True)
@@ -59,10 +74,13 @@ class Hit:
     count: int
     newest: int
     problems: tuple = ()
+    family: str = SHARED_FORMAT
 
     def description(self):
-        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.newest)) if self.count else 'no readable saves'
-        return f'{self.kind} | {self.count} containers | {stamp} | {self.path}' + ''.join(f'\n{p}' for p in self.problems)
+        unit = 'save' if self.count == 1 else 'saves'
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.newest))
+        summary = f'{self.count} {unit} | Newest: {stamp}' if self.count else 'No readable saves'
+        return f'{self.family} | {self.kind} | {summary} | {self.path}' + ''.join(f'\n{p}' for p in self.problems)
 
 
 def check_cancel(cancelled):
@@ -77,35 +95,76 @@ def children(path, cancelled):
         return
 
 
+def matching(parent, name, cancelled):
+    # Windows path spelling can differ on a case-sensitive Linux filesystem.
+    for child in children(parent, cancelled):
+        if child.name.lower() == name.lower() and child.is_dir():
+            yield child
+
+
+def matching_path(base, parts, cancelled):
+    if not parts:
+        yield base
+        return
+    for child in matching(base, parts[0], cancelled):
+        yield from matching_path(child, parts[1:], cancelled)
+
+
+def family_data(base, cancelled):
+    # Enumerate each cache or AppData root just once, even on a large prefix.
+    for child in children(base, cancelled):
+        for _, parts in DATA_PATHS:
+            if child.name.lower() == parts[0].lower():
+                yield from matching_path(child, parts[1:], cancelled)
+
+
 def prefix_data(prefix, cancelled):
-    for user in children(prefix / 'drive_c/users', cancelled):
-        yield user / 'AppData/Local/larp/data'
+    for base in (prefix, prefix / 'pfx'):
+        for user in children(base / 'drive_c/users', cancelled):
+            for local in matching_path(user, ('AppData', 'Local'), cancelled):
+                yield from family_data(local, cancelled)
 
 
 def title_dirs(data, title, cancelled):
-    for d in children(data, cancelled):
-        if d.name.upper() == title and (d / 'saves').is_dir():
-            yield d / 'saves'
+    for d in matching(data, title, cancelled):
+        yield from matching(d, 'saves', cancelled)
+
+
+def resolve_all(src, title, cancelled=lambda: False):
+    src = src.expanduser().resolve(strict=True)
+    if src.name.lower() == 'saves' and re.fullmatch('[0-9a-fA-F]{8}', src.parent.name):
+        if src.parent.name.upper() != title:
+            raise ValueError(f'Wrong title ID {src.parent.name}; expected {title}')
+        return [src]
+    hits = set()
+    for p in matching(src, 'saves', cancelled):
+        if re.fullmatch('[0-9a-fA-F]{8}', src.name) and src.name.upper() != title:
+            raise ValueError(f'Wrong title ID {src.name}; expected {title}')
+        if src.name.upper() == title:
+            hits.add(p.resolve())
+    stores = [src, *matching(src, 'data', cancelled), *prefix_data(src, cancelled)]
+    if src.name.lower() == 'victoryx':
+        stores.extend(matching_path(src, ('game', 'data'), cancelled))
+    for data in stores:
+        hits.update(p.resolve() for p in title_dirs(data, title, cancelled))
+    if not hits:
+        raise ValueError(f'No saves for this game under {src}. Choose a prefix, build folder or save folder.')
+    return sorted(hits)
 
 
 def resolve(src, title, cancelled=lambda: False):
-    src = src.expanduser().resolve(strict=True)
-    if src.name == 'saves' or re.fullmatch('[0-9a-fA-F]{8}', src.name) and (src / 'saves').is_dir():
-        p = src if src.name == 'saves' else src / 'saves'
-        if p.parent.name.upper() != title:
-            raise ValueError(f'Wrong title ID {p.parent.name}; expected {title}')
-        if p.is_dir():
-            return p
-    hits = {p.resolve() for d in chain((src, src / 'data'), prefix_data(src, cancelled)) for p in title_dirs(d, title, cancelled)}
-    if len(hits) != 1:
-        if hits:
-            raise ValueError('Multiple users; choose a saves folder:\n' + '\n'.join(map(str, sorted(hits))))
-        raise ValueError(f'No {title}/saves under {src}; check the title ID and folder')
-    return hits.pop()
+    hits = resolve_all(src, title, cancelled)
+    if len(hits) > 1:
+        raise ValueError('Multiple users or builds; choose a saves folder:\n' + '\n'.join(map(str, hits)))
+    return hits[0]
 
 
-def libraries(home):
-    roots = [home / '.steam/steam', home / '.local/share/Steam']
+def libraries(home, data_home=None):
+    roots = [home / '.steam/steam', home / '.steam/root', home / '.local/share/Steam',
+             home / '.var/app/com.valvesoftware.Steam/.local/share/Steam',
+             home / '.var/app/com.valvesoftware.Steam/data/Steam']
+    if data_home:
+        roots.append(data_home / 'Steam')
     for root in roots.copy():
         try:
             vdf = (root / 'steamapps/libraryfolders.vdf').read_text()
@@ -116,25 +175,55 @@ def libraries(home):
     return dict.fromkeys(roots)
 
 
-def known(home, env, title, cancelled):
-    if env.get('LARP_DATA_DIR'):
-        for p in title_dirs(Path(env['LARP_DATA_DIR']), title, cancelled):
-            yield 'LARP_DATA_DIR', p
+def known(home, env, title, cancelled, game=None, checked=lambda _: None):
+    def probe(path):
+        check_cancel(cancelled)
+        checked(str(path))
+        return path
+
+    data_home = Path(env.get('XDG_DATA_HOME') or home / '.local/share')
+    for key in DATA_ENV:
+        if env.get(key):
+            for p in title_dirs(probe(Path(env[key]).expanduser()), title, cancelled):
+                yield key, p
+    if env.get('VICTORY_HOME'):
+        for p in title_dirs(probe(Path(env['VICTORY_HOME']).expanduser() / 'data'), title, cancelled):
+            yield 'VICTORY_HOME', p
+
+    bases = [('Linux cache', home / '.cache')]
+    for key in ('XDG_CACHE_HOME', 'LOCALAPPDATA'):
+        if env.get(key) and Path(env[key]).is_absolute():
+            bases.append((key, Path(env[key])))
+    if game:
+        bases.extend([('Beside the game', game), ('Beside the game', game.parent)])
+        for p in title_dirs(probe(game / 'data'), title, cancelled):
+            yield 'Beside the game', p
+    for kind, base in bases:
+        for data in family_data(probe(base), cancelled):
+            for p in title_dirs(data, title, cancelled):
+                yield kind, p
 
     def prefixes():
-        for steam in libraries(home):
-            for app in children(steam / 'steamapps/compatdata', cancelled):
-                yield f'Proton {app.name}', app / 'pfx'
-        for kind, base in [('Bottles', '.local/share/bottles/bottles'), ('Lutris', 'Games'),
-                           ('Heroic', 'Games/Heroic/Prefixes'), ('Wine prefix', '.local/share/wineprefixes')]:
-            for path in children(home / base, cancelled):
+        if env.get('STEAM_COMPAT_DATA_PATH'):
+            yield 'Proton', Path(env['STEAM_COMPAT_DATA_PATH'])
+        for steam in libraries(home, data_home):
+            for app in children(probe(steam / 'steamapps/compatdata'), cancelled):
+                yield f'Proton {app.name}', app
+        for kind, base in [('Bottles', home / '.local/share/bottles/bottles'),
+                           ('Bottles', data_home / 'bottles/bottles'),
+                           ('Bottles', home / '.var/app/com.usebottles.bottles/data/bottles/bottles'),
+                           ('Lutris', home / 'Games'), ('Heroic', home / 'Games/Heroic/Prefixes'),
+                           ('Heroic', home / 'Games/Heroic/Prefixes/default'),
+                           ('Wine prefix', home / '.local/share/wineprefixes'),
+                           ('Wine prefix', data_home / 'wineprefixes')]:
+            for path in children(probe(base), cancelled):
                 yield kind, path
         yield 'Wine prefix', home / '.wine'
         if env.get('WINEPREFIX'):
-            yield 'Wine prefix', Path(env['WINEPREFIX'])
+            yield 'Wine prefix', Path(env['WINEPREFIX']).expanduser()
 
     for kind, prefix in prefixes():
-        for data in prefix_data(prefix, cancelled):
+        for data in prefix_data(probe(prefix), cancelled):
             for path in title_dirs(data, title, cancelled):
                 yield kind, path
 
@@ -147,42 +236,55 @@ def scan_roots(home):
         lines = []
     for line in lines:
         mount, _, fs = line.partition(' - ')
-        if fs.split(' ', 1)[0] in ('ntfs', 'ntfs3', 'fuseblk'):
-            roots.append(Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), mount.split()[4])))
-    return roots
+        point = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), mount.split()[4]))
+        # The walk stays on one device. Start separately on mounted libraries.
+        if fs.split(' ', 1)[0] in ('ntfs', 'ntfs3', 'fuseblk') or point.parent in roots[1:4]:
+            roots.append(point)
+    return list(dict.fromkeys(roots))
 
 
 def deep(roots, own, title, progress, cancelled):
     """Bound the walk by depth and device. An inaccessible subtree is not a failed scan."""
-    last = 0
-    def visit(d, level, device):
-        nonlocal last
+    # Below .cache descend only through the known family/title paths, never
+    # into shader caches, unrelated applications or their links.
+    cache_paths = [tuple(part.lower() for part in (*parts, title, 'saves')) for _, parts in DATA_PATHS]
+
+    def visit(d, level, device, allowed=None):
         if cancelled():
             return
-        if d in (own, Path('/proc'), Path('/sys'), Path('/dev')) or d.name in {'.cache', 'node_modules', '.git'}:
+        if d.is_relative_to(own) or d in (Path('/proc'), Path('/sys'), Path('/dev')) or d.name in {'node_modules', '.git'}:
             return
         try:
             if d.is_symlink() or d.lstat().st_dev != device:
                 return
-            if time.monotonic() - last >= .15:
-                progress(str(d))
-                last = time.monotonic()
-            if d.name == 'saves' and d.parent.name.upper() == title:
+            progress(str(d))
+            if d.name.lower() == 'saves' and d.parent.name.upper() == title:
                 data = d.parent.parent
                 install = data.parent
-                if data.name.lower() == 'data':
-                    if install.name.lower() == 'larp':
-                        yield 'larp data', d
-                    elif not (install / 'bin').is_symlink() and not (install / 'bin/larp.exe').is_symlink() and (install / 'bin/larp.exe').is_file():
-                        yield 'beside larp', d
+                user = d / '0009000000000001'
+                if data_family(data):
+                    yield 'Drive scan', d
+                elif (data.name.lower() == 'data' and not (install / 'bin').is_symlink()
+                      and not (install / 'bin/larp.exe').is_symlink() and (install / 'bin/larp.exe').is_file()):
+                    yield 'beside larp', d
+                elif not user.is_symlink() and user.is_dir():
+                    yield 'Exported saves', d
                 return
-            if level < 10:
+            # A Proton prefix inside a secondary Steam library can be 16 levels deep.
+            if level < 20:
+                if d.name == '.cache':
+                    allowed = cache_paths
                 with os.scandir(d) as entries:
                     for e in entries:
                         if cancelled():
                             return
+                        below = None
+                        if allowed is not None:
+                            below = [parts[1:] for parts in allowed if parts and e.name.lower() == parts[0]]
+                            if not below:
+                                continue
                         if e.is_dir(follow_symlinks=False):
-                            yield from visit(Path(e.path), level + 1, device)
+                            yield from visit(Path(e.path), level + 1, device, below)
         except OSError:
             return
 
@@ -240,34 +342,39 @@ class Row:
     error: str
 
 
+def invoke(binary, action, args, cancelled, fds=()):
+    check_cancel(cancelled)
+    with subprocess.Popen([binary, '--check', action, *args],
+                          pass_fds=fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            while True:
+                check_cancel(cancelled)
+                try:
+                    out, err = proc.communicate(timeout=.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    if proc.returncode:
+        raise ValueError(f'Save converter failed ({proc.returncode}): ' + err.decode(errors='replace').strip())
+    return out
+
+
 class Importer:
     def __init__(self, core):
         self.core = core
         self.title = Title.read(core.paths.game)
         composed = core.compose()
         self.root = core.save_root(composed)
+        self.composed = composed
         self.binary, _ = larp_binary(core.paths, composed)
         self.destination = self.root / (self.title.stem + '.gamesave')
 
     def _invoke(self, args, cancelled, fds=()):
-        check_cancel(cancelled)
-        with subprocess.Popen([self.binary, '--check', '--convert-larp-saves', *args],
-                              pass_fds=fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            try:
-                while True:
-                    check_cancel(cancelled)
-                    try:
-                        out, err = proc.communicate(timeout=.1)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.communicate()
-        if proc.returncode:
-            raise ValueError(f'Save converter failed ({proc.returncode}): ' + err.decode(errors='replace').strip())
-        return out
+        return invoke(self.binary, '--convert-larp-saves', args, cancelled, fds)
 
     def check_converter(self, cancelled):
         if self._invoke(['--protocol'], cancelled) != (PROTOCOL + '\0').encode():
@@ -297,19 +404,26 @@ class Importer:
             rows.append(Row(label, path, int(newest), error))
         return rows
 
-    def discover(self, walk=False, progress=lambda _: None, cancelled=lambda: False, roots=None):
+    def discover(self, walk=False, progress=lambda _: None, cancelled=lambda: False, roots=None, folder=None,
+                 diagnostic=None):
         paths = self.core.paths
         self.check_converter(cancelled)
         found = set()
-        candidates = (deep(roots if roots is not None else scan_roots(paths.home), self.root.resolve(),
-                           self.title.id, progress, cancelled) if walk else known(paths.home, os.environ, self.title.id, cancelled))
+        if folder is not None:
+            progress(str(folder))
+            candidates = (('Chosen folder', p) for p in resolve_all(folder, self.title.id, cancelled))
+        elif walk:
+            candidates = deep(roots if roots is not None else scan_roots(paths.home), self.root.resolve(),
+                              self.title.id, progress, cancelled)
+        else:
+            candidates = known(paths.home, self.composed.environ(os.environ), self.title.id, cancelled, paths.game, progress)
         for kind, p in candidates:
             if cancelled():
                 break
             try:
                 path = p.resolve(strict=True)
-            except OSError as e:
-                progress(f'{p}: {e}')
+            except (OSError, RuntimeError) as e:
+                (diagnostic or progress)(f'{p}: {e}')
                 continue
             if path in found:
                 continue
@@ -317,11 +431,17 @@ class Importer:
             rows = self.convert(path, scan=walk, inspect=True, cancelled=cancelled)
             if rows:
                 readable = [r for r in rows if not r.error]
-                yield Hit(kind, path, len(readable), max((r.newest for r in readable), default=0), tuple(f'{r.label}: {r.error}' for r in rows if r.error))
+                family = DATA_ENV.get(kind) or data_family(p.parent.parent)
+                if kind == 'VICTORY_HOME':
+                    family = 'Victory'
+                elif kind == 'beside larp':
+                    family = 'larp'
+                yield Hit(kind, path, len(readable), max((r.newest for r in readable), default=0),
+                          tuple(f'{r.label}: {r.error}' for r in rows if r.error), family or SHARED_FORMAT)
 
     def run(self, source, dry_run=False, overwrite=False, config=None, cancelled=lambda: False):
         if not config:
-            # A Windows save tree's `default` provider is the one the title opens: no choice needed.
+            # Older default-only trees must land in the provider the game opens here.
             config = [f'default={self.title.config_id}']
         src = resolve(source, self.title.id, cancelled)
         root = self.root
@@ -380,6 +500,7 @@ class Importer:
         root = self.root
         destination = self.destination if old is None else tx.fdpath(old)
         changes, lines = [], []
+        added = replaced = kept = 0
         success = True
         for row in rows:
             dest = destination / row.relative
@@ -392,8 +513,13 @@ class Importer:
                 if exists and not dest.is_file():
                     raise ValueError('not a regular save file')
                 if exists and not overwrite:
+                    kept += 1
                     lines.append(f'{row.label} -> {self.destination / row.relative}: skipped (exists)')
                 elif stage is None:
+                    if exists:
+                        replaced += 1
+                    else:
+                        added += 1
                     action = 'overwrite' if exists else 'import'
                     lines.append(f'{row.label} -> {self.destination / row.relative}: would {action}')
                 else:
@@ -403,6 +529,8 @@ class Importer:
                 lines.append(f'{row.label}: failed ({e})')
 
         header = f'Destination: {self.destination}\n'
+        if stage is None and success and rows:
+            header = f'{added} to add, {replaced} to replace, {kept} to keep.\n' + header
         if not success or not changes:
             if not success:
                 lines.append('Preflight failed. No saves installed.')

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -126,6 +127,9 @@ struct FaultHistoryConfig {
     bool checkpoints = false;
     bool stop_premature = false;
     bool compact = false; // compact live/recent rings (e.g. checking mode) without detailed stream tracing
+    // VK_NV_device_diagnostics_config when the device has it: automatic checkpoints, resource tracking, shader debug
+    // info and shader error reporting (ABI 0.38 bit 23). Independent of history/checkpoints.
+    bool nv_diagnostics = false;
     bool detailed() const noexcept { return history || checkpoints || stop_premature; }
     bool enabled() const noexcept { return detailed() || compact; }
 };
@@ -250,6 +254,20 @@ struct DiagConfig {
     bool late_draw_reset = false;
     bool refresh_draw_arguments() const noexcept { return (draw_reemit & 0x400u) && !late_draw_reset; }
     bool no_compute_batch = false;
+    // RTX 30/40 probes (ABI 0.38). compute_reemit rebinds the descriptor heaps and pushes every push-data byte before
+    // each compute dispatch, batched and replayed runs included, as draw_reemit does for draws. null_table_zero_span pushes the all-zero span in place of a
+    // table-block address that is 0 (no heap or no root table yet) and logs gpu.null_table_push. push_history keeps
+    // each compute dispatch's push bytes per recording for the device-loss report.
+    bool compute_reemit = false;
+    bool null_table_zero_span = false;
+    bool push_history = false;
+    // vkd3d-proton paths (ABI 0.38 bit 25): translate with dxil-spirv's control-flow shape and no raw access chains;
+    // implies compute_reemit and null_table_zero_span. Compute batching stays its own setting.
+    bool proven_paths = false;
+    // Recording bit 26, a diagnosis: the render-target pool plans no shared memory (rt_plan_no_sharing), so a target
+    // never holds another target's bytes. Costs the pool's aliasing savings.
+    bool rt_pool_no_alias = false;
+    uint32_t rt_pool_isolate = 0; // RtPlanIsolate word: which items rt_pool_no_alias takes (untagged: all)
     // The indirect-argument sentinel (indirect_sentinel.h, GFX_INDIRECT_SENTINEL): checks every ExecuteIndirect record
     // on the card before its consumer runs, clamps a runaway one to zero work and reports it. A diagnostic, off.
     bool indirect_sentinel = false;
@@ -304,7 +322,24 @@ struct FrameCaptureConfig {
     }
     // The watch: a patch around one pixel of every image of this size (or a half, quarter, eighth of it, the pixel
     // scaled with it), read after each pass that binds it, outside the slice and size limits. watch_w 0: none.
-    uint32_t watch_w = 0, watch_h = 0, watch_x = 0, watch_y = 0, watch_radius = 8;
+    // The patch reaches watch_rx image pixels left and right of the pixel and watch_ry above and below.
+    static constexpr uint32_t kMaxWatchRadius = 256;
+    uint32_t watch_w = 0, watch_h = 0, watch_x = 0, watch_y = 0, watch_rx = 8, watch_ry = 8;
+    // GFX_CAPTURE_WATCH and VkxStartConfig::capture_watch: <width>x<height>:<x>,<y>[:<radius>[,<vertical radius>]].
+    // One radius covers both axes; each is capped at kMaxWatchRadius. False, the watch unchanged, on anything else.
+    bool parse_watch(const char* spec) noexcept {
+        unsigned ww = 0, wh = 0, wx = 0, wy = 0, rx = 8, ry = 0;
+        const int got = spec ? std::sscanf(spec, "%ux%u:%u,%u:%u,%u", &ww, &wh, &wx, &wy, &rx, &ry) : 0;
+        if (got < 4 || !ww || !wh || wx >= ww || wy >= wh)
+            return false;
+        watch_w = ww;
+        watch_h = wh;
+        watch_x = wx;
+        watch_y = wy;
+        watch_rx = std::min(rx, kMaxWatchRadius);
+        watch_ry = std::min(got >= 6 ? ry : rx, kMaxWatchRadius);
+        return true;
+    }
     // With the watch: every draw into a watched image is its own pass (so the patch is read after each draw) and
     // its inputs are written as a focus draw's are.
     bool watch_draws = false;

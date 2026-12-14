@@ -634,6 +634,8 @@ void VkDeviceContext::reset_recording(Recording* rec, bool preserve_close_meta) 
     rec->tracks_written_images = false;
     rec->has_witnesses = false;
     rec->op_trace.clear();
+    rec->push_history.clear();
+    rec->push_history_dropped = 0;
     rec->list_pipelines.clear();
     rec->list_pipelines_overflow = 0;
     rec->op_root_views.clear();

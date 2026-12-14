@@ -122,6 +122,7 @@ fn main() -> ExitCode {
             if nativ64_vkx::settings::xefg_dir(exe.as_deref(), &get).is_some_and(|p| nativ64_loader::sdk::verified_xefg(&p)) {
                 println!("vkx xefg: available");
             }
+            if nativ64_loader::sdk::anr::available(&get) { println!("vkx anr: available"); }
             if nativ64_vkx::abi_version().1 >= 36 && nativ64_vkx::settings::radeon_fg_path(&get).is_some() {
                 println!("vkx radeon-fg: files");
             }
@@ -151,8 +152,16 @@ fn main() -> ExitCode {
         return start_window_backend();
     }
     // The launcher includes --check so an older binary cannot start a title.
-    if args.starts_with(&["--check".into(), "--convert-larp-saves".into()]) {
-        return match nativ64::xgamesave::larp_import::convert_args(&args[2..]) {
+    if args.starts_with(&["--check".into(), "--convert-larp-saves".into()])
+        || args.starts_with(&["--check".into(), "--export-larp-saves".into()])
+    {
+        use nativ64::xgamesave::larp_import::{convert_args, export_args};
+        let convert = if args[1] == "--export-larp-saves" {
+            export_args
+        } else {
+            convert_args
+        };
+        return match convert(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("save conversion: {e}");
@@ -490,6 +499,15 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         nativ64_loader::fault::register_dll(d.name(), d.base(), d.size());
     }
     nativ64_loader::fault::set_timeout(timeout);
+    let anr_worker = if vkx_settings().anr_generated != 0 {
+        match nativ64_loader::sdk::anr::configure() {
+            Ok(worker) => Some(worker),
+            Err(why) => {
+                eprintln!("vkx: cannot enable ANR FG: {why}");
+                return ExitCode::from(2);
+            }
+        }
+    } else { None };
     if let Some(dir) = &vkx_settings().xefg {
         if let Err(why) = nativ64_loader::sdk::configure_xefg(dir) {
             eprintln!("vkx: cannot enable XeFG: {why}");
@@ -556,6 +574,8 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         fsr: vkx_settings().fsr.clone(),
         disable_anti_lag: vkx_settings().disable_anti_lag,
         motion_fg: vkx_settings().motion_fg,
+        anr_worker,
+        anr_generated: vkx_settings().anr_generated,
         amd_fg: vkx_settings().amd_fg,
         intel_fg: vkx_settings().xefg.is_some(),
         radeon_fg_dir: vkx_settings().radeon_fg_dir.clone(),
@@ -566,11 +586,13 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
             .filter(|p| !p.is_empty())
             .map(std::path::PathBuf::from),
         hdr: vkx_settings().hdr,
+        vsync: vkx_settings().vsync,
         output: vkx_settings().output.clone(),
         capture_frames: vkx_capture_frames(),
         diagnostics: vkx_settings().diagnostics,
         reflex: vkx_settings().reflex,
         rt_pool_lookback: vkx_settings().rt_pool_lookback,
+        rt_pool_isolate: vkx_settings().rt_pool_isolate,
         profile_lazy: vkx_settings().profile_lazy,
         no_batch_shader: vkx_settings().no_batch_shader,
         nvperf: vkx_settings().nvperf.clone(),

@@ -330,6 +330,7 @@ void VkDeviceContext::shutdown_dump_writer() {
         s.cap = 0;
         s.in_use.store(false, std::memory_order_relaxed);
     };
+    free_slot(frame_dump_->anr_ui);
     for (DumpSlot& s : frame_dump_->dump_ring)
         free_slot(s);
     for (DumpSlot& s : frame_dump_->health_ring)

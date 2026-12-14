@@ -20,6 +20,17 @@ namespace host::gfx {
 
 namespace {
 
+// Both the color blit and the pre-UI capture must cover exactly the same
+// pixels. Present validates the extent again in case a resize overtook Close.
+VkExtent2D picture_extent(const VkDeviceContext* owner, uint32_t tw, uint32_t th) {
+    std::lock_guard lock(dlss_detail::g_dlss_aux_mutex);
+    if (auto it = dlss_detail::g_fg_present_subrects.find(owner); it != dlss_detail::g_fg_present_subrects.end()) {
+        const auto [w, h] = it->second;
+        if (w && h && w <= tw && h <= th) return {w, h};
+    }
+    return {tw, th};
+}
+
 constexpr uint32_t kDlssHdrHudlessCompSpv[] = {
 #include "dlss_hdr_hudless_comp.inc"
 };
@@ -489,7 +500,8 @@ void VkDeviceContext::destroy_fg_resources() {
 
 bool VkDeviceContext::create_fg_image_detached(FgImage& out, uint32_t w, uint32_t h, VkFormat fmt,
                                                VkImageUsageFlags usage, VkImageAspectFlags view_aspect,
-                                               VkImageAspectFlags barrier_aspect, bool read_write) {
+                                               VkImageAspectFlags barrier_aspect, bool read_write,
+                                               bool discard_on_first_use) {
     out = {};
     auto log_fail_once = [&](const char* reason) {
         if (!dlss_->fg_image_fail_logged.exchange(true, std::memory_order_acq_rel)) {
@@ -550,6 +562,12 @@ bool VkDeviceContext::create_fg_image_detached(FgImage& out, uint32_t w, uint32_
     next.height = h;
     next.read_write = read_write;
 
+    // A submit-worker snapshot overwrites the entire image from UNDEFINED in
+    // its own command buffer. Never insert a blocking run_now into that path.
+    if (discard_on_first_use) {
+        out = next;
+        return true;
+    }
     // Initialize to VK_IMAGE_LAYOUT_GENERAL immediately so every future recording/present can assume GENERAL.
     const VkImage new_img = next.image;
     const bool ok = run_now([&](VkCommandBuffer init_cmd) {
@@ -750,34 +768,27 @@ bool VkDeviceContext::ensure_fg_bundle_locked(uint32_t tw, uint32_t th, VkColorS
 
     const VkFormat fg_format =
         (cs == VK_COLOR_SPACE_HDR10_ST2084_EXT) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R8G8B8A8_UNORM;
-    {
-        auto before = next.backbuffer;
-        if (!ensure_fg_image_ref(next.backbuffer, tw, th, fg_format,
-                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                                 VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_COLOR_BIT, false)) {
-            return false;
-        }
-        changed |= (next.backbuffer != before);
+    const auto [fg_w, fg_h] = picture_extent(this, tw, th);
+    // Native NGX performs an internal border copy for nonzero subrect bases;
+    // ANR V.B20 ignores the output base. Keep both providers in picture space
+    // and add the bars once in the presenter. Other providers use ring space.
+    const bool crop = (config_.anr_worker || !config_.motion_fg) && (fg_w != tw || fg_h != th);
+    auto old_back = next.backbuffer;
+    if (!ensure_fg_image_ref(next.backbuffer, crop ? fg_w : tw, crop ? fg_h : th, fg_format,
+                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_COLOR_BIT, false)) return false;
+    changed |= next.backbuffer != old_back;
+    auto old_output = next.cropped_output;
+    if (!crop) {
+        next.cropped_output.reset();
+    } else if (!ensure_fg_image_ref(next.cropped_output, fg_w, fg_h, fg_format,
+                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_COLOR_BIT, true)) {
+        return false;
     }
-
-    // NVIDIA DLSS-FG requires feature creation width/height to match the active backbuffer subrect dimensions
-    // (dlss_fg_programming_guide.md "Backbuffer Subrects"; empirically verified on RTX 5080: mismatched create vs
-    // subrect returns 0xbad00005 NVSDK_NGX_Result_FAIL_InvalidParameter). The backing `fg_bb` image remains full
-    // swapchain size `tw x th` so letterbox/pillarbox borders stay black around the active subrect.
-    uint32_t fg_w = tw;
-    uint32_t fg_h = th;
-    {
-        std::lock_guard<std::mutex> lk(dlss_detail::g_dlss_aux_mutex);
-        if (auto it = dlss_detail::g_fg_present_subrects.find(this); it != dlss_detail::g_fg_present_subrects.end()) {
-            const uint32_t sw = it->second.first;
-            const uint32_t sh = it->second.second;
-            if (sw > 0 && sh > 0 && sw <= tw && sh <= th) {
-                fg_w = sw;
-                fg_h = sh;
-            }
-        }
-    }
+    changed |= next.cropped_output != old_output;
 
     DlssFgCreateParams want{};
     want.width = fg_w;
@@ -799,13 +810,13 @@ bool VkDeviceContext::ensure_fg_bundle_locked(uint32_t tw, uint32_t th, VkColorS
                 next.radeon = radeon_fg_->create(cmd, want, false, why);
             });
             if (!ran || !next.radeon) {
-                std::fprintf(stderr, "vkx: Radeon DLSS-G creation failed: %.240s\n", why.c_str());
+                std::fprintf(stderr, "vkx: %s creation failed: %.240s\n", config_.anr_worker ? "ANR FG" : "Radeon DLSS-G", why.c_str());
                 return false;
             }
             next.fg_generation = ++dlss_->fg_handle_generation;
             next.fg_params = want;
             changed = true;
-            DIAG_ALWAYS(gpu_device, "type=radeon_dlssg_ready output=%ux%u render=%ux%u",fg_w,fg_h,rw,rh);
+            DIAG_ALWAYS(gpu_device, "type=%s_ready output=%ux%u render=%ux%u", config_.anr_worker ? "anr_fg" : "radeon_dlssg",fg_w,fg_h,rw,rh);
         }
     } else if (config_.intel_fg) {
         if (!depth || !mv || mv->format != VK_FORMAT_R16G16_SFLOAT) return false;
@@ -906,8 +917,9 @@ bool VkDeviceContext::dlss_fg_record_hudless_capture(VkCommandBuffer cmd, Image*
                                    : VK_FORMAT_R8G8B8A8_UNORM;
     const uint32_t dt_w = display_target_w_.load(std::memory_order_acquire);
     const uint32_t dt_h = display_target_h_.load(std::memory_order_acquire);
-    const uint32_t tw = dt_w ? dt_w : display_buf->width;
-    const uint32_t th = dt_h ? dt_h : display_buf->height;
+    const VkExtent2D target{dt_w ? dt_w : display_buf->width, dt_h ? dt_h : display_buf->height};
+    const auto [tw, th] = (config_.anr_worker || !config_.motion_fg)
+                              ? picture_extent(this, target.width, target.height) : target;
     const VkImageUsageFlags hudless_usage =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
         (fg_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);

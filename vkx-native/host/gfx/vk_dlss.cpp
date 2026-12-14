@@ -287,6 +287,8 @@ std::string VkDeviceContext::resolve_dlss_data_dir() const {
     return "./ngx";
 }
 
+NgxDlss& VkDeviceContext::ngx_for_fg_test() { return dlss_->ngx_dlss; }
+
 bool VkDeviceContext::init_ngx_dlss() {
     std::lock_guard<std::mutex> dl(dlss_->mutex);
     dlss_sr_active_ = false;

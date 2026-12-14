@@ -338,7 +338,7 @@ card = "amd"
 LARP_UPSCALER = "fsr4"
 LARP_UPSCALER_SCALE = "0.6666667"
 
-# vkx. Normal profiles leave graphics refresh, HDR and compute batching on Auto.
+# vkx. Normal profiles leave graphics refresh and HDR on Auto.
 # All vkx profiles inherit menu and HUD scaling. The cap counts real frames.
 
 [[profile]]
@@ -483,6 +483,30 @@ base = { profile = "vkx 4K DLSS" }
 NATIV64_VKX_DLSS_FG = "3x"
 
 [[profile]]
+name = "vkx 4K DLSS + ANR 2x"
+engine = "vkx"
+rtx_series = [30, 40, 50]
+played = false
+about = "DLSS Performance at 4K with ANR frame generation 2x (beta). For RTX 30, 40 and 50 series cards."
+base = { profile = "vkx 4K DLSS" }
+
+[profile.values]
+# ANR FG V.B20, bundled in lib/anr-fg (vkx ABI 0.40); it needs an upscaler.
+NATIV64_VKX_MOTION_FG = "anr"
+
+[[profile]]
+name = "vkx 4K DLSS + ANR 4x"
+engine = "vkx"
+rtx_series = [30, 40, 50]
+played = false
+about = "DLSS Performance at 4K with ANR frame generation 4x (beta). For RTX 30, 40 and 50 series cards. Best with a display of 144 Hz or more."
+base = { profile = "vkx 4K DLSS" }
+
+[profile.values]
+# ANR FG V.B20, bundled in lib/anr-fg (vkx ABI 0.40); it needs an upscaler.
+NATIV64_VKX_MOTION_FG = "anr4"
+
+[[profile]]
 name = "vkx 1440p DLSS + XeFG 2x"
 engine = "vkx"
 about = "DLSS Balanced with Intel 2x frame generation. An alternative for RTX 30 cards without NVIDIA frame generation."
@@ -511,12 +535,10 @@ about = "Native 1920x1080, Medium, no external upscaler or generated frames. Sta
 
 [profile.values]
 card = "amd"
-# Use the common timing and audio baseline. Translated shaders need unbatched compute.
+# Use the common timing and audio baseline.
 NATIV64_XAPU_WORKER = "1"
 LARP_FRAME_RATE = "60"
 LARP_RESOLUTION = "1920x1080"
-NATIV64_VKX_SHADERS = "off"
-NATIV64_VKX_NO_COMPUTE_BATCH = "on"
 
 [[profile]]
 name = "vkx AMD 1440p"
@@ -625,6 +647,28 @@ base = { profile = "vkx AMD 4K FSR 4 (experimental)" }
 NATIV64_VKX_MOTION_FG = "amd"
 
 [[profile]]
+name = "vkx AMD 4K FSR 4 (experimental) + ANR 2x"
+engine = "vkx"
+played = false
+about = "FSR 4 (experimental) Performance at 4K with ANR frame generation 2x (beta)."
+base = { profile = "vkx AMD 4K FSR 4 (experimental)" }
+
+[profile.values]
+# ANR FG V.B20, bundled in lib/anr-fg (vkx ABI 0.40); it needs an upscaler.
+NATIV64_VKX_MOTION_FG = "anr"
+
+[[profile]]
+name = "vkx AMD 4K FSR 4 (experimental) + ANR 4x"
+engine = "vkx"
+played = false
+about = "FSR 4 (experimental) Performance at 4K with ANR frame generation 4x (beta). Best with a display of 144 Hz or more."
+base = { profile = "vkx AMD 4K FSR 4 (experimental)" }
+
+[profile.values]
+# ANR FG V.B20, bundled in lib/anr-fg (vkx ABI 0.40); it needs an upscaler.
+NATIV64_VKX_MOTION_FG = "anr4"
+
+[[profile]]
 name = "vkx AMD 1440p XeSS + XeFG 2x"
 engine = "vkx"
 about = "Intel XeSS Quality with Intel 2x interpolation. Requires both Intel runtimes."
@@ -672,8 +716,6 @@ extra = ["NATIV64_VKX_PROBES=on"]
 
 [profile.values]
 # Keep the known-good menu timing and avoid upscaling, generation and HDR variables.
-NATIV64_VKX_SHADERS = "off"
-NATIV64_VKX_NO_COMPUTE_BATCH = "on"
 NATIV64_VKX_HDR = "off"
 NATIV64_VKX_REEMIT = "reported"
 # Record operation boundaries, resource lifetimes, progress and indirect producers.
@@ -686,6 +728,9 @@ NATIV64_VKX_BREADCRUMBS = "full"
 # Capture stalls and frame history. F7 is available, not automatically triggered.
 hang-watch = "on"
 NATIV64_VKX_PERFORMANCE_HISTORY = "on"
+# Runtime evidence only: the constants each compute shader saw, and NVIDIA's own crash dump.
+NATIV64_VKX_PUSH_HISTORY = "on"
+NATIV64_VKX_NV_DIAGNOSTICS = "on"
 NATIV64_AUDIO_DIAGNOSTICS = "1"
 NATIV64_VKX_HUD = "full"
 NATIV64_VKX_CAPTURE = "on"

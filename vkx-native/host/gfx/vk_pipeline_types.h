@@ -155,6 +155,8 @@ struct VkBackendConfig {
     bool anti_lag = false, motion_fg = false, amd_fg = false, intel_fg = false;
     uint32_t fsr = 0;
     float fsr_scale = 0;
+    int (*anr_worker)(void (*)(void*, const uintptr_t*), void*, void* (*)(const char*)) = nullptr;
+    uint32_t anr_generated = 0;
     std::string fsr_library, fsr_assets, radeon_fg_dir;
     DlssSrMode dlss_sr_mode = DlssSrMode::Off;
     DlssFgMode dlss_fg_mode = DlssFgMode::Off;

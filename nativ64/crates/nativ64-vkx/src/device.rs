@@ -59,11 +59,15 @@ pub struct Config {
     pub fg_pacing: bool,
     pub custom_compute_only: bool,
     pub rt_pool_lookback: u32,
+    /// vkx.h 0.43 rt_pool_isolate: which pool items NATIV64_VKX_RT_POOL_NO_ALIAS takes (0: all).
+    pub rt_pool_isolate: u32,
     pub profile_lazy: bool,
     pub no_batch_shader: u64,
     pub fsr: Fsr,
     pub disable_anti_lag: bool,
     pub motion_fg: bool,
+    pub anr_worker: Option<AnrWorker>,
+    pub anr_generated: u32,
     pub amd_fg: bool,
     pub intel_fg: bool,
     pub radeon_fg_dir: Option<std::path::PathBuf>,
@@ -103,6 +107,8 @@ pub struct Config {
     pub icon: Option<std::path::PathBuf>,
     /// HDR10 output, `VKX_HDR_*` (vkx.h 0.24): 0 auto, 1 on, 2 off.
     pub hdr: u32,
+    /// Swapchain present mode, `VKX_VSYNC_*` (vkx.h 0.39): 0 auto, 1 on, 2 off.
+    pub vsync: u32,
     /// The screen to open on by connector name, full screen there (vkx.h 0.25).
     pub output: Option<String>,
     /// F7's frame capture folder and watched pixel (vkx.h 0.26); `None`: no capture.
@@ -135,6 +141,8 @@ pub const HUD_LEVELS: [&str; 4] = ["off", "fps", "frame", "full"];
 pub const HUD_CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 /// `NATIV64_VKX_HDR`'s values, in vkx.h's `VKX_HDR_*` order.
 pub const HDR_MODES: [&str; 3] = ["auto", "on", "off"];
+/// `NATIV64_VKX_VSYNC`'s values, in vkx.h's `VKX_VSYNC_*` order.
+pub const VSYNC_MODES: [&str; 3] = ["auto", "on", "off"];
 
 /// `NATIV64_VKX_BREADCRUMBS` in vkx.h's `VKX_BREADCRUMBS_*` order (zero is the default).
 pub const BREADCRUMB_MODES: [&str; 3] = ["list", "off", "full"];
@@ -269,11 +277,14 @@ impl Default for Config {
             fg_pacing: false,
             custom_compute_only: false,
             rt_pool_lookback: 0,
+            rt_pool_isolate: 0,
             profile_lazy: false,
             no_batch_shader: 0,
             fsr: Fsr::default(),
             disable_anti_lag: false,
             motion_fg: false,
+            anr_worker: None,
+            anr_generated: 0,
             amd_fg: false,
             intel_fg: false,
             radeon_fg_dir: None,
@@ -291,6 +302,7 @@ impl Default for Config {
             capture: None,
             icon: None,
             hdr: 0,
+            vsync: 0,
             output: None,
             capture_frames: None,
         }
@@ -352,7 +364,15 @@ struct StartConfig {
     disable_anti_lag: u32,
     radeon_fg_dir: *const c_char,
     hud_transparency_plus_one: u32,
+    vsync: u32,
+    anr_worker: Option<AnrWorker>,
+    anr_generated: u32,
+    rt_pool_isolate: u32,
 }
+
+/// ABI 0.40. Call the renderer's worker body with a Win64 NGX export table.
+pub type AnrWorker = unsafe extern "C" fn(unsafe extern "C" fn(*mut std::ffi::c_void, *const u64), *mut std::ffi::c_void,
+    unsafe extern "C" fn(*const c_char) -> *mut std::ffi::c_void) -> i32;
 
 const _: () = assert!(std::mem::offset_of!(StartConfig, checking) == 208
     && std::mem::offset_of!(StartConfig, diagnostics) == 216
@@ -363,7 +383,10 @@ const _: () = assert!(std::mem::offset_of!(StartConfig, checking) == 208
     && std::mem::offset_of!(StartConfig, motion_fg) == 392
     && std::mem::offset_of!(StartConfig, disable_anti_lag) == 396
     && std::mem::offset_of!(StartConfig, radeon_fg_dir) == 400
-    && std::mem::offset_of!(StartConfig, hud_transparency_plus_one) == 408 && size_of::<StartConfig>() == 416);
+    && std::mem::offset_of!(StartConfig, hud_transparency_plus_one) == 408
+    && std::mem::offset_of!(StartConfig, vsync) == 412 && std::mem::offset_of!(StartConfig, anr_worker) == 416
+    && std::mem::offset_of!(StartConfig, anr_generated) == 424
+    && std::mem::offset_of!(StartConfig, rt_pool_isolate) == 428 && size_of::<StartConfig>() == 432);
 
 /// `VkxDeviceInfo` of `vkx.h`.
 #[repr(C)]
@@ -471,11 +494,25 @@ pub fn claim_pipeline_cache(dir: &std::path::Path) -> Result<(std::path::PathBuf
     Ok((dir.join("vk_pipeline_cache.bin"), held))
 }
 
+fn check_anr(config: &Config, minor: u32) -> Result<(), String> {
+    if config.anr_worker.is_some() || config.anr_generated != 0 {
+        if minor < 40 || config.anr_worker.is_none() || !(1..=5).contains(&config.anr_generated)
+            || config.prebuild || !config.motion_fg || config.radeon_fg_dir.is_some() || config.amd_fg || config.intel_fg
+            || config.dlss.fg != 0 || (config.fsr.version == 0 && config.dlss.sr == 0) {
+            return Err("ANR FG requires ABI 0.40, an upscaler and exclusive frame generation (2x..6x)".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn start(config: &Config) -> Result<(), String> {
     if (config.diagnostics.frame_count != 0 || config.diagnostics.shader_count != 0)
         && config.capture_frames.as_ref().is_none_or(|(dir, _)| dir.as_os_str().is_empty())
     {
         return Err("vkx targeted capture needs a private capture directory; check XDG_STATE_HOME or HOME and write permissions".into());
+    }
+    if config.rt_pool_isolate != 0 && crate::abi_version().1 < 43 {
+        return Err("NATIV64_VKX_RT_POOL_NO_ALIAS with a filter requires vkx ABI 0.43 or newer".into());
     }
     if (config.reflex != 0 || config.fg_pacing || config.custom_compute_only || config.rt_pool_lookback != 0
         || config.profile_lazy || config.nvperf.is_some())
@@ -488,6 +525,18 @@ pub fn start(config: &Config) -> Result<(), String> {
     }
     if config.hud.transparency > 100 || (config.hud.transparency != 10 && crate::abi_version().1 < 37) {
         return Err("overlay transparency requires 0..100 and vkx ABI 0.37 or newer".into());
+    }
+    if config.diagnostics.recording_flags & 0x3e00000 != 0 && crate::abi_version().1 < 38 {
+        return Err("RTX 30/40 push probes require vkx ABI 0.38 or newer".into());
+    }
+    if config.diagnostics.recording_flags & 0x4000000 != 0 && crate::abi_version().1 < 41 {
+        return Err("NATIV64_VKX_RT_POOL_NO_ALIAS requires vkx ABI 0.41 or newer".into());
+    }
+    if config.diagnostics.recording_flags & 0x8000000 != 0 && crate::abi_version().1 < 42 {
+        return Err("NATIV64_VKX_POOL_HAZARDS requires vkx ABI 0.42 or newer".into());
+    }
+    if config.vsync > 2 || (config.vsync != 0 && crate::abi_version().1 < 39) {
+        return Err("VSync On or Off requires vkx ABI 0.39 or newer".into());
     }
     if config.diagnostics.recording_flags & 0x100000 != 0 && crate::abi_version().1 < 35 {
         return Err("Performance history requires vkx ABI 0.35 or newer".into());
@@ -524,6 +573,7 @@ pub fn start(config: &Config) -> Result<(), String> {
         || !config.motion_fg || config.amd_fg || config.intel_fg || config.dlss.fg != 0) {
         return Err("Radeon DLSS-G requires ABI 0.36 and an exclusive FFX upscaler".into());
     }
+    check_anr(config, crate::abi_version().1)?;
     let radeon_fg = path(&config.radeon_fg_dir)?;
     let fsr_assets = path(&config.fsr.assets)?;
     let cache = path(&config.pipeline_cache)?;
@@ -595,6 +645,7 @@ pub fn start(config: &Config) -> Result<(), String> {
         hud_level: config.hud.level,
         hud_corner: config.hud.corner,
         hud_transparency_plus_one: config.hud.transparency + 1,
+        vsync: config.vsync,
         compile_notice: if config.hud.compile_notice { 1 } else { 2 },
         prebuild: config.prebuild as u32,
         pipeline_capture_path: capture_path.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
@@ -616,7 +667,14 @@ pub fn start(config: &Config) -> Result<(), String> {
         profile_lazy: u32::from(config.profile_lazy),
         no_batch_shader: config.no_batch_shader,
         radeon_fg_dir: radeon_fg.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-        motion_fg: if config.radeon_fg_dir.is_some() { 4 } else if config.intel_fg { 3 } else if config.amd_fg { 2 } else { u32::from(config.motion_fg) },
+        anr_worker: config.anr_worker,
+        anr_generated: config.anr_generated,
+        rt_pool_isolate: config.rt_pool_isolate,
+        motion_fg: if config.anr_worker.is_some() { 5 }
+            else if config.radeon_fg_dir.is_some() { 4 }
+            else if config.intel_fg { 3 }
+            else if config.amd_fg { 2 }
+            else { u32::from(config.motion_fg) },
         disable_anti_lag: u32::from(config.disable_anti_lag),
         fsr: config.fsr.version,
         fsr_scale: config.fsr.scale,
@@ -930,6 +988,29 @@ pub fn info() -> Option<Info> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn anr_requires_new_abi_valid_multiplier_worker_and_exclusivity() {
+        unsafe extern "C" fn worker(_: unsafe extern "C" fn(*mut std::ffi::c_void, *const u64),
+            _: *mut std::ffi::c_void, _: unsafe extern "C" fn(*const c_char) -> *mut std::ffi::c_void) -> i32 { -1 }
+        let mut cfg = Config::default();
+        assert!(check_anr(&cfg, 39).is_ok());
+        cfg.anr_generated = 1;
+        cfg.motion_fg = true;
+        cfg.fsr.version = 3;
+        assert!(check_anr(&cfg, 40).is_err());
+        cfg.anr_worker = Some(worker);
+        assert!(check_anr(&cfg, 39).is_err());
+        assert!(check_anr(&cfg, 40).is_ok());
+        cfg.anr_generated = 6;
+        assert!(check_anr(&cfg, 40).is_err());
+        cfg.anr_generated = 5;
+        cfg.dlss.fg = 1;
+        assert!(check_anr(&cfg, 40).is_err());
+        cfg.dlss.fg = 0;
+        cfg.prebuild = true;
+        assert!(check_anr(&cfg, 40).is_err());
+    }
 
     #[test]
     fn targeted_capture_refuses_a_missing_folder_before_starting_vulkan() {

@@ -22,6 +22,7 @@ class RadeonFgRuntime final {
     static std::shared_ptr<RadeonFgRuntime> open(const std::filesystem::path& root, const std::wstring& log_dir,
                                                  VkInstance, VkPhysicalDevice, VkDevice, PFN_vkGetInstanceProcAddr,
                                                  PFN_vkGetDeviceProcAddr, std::string& why);
+    static std::shared_ptr<RadeonFgRuntime> from_anr(std::unique_ptr<class AnrFg>, VkDevice, PFN_vkCmdPipelineBarrier);
     uint32_t max_generated() const;
     // Record on the normal one-shot initialization command buffer. Submit and wait before first use.
     std::shared_ptr<RadeonFg> create(VkCommandBuffer, const DlssFgCreateParams&, bool lite, std::string& why);

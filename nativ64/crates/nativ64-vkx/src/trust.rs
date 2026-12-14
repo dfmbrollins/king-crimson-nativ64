@@ -105,7 +105,7 @@ pub fn dlssnr_candidates(
         .collect()
 }
 
-/// The default folders for `name` (`dlss-nr`, `vkx-shaders`): `lib/<name>/` of the package the
+/// The default folders for `name` (`dlss-nr`, `fsr4`): `lib/<name>/` of the package the
 /// runner is in, nearest first, then `$XDG_DATA_HOME/nativ64/<name>/` (`~/.local/share`).
 pub fn package_candidates(
     exe: Option<&Path>,

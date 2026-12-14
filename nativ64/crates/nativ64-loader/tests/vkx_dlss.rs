@@ -146,3 +146,39 @@ fn radeon_preset_m() {
     }
     device::stop();
 }
+
+/// Run once per setting in a fresh process. LARP_UPSCALER=fsr or dlss,
+/// NATIV64_VKX_MOTION_FG=anr, anr3..anr6. The native comparison uses
+/// VKX_TEST_NATIVE_DLSSG=1 and NATIV64_VKX_DLSS_FG=2x or 4x instead.
+/// VKX_TEST_FG_TIMING=1 measures 12 rendered intervals after warmup;
+/// VKX_TEST_FG_4K=1 selects 3840x2160 instead of 1920x1080.
+/// VKX_TEST_FG_HDR=phase drives the 4K HDR present path into a padded 1794x1001
+/// window, measures worker CPU time and checks motion and Reflex pacing.
+#[test]
+#[ignore = "synthetic headless Vulkan, requires pinned ANR FG V.B20 and idle GPU"]
+fn anr_interpolation() {
+    use nativ64_vkx::{device, settings};
+    let settings = settings::from_env(|k| std::env::var(k).ok());
+    let native = std::env::var_os("VKX_TEST_NATIVE_DLSSG").is_some();
+    assert!(if native { settings.dlss.fg > 0 } else { settings.anr_generated > 0 });
+    nativ64_loader::vkx::select(&nativ64_vkx::memory::Config {
+        title_budget: "stock".into(), trace_vm: false,
+    }).unwrap();
+    device::start(&device::Config {
+        window: device::Window::Headless, fsr: settings.fsr.clone(),
+        dlss: settings.dlss.clone(), motion_fg: settings.motion_fg,
+        anr_worker: (!native).then(|| nativ64_loader::sdk::anr::configure().unwrap()),
+        anr_generated: settings.anr_generated, diagnostics: settings.diagnostics, validation: true,
+        fg_pacing: settings.fg_pacing,
+        ..settings.device_base()
+    }).unwrap();
+    eprintln!("FG GPU: {:?}", device::info().unwrap().name);
+    if native || settings.dlss.sr != 0 {
+        let status = device::dlss_probe(1920, 1080).unwrap();
+        assert_eq!(status.fg_frames, settings.dlss.fg);
+        assert_eq!(status.created & 3, 1 | (u32::from(native) << 1), "{}", status.why);
+    }
+    unsafe extern "C" { fn vkx_test_xefg(vendor: u32) -> i32; }
+    assert_eq!(unsafe { vkx_test_xefg(0) }, 0);
+    device::stop();
+}

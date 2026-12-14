@@ -1,6 +1,6 @@
 # nativ64 for Linux
 
-**Version 1.5.6** runs an Xbox Series title directly on Linux. You supply the unpacked
+**Version 1.6.0** runs an Xbox Series title directly on Linux. You supply the unpacked
 game files. You don't need Wine, Proton, a VM or a source build.
 
 **vkx is the default renderer on AMD Radeon and NVIDIA GeForce**. The launcher
@@ -20,14 +20,14 @@ We recommend 16 GB of VRAM and 32 GB of system RAM.
   line works without PySide6.
 
 If the window won't open, run `./run.sh --self-check` from the unpacked folder. With the
-AppImage, use `./nativ64-linux-1.5.6-x86_64.AppImage --self-check` instead. This checks
+AppImage, use `./nativ64-linux-1.6.0-x86_64.AppImage --self-check` instead. This checks
 dependencies and lists detected graphics cards without reading game files.
 
 ## Quick start
 
 1. Open the AppImage or run `./run.sh` in the unpacked folder. On **Play**, click
    **Choose game folder…** and select the folder containing `MicrosoftGame.config`.
-2. Select **vkx (experimental)** and your **Graphics card**. Choose a profile and click **Load**.
+2. Select **vkx** and your **Graphics card**. Choose a profile and click **Load**.
    Start with `vkx AMD 1080p` on Radeon, `vkx 1440p DLSS` on RTX 50, or `vkx 1080p native`
    on RTX 30/40. If vkx doesn't work on your system, select **larp** and load a larp profile.
 3. Open **Prepare** in the sidebar and click **Prepare** to build the shader cache. This is
@@ -36,15 +36,15 @@ dependencies and lists detected graphics cards without reading game files.
    shaders and pipelines build.
 
 The [profile guide](GUIDE.md#choosing-settings-for-your-hardware) compares native rendering,
-upscaling and experimental frame generation. Custom shaders are available on RTX 50 only.
-All other cards use Translated shaders. The release includes the upscaling and generation
+upscaling and experimental frame generation. vkx translates the game's shaders on every
+card. The release includes the upscaling and generation
 runtimes except for the [DLSS 5 neural rendering file](GUIDE.md#dlss-5-neural-rendering-drop-in).
 
 ## Controls and settings
 
 **Menu and HUD scaling** now defaults to **On: fit to screen** in every vkx profile.
 This was called **4K interface** in 1.5.5. To get larger menus at 1080p or 1440p, choose
-**Off: unscaled** under **Settings > Graphics > vkx (experimental)** and restart the game.
+**Off: unscaled** under **Settings > Graphics > vkx** and restart the game.
 You don't need to rebuild the shader cache. See [Menu and HUD scaling](GUIDE.md#menu-and-hud-scaling).
 
 - **F9** cycles the vkx performance overlay. **Shift+F7** records up to 30 seconds of frame

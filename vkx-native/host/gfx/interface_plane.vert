@@ -7,6 +7,7 @@ layout(push_constant) uniform Push {
     vec2 tap;      // a quarter of a target pixel in the plane's uv, when it is shrunk; else 0
     uint encoding; // PerfHudEncoding
     float white;
+    uint generating;
 } pc;
 layout(location = 0) out vec2 out_uv;
 void main() {

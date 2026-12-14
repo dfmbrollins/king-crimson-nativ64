@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 
+#include "gfx/d3d12_xs.h"
 #include "gfx/gfx_auditor.h"
 #include "gfx/present_diag.h"
 #include "gfx/vk_backend.h"
@@ -740,19 +741,22 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         }
     }
 
-    // Never block the submitter or hold the display queue mutex while pacing. The first
-    // copy's semaphore covers the generated frame on q0 and the image acquisition. Without
-    // this wait a pair of early present calls can still reach the compositor together.
+    // The WSI semaphore already orders the copy before scanout. At a known
+    // cadence, pace from production, without a second CPU wait for that copy.
+    // Uncapped bursts retain the first-ready-copy anchor.
     if (config_.display.fg_pacing) {
         if (pi.swapchainCount && item.fg_burst_size > 1 && !present_metering_ext_) {
-            if (item.fg_gen_index == 1)
-                wait_present_timeline(copy_serial);
+            uint64_t period = 0;
+            if (item.fg_gen_index == 1) {
+                if (auto* pacing = active_pacing()) period = pacing->interval_ns();
+                if (!period) wait_present_timeline(copy_serial);
+            }
             const uint64_t delay = present_->fg_clock.delay_ns(item.frame, item.fg_gen_index, item.fg_burst_size,
-                                                               item.fg_produced_ns, now_monotonic_ns());
+                                                               item.fg_produced_ns, now_monotonic_ns(), period);
             if (delay && !present_->stop_worker.load(std::memory_order_acquire)) {
                 if (!present_->fg_pacing_logged) {
-                    DIAG_ALWAYS(gpu_present_info, "what=software_fg_pacing burst=%u delay_us=%llu", item.fg_burst_size,
-                                static_cast<unsigned long long>(delay / 1000));
+                    DIAG_ALWAYS(gpu_present_info, "what=software_fg_pacing burst=%u index=%u delay_us=%llu",
+                                item.fg_burst_size, item.fg_gen_index, static_cast<unsigned long long>(delay / 1000));
                     present_->fg_pacing_logged = true;
                 }
                 std::this_thread::sleep_for(std::chrono::nanoseconds(delay));

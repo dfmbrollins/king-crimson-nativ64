@@ -237,6 +237,7 @@ class VkDeviceContext {
     const std::string& gpu_name() const noexcept { return gpu_name_; }
     // Opt-in native Vulkan NGX DLSS Super Resolution & Frame Generation lifecycle & queries (100% off when unset).
     const std::shared_ptr<class RadeonFgRuntime>& radeon_fg_runtime() const noexcept { return radeon_fg_; }
+    NgxDlss& ngx_for_fg_test();
     bool dlss_sr_active() const noexcept { return dlss_sr_active_; }
     DlssSrMode dlss_sr_mode() const noexcept { return config_.dlss_sr_mode; }
     bool dlss_rr_enabled() const noexcept { return config_.dlss_rr; }
@@ -329,6 +330,7 @@ class VkDeviceContext {
     // Checking-mode render-target & DLSS-input numerical sanity sentinel (zero overhead when `--no-checking`).
     IndirectSentinel& indirect_sentinel() noexcept { return indirect_sentinel_; }
     std::atomic<bool> batch_exclusion_seen{false};
+    std::atomic<bool> held_indirect_scaled_seen{false};
     RenderSanitySentinel& render_sanity_sentinel() noexcept { return render_sanity_sentinel_; }
     const RenderSanitySentinel& render_sanity_sentinel() const noexcept { return render_sanity_sentinel_; }
     // Checking-mode per-frame DLSS hook freshness & parameter sanity invariants (zero overhead when `--no-checking`).
@@ -502,6 +504,7 @@ class VkDeviceContext {
     void query_planned_image_memory_requirements(const D3D12ResourceDesc& desc, RtPlannedMemoryReqs& out);
     void query_planned_buffer_memory_requirements(uint64_t bytes, RtPlannedMemoryReqs& out) const;
     const char* vk_device_name() const noexcept { return phys_props_.deviceName; }
+    uint32_t vk_vendor_id() const noexcept { return phys_props_.vendorID; }
     uint32_t display_width() const noexcept;
     uint32_t display_height() const noexcept;
     PlacedVramCensus& placed_census() noexcept { return placed_census_; }
@@ -1397,6 +1400,10 @@ class VkDeviceContext {
                                                  std::vector<memory::FrameFixedSpan>& out_fixed_spans) const;
     static bool resolve_slot2_desc_image_cb(void* ctx, uint32_t raw_idx, uint64_t& out_gva,
                                             uint64_t& out_bytes) noexcept;
+    // Checking: vkx's own read of a pooled image when it presents (the PresentX picture and interface plane, read on
+    // the submit worker after the title's work of that frame and any later work already submitted). A peer target's
+    // write since the image's own last write is reported like a title read's (rt_pool_checking.cpp). True: reported.
+    bool check_present_pool_read(const Image* img, const char* what);
     void replay_pool_access_events(const Recording::Segment& seg, uint32_t vk_q, uint32_t* out_ring_mask = nullptr,
                                    std::vector<memory::FrameFixedSpan>* out_fixed_spans = nullptr, size_t ev_begin = 0,
                                    size_t ev_end = SIZE_MAX, uint32_t* seg_suffix_vsharp_checked_io = nullptr,
@@ -1641,7 +1648,8 @@ class VkDeviceContext {
     uint32_t rt_local_shadow_worklist_cap_ = 0;
     bool rt_local_shadow_unpack_fail_logged_ = false;
     bool create_fg_image_detached(FgImage& out, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
-                                  VkImageAspectFlags view_aspect, VkImageAspectFlags barrier_aspect, bool read_write);
+                                  VkImageAspectFlags view_aspect, VkImageAspectFlags barrier_aspect, bool read_write,
+                                  bool discard_on_first_use = false);
     std::shared_ptr<FgImage> make_fg_image_ref(FgImage img);
     std::shared_ptr<const FgBundle> load_fg_bundle() const;
     bool ensure_fg_image_ref(std::shared_ptr<FgImage>& ref, uint32_t w, uint32_t h, VkFormat fmt,
@@ -1795,6 +1803,8 @@ class VkDeviceContext {
     std::atomic<uint64_t> enqueued_serial_{0}; // global monotonic enqueue ticket (submitted_serial())
     std::atomic<bool> device_lost_{false};
     std::atomic_flag reporting_device_loss_{};
+    bool nv_diagnostics_enabled_ = false; // VK_NV_device_diagnostics_config on (config_.fault.nv_diagnostics)
+    bool fault_vendor_binary_ = false;    // VK_EXT_device_fault vendor binary requested (NVIDIA crash dump)
     mutable std::mutex fault_sync_mutex_; // leaf mutex serializing quiescent fault drain against new submits
     std::atomic<bool> drained_since_poll_{false};
     std::atomic<uint32_t> active_run_now_{0}; // in-flight synchronous run_now() submissions

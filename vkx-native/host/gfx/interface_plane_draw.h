@@ -28,6 +28,7 @@ struct InterfacePlane {
     VkImageView view = VK_NULL_HANDLE; // a sampled view of it
     uint32_t width = 0, height = 0;    // its image's size
     float uv[4] = {};                  // its source rectangle: u0, v0, u1, v1
+    bool generating = false;           // HUD coverage is authoritative during frame generation
     VkRect2D area{};                   // where it goes, within the target
 };
 

@@ -265,6 +265,19 @@ struct Recording {
     static constexpr uint8_t kOpVarNativeRq = 1u << 2;
     static constexpr uint8_t kOpVarCompute = 1u << 3;
     std::vector<OpTrace> op_trace;
+    // RTX 30/40 probe (diag.push_history): the push-data bytes each compute dispatch saw, as the translator pushed them
+    // in this command buffer. `defined` has a bit per byte written since the command buffer began or its bound state
+    // was last forgotten; the other bytes are undefined on the card. Read only by the device-loss report.
+    struct PushSnapshot {
+        static constexpr uint32_t kBytes = 192;
+        uint32_t op = 0;
+        uint64_t pso_hash = 0, stage_hash = 0;
+        uint8_t bytes[kBytes] = {};
+        uint8_t defined[kBytes / 8] = {};
+    };
+    static constexpr size_t kMaxPushHistory = 4096;
+    std::vector<PushSnapshot> push_history;
+    uint32_t push_history_dropped = 0;
     // Lightweight deduplicated pipeline entries recorded under GFX_BREADCRUMBS=list (zero GPU markers, reused across
     // resets) so gpu/stall.txt names every shader inside a stalled recording even without per-op tracing.
     static constexpr size_t kMaxListPipelines = 64;

@@ -68,6 +68,15 @@ class TheFile(unittest.TestCase):
         self.assertNotIn("vkx RTX 30/40 Compatibility (experimental)", names)
         self.assertIn("vkx RTX 30/40 diagnostics", names)
         self.assertIn("vkx RTX 30/40 shader diagnostics", names)
+        # Safe Vulkan Paths are fixed on for these cards and include what this profile turned on.
+        self.assertNotIn("vkx RTX 30/40 state diagnostics", names)
+
+    def test_rtx_diagnostics_record_push_state_without_changing_it(self):
+        presets = Presets(Path("/dev/null"), engine="vkx")
+        first = presets.profile("vkx RTX 30/40 diagnostics", {})["values"]
+        self.assertEqual((first["NATIV64_VKX_PUSH_HISTORY"], first["NATIV64_VKX_NV_DIAGNOSTICS"]), ("on", "on"))
+        self.assertEqual((first.get("NATIV64_VKX_COMPUTE_REEMIT", "off"), first.get("NATIV64_VKX_NULL_TABLE_GUARD", "off")),
+                         ("off", "off"))
 
     def test_vkx_profiles_cover_native_upscale_and_generation_without_stacking(self):
         presets = Presets(Path("/dev/null"), engine="vkx")

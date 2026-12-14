@@ -1,6 +1,8 @@
 #include "gfx/sdk_vulkan.h"
 #include <vulkan/vulkan.h>
 #include <cstring>
+#include <unordered_set>
+#include <unordered_map>
 #include "gfx/desc/root_signature.h"
 #include <mutex>
 #include <array>
@@ -227,6 +229,134 @@ extern "C" void* vkx_sdk_vulkan_import(const char* name) {
 #undef SDK
     return nullptr;
 }
+
+// NRI resolves a full dispatch table for a borrowed device. Its lifetime and
+// queue slots must resolve but can never perform the corresponding operation.
+namespace host::gfx {
+namespace {
+#define WIN __attribute__((ms_abi))
+// V.B20 retains NRI's program cache after ReleaseFeature and both Shutdown
+// exports are no-ops. Track only objects created through this private table.
+// VkDevice shutdown happens after all submissions and the worker have retired.
+std::mutex objects_mutex;
+template<auto Destroy> struct Objects;
+template<class H, void (*Destroy)(VkDevice, H, const VkAllocationCallbacks*)> struct Objects<Destroy> {
+    static inline std::unordered_map<VkDevice, std::unordered_set<H>> live;
+    static void remember(VkDevice device, H handle) {
+        std::lock_guard lock(objects_mutex);
+        if (handle) live[device].insert(handle);
+    }
+    static void WIN destroy(VkDevice device, H handle, const VkAllocationCallbacks*) {
+        std::lock_guard lock(objects_mutex);
+        if (live[device].erase(handle)) Destroy(device, handle, nullptr);
+    }
+    static void clear(VkDevice device) {
+        for (auto handle : live[device]) Destroy(device, handle, nullptr);
+        live.erase(device);
+    }
+};
+template<auto Create, auto Destroy> struct Owned;
+template<class Info, class H, VkResult (*Create)(VkDevice, const Info*, const VkAllocationCallbacks*, H*), auto Destroy>
+struct Owned<Create, Destroy> {
+    static VkResult WIN create(VkDevice device, const Info* ci, const VkAllocationCallbacks*, H* out) {
+        auto rc = Create(device, ci, nullptr, out);
+        if (rc == VK_SUCCESS) Objects<Destroy>::remember(device, *out);
+        return rc;
+    }
+};
+VkResult WIN compute(VkDevice device, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo* info,
+                     const VkAllocationCallbacks*, VkPipeline* out) {
+    auto rc = vkCreateComputePipelines(device, cache, count, info, nullptr, out);
+    for (uint32_t i = 0; i < count; ++i) Objects<vkDestroyPipeline>::remember(device, out[i]);
+    return rc;
+}
+#define ANR_OBJECTS(F) F(CommandPool) F(DescriptorPool) F(PipelineCache) F(PipelineLayout) F(DescriptorSetLayout) \
+    F(ShaderModule) F(QueryPool) F(Sampler) F(BufferView) F(ImageView) F(Image) F(Buffer) F(Fence) F(Semaphore) F(Event)
+void WIN borrowed_device(VkDevice, const VkAllocationCallbacks*) {}
+template<class> struct Denied;
+template<class... A> struct Denied<VkResult (*)(A...)> {
+    static VkResult WIN call(A...) { return VK_ERROR_FEATURE_NOT_PRESENT; }
+};
+void* WIN anr_instance(VkInstance, const char*);
+void* WIN anr_device(VkDevice, const char*);
+void* extra(const char* name) {
+    if (!std::strcmp(name, "vkGetDeviceProcAddr")) return reinterpret_cast<void*>(&anr_device);
+    if (!std::strcmp(name, "vkGetInstanceProcAddr")) return reinterpret_cast<void*>(&anr_instance);
+    if (!std::strcmp(name, "vkDestroyDevice")) return reinterpret_cast<void*>(&borrowed_device);
+#define DENY(fn) if (!std::strcmp(name, #fn)) return reinterpret_cast<void*>(&Denied<PFN_##fn>::call)
+    DENY(vkCreateDevice);
+    DENY(vkQueueSubmit);
+    DENY(vkQueueSubmit2);
+    DENY(vkQueueWaitIdle);
+    DENY(vkWaitSemaphores);
+    DENY(vkDeviceWaitIdle);
+#undef DENY
+#define OWN(create_fn, destroy_fn) \
+    if (!std::strcmp(name, #create_fn)) return reinterpret_cast<void*>(&Owned<create_fn, destroy_fn>::create); \
+    if (!std::strcmp(name, #destroy_fn)) return reinterpret_cast<void*>(&Objects<destroy_fn>::destroy);
+#define RESOURCE(type) OWN(vkCreate##type, vkDestroy##type)
+    ANR_OBJECTS(RESOURCE)
+    OWN(vkAllocateMemory, vkFreeMemory)
+#undef RESOURCE
+#undef OWN
+    if (!std::strcmp(name, "vkCreateComputePipelines")) return reinterpret_cast<void*>(&compute);
+    if (!std::strcmp(name, "vkDestroyPipeline")) return reinterpret_cast<void*>(&Objects<vkDestroyPipeline>::destroy);
+    // No graphics pipelines are created by this compute-only provider.
+    if (auto fn = vkx_sdk_vulkan_import(name)) return fn;
+#define SDK(fn) if (!std::strcmp(name, #fn)) return reinterpret_cast<void*>(&Bridge<fn>::call)
+    SDK(vkCreateRenderPass2);
+    SDK(vkCmdDrawIndirectCount);
+    SDK(vkCmdDrawIndexedIndirectCount);
+    SDK(vkCmdCopyBuffer2);
+    SDK(vkCmdCopyBufferToImage2);
+    SDK(vkCmdCopyImage2);
+    SDK(vkCmdCopyImageToBuffer2);
+    SDK(vkCmdResolveImage2);
+    SDK(vkCmdBeginQuery);
+    SDK(vkCmdEndQuery);
+    SDK(vkCmdBindIndexBuffer);
+    SDK(vkCmdBindVertexBuffers);
+    SDK(vkCmdClearAttachments);
+    SDK(vkCmdCopyQueryPoolResults);
+    SDK(vkCmdDrawIndexed);
+    SDK(vkCmdDrawIndexedIndirect);
+    SDK(vkCmdDrawIndirect);
+    SDK(vkCmdResolveImage);
+    SDK(vkCmdSetBlendConstants);
+    SDK(vkCmdSetDepthBias);
+    SDK(vkCmdSetDepthBounds);
+    SDK(vkCmdSetEvent);
+    SDK(vkCmdSetStencilReference);
+    SDK(vkGetEventStatus);
+    SDK(vkResetEvent);
+    SDK(vkGetPhysicalDeviceExternalBufferProperties);
+    SDK(vkGetPhysicalDeviceExternalSemaphoreProperties);
+    SDK(vkGetDeviceGroupPeerMemoryFeatures);
+    SDK(vkGetDeviceBufferMemoryRequirements);
+    SDK(vkGetDeviceImageMemoryRequirements);
+    SDK(vkResetQueryPool);
+#undef SDK
+    return nullptr;
+}
+void* WIN anr_instance(VkInstance instance, const char* name) {
+    return name && vkGetInstanceProcAddr(instance, name) ? extra(name) : nullptr;
+}
+void* WIN anr_device(VkDevice device, const char* name) {
+    return name && device && vkGetDeviceProcAddr(device, name) ? extra(name) : nullptr;
+}
+#undef WIN
+} // namespace
+void* anr_proc(const char* name) { return name ? extra(name) : nullptr; }
+void clear_anr_objects(VkDevice device) {
+    std::lock_guard lock(objects_mutex);
+    Objects<vkDestroyPipeline>::clear(device);
+#define CLEAR(type) Objects<vkDestroy##type>::clear(device);
+    ANR_OBJECTS(CLEAR)
+#undef CLEAR
+#undef ANR_OBJECTS
+    Objects<vkFreeMemory>::clear(device);
+}
+} // namespace host::gfx
 
 // XeSS imports these helpers lazily even with the Vulkan backend. No D3D
 // device is needed. Reroute the unversioned v1.0 entry to the same serializer.

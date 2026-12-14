@@ -57,6 +57,16 @@ int main() {
                       "vkDestroyDevice", "vkCreateSwapchainKHR", "vkWaitSemaphores"}) {
         CHECK(!vkx_sdk_vulkan_import(name) && !gipa(instance, name) && !gdpa(device, name));
     }
+    // A provider wrapping an existing device can resolve these slots but
+    // cannot submit, wait for the renderer or destroy its device.
+    auto anr = reinterpret_cast<Gipa>(host::gfx::anr_proc("vkGetInstanceProcAddr"));
+    CHECK(anr && anr != gipa && !host::gfx::anr_proc(nullptr));
+    auto lookup = reinterpret_cast<Gdpa>(anr(instance, "vkGetDeviceProcAddr"));
+    CHECK(lookup && lookup != gdpa && !lookup(device, "vkQueuePresentKHR"));
+    using Destroy = void (WIN *)(VkDevice, const VkAllocationCallbacks*);
+    using Wait = VkResult (WIN *)(VkDevice);
+    reinterpret_cast<Destroy>(lookup(device, "vkDestroyDevice"))(device, nullptr);
+    CHECK(reinterpret_cast<Wait>(lookup(device, "vkDeviceWaitIdle"))(device) == VK_ERROR_FEATURE_NOT_PRESENT);
     auto create = reinterpret_cast<Create>(gdpa(device, "vkCreateBuffer"));
     auto fill = reinterpret_cast<Fill>(gdpa(device, "vkCmdFillBuffer"));
     auto map = reinterpret_cast<Map>(vkx_sdk_vulkan_import("vkMapMemory"));
@@ -114,6 +124,9 @@ int main() {
         CHECK(static_cast<uint32_t*>(data)[i] == 0xd15ca11u);
     vkUnmapMemory(device, memory);
     vkDestroyCommandPool(device, pool, nullptr);
+    VkBuffer cached{};
+    OK(reinterpret_cast<Create>(lookup(device, "vkCreateBuffer"))(device, &bci, &foreign, &cached));
+    host::gfx::clear_anr_objects(device); // only cached, not the SDK's buffer
     vkDestroyBuffer(device, buffer, nullptr);
     vkFreeMemory(device, memory, nullptr);
     vkDestroyDevice(device, nullptr);

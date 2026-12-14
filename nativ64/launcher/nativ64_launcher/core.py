@@ -21,7 +21,7 @@ from .settings import ENGINE_LABELS, ENGINES, Presets, Store, Table, load_table,
 
 LARP_BUILD = ("./build.sh")
 LARP_LABEL = "Direct3D 12 over vkd3d-proton, larp base"
-VKX_LABEL = "vkx (experimental): the shared port's Vulkan renderer"
+VKX_LABEL = "vkx: the shared port's Vulkan renderer"
 NEEDS_GPU = "needs an AMD or NVIDIA graphics card"
 NO_VKX_RUNNER = "the runner was built without vkx"
 
@@ -262,7 +262,7 @@ class Core:
         """What the runner the launcher starts can run."""
         return engines_of(self.runner_answer())
 
-    def interpolators(self, provider: str, card: str) -> set[str]:
+    def interpolators(self, provider: str, card: str, gpu: str | None = None) -> set[str]:
         code, output, _ = self.runner_answer()
         lines = output.splitlines() if code == 0 else []
         enabled = {"off"}
@@ -275,6 +275,10 @@ class Core:
                 enabled.add("amd")
         if (fsr or provider in {"dlss", "1"}) and "vkx xefg: available" in lines:
             enabled.add("xefg")
+        if (fsr or provider in {"dlss", "1"}) and "vkx anr: available" in lines:
+            model = self.paths.card_name(card) if gpu is None else gpu
+            if card == "amd" or comp.geforce_series(model) in (30, 40, 50):
+                enabled.update(comp.ANR_MODES)
         return enabled
 
     def external_upscalers(self, card: str) -> set[str]:
@@ -412,7 +416,7 @@ class Core:
                         c.set[key] = directory
                         c.source[key] = "engine"
             fg = c.set.get("NATIV64_VKX_MOTION_FG", "off")
-            if fg not in self.interpolators(provider, c.card) and c.source.get("NATIV64_VKX_MOTION_FG") != "extra":
+            if fg not in self.interpolators(provider, c.card, c.set.get("NATIV64_GPU")) and c.source.get("NATIV64_VKX_MOTION_FG") != "extra":
                 c.set["NATIV64_VKX_MOTION_FG"] = "off"
                 c.notes.append("Selected interpolation is unavailable with this upscaler or runner.")
             elif fg == "radeon":
@@ -420,7 +424,7 @@ class Core:
                 if c.card != "amd" or not Path(directory).is_absolute():
                     c.set["NATIV64_VKX_MOTION_FG"] = "off"
                     c.notes.append("Radeon DLSS-G needs an AMD card and a configured runtime.")
-            elif fg == "xefg" and provider in {"dlss", "1"}:
+            elif fg in {"xefg", *comp.ANR_MODES} and provider in {"dlss", "1"}:
                 c.set["NATIV64_VKX_DLSS_FG"] = "off"
         if c.engine == "larp" and c.source.get("LARP_RESOLUTION") != "extra":
             choice = self.table.by_id("LARP_RESOLUTION").choice_for(c.set.get("LARP_RESOLUTION", ""))
@@ -568,13 +572,13 @@ class Core:
         if c.errors:
             raise PrepareError("; ".join(c.errors))
         protected = (self.paths.saves, self.save_root(c), self.paths.vkd3d, self.paths.config)
+        if c.engine == "vkx":
+            return shader_cache.inspect_vkx(self.paths, self.vkx_pipeline_cache(), protected, confirmed)
         return shader_cache.inspect(self.paths, c.environ(os.environ), protected, confirmed)
 
     def prepare(self, *, clear=None) -> PrepareRecord:
         """`nativ64-run --prepare` with the environment of the next run."""
         c = self.compose()
-        if c.engine == "vkx" and clear is not None:
-            raise PrepareError("Clearing the shader cache is larp's: under vkx, delete its pipeline cache folder.")
         if self.preparer.command is None:
             try:
                 larp_binary(self.paths, c)

@@ -34,11 +34,12 @@ RUN_DIR = "<run dir>"
 # The Graphics card setting's id and values (switches.toml).
 CARD_ID = "card"
 NVIDIA, AMD = CARDS
+ANR_MODES = {"anr", "anr3", "anr4", "anr5", "anr6"}
 # Keep saved DLSS choices for a switch back to NVIDIA.
 VKX_DLSS_SWITCHES = ("NATIV64_VKX_DLSS_FG", "NATIV64_VKX_DLSS_RR",
                      "NATIV64_VKX_DLSS_RR_PRETRANSP", "NATIV64_VKX_DLSS_NR")
 VKX_AMD_OFF = (*VKX_DLSS_SWITCHES, "NATIV64_VKX_FAULT_CHECKPOINTS")
-VKX_AMD_UNSET = ("NATIV64_VKX_REFLEX", "NATIV64_VKX_FG_PACING",
+VKX_AMD_UNSET = ("NATIV64_VKX_REFLEX",
                  "LARP_DLSS_PRESET", "LARP_DLSS_PATH",
                  "NATIV64_VKX_DLSS_NR_DLL", "NVPRESENT_ENABLE_SMOOTH_MOTION")
 VKX_NVIDIA_ONLY = frozenset(VKX_AMD_OFF + VKX_AMD_UNSET)
@@ -121,6 +122,10 @@ class Composed:
         # A vendor-only filter is ambiguous on a machine with two NVIDIA generations.
         return self.card == NVIDIA and geforce_series(self.set.get("NATIV64_GPU", "")) == 50
 
+    @property
+    def safe_vulkan_paths_fixed(self) -> bool:
+        return self.card == NVIDIA and geforce_series(self.set.get("NATIV64_GPU", "")) in (30, 40)
+
     def ensure_preload_link(self) -> None:
         if self.preload_link is None:
             return
@@ -148,8 +153,8 @@ class Composed:
         provider = value("LARP_UPSCALER")
         interp = value("NATIV64_VKX_MOTION_FG")
         if provider in {"fsr", "fsr4", "2", "xess", "d4r"}:
-            return interp in {"on", "1", "amd", "xefg", "radeon"}
-        return ((provider in {"dlss", "1"} and interp == "xefg") or
+            return interp in {"on", "1", "amd", "xefg", "radeon", *ANR_MODES}
+        return ((provider in {"dlss", "1"} and interp in {"xefg", *ANR_MODES}) or
                 value("NATIV64_VKX_DLSS_FG") in {"2x", "3x", "4x", "5x", "6x"})
 
     def for_base(self, base: dict) -> Composed:
@@ -381,10 +386,13 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
             put(fg, "off", "card")
     if engine == "vkx" and not c.custom_shaders_available:
         if c.set.get("NATIV64_VKX_SHADERS") not in (None, "", "off"):
-            c.notes.append("Custom shaders require a GeForce RTX 50-series card. Using Translated.")
+            c.notes.append("A custom shader folder requires a GeForce RTX 50-series card. Using Translated.")
         put("NATIV64_VKX_SHADERS", "off", "card")
         for k in VKX_CUSTOM_ONLY:
             drop(k, "card")
+    if engine == "vkx" and c.safe_vulkan_paths_fixed:
+        # GeForce RTX 30 and 40 series always take Safe Vulkan Paths (the runner forces it too).
+        put("NATIV64_VKX_PROVEN_PATHS", "on", "card")
     # ld.so splits LD_PRELOAD on spaces and colons with no escaping. Keep
     # absolute names: a bare soname can pick up the runner's DT_RPATH build.
     if c.source.get("LD_PRELOAD") == "fixed" and any(ch in str(lib) for ch in " :"):

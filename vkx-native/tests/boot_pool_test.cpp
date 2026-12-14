@@ -129,6 +129,103 @@ int main() {
         check(verify_rt_pool_plan(items, a, 1, nullptr, {}, base) && a.total_planned_bytes == 4096, "forward reuse");
         check(!verify_rt_pool_plan(items, a, 1, nullptr, {}, extended), "backward conflict is rejected");
         check(verify_rt_pool_plan(items, b, 1, nullptr, {}, extended) && b.total_planned_bytes == 8192, "extended separation");
+        // The diagnosis switch: two targets whose lifetimes would let them share 4 KiB each get their own memory.
+        RtPlanInput alone[] = {items[0], items[1]};
+        check(plan_rt_pool(alone, 1, 1).total_shared_pairs == 1, "disjoint lifetimes share");
+        rt_plan_no_sharing(alone);
+        auto c = plan_rt_pool(alone, 1, 1);
+        check(verify_rt_pool_plan(alone, c, 1) && c.dedicated_count == 2 && c.total_shared_pairs == 0 &&
+                  !c.placements[0].shares_memory && !c.placements[1].shares_memory,
+              "no sharing when the pool switch is on");
+    }
+    {
+        // Run WZuvcR, the Radeon bottom-centre tile: the 3840x2160 RGBA8 interface target [133..191] shared its first
+        // bytes with the 64x64 and 32x32 R32G32B32A32_UINT compute targets of phases [1..2]. On a frame where a
+        // faded-out HUD element was not drawn again, the blended draw at 0xbb read their texels. A postfx target
+        // [0x9c..0xa4] and a scene target [0x28..0x40] stay free to share with the early ones.
+        using namespace host::gfx;
+        const RtPlanInput run[] = {
+            {1787, false, true, 133, 191, 3840ull * 2160 * 4, 65536, 1},
+            {1399, false, true, 1, 2, 64ull * 64 * 16, 65536, 1},
+            {1392, false, true, 1, 2, 32ull * 32 * 16, 65536, 1},
+            {2000, false, true, 0x9c, 0xa4, 1920ull * 1080 * 8, 65536, 1},
+            {2001, false, true, 0x28, 0x40, 1920ull * 1080 * 8, 65536, 1},
+        };
+        auto plan = plan_rt_pool(run, 1, 1, kTitleViSubSchedules);
+        const char* why = nullptr;
+        check(verify_rt_pool_plan(run, plan, 1, &why, kTitleViSubSchedules), why ? why : "carried plan verifies");
+        check(!plan.placements[0].shares_memory && plan.placements[0].alias_input_indices.empty(),
+              "the interface target keeps its bytes across frames");
+        check(plan.total_shared_pairs > 0, "targets that are not carried still share");
+        // The same schedule without the rule reproduces the run's pair, and the verifier now refuses that plan.
+        const RtPlanSubSchedule pause_only[] = {{0x87u, kTitleViPauseActiveRanges}};
+        auto old_plan = plan_rt_pool(run, 1, 1, pause_only);
+        bool pair = false;
+        for (size_t b : old_plan.placements[0].alias_input_indices)
+            pair |= b == 1 || b == 2;
+        check(pair, "without the rule the interface target shares with the [1..2] compute targets");
+        check(!verify_rt_pool_plan(run, old_plan, 1, nullptr, kTitleViSubSchedules), "verify refuses that sharing");
+    }
+    {
+        // The bisecting filter of the pool switch: only the selected items lose their sharing.
+        using namespace host::gfx;
+        const RtPlanInput items[] = {
+            {1, false, true, 0x10, 0x20, 4096, 256, 1}, {2, false, true, 0x30, 0x40, 4096, 256, 1},
+            {3, true, true, 0x50, 0x60, 4096, 4096, 1}, {4, false, true, 0x90, 0xa0, 4096, 256, 1}};
+        check(RtPlanIsolate::decode(0).kind == RtPlanIsolateKind::All &&
+                  RtPlanIsolate::decode(0x12345678u).kind == RtPlanIsolateKind::All,
+              "an untagged word selects the whole pool");
+        check(RtPlanIsolate::decode(RtPlanIsolate::encode(RtPlanIsolateKind(9), 0, 1)).kind == RtPlanIsolateKind::All,
+              "an unknown kind selects the whole pool");
+        auto selected = [&](RtPlanIsolateKind k, uint32_t lo, uint32_t hi) {
+            RtPlanInput copy[4] = {items[0], items[1], items[2], items[3]};
+            const auto f = RtPlanIsolate::decode(RtPlanIsolate::encode(k, lo, hi));
+            rt_plan_no_sharing(copy, f);
+            unsigned mask = 0;
+            for (unsigned i = 0; i < 4; ++i)
+                mask |= copy[i].has_lifetime ? 0u : 1u << i;
+            return mask;
+        };
+        check(selected(RtPlanIsolateKind::Index, 1, 2) == 0b0110, "index range, inclusive");
+        check(selected(RtPlanIsolateKind::Phase, 0x87, 0xff) == 0b1000, "phase range meets lifetimes");
+        check(selected(RtPlanIsolateKind::Buffers, 0, 0) == 0b0100, "buffers");
+        check(selected(RtPlanIsolateKind::Images, 0, 0) == 0b1011, "images");
+        check(selected(RtPlanIsolateKind::All, 0, 0) == 0b1111, "all");
+        RtPlanInput copy[4] = {items[0], items[1], items[2], items[3]};
+        rt_plan_no_sharing(copy, RtPlanIsolate::decode(RtPlanIsolate::encode(RtPlanIsolateKind::Index, 3, 3)));
+        auto p = plan_rt_pool(copy, 1, 1);
+        check(verify_rt_pool_plan(copy, p, 1) && !p.placements[3].shares_memory && p.placements[0].shares_memory,
+              "an isolated item shares nothing, the rest still share");
+    }
+    {
+        // The tile's run 166..207 of pool 0, found by its anchors. Every item is a 4 KiB image; items outside
+        // the run whose lifetimes miss the run's share with them unless the run keeps apart.
+        using namespace host::gfx;
+        std::vector<RtPlanInput> pool(220);
+        for (size_t i = 0; i < pool.size(); ++i)
+            pool[i] = {i, false, true, uint32_t(i % 2 ? 1 : 3), uint32_t(i % 2 ? 2 : 4), 4096, 1, 1};
+        for (const RtPlanAnchor& a : kTitleViTileAnchors) {
+            pool[a.index].first_phase = a.first_phase;
+            pool[a.index].last_phase = a.last_phase;
+        }
+        pool[210] = {210, false, true, 10, 11, 4096, 1, 1};  // outside the run, disjoint from the anchors
+        auto before = plan_rt_pool(pool, 1, 1);
+        check(before.placements[204].shares_memory, "an anchor shares memory in the ordinary plan");
+        const char* why = nullptr;
+        auto taken = pool;
+        check(rt_plan_keep_apart(taken, kTitleViKeepApart, &why) == 42, "the run 166..207 is taken");
+        auto p = plan_rt_pool(taken, 1, 1);
+        bool apart = true;
+        for (size_t i = 166; i <= 207; ++i)
+            apart = apart && !p.placements[i].shares_memory;
+        check(verify_rt_pool_plan(taken, p, 1) && apart, "items of the run share nothing");
+        check(p.placements[210].shares_memory, "items outside the run still share");
+        auto moved = pool;
+        moved[204].first_phase = 67;
+        check(rt_plan_keep_apart(moved, kTitleViKeepApart, &why) == 0 && moved[180].has_lifetime && why,
+              "a different registration order leaves the plan alone");
+        std::vector<RtPlanInput> short_pool(pool.begin(), pool.begin() + 100);
+        check(rt_plan_keep_apart(short_pool, kTitleViKeepApart, &why) == 0, "a smaller pool is left alone");
     }
     reported_allocation();
     tiers();

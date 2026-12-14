@@ -36,6 +36,12 @@ int main() {
     check(std::string_view(sr_hud_label(4, 4)) == "FSR 4", "active FSR 4");
     for (unsigned requested : {3, 4, 5, 6})
         check(std::string_view(sr_hud_label(requested, 3)) == "FSR 3.1", "actual FSR 3.1 dispatch");
+    check(std::string_view(frame_gen_hud_label(true, false, false, false, true)) == "ANR FG", "ANR named");
+    check(std::string_view(frame_gen_hud_label(false, true, false, false, true)) == "Radeon DLSS-G", "Radeon DLSS-G");
+    check(std::string_view(frame_gen_hud_label(false, false, true, false, true)) == "Intel XeFG", "XeFG named");
+    check(std::string_view(frame_gen_hud_label(false, false, false, true, true)) == "AMD FSR FG", "AMD FSR named");
+    check(std::string_view(frame_gen_hud_label(false, false, false, false, true)) == "Motion", "Motion named");
+    check(std::string_view(frame_gen_hud_label(false, false, false, false, false)) == "DLSS-G", "native DLSS-G");
     PerfHud hud;
     hud.frame(1, {});
     for (auto level : {PerfHudLevel::Fps, PerfHudLevel::Frame, PerfHudLevel::Full}) {
@@ -94,6 +100,26 @@ int main() {
         check(!clock.delay_ns(6, 1, count, 500'000'000, 500'000'000) &&
               !clock.delay_ns(6, 0, count, 0, 500'000'000), "ignore loading stalls");
         check(!clock.delay_ns(7, 0, 0, 0, 0), "non-FG clears the clock");
+    }
+    // A slow burst at 60 Hz must not feed its own delay back into the clock.
+    // At 2x a 52.576 ms gap used to make the real picture sleep 26.288 ms.
+    for (uint32_t count = 2; count <= 6; ++count) {
+        GeneratedFrameClock clock;
+        constexpr uint64_t period = 16'666'667, gap = 52'576'000, t = 100'000'000;
+        check(!clock.delay_ns(1, 1, count, t, t, period), "first generated frame never sleeps");
+        check(!clock.delay_ns(2, 1, count, t + gap, t + gap, period), "slow producer lead is immediate");
+        for (uint32_t slot = 1; slot < count; ++slot) {
+            const uint32_t index = (slot + 1) % count;
+            check(clock.delay_ns(2, index, count, 0, t + gap, period) == period * slot / count,
+                  "software spacing bounded by the real-frame period");
+        }
+        check(!clock.delay_ns(3, 1, count, t + 2 * gap, t + 2 * gap + period, period) &&
+              !clock.delay_ns(3, 0, count, 0, t + 2 * gap + period, period),
+              "GPU and acquisition delays consume the spacing budget");
+        const uint64_t fast = t + 2 * gap + 10'000'000;
+        check(!clock.delay_ns(4, 1, count, fast, fast, period) &&
+              clock.delay_ns(4, 0, count, 0, fast, period) == 10'000'000ull * (count - 1) / count,
+              "a shorter actual interval is not stretched to the cap");
     }
     NvPerfRangeNames names;
     NvPerfRangeMeta meta;

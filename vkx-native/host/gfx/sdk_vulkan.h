@@ -7,6 +7,8 @@ extern "C" void* vkx_sdk_vulkan_import(const char* name);
 #include <vulkan/vulkan.h>
 #include <mutex>
 namespace host::gfx {
+void* anr_proc(const char* name);
+void clear_anr_objects(VkDevice device);
 // Without a lock, the caller must own the queue exclusively (standalone tests).
 class SdkInitQueue {
     VkQueue previous_;

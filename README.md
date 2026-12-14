@@ -5,9 +5,9 @@ services the game expects and renders through Vulkan. You don't need Wine, Proto
 at runtime. You do need your own unpacked game files. This repository contains no game files
 or instructions for obtaining or decrypting them.
 
-**1.5.6 scales menus, the map and the HUD to fit your screen by default in vkx.**
-This fixes oversized menus at 1080p and 1440p without changing the game's render resolution.
-See [Menu and HUD scaling](#menu-and-hud-scaling) if you prefer the larger interface.
+**1.6.0** always translates shaders with compute batching on, adds **Safe Vulkan Paths**,
+**VSync**, ANR frame generation and a starting-weather choice, and the launcher finds and exports
+saves on its own. See the [release notes](RELEASE-NOTES.md).
 
 **vkx is the default renderer on AMD Radeon and NVIDIA GeForce.** Radeon users can start
 at native resolution or try FSR, XeSS and experimental DLSS preset M. The launcher keeps
@@ -34,9 +34,9 @@ Recommended for most systems. It includes glibc, Python, PySide6, Qt and the Vul
 You still need your system's graphics driver. Install FUSE 3 for normal startup.
 
 ```sh
-sha256sum -c nativ64-linux-1.5.6-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.5.6-x86_64.AppImage
-./nativ64-linux-1.5.6-x86_64.AppImage
+sha256sum -c nativ64-linux-1.6.0-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.6.0-x86_64.AppImage
+./nativ64-linux-1.6.0-x86_64.AppImage
 ```
 
 Without FUSE, add `--appimage-extract-and-run` to the last command. Startup takes longer
@@ -49,9 +49,9 @@ loader, Python 3.11 or newer and PySide6 for the launcher window. Check glibc wi
 `ldd --version`. If it's older, use the AppImage or build from source.
 
 ```sh
-sha256sum -c nativ64-linux-1.5.6-x86_64.tar.zst.sha256
-tar --zstd -xf nativ64-linux-1.5.6-x86_64.tar.zst
-cd nativ64-linux-1.5.6-x86_64
+sha256sum -c nativ64-linux-1.6.0-x86_64.tar.zst.sha256
+tar --zstd -xf nativ64-linux-1.6.0-x86_64.tar.zst
+cd nativ64-linux-1.6.0-x86_64
 ./run.sh
 ```
 
@@ -59,13 +59,13 @@ cd nativ64-linux-1.5.6-x86_64
 
 1. On **Play**, click **Choose game folder…**. Select the folder containing
    `MicrosoftGame.config` and the executable it names.
-2. Select **vkx (experimental)** and your **Graphics card**. Pick a profile below and
+2. Select **vkx** and your **Graphics card**. Pick a profile below and
    click **Load**. The launcher filters the list by engine, card and installed components.
 
    | Card | Start with | What to expect |
    | --- | --- | --- |
    | AMD Radeon | `vkx AMD 1080p` | Native 1080p, Translated shaders, no frame generation |
-   | GeForce RTX 50 series | `vkx 1440p DLSS` | DLSS Quality with ray reconstruction and Custom shaders when available |
+   | GeForce RTX 50 series | `vkx 1440p DLSS` | DLSS Quality with ray reconstruction |
    | GeForce RTX 30 or 40 series | `vkx 1080p native` | Native 1080p with automatic compatibility settings |
 
 3. Open **Prepare** in the sidebar and click **Prepare**. This optional step builds the
@@ -76,10 +76,12 @@ cd nativ64-linux-1.5.6-x86_64
 
 Run Prepare again after changing cards, drivers or shader sources. Running it after a play
 session also lets vkx reuse pipeline descriptions recorded during that session. **Keep your
-existing shader cache when upgrading.**
+existing shader cache when upgrading.** If a driver update or crash leaves the cache unusable, **Delete
+shader cache and prepare again** on Prepare clears vkx's compiled pipelines and the driver caches,
+then rebuilds every pipeline your runs have recorded.
 
 If the launcher won't open, run `./run.sh --self-check` or
-`./nativ64-linux-1.5.6-x86_64.AppImage --self-check`. This checks the package and lists
+`./nativ64-linux-1.6.0-x86_64.AppImage --self-check`. This checks the package and lists
 detected cards without reading game files. You only need one GPU vendor.
 
 ## Requirements
@@ -106,7 +108,7 @@ including laptops.
 ## Choosing settings for your hardware
 
 Start without frame generation. Check the image and mouse response in a scene you can
-repeat, then change one setting at a time. The 28 vkx play profiles cap **rendered** frames
+repeat, then change one setting at a time. The 32 vkx play profiles cap **rendered** frames
 at 60 FPS. This is a limit, not a performance estimate.
 
 ### AMD Radeon
@@ -140,8 +142,7 @@ The release includes the NVIDIA libraries for DLSS upscaling, ray reconstruction
 frame generation. Only [DLSS 5 neural rendering](#dlss-5-neural-rendering-drop-in) needs
 an extra file.
 
-**RTX 30 and 40 series:** Leave **Graphics state refresh**, **Compute batching** and **HDR**
-on Auto. vkx uses Compatibility refresh, Translated shaders, SDR and indirect dispatch checks.
+**RTX 30 and 40 series:** Leave **HDR** on Auto. vkx uses Translated shaders, Safe Vulkan Paths and SDR. Safe Vulkan Paths stays on for these cards.
 The three shader fixes for vehicle lights, wind and water apply only to these generations.
 No special play profile or Extra variables are needed.
 
@@ -160,26 +161,27 @@ speeding up the simulation. If the camera feels delayed, turn generation off and
 | Radeon, AMD FSR | `vkx AMD 1440p FSR 4 (experimental) + FG 2x`, `vkx AMD 4K FSR 4 (experimental) + FG 2x` |
 | Radeon, Intel XeFG | `vkx AMD 1440p XeSS + XeFG 2x` |
 | Radeon, experimental DLSS-G | `vkx AMD 1440p DLSS M + DLSS-G 2x` |
+| Radeon, ANR (beta) | `vkx AMD 4K FSR 4 (experimental) + ANR 2x`, `vkx AMD 4K FSR 4 (experimental) + ANR 4x` |
 | GeForce, including RTX 30 | `vkx 1440p DLSS + XeFG 2x`, `vkx 1080p FSR 3.1 + FG 2x` |
 | RTX 40 and 50, NVIDIA generation | `vkx 1440p DLSS + FG 2x`, `vkx 4K DLSS + FG 2x` |
 | RTX 50 only, NVIDIA generation | `vkx 4K DLSS + FG 3x` |
+| RTX 30, 40 and 50, ANR (beta) | `vkx 4K DLSS + ANR 2x`, `vkx 4K DLSS + ANR 4x` |
 
 You can also select **Motion 2x** under **Frame interpolation**. It uses depth and motion
-vectors. AMD FSR generation adds optical flow. Choose one generator at a time. The launcher
+vectors. AMD FSR generation adds optical flow. **ANR FG 2x to 6x (beta)** is Apex Neural
+Rendering's frame generation, included in the package for Radeon RX 5000 and newer and
+GeForce RTX 30, 40 and 50. It needs an upscaler. Choose one generator at a time. The launcher
 turns off NVIDIA Smooth Motion for runs with vkx frame generation without changing your
-saved preference.
+saved preference. Smooth Motion, the On/Off switch under **Settings > Graphics**, limits the
+game to 30 fps and lets NVIDIA's driver add a frame between rendered frames.
 
-### Custom shaders
+### Shaders
 
-Only a **GeForce RTX 50 series** model can use Custom or Mixed shaders. Select the specific
-model rather than a generic `NVIDIA` filter. Custom uses the bundled pack in `lib/vkx-shaders/`
-and translates missing programs. **Mixed (compute only)** translates the graphics stages and
-uses custom compute shaders. Run Prepare after switching.
-
-Every other card uses **Translated** for both Prepare and Play, even if an old preset names
-a custom folder. **Compute batching** on Auto disables batching with Translated shaders to
-avoid square shadows. If you see square shadows with Custom, try **Disabled** and restart
-in the same scene. You don't need to rerun Prepare for that change.
+vkx translates the game's shaders on every card, and the release includes no custom shaders.
+On a **GeForce RTX 50 series** model you can type the full path of your own shader folder in
+**Shaders**. Select the specific model rather than a generic `NVIDIA` filter. Other cards use
+Translated for Prepare and Play, even if an old preset names a folder. Compute batching is
+always on.
 
 ### DLSS 5 neural rendering (drop-in)
 
@@ -191,7 +193,7 @@ other builds. Put it in one of these locations:
   if you set `XDG_DATA_HOME`.
 - Unpacked tarball only: `lib/dlss-nr/` in the release folder.
 
-Load the profile or turn on **Neural rendering** in **Settings > Graphics > vkx (experimental)**.
+Load the profile or turn on **Neural rendering** in **Settings > Graphics > vkx**.
 
 ## Launcher and in-game controls
 
@@ -205,7 +207,7 @@ Load the profile or turn on **Neural rendering** in **Settings > Graphics > vkx 
 
 ### Menu and HUD scaling
 
-Under **Settings > Graphics > vkx (experimental)**, look for **Menu and HUD scaling**.
+Under **Settings > Graphics > vkx**, look for **Menu and HUD scaling**.
 In 1.5.5 this was called **4K interface**. It controls the size of menus, the map and HUD,
 not the resolution of the game world.
 
@@ -258,13 +260,39 @@ recording. Manual Shift+F7 recordings still work.
 
 ### Saves and cheats
 
-Open **Saves** in the sidebar to import a save from a Wine prefix. Preview the source and
-destination before replacing anything. The launcher backs up native saves before import.
-Use **Restore** on the same page to recover the earlier copy.
+Both engines share your saves. Close the game before you move them.
+
+Open **Saves** and click **Import saves…**. The launcher checks known locations for
+larp, larp-xmem, Victory and VictoryX, then searches your home folder and mounted
+drives. It shows the current folder and counts folders checked and save sets found.
+You don't need an ID.
+
+Select a source by build, location, save count and date. You can preview it while
+the scan runs. **Cancel** stops the scan and keeps the results. **Scan again** starts
+a fresh search. With **Choose folder…** you can pick a prefix, a build folder, the
+data folder or the saves folder itself.
+
+Click **Preview import**. Matching saves stay in place unless you choose to replace
+them and preview again. Click **Import** to back up your current saves and copy the
+new ones. To undo the import, select the `before-import` backup and click **Restore
+chosen backup…**. Use **Back up now** to make a copy at any time while the game is closed.
+
+Use **Export saves…** to copy saves to another build. larp, Victory and VictoryX
+use the same save format. Pick the build to choose its folder in a Wine or Proton
+prefix with one user. You can also export to an ordinary folder or directly to the
+other build's data folder. Only save containers transfer.
+
+The ZIP option keeps native containers and a manifest for storage. It's not a Victory
+sharing ZIP. Export never replaces an existing saves folder or ZIP.
 
 To use single-player cheats, enable **Settings > Sound and game > Cheats** before starting.
 Press **F8** in vkx or use the last page of larp's **F10** menu. Navigate with the arrows,
 Enter and Escape. **Some changes, including money, can persist in a save.**
+
+**Settings > Sound and game > Starting weather** holds Sunny, Clear, Cloudy, Overcast, Rain or
+Fog from the start of each game you load. The default, Live, leaves the weather to the game's
+forecast. Missions can still change it. With Cheats on, the cheats menu has a **Weather** row:
+Left and Right choose, Enter sets it, and Live hands the weather back to the forecast.
 
 ### Owned products
 
@@ -313,11 +341,12 @@ screenshots and your owned product list. Review it before attaching it yourself.
 
 | Symptom | What to try |
 | --- | --- |
-| Black menus or missing graphics on RTX 30/40 | Leave **Graphics state refresh** on Auto. Collect [diagnostics](#rtx-30-and-40-series-reports), then try larp. |
+| Black menus or missing graphics on RTX 30/40 | Collect [diagnostics](#rtx-30-and-40-series-reports), then try larp. |
 | `ReBAR placement failed` before the first frame | Keep full ReBAR enabled if available. The small-BAR fallback doesn't cover every allocation failure. Try larp if startup still fails. |
-| Square shadows | Check [Compute batching](#custom-shaders). Remove conflicting Extra variables before testing. |
+| Square shadows | Remove conflicting Extra variables, then report it with your logs. |
 | Hitches on the first visit to a scene | Run Prepare again after playing. A driver may still need to build new pipelines during play. |
 | Stutters with FSR 4 (experimental) | Select FSR 3.1 directly to compare without the model. |
+| Uneven frame times at a steady 60 fps | Turn on VRR for the screen. Without VRR, set **VSync** to On or pick a refresh rate that is a multiple of 60. |
 | Stretched HUD at the edges of an ultrawide display | Return to the centered HUD layout. |
 | X11 window problems | We haven't tested gameplay on a real Xorg session. On Wayland, remove any forced X11 backend. |
 
@@ -361,7 +390,7 @@ bring back hitches. Don't add larp tuning variables to vkx profiles.
 ## Command-line options
 
 These examples use the tarball or a staged source build. With the AppImage, replace
-`./run.sh` with `./nativ64-linux-1.5.6-x86_64.AppImage`. Choose your engine on Play first.
+`./run.sh` with `./nativ64-linux-1.6.0-x86_64.AppImage`. Choose your engine on Play first.
 
 | Command | What it does |
 | --- | --- |
@@ -371,6 +400,13 @@ These examples use the tarball or a staged source build. With the AppImage, repl
 | `./run.sh --print-env` | Inspect settings for the next run. |
 | `./run.sh --prepare` | Build the cache without starting the game. |
 | `./run.sh --play` | Start without the launcher window. |
+| `./run.sh --import-saves` | List sources. Add `--scan-deep` to check other drives. |
+| `./run.sh --import-saves SRC --dry-run` | Preview a folder. Omit `--dry-run` to import. Add `--overwrite` to replace matching saves. |
+| `./run.sh --export-saves DIR` | Export to a folder or prefix. For a prefix, add `--save-family victory` or `--save-family victoryx` instead of the default larp. |
+| `./run.sh --export-zip FILE.zip` | Pack native saves and a manifest. |
+| `./run.sh --backup-saves` | Back up current saves. |
+| `./run.sh --list-backups` | List backup names. |
+| `./run.sh --restore-saves NAME` | Back up current saves and restore a listed backup without prompting. |
 | `./run.sh --zip-logs` | Pack the latest run's logs. |
 | `./run.sh --help` | List all options. |
 
@@ -450,7 +486,6 @@ matching files from a trusted unpacked release, set these variables **before** b
 | Variable | Input |
 | --- | --- |
 | `LARP_FSR4_ASSETS` | Absolute path to `lib/fsr4/assets/` for FSR 4 (experimental). Without the models, use FSR 3.1. |
-| `NATIV64_VKX_SHADERS` | `lib/vkx-shaders/` with paired `.spv` and `.desc` files. Without the pack, vkx translates shaders. |
 | `NATIV64_PROVIDER_STAGE` | Parent of `xess/`, `xefg/`, `d4r/` and `radeon-fg/`, each with `SHA256SUMS`. In a release this is `nativ64/target/larp/release/lib/`. |
 | `NATIV64_PROVIDER_NOTICES` | Matching licence directory, required when staging those four providers. |
 | `NATIV64_RELEASE_PROJECT` | Project HTTPS URL for update checks and issue links. |

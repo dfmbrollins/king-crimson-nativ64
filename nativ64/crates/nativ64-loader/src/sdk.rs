@@ -1,6 +1,7 @@
 //! Import binding for the Win64 Vulkan providers. Mapping only: no DllMain,
 //! registration, thread attach or provider code until dependencies are complete.
 //! Keep this resolver separate from the title and the NR module loader.
+pub mod anr;
 mod discovery;
 mod xefg;
 pub use xefg::worker::{configure as configure_xefg, verified as verified_xefg};
@@ -17,11 +18,13 @@ pub enum Provider {
     XeFg,
     Xess,
     AmdFg,
+    Anr,
 }
 
 impl Provider {
     fn verify(self, bytes: &[u8]) -> Result<(), String> {
         let expected = match self {
+            Self::Anr => "138abe36a55003847dcf2b18c5e208138fb8e542b263cfeeb36613f362cee6f6",
             Self::XeFg => "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27",
             Self::Xess => "251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7",
             Self::AmdFg => "d002dabff8c5e71eaa715fc99438cd4dc81230262a7897b16bc402efec3498b4",
@@ -229,7 +232,7 @@ mod tests {
 
     #[test]
     fn resolver_is_scoped() {
-        for p in [Provider::Xess, Provider::XeFg, Provider::AmdFg] {
+        for p in [Provider::Xess, Provider::XeFg, Provider::AmdFg, Provider::Anr] {
             assert!(p.verify(b"unrecognized").is_err());
         }
         assert!(sdk_import("vulkan-1.dll", "vkCmdDispatch").is_some());

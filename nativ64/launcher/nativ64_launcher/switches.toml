@@ -559,9 +559,8 @@ choices = [
 var = "NVPRESENT_ENABLE_SMOOTH_MOTION"
 group = "window"
 page = "graphics"
-section = "Frame generation"
-label = "Frame generation (NVIDIA Smooth Motion)"
-description = "The NVIDIA driver adds a frame between rendered frames on RTX 40 series and newer. Disabled while vkx generates frames."
+label = "Smooth Motion"
+description = "Limits the game to 30 fps. The NVIDIA driver then adds a generated frame between rendered frames, on RTX 40 series and newer. Off while vkx generates frames."
 default = ""
 choices = [
   { value = "", label = "Off" },
@@ -778,6 +777,24 @@ default = ""
 choices = [
   { value = "", label = "Off", aliases = ["0"] },
   { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_WEATHER"
+engines = ["larp", "vkx"]
+group = "gameplay"
+page = "sound"
+label = "Starting weather"
+description = "Holds this weather from the start of each game you load. Live leaves it to the game's forecast. With Cheats on, the Cheats page can change it or hand it back to the game."
+default = ""
+choices = [
+  { value = "", label = "Live", aliases = ["live"] },
+  { value = "sunny", label = "Sunny" },
+  { value = "clear", label = "Clear" },
+  { value = "cloudy", label = "Cloudy" },
+  { value = "overcast", label = "Overcast" },
+  { value = "rain", label = "Rain" },
+  { value = "fog", label = "Fog" },
 ]
 
 [[switch]]
@@ -1163,12 +1180,12 @@ choices = [
 
 [[switch]]
 var = "NATIV64_TITLE_FIXES"
-engines = ["larp"]
+engines = ["larp", "vkx"]
 group = "gameplay"
 page = "sound"
 section = "Fixes from the shared port"
 label = "Game bug fixes"
-description = "17 fixes for bugs the console version also has: animals, AI stalls, weather, GPS and turrets. The play profiles turn them on."
+description = "19 fixes for bugs the console version also has: animals, AI stalls, GPS, turrets, and weather that sticks for days or changes all at once after a mission. larp's play profiles turn them on."
 default = ""
 choices = [
   { value = "", label = "Off", aliases = ["0"] },
@@ -1247,9 +1264,24 @@ var = "NATIV64_VKX_HDR"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "HDR"
 description = "Auto follows the display, except on GeForce RTX 30 and 40 series where it uses SDR. Choose On to request HDR explicitly."
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_VSYNC"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "VSync"
+description = "Auto lets vkx pace frames itself. On waits for the display's refresh, which can smooth uneven frame times on screens without VRR, with a little more input lag. Off never waits."
 default = "auto"
 choices = [
   { value = "auto", label = "Auto" },
@@ -1262,7 +1294,7 @@ var = "NATIV64_VKX_INTERFACE_PLANE"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Menu and HUD scaling"
 description = "Fit menus, the map and HUD to your screen without changing game resolution. Off can make them too large at 1080p or 1440p. At 4K, On keeps the interface separate during frame generation. Restart to apply."
 default = "on"
@@ -1276,7 +1308,7 @@ var = "NATIV64_VKX_PRESET"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Graphics preset"
 description = "The game's graphics preset under vkx. Medium is the game's own and changes nothing."
 default = "medium"
@@ -1296,9 +1328,9 @@ var = "NATIV64_VKX_MOTION_FG"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Frame interpolation"
-description = "Add one frame between rendered frames. Motion and AMD FSR work with FSR, XeSS or preset M. Intel XeFG also works with DLSS upscaling. Only one generator can run at a time."
+description = "Generate frames between rendered frames. Motion and AMD FSR work with FSR, XeSS or preset M. Intel XeFG and Apex Neural Rendering also work with DLSS upscaling. Only one generator can run at a time."
 default = "off"
 choices = [
   { value = "off", label = "Off" },
@@ -1306,6 +1338,11 @@ choices = [
   { value = "amd", label = "AMD FSR 2x (experimental)" },
   { value = "xefg", label = "Intel XeFG 2x (experimental)" },
   { value = "radeon", label = "DLSS-G 2x on Radeon (experimental)" },
+  { value = "anr", label = "ANR FG 2x (beta)" },
+  { value = "anr3", label = "ANR FG 3x (beta)" },
+  { value = "anr4", label = "ANR FG 4x (beta)" },
+  { value = "anr5", label = "ANR FG 5x (beta)" },
+  { value = "anr6", label = "ANR FG 6x (beta)" },
 ]
 
 [[switch]]
@@ -1313,7 +1350,7 @@ var = "NATIV64_VKX_ANTI_LAG"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "AMD Anti-Lag 2"
 description = "Paces input against real frames on Radeon drivers with VK_AMD_anti_lag. Unsupported drivers keep the normal frame cap."
 default = "on"
@@ -1327,7 +1364,7 @@ var = "NATIV64_VKX_REFLEX"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "NVIDIA Reflex"
 description = "On limits the number of frames waiting for the GPU. Off can increase input lag. Boost asks the GPU to keep its clocks high."
 default = "on"
@@ -1342,7 +1379,7 @@ var = "NATIV64_VKX_DLSS_FG"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "DLSS frame generation"
 description = "DLSS frame generation under vkx. 2x adds one frame for each game frame, 6x adds five."
 default = "off"
@@ -1360,9 +1397,9 @@ var = "NATIV64_VKX_FG_PACING"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Space generated frames"
-description = "With DLSS frame generation, try On if frames arrive in pairs. This can add latency. It has no effect without generated frames."
+description = "With ANR or DLSS frame generation, try On if frames arrive in bursts. Software spacing can add latency."
 default = "off"
 experiment = true
 choices = [
@@ -1375,7 +1412,7 @@ var = "NATIV64_VKX_DLSS_RR"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "DLSS ray reconstruction"
 description = "Lets DLSS denoise the game's ray-traced lighting. Needs Upscaler set to DLSS."
 default = "off"
@@ -1389,7 +1426,7 @@ var = "NATIV64_VKX_DLSS_RR_PRETRANSP"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "DLSS sees smoke and glass separately"
 description = "Gives DLSS the picture from before smoke, dust and glass are drawn, so it treats them apart. Needs Upscaler set to DLSS."
 default = "off"
@@ -1403,7 +1440,7 @@ var = "NATIV64_VKX_DLSS_NR"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "DLSS neural rendering"
 description = "DLSS 5 neural rendering under vkx. It needs the file below."
 default = "off"
@@ -1417,7 +1454,7 @@ var = "NATIV64_VKX_DLSS_NR_DLL"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Neural rendering file"
 description = "The DLSS 5 file nvngx_dlssnr.dll, from a game you own. Not set: the runner finds it."
 default = ""
@@ -1431,14 +1468,27 @@ var = "NATIV64_VKX_SHADERS"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Shaders"
-description = "GeForce RTX 50-series cards default to the bundled Custom shaders. Choose Translated or type a shader folder's full path to override this."
-default = ""
+description = "vkx translates the game's shaders. On GeForce RTX 50-series cards you can type the full path of a custom shader folder instead."
+default = "off"
 free = true
 choices = [
-  { value = "", label = "Custom" },
   { value = "off", label = "Translated" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PROVEN_PATHS"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Safe Vulkan Paths"
+description = "Sends work to the GPU the way vkd3d-proton does where vkx can: state resent before compute shaders and draws, no NVIDIA-only loads, simpler shader control flow and no oversized indirect dispatches. Always on for GeForce RTX 30 and 40 series. About 10% slower. Run Prepare again after changing it."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
 ]
 
 [[switch]]
@@ -1446,7 +1496,7 @@ var = "NATIV64_VKX_CUSTOM_SCOPE"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Custom shader stages"
 description = "Mixed uses Custom compute shaders and translates every graphics stage. Run Prepare after changing this. There is no effect with Translated shaders."
 default = "all"
@@ -1457,28 +1507,13 @@ choices = [
 ]
 
 [[switch]]
-var = "NATIV64_VKX_NO_COMPUTE_BATCH"
-engines = ["vkx"]
-group = "engine"
-page = "graphics"
-section = "vkx (experimental)"
-label = "Compute batching"
-description = "Groups compute work to reduce overhead. Auto enables batching with Custom shaders and disables it with Translated. If you see square shadows with Custom, try Disabled."
-default = "auto"
-choices = [
-  { value = "auto", label = "Auto" },
-  { value = "off", label = "Enabled" },
-  { value = "on", label = "Disabled" },
-]
-
-[[switch]]
 var = "NATIV64_VKX_REEMIT"
 engines = ["vkx"]
 group = "engine"
-page = "graphics"
-section = "vkx (experimental)"
+page = "developer"
+section = "vkx"
 label = "Graphics state refresh"
-description = "Auto selects Compatibility on GeForce RTX 30 and 40 series and Off elsewhere. Full also refreshes shader parameters before the current draw. Both can cost performance."
+description = "Diagnostics. Auto follows Safe Vulkan Paths, which always include Compatibility. Full also refreshes shader parameters before the current draw. Both can cost performance."
 default = "auto"
 choices = [
   { value = "auto", label = "Auto" },
@@ -1491,10 +1526,10 @@ choices = [
 var = "NATIV64_VKX_INDIRECT_GUARD"
 engines = ["vkx"]
 group = "engine"
-page = "graphics"
-section = "vkx (experimental)"
+page = "developer"
+section = "vkx"
 label = "Guard indirect dispatches"
-description = "Auto enables this on GeForce RTX 30 and 40 series. Skip compute dispatches with more than 65,535 groups on any axis. Unlike full validation, this does not trace writers or check draws."
+description = "Diagnostics. Auto follows Safe Vulkan Paths, which always include it. Skips compute dispatches with more than 65,535 groups on any axis. Unlike full validation, this does not trace writers or check draws."
 default = "auto"
 choices = [
   { value = "auto", label = "Auto" },
@@ -1507,7 +1542,7 @@ var = "NATIV64_VKX_DESCRIPTOR_GUARD"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Guard descriptor indices"
 description = "Redirect out-of-range descriptor array indices to slot zero and log counts. May hide objects. Requires separate pipeline compilation."
 default = "off"
@@ -1521,7 +1556,7 @@ var = "NATIV64_VKX_HEAP_WATCH"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Check heap reads"
 description = "Check the descriptor buffer length and word offsets when Custom shaders read it. Logs discrepancies without changing the requested word."
 default = "off"
@@ -1535,7 +1570,7 @@ var = "NATIV64_VKX_NO_UPDATE_COMPACTION"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Skip compaction for dynamic geometry"
 description = "Build updateable ray tracing geometry without compaction. May use more video memory."
 default = "off"
@@ -1549,7 +1584,7 @@ var = "NATIV64_VKX_LOOP_GUARD"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Stop on long shader loops"
 description = "Translated shaders only. End runaway loops and report the program and instruction. May stop valid long loops."
 default = "off"
@@ -1563,7 +1598,7 @@ var = "NATIV64_VKX_SAMPLER_FAULTS"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Stop on unwritten samplers"
 description = "Translated shaders only. Stop and report the program when it samples through an unwritten sampler."
 default = "off"
@@ -1577,7 +1612,7 @@ var = "NATIV64_VKX_INDIRECT_SENTINEL"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Indirect dispatch validation"
 description = "Checks indirect draw and dispatch counts before running them. Skips excessive work and logs it. This disables some batching and can slow rendering or leave objects missing."
 default = "off"
@@ -1990,7 +2025,7 @@ var = "NATIV64_VKX_CHECKING"
 engines = ["vkx"]
 group = "engine"
 page = "developer"
-section = "vkx (experimental)"
+section = "vkx"
 label = "GPU memory checking"
 description = "Turns on vkx's GPU memory write guards and extra checks. Runs are slow with it."
 default = "off"
@@ -2004,7 +2039,7 @@ var = "NATIV64_VKX_FAULT_HISTORY"
 engines = ["vkx"]
 group = "engine"
 page = "developer"
-section = "vkx (experimental)"
+section = "vkx"
 label = "GPU resource history"
 description = "Records recent memory and command activity and the last streaming page bindings for crash reports. Disables compute batching and may change timing."
 default = "off"
@@ -2018,7 +2053,7 @@ var = "NATIV64_VKX_FAULT_CHECKPOINTS"
 engines = ["vkx"]
 group = "engine"
 page = "developer"
-section = "vkx (experimental)"
+section = "vkx"
 label = "GPU checkpoints"
 description = "Adds progress markers on supported NVIDIA drivers to help identify where rendering stopped. Disables compute batching and can slow the game down."
 default = "off"
@@ -2032,7 +2067,7 @@ var = "NATIV64_VKX_BREADCRUMBS"
 engines = ["vkx"]
 group = "engine"
 page = "developer"
-section = "vkx (experimental)"
+section = "vkx"
 label = "GPU breadcrumbs"
 description = "How much progress to record for a GPU hang. List marks segment ends. Full tracks individual operations and can slow the game down."
 default = "list"
@@ -2047,9 +2082,65 @@ var = "NATIV64_VKX_PERFORMANCE_HISTORY"
 engines = ["vkx"]
 group = "engine"
 page = "developer"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Performance history"
 description = "Keep the last 60 seconds of frame timings during Play. Open History to review or export them. Shift+F7 records a separate sample even when this is off."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PUSH_HISTORY"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Push history"
+description = "Keep the constants each compute shader received. A freeze or crash report then lists them for the shaders that never finished."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_NV_DIAGNOSTICS"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "NVIDIA crash details"
+description = "NVIDIA only. Turn on the driver's own crash tracking and save its crash dump with the report. Slower."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_COMPUTE_REEMIT"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Resend compute state"
+description = "Test for RTX 30 and 40 series. Bind everything again before every compute shader. Slower."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_NULL_TABLE_GUARD"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Guard empty tables"
+description = "Test for RTX 30 and 40 series. Give shaders zeros instead of address 0 for tables that are not set yet, and log each case."
 default = "off"
 choices = [
   { value = "off", label = "Off" },
@@ -2061,7 +2152,7 @@ var = "NATIV64_VKX_CAPTURE"
 engines = ["vkx"]
 group = "engine"
 page = "developer"
-section = "vkx (experimental)"
+section = "vkx"
 label = "Frame capture (F7)"
 description = "F7 records the draws under the centre of the screen to a folder the log names. Needs a native render scale."
 default = "off"

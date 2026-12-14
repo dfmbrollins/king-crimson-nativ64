@@ -4,6 +4,7 @@
 // xmm is checked (the harness is the shared port's, app/tests/test_game_events.cpp): stream.release_small_slab and
 // stream.free_mip_block. Prints one PASS or FAIL line per check; exit 0 when all pass.
 #include "game_events.h"
+#include "dlss_seam.h"
 #include "ultrawide_layout.h"
 #include "gfx/gfx_abi.h"
 #include "gfx/vk_swapchain_maint.h"
@@ -499,7 +500,7 @@ void start_diagnostics_checks() {
         return vk;
     };
     static_assert(offsetof(VkxStartConfig, checking) == 208 && offsetof(VkxStartConfig, diagnostics) == 216);
-    static_assert(offsetof(VkxStartConfig, reflex) == 320 && offsetof(VkxStartConfig, nvperf) == 336 && offsetof(VkxStartConfig, no_batch_shader) == 360 && offsetof(VkxStartConfig, fsr) == 368 && offsetof(VkxStartConfig, motion_fg) == 392 && offsetof(VkxStartConfig, disable_anti_lag) == 396 && offsetof(VkxStartConfig, radeon_fg_dir) == 400 && offsetof(VkxStartConfig, hud_transparency_plus_one) == 408 && sizeof(VkxStartConfig) == 416 && offsetof(VkxDiagnostics, shader_hashes) == 40);
+    static_assert(offsetof(VkxStartConfig, reflex) == 320 && offsetof(VkxStartConfig, nvperf) == 336 && offsetof(VkxStartConfig, no_batch_shader) == 360 && offsetof(VkxStartConfig, fsr) == 368 && offsetof(VkxStartConfig, motion_fg) == 392 && offsetof(VkxStartConfig, disable_anti_lag) == 396 && offsetof(VkxStartConfig, radeon_fg_dir) == 400 && offsetof(VkxStartConfig, hud_transparency_plus_one) == 408 && offsetof(VkxStartConfig, vsync) == 412 && offsetof(VkxStartConfig, anr_worker) == 416 && offsetof(VkxStartConfig, anr_generated) == 424 && offsetof(VkxStartConfig, rt_pool_isolate) == 428 && sizeof(VkxStartConfig) == 432 && offsetof(VkxDiagnostics, shader_hashes) == 40);
     start.reflex = start.fg_pacing = start.custom_compute_only = 1;
     start.struct_size = 320;
     using host::gfx::LowLatencyMode;
@@ -548,6 +549,23 @@ void start_diagnostics_checks() {
     start.diagnostics.recording_flags = 0x100000;
     vk = config();
     check("rolling_history_only", vk.performance_history && !translator.loop_guard && !vk.diag.draw_reemit);
+    start.diagnostics.recording_flags = 0x200000;
+    vk = config();
+    check("compute_reemit_keeps_batching", vk.diag.compute_reemit && !vk.diag.no_compute_batch &&
+          !vk.diag.null_table_zero_span && !vk.diag.push_history && !vk.fault.nv_diagnostics && !vk.diag.draw_reemit);
+    start.diagnostics.recording_flags = 0x1c00000;
+    vk = config();
+    check("push_probes_keep_batching", !vk.diag.compute_reemit && !vk.diag.no_compute_batch &&
+          vk.diag.null_table_zero_span && vk.diag.push_history && vk.fault.nv_diagnostics);
+    start.diagnostics.recording_flags = 0x2000000;
+    vk = config();
+    check("proven_paths_imply_state_probes", vk.diag.proven_paths && vk.diag.compute_reemit &&
+          vk.diag.null_table_zero_span && !vk.diag.no_compute_batch && !vk.diag.push_history);
+    start.diagnostics.recording_flags = 0x2001000;
+    vk = config();
+    check("proven_paths_with_batching_off", vk.diag.proven_paths && vk.diag.no_compute_batch);
+    start.diagnostics.recording_flags = 0x10000000; // bit 26 is the pool switch (0.41), 27 the hazard log (0.42)
+    check("refuse_unknown_push_probe", !vkx::apply_start_diagnostics(start, vk, translator));
     start.diagnostics.recording_flags = 0xfc000;
     start.no_batch_shader = 0x1234;
     vk = config();
@@ -577,6 +595,24 @@ void start_diagnostics_checks() {
     vk = config();
     check("startup_capture_keeps_watch", vk.capture_hotkey && vk.capture.frame_spec == "busy+2-10" &&
           vk.capture.watch_draws && vk.capture.watch_x == 960 && vk.capture.capture_images);
+    check("one_radius_is_square", vk.capture.watch_rx == 4 && vk.capture.watch_ry == 4);
+    // A rectangle over the bottom centre of a 4K interface plane, and the cap on each radius.
+    start.capture_watch = "3840x2160:1920,1950:240,120";
+    vk = config();
+    check("watch_rectangle", vk.capture.watch_draws && vk.capture.watch_w == 3840 && vk.capture.watch_y == 1950 &&
+          vk.capture.watch_rx == 240 && vk.capture.watch_ry == 120);
+    start.capture_watch = "3840x2160:1920,1950:999,300";
+    vk = config();
+    check("watch_radii_capped", vk.capture.watch_rx == host::gfx::FrameCaptureConfig::kMaxWatchRadius &&
+          vk.capture.watch_ry == host::gfx::FrameCaptureConfig::kMaxWatchRadius);
+    start.capture_watch = "3840x2160:1920,1950";
+    vk = config();
+    check("watch_default_radius", vk.capture.watch_rx == 8 && vk.capture.watch_ry == 8);
+    start.capture_watch = "3840x2160:3840,1950:4";
+    vk = config();
+    check("watch_outside_refused", !vk.capture.watch_draws && vk.capture.watch_w == 0);
+    start.capture_watch = "1920x1080:960,540:4";
+    vk = config();
     check("start_forwards_gpu_diagnostics", vk.fault.history && vk.fault.checkpoints && vk.log_probes &&
           vk.enable_sync_validation && vk.fault.compact);
     d.shader_count = 2;
@@ -600,6 +636,17 @@ void start_diagnostics_checks() {
     check("reject_late_without_full_mask", refused());
     d.recording_flags = 0x80000000u;
     check("reject_unknown_recording_bit", refused());
+    d.recording_flags = 0x10000000u;
+    check("reject_bit_28", refused());
+    d.recording_flags = 0;
+    check("pool_sharing_by_default", !config().diag.rt_pool_no_alias && !config().continue_past_alias);
+    d.recording_flags = 0x8000000u;
+    check("bit_27_logs_pool_hazards_and_continues", config().continue_past_alias && !config().diag.rt_pool_no_alias);
+    d.recording_flags = 0x4000000u;
+    check("bit_26_stops_pool_sharing", config().diag.rt_pool_no_alias);
+    start.rt_pool_isolate = 0xA0102011u;
+    check("pool_isolate_word_forwarded", config().diag.rt_pool_isolate == 0xA0102011u);
+    start.rt_pool_isolate = 0;
     d.recording_flags = 0;
     d.shader_count = 9;
     check("reject_oversize_focus", refused());
@@ -617,9 +664,37 @@ void start_diagnostics_checks() {
           !vk.memory_write_guard && !vk.fault.compact && !translator.sampler_faults);
 }
 
+void native_rt_pool_checks() {
+    using namespace host::app;
+    dlss_seam_reset_for_test();
+    // Hooks bind before vkx_start, so the scale query cannot see the device yet.
+    constexpr uint64_t required_bytes = 0x69c60000; // 4K native HDR commit, 192 resources
+    const auto frames = dlss_seam_query_rt_pool_target_frames(3840, 2160);
+    check("native_4k_pool_before_device", frames * 65536 >= required_bytes && frames % kRtPoolChunkFrames == 0);
+    uint64_t* ids = nullptr;
+    dlss_seam_set_rt_pool_target_for_test(&ids, frames);
+    const auto allocated = dlss_alloc_rt_pool_frames();
+    check("native_4k_pool_ids_cover_commit", allocated == frames && allocated >= required_bytes / 65536 && ids &&
+          ids[allocated - 1] == (kSyntheticRtPoolFrameTag | (allocated - 1)));
+    DlssSeamHooks hooks{};
+    hooks.query_optimal = [](uint32_t w, uint32_t h, uint32_t& rw, uint32_t& rh, float&) {
+        rw = w;
+        rh = h;
+        return true;
+    };
+    dlss_seam_set_hooks_for_test(hooks);
+    check("native_4k_pool_after_query", dlss_seam_query_rt_pool_target_frames(3840, 2160) == frames);
+    check("native_1440_pool_unchanged", dlss_seam_query_rt_pool_target_frames(2560, 1440) == 0x5400);
+    dlss_seam_set_rt_pool_mb(2048);
+    check("native_pool_honors_larger_capacity", dlss_seam_query_rt_pool_target_frames(3840, 2160) == 2048 * 16);
+    dlss_seam_set_rt_pool_mb(0);
+    dlss_seam_reset_for_test();
+}
+
 } // namespace
 
 int main() {
+    native_rt_pool_checks();
     start_diagnostics_checks();
     host::app::guest_hook_configure();
     binder_checks();

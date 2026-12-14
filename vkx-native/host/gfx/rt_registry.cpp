@@ -609,6 +609,7 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
     VkDeviceContext* ctx = nullptr;
     std::vector<RtPoolBindItem> bind_items;
     std::vector<RtPlanInput> plan_inputs;
+    std::vector<std::string> plan_labels; // rt_format_target_label of each plan input, for the isolate log
     std::vector<std::pair<uint64_t, uint64_t>> committed_ranges;
     std::vector<PendingMismatch> check_events;
     std::string dump_path;
@@ -717,6 +718,7 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
                 pi.first_phase = rec->first_phase;
                 pi.last_phase = rec->last_phase;
                 plan_inputs.push_back(std::move(pi));
+                plan_labels.push_back(rt_format_target_label(*rec));
             }
         }
 
@@ -743,25 +745,7 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
             plan_inputs[i].requires_dedicated = reqs_vec[i].requires_dedicated;
         }
 
-        // the title's secondary UI/pause/loading schedule (verified via CRenderPhaseMgr_SetScenePhasesEnabled
-        // 0x1427e5980, CRenderer_CreateRenderPhases 0x141d87ef0, CHud_ExecuteDrawList 0x140fdaae0,
-        // PostFX_Draw 0x1417bd7f0, and CRenderer_DrawSessionLoading 0x144fd1b20):
-        // When scene phases (+0x760 == 1) are suspended, non-scene phases keep executing repeatedly:
-        //   [0x13..0x14] CRenderPhaseDlHash085DBB73_Draw (0x140986af0)
-        //   [0x20..0x21] CRenderPhaseComputeTasks_Draw (0x140c02540)
-        //   [0x22..0x23] CRenderPhaseDlHash3FD11B34_Draw (0x1409ad250)
-        //   [0x87..max]  PostFX_Draw (0x1417bd7f0 via CHud/SessionLoading) + CHud + FinalDisplay
-        // Targets carried from scene phases into PostFX (first < 0x87 && last >= 0x87, e.g. gbuf0/1/2/optional)
-        // keep their last 3D-frame contents across repeated pause frames and must not alias with any target
-        // active in those pause-running ranges (e.g. PostFX stage_targets[0] [0x9c..0xa4]).
-        static constexpr RtPlanPhaseRange kPauseActiveRanges[] = {
-            {0x13u, 0x14u},
-            {0x20u, 0x23u},
-            {0x87u, UINT32_MAX},
-        };
-        static constexpr RtPlanSubSchedule kTitleViSubSchedules[] = {
-            {0x87u, kPauseActiveRanges},
-        };
+        // kTitleViSubSchedules (rt_pool_plan.h): the pause/UI schedule; its carried targets share no memory.
         // Async-compute / graphics overlap windows proven from game gfxGpuSync edges and RTX 5080 timelines:
         // keep targets alive during these async compute phases from sharing host-planned memory with concurrent
         // universal-queue targets so q0 handoffs never falsely serialize behind q1/q2 while avoiding the 0x3d
@@ -781,10 +765,62 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
             {0x6fu, 0x6fu, 0x7cu}, // async compute 0x6f vs q0 0x70..0x7c
         };
 
+        if (pool_index == 0 && ctx->vk_vendor_id() == 0x1002) {
+            // kTitleViKeepApart (rt_pool_plan.h): the run the Radeon bottom-centre tile was bisected to. Radeon only:
+            // the plan follows each card's memory sizes, and the RTX 5090 never showed the tile.
+            uint64_t bytes = 0;
+            for (size_t i = kTitleViKeepApart.lo; i <= kTitleViKeepApart.hi && i < plan_inputs.size(); ++i)
+                bytes += plan_inputs[i].size;
+            const char* why = nullptr;
+            const size_t taken = rt_plan_keep_apart(plan_inputs, kTitleViKeepApart, &why);
+            if (taken)
+                DIAG_ALWAYS(gpu_rt_registry_info, "kind=keep_apart pool=%u lo=%u hi=%u items=%zu bytes=%llu", pool_index,
+                            kTitleViKeepApart.lo, kTitleViKeepApart.hi, taken, static_cast<unsigned long long>(bytes));
+            else
+                DIAG_ALWAYS(gpu_rt_registry_info, "kind=keep_apart pool=%u skipped=%s targets=%zu", pool_index,
+                            why ? why : "?", plan_inputs.size());
+        }
+        if (ctx->config().diag.rt_pool_no_alias) {
+            const RtPlanIsolate filter = RtPlanIsolate::decode(ctx->config().diag.rt_pool_isolate);
+            // Name the selected items that shared bytes in the ordinary plan: only they can be the harmful one.
+            const RtPlanResult before = plan_rt_pool(plan_inputs, ctx->buffer_image_granularity(),
+                                                     ctx->device_local_memory_type_mask(), kTitleViSubSchedules,
+                                                     kTitleViAsyncOverlapWindows);
+            uint64_t sharing = 0;
+            for (size_t i = 0; i < plan_inputs.size(); ++i) {
+                if (!filter.selects(i, plan_inputs[i]) || !before.placements[i].shares_memory)
+                    continue;
+                if (sharing++ < 96)
+                    DIAG_ALWAYS(gpu_rt_registry_info, "kind=no_alias_item pool=%u index=%zu partners=%zu bytes=%llu %s",
+                                pool_index, i, before.placements[i].alias_input_indices.size(),
+                                static_cast<unsigned long long>(plan_inputs[i].size),
+                                i < plan_labels.size() ? plan_labels[i].c_str() : "?");
+            }
+            const size_t selected = rt_plan_no_sharing(plan_inputs, filter);
+            DIAG_ALWAYS(gpu_rt_registry_info,
+                        "kind=no_alias pool=%u targets=%zu filter=%u lo=%u hi=%u selected=%zu sharing_selected=%llu",
+                        pool_index, plan_inputs.size(), unsigned(filter.kind), filter.lo, filter.hi, selected,
+                        static_cast<unsigned long long>(sharing));
+        }
         const uint64_t gran = ctx->buffer_image_granularity();
         const uint32_t dev_local_mask = ctx->device_local_memory_type_mask();
         RtPlanResult plan =
             plan_rt_pool(plan_inputs, gran, dev_local_mask, kTitleViSubSchedules, kTitleViAsyncOverlapWindows);
+        {
+            // What carried_keep_contents costs: the carried targets, which now hold their own bytes.
+            uint64_t carried = 0, carried_bytes = 0;
+            for (const RtPlanInput& in : plan_inputs)
+                if (in.has_lifetime && in.first_phase < kTitleViSubSchedules[0].entry_phase &&
+                    in.last_phase >= kTitleViSubSchedules[0].entry_phase) {
+                    ++carried;
+                    carried_bytes += in.size;
+                }
+            DIAG_ALWAYS(gpu_rt_registry_info,
+                        "kind=carried_keep_contents pool=%u carried=%llu carried_bytes=%llu planned_bytes=%llu",
+                        pool_index, static_cast<unsigned long long>(carried),
+                        static_cast<unsigned long long>(carried_bytes),
+                        static_cast<unsigned long long>(plan.total_planned_bytes));
+        }
         const char* bad = nullptr;
         if (!verify_rt_pool_plan(plan_inputs, plan, gran, &bad, kTitleViSubSchedules, kTitleViAsyncOverlapWindows)) {
             char msg[256];

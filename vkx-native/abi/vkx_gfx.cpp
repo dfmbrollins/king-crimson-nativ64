@@ -327,12 +327,21 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
             cfg.vk.radeon_fg_dir = config->radeon_fg_dir;
         }
         cfg.vk.intel_fg = config->motion_fg == 3;
-        if (config->motion_fg > 4 || (!config->fsr && !(cfg.vk.intel_fg && config->dlss_sr)) ||
+        if (config->motion_fg == 5) {
+            if (config->struct_size < offsetof(VkxStartConfig, anr_generated) + sizeof(config->anr_generated) ||
+                !config->anr_worker || !config->anr_generated || config->anr_generated > 5 ||
+                config->radeon_fg_dir || config->prebuild) return -1;
+            cfg.vk.anr_worker = config->anr_worker;
+            cfg.vk.anr_generated = config->anr_generated;
+        }
+        if (config->motion_fg > 5 || (!config->fsr && !((cfg.vk.intel_fg || cfg.vk.anr_worker) && config->dlss_sr)) ||
             config->dlss_fg || (cfg.vk.intel_fg && !host::gfx::XeFg::installed())) return -1;
         cfg.vk.amd_fg = config->motion_fg == 2;
         if (cfg.vk.amd_fg && !host::gfx::AmdFg::supported()) return -1;
         cfg.vk.motion_fg = true;
-        cfg.vk.display.fg_pacing = true;
+        // ANR honors the same explicit spacing choice as native DLSS-G.
+        // Other motion providers have always requested software spacing.
+        if (!cfg.vk.anr_worker) cfg.vk.display.fg_pacing = true;
     }
     cfg.vk.display.dlss_hudless = cfg.vk.motion_fg || cfg.vk.dlss_fg_mode != host::gfx::DlssFgMode::Off;
     if (config->struct_size >= offsetof(VkxStartConfig, fsr_assets) + sizeof(config->fsr_assets) && config->fsr) {
@@ -380,6 +389,11 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
         cfg.vk.display.hdr_mode = config->hdr_mode == VKX_HDR_ON    ? host::gfx::HdrMode::On
                                   : config->hdr_mode == VKX_HDR_OFF ? host::gfx::HdrMode::Off
                                                                     : host::gfx::HdrMode::Auto;
+    if (config->struct_size >= offsetof(VkxStartConfig, vsync) + sizeof(config->vsync) && config->vsync)
+        cfg.vk.display.vsync = config->vsync == VKX_VSYNC_ON    ? host::gfx::VsyncMode::On
+                               : config->vsync == VKX_VSYNC_OFF ? host::gfx::VsyncMode::Off
+                                                                : host::gfx::VsyncMode::Auto;
+    cfg.pacing.aim_at_refreshes = cfg.vk.display.vsync != host::gfx::VsyncMode::Off;
     g_window_thread = std::this_thread::get_id(); // SDL's window and its events belong to this thread
     g_window_thread_moved = false;
     cfg.translator_version = host::app::translation_provider_version();

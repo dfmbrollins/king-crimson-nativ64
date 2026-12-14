@@ -193,6 +193,12 @@ fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Opti
         hle::cheats::switch_on();
         cheats(hash, base, cheat_digest);
         done("cheats", Ok("cheats on (NATIV64_CHEATS=1): the Cheats page is in the F10 menu"), QUIET);
+    } else if weather_requested() {
+        // The script tick a start weather needs, without the Cheats page.
+        cheats(hash, base, cheat_digest);
+        let result = if hle::cheats::script::weather_available() { Ok("start weather armed (NATIV64_WEATHER)") }
+                     else { Err("script tick or weather handlers unavailable".into()) };
+        done("weather", result, QUIET);
     } else {
         skipped("cheats", "cheats off (NATIV64_CHEATS is not 1): no Cheats page, the title's code unchanged");
     }
@@ -261,6 +267,25 @@ pub(crate) fn input_requested() -> bool {
     vkx_mouse_requested() || prompt_style().is_some() || nativ64::gameinput::pad_effects::requested() || cheats_on()
 }
 
+/// Whether the vkx provider has any of the shared sets to place: input, the game bug fixes or
+/// a start weather.
+pub(crate) fn vkx_sets_requested() -> bool {
+    input_requested() || titlefixes::requested() || weather_requested()
+}
+
+/// `NATIV64_WEATHER` names a weather to start each world with (empty or `live`: none). A value
+/// that is not a weather is logged once and asks for nothing.
+pub fn weather_requested() -> bool {
+    match hle::cheats::script::weather::start_setting(std::env::var("NATIV64_WEATHER").ok().as_deref()) {
+        Ok(start) => start.is_some(),
+        Err(why) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("nativ64-larp: weather: {why}; the game's weather is left alone"));
+            false
+        }
+    }
+}
+
 /// The renderer-independent input hooks run after vkx's own rules.
 pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, reviewed: bool) {
     let mouse = vkx_mouse_requested();
@@ -270,25 +295,43 @@ pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, revie
             for name in ["mousehook", "menu_focus", "map_input"] { skipped(name, &why); }
         }
         if nativ64::gameinput::pad_effects::requested() { skipped("pad-effects", &why); }
+        if titlefixes::requested() { eprintln!("nativ64-larp: title fixes not placed ({why})"); }
+        if weather_requested() { skipped("weather", &why); }
         skipped("prompts", &why);
         return;
     }
     pad_effects(p, reviewed);
+    match titlefixes::install(p, reviewed) {
+        Ok((n, of)) => eprintln!("nativ64-larp: title fixes placed: {n} of {of}"),
+        Err(why) if titlefixes::requested() => eprintln!("nativ64-larp: title fixes not placed ({why})"),
+        Err(_) => {}
+    }
     let base = p.base() as usize;
     // Gate on the bytes actually mapped, not a path or just the PE headers.
     let cheats = cheats_on();
-    let digest = if cheats && reviewed { p.source().and_then(source_sha256) } else { None };
+    let weather = weather_requested();
+    let digest = if (cheats || weather) && reviewed { p.source().and_then(source_sha256) } else { None };
     loader::with_patcher(p, || {
         if mouse { install_mouse(base, reviewed, mouse); }
         install_prompts(base, reviewed);
-        if cheats {
+        if cheats || weather {
             if let Some(hash) = digest.filter(|d| *d == REVIEWED_SHA256) {
-                hooks::vkx_cheats(table_key(), base, hash);
-                let result = if hle::cheats::active() { Ok("single-player cheats on (F8)") }
-                             else { Err("session or reader hook unavailable".into()) };
-                done("cheats", result, QUIET);
+                hooks::vkx_cheats(table_key(), base, hash, cheats);
+                if cheats {
+                    let result = if hle::cheats::active() { Ok("single-player cheats on (F8)") }
+                                 else { Err("session or reader hook unavailable".into()) };
+                    done("cheats", result, QUIET);
+                }
+                if weather && !cheats {
+                    let result = if hle::cheats::script::weather_available() { Ok("start weather armed (NATIV64_WEATHER)") }
+                                 else { Err("script tick or weather handlers unavailable".into()) };
+                    done("weather", result, QUIET);
+                } else if weather && !hle::cheats::script::weather_available() {
+                    eprintln!("nativ64-larp: start weather not armed: script tick or weather handlers unavailable");
+                }
             } else {
-                skipped("cheats", "source SHA-256 mismatch");
+                if cheats { skipped("cheats", "source SHA-256 mismatch"); }
+                if weather { skipped("weather", "source SHA-256 mismatch"); }
             }
         }
     });

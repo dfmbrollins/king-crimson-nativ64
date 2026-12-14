@@ -103,6 +103,7 @@ void Translator::forget_bound_state() {
     last_pushed_quad_sample_mask_ = 0;
     last_pushed_quad_sample_mask_valid_ = false;
     applied_shading_rate_ = ~0u;
+    forget_push_shadow(); // callers forget state after classic-descriptor work, which invalidates push data
 }
 
 void Translator::inv_reset_segment_cold() {

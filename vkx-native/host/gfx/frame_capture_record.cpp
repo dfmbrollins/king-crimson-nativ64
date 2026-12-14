@@ -214,12 +214,12 @@ FrameCaptureSlice FrameCapture::capture_view(VkCommandBuffer cmd, FrameCaptureSl
         watched = true;
     } else if (cfg_.watch_w && img->width && cfg_.watch_w % img->width == 0 && cfg_.watch_h % img->height == 0 &&
                cfg_.watch_w / img->width == cfg_.watch_h / img->height && cfg_.watch_w / img->width <= 8) {
-        const uint32_t scale = (cfg_.watch_w / img->width) << mip, r = cfg_.watch_radius;
+        const uint32_t scale = (cfg_.watch_w / img->width) << mip, rx = cfg_.watch_rx, ry = cfg_.watch_ry;
         const uint32_t px = std::min(cfg_.watch_x / scale, w - 1), py = std::min(cfg_.watch_y / scale, h - 1);
-        ox = px > r ? px - r : 0;
-        oy = py > r ? py - r : 0;
-        cw = std::min(w, px + r + 1) - ox;
-        ch = std::min(h, py + r + 1) - oy;
+        ox = px > rx ? px - rx : 0;
+        oy = py > ry ? py - ry : 0;
+        cw = std::min(w, px + rx + 1) - ox;
+        ch = std::min(h, py + ry + 1) - oy;
         watched = true;
         s.width = cw;
         s.height = ch;

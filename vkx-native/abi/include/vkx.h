@@ -11,7 +11,7 @@ extern "C" {
 
 /* The ABI version this library implements; nativ64 refuses a library whose major differs. */
 #define VKX_ABI_MAJOR 0
-#define VKX_ABI_MINOR 37
+#define VKX_ABI_MINOR 43
 
 /* (major << 16) | minor. */
 uint32_t vkx_abi_version(void);
@@ -142,7 +142,17 @@ typedef struct VkxDiagnostics {
      * the reported late push reset. Bits 12 and 13: no compute batching, indirect sentinel.
      * 0.32 bits 14..19: dispatch guard, descriptor guard, heap watch, no updateable BLAS
      * compaction, translated loop guard, translated sampler faults.
-     * 0.35 bit 20: save the last minute of presentation timings during Play. */
+     * 0.35 bit 20: save the last minute of presentation timings during Play.
+     * 0.38 bits 21..24: rebind heaps and push every byte before each dispatch (batched
+     * runs included), replace null table-block push addresses with the zero span, NVIDIA
+     * device diagnostics config, keep each dispatch's push bytes for the device-loss report.
+     * Bit 25: vkd3d-proton paths (descriptor buffers, dxil-spirv control-flow shape, no raw
+     * access chains), implying bits 21 and 22.
+     * 0.41 bit 26 (diagnosis): no memory sharing in the render-target pool; each pooled target and buffer gets its own
+     * memory. A host that does not know it leaves it clear; an older library refuses the start config.
+     * 0.42 bit 27 (diagnosis, with checking): a read of a pooled render target whose bytes another target overwrote
+     * is logged (gpu.rt_registry_info kind=alias_hazard_continue, reader and writer named, 64 distinct pairs) and the
+     * run goes on, instead of stopping at the first one. */
     uint32_t recording_flags;
     uint64_t shader_hashes[8];
 } VkxDiagnostics;
@@ -214,8 +224,9 @@ typedef struct VkxStartConfig {
     const char* output_name;
     /* 0.26. Frame capture into capture_dir (null/empty: off): nothing is taken until F7 on the window, which takes the
      * next two frames' passes (passes.tsv with each draw's pipeline and stage hashes). capture_watch, the syntax of
-     * the shared port's GFX_CAPTURE_WATCH (<width>x<height>:<x>,<y>[:<radius>]), takes every draw into an image of
-     * that size (or a half, quarter, eighth) as its own pass with the patch around that pixel read after it. */
+     * the shared port's GFX_CAPTURE_WATCH (<width>x<height>:<x>,<y>[:<radius>[,<vertical radius>]], radii up to
+     * 256), takes every draw into an image of that size (or a half, quarter, eighth) as its own pass with the patch
+     * around that pixel read after it. A second radius makes the patch a rectangle; older readers ignore it. */
     const char* capture_dir;
     const char* capture_watch;
     /* 0.27. Device diagnostics, applied before recording starts. A shorter struct or a zeroed
@@ -243,6 +254,19 @@ typedef struct VkxStartConfig {
     const char* radeon_fg_dir;
     /* 0.37. Panel only: 0 keeps the original alpha, 1..101 encode 0..100% transparency. */
     uint32_t hud_transparency_plus_one;
+    /* 0.39. Swapchain present mode, VKX_VSYNC_*: AUTO lets vkx choose (FIFO with present timing, else MAILBOX),
+     * ON always FIFO (each frame waits for a refresh), OFF never FIFO (MAILBOX, else IMMEDIATE). */
+    uint32_t vsync;
+    /* 0.40. motion_fg=5: ANR. Run serve on an adopted thread with Win64 NGX Vulkan
+     * Init_Ext2, PopulateParameters_Impl, CreateFeature1, EvaluateFeature, ReleaseFeature,
+     * Shutdown1 (in that order). The last argument resolves Win64 Vulkan imports
+     * for the feature only. The callback and exports must outlive the device. */
+    int (*anr_worker)(void (*serve)(void*, const uintptr_t*), void*, void* (*)(const char*));
+    uint32_t anr_generated; /* 1..5 between successive rendered frames */
+    /* 0.43, in former tail padding. With recording bit 26: which pool items lose memory sharing, to bisect the one
+     * whose sharing does harm. Bits 0..3 kind (1 index range in plan order, 2 lifetime meets a phase range,
+     * 3 buffers, 4 images), 4..15 low, 16..27 high (inclusive), 28..31 the tag 0xA. Untagged: every item. */
+    uint32_t rt_pool_isolate;
 } VkxStartConfig;
 
 #define VKX_BREADCRUMBS_LIST 0
@@ -252,6 +276,10 @@ typedef struct VkxStartConfig {
 #define VKX_HDR_AUTO 0
 #define VKX_HDR_ON 1
 #define VKX_HDR_OFF 2
+
+#define VKX_VSYNC_AUTO 0
+#define VKX_VSYNC_ON 1
+#define VKX_VSYNC_OFF 2
 
 /* ---------------------------------------------------------------- 0.10: the window's input
  * vkx's window is an SDL3 one; these hand its events to the host without SDL types. */

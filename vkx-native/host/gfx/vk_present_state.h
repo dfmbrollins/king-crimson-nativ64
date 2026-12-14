@@ -54,6 +54,9 @@ struct VkDeviceContext::PresentState {
     std::atomic<bool> hud_ever_used{false};  // set once when a non-empty HUD source is registered
     PerfHudDraw perf_hud_draw;               // owned by gfx_submit
     InterfacePlaneDraw interface_plane_draw; // owned by gfx_submit
+    // Only q0 writes or samples this image. Each burst holds it until its
+    // final reader retires; the display queue sees only finished ring images.
+    std::shared_ptr<Recording::FgImage> interface_snapshot;
     std::mutex retired_hud_images_mutex;
     // Bare VkImage handles whose memory/views were retired asynchronously while HUD views may still reference the old
     // handle values; destroyed once perf_hud_draw.drop_views() runs on an idle q0 or at shutdown (prevents handle ABA).
@@ -123,6 +126,9 @@ struct VkDeviceContext::PresentState {
     uint32_t id_map_cursor = 0;
 
     // Test hooks & readback state.
+    // Tests: reuse the source immediately after the first generated draw,
+    // before recording the other slots of the same present (gfx_submit only).
+    std::function<void(VkCommandBuffer)> test_reuse_interface;
     std::function<void()> test_after_acquire;
     VkResult test_present_result = VK_SUCCESS;
     std::function<void()> test_submit_hook;                                         // guarded by config_mutex

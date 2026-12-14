@@ -28,18 +28,8 @@ inline bool apply_start_diagnostics(const VkxStartConfig& start, host::gfx::VkBa
         fc.dir = start.capture_dir;
         fc.frame_spec.clear(); // F7 unless a range is requested
         fc.raw_mode = 2;       // stats and previews, no raw dumps
-        if (start.capture_watch && start.capture_watch[0]) {
-            unsigned ww = 0, wh = 0, wx = 0, wy = 0, wr = 8;
-            if (std::sscanf(start.capture_watch, "%ux%u:%u,%u:%u", &ww, &wh, &wx, &wy, &wr) >= 4 && ww && wh &&
-                wx < ww && wy < wh) {
-                fc.watch_w = ww;
-                fc.watch_h = wh;
-                fc.watch_x = wx;
-                fc.watch_y = wy;
-                fc.watch_radius = std::min(wr, 64u);
-                fc.watch_draws = true;
-            }
-        }
+        if (start.capture_watch && start.capture_watch[0] && fc.parse_watch(start.capture_watch))
+            fc.watch_draws = true;
         vk.capture_hotkey = true;
     }
     if (start.struct_size < offsetof(VkxStartConfig, diagnostics) + sizeof(start.diagnostics))
@@ -62,13 +52,22 @@ inline bool apply_start_diagnostics(const VkxStartConfig& start, host::gfx::VkBa
     vk.enable_sync_validation = d.sync_validation != 0;
     vk.log_probes = d.log_probes != 0;
     vk.performance_history = (d.recording_flags & 0x100000u) != 0;
-    if (d.recording_flags & ~0x1fffffu)
+    if (d.recording_flags & ~0xfffffffu)
         return false;
+    vk.continue_past_alias = (d.recording_flags & 0x8000000u) != 0;
+    vk.diag.rt_pool_no_alias = (d.recording_flags & 0x4000000u) != 0;
+    if (start.struct_size >= offsetof(VkxStartConfig, rt_pool_isolate) + sizeof(start.rt_pool_isolate))
+        vk.diag.rt_pool_isolate = start.rt_pool_isolate;
     vk.diag.draw_reemit = d.recording_flags & 0x7ffu;
     vk.diag.late_draw_reset = (d.recording_flags & 0x800u) != 0;
     if (vk.diag.late_draw_reset && vk.diag.draw_reemit != 0x7ffu)
         return false;
-    vk.diag.no_compute_batch = (d.recording_flags & 0x1000u) != 0;
+    vk.diag.proven_paths = (d.recording_flags & 0x2000000u) != 0;
+    vk.diag.compute_reemit = (d.recording_flags & 0x200000u) != 0 || vk.diag.proven_paths;
+    vk.diag.no_compute_batch = (d.recording_flags & 0x1000u) != 0; // independent: the re-emit covers batched runs
+    vk.diag.null_table_zero_span = (d.recording_flags & 0x400000u) != 0 || vk.diag.proven_paths;
+    vk.fault.nv_diagnostics = (d.recording_flags & 0x800000u) != 0;
+    vk.diag.push_history = (d.recording_flags & 0x1000000u) != 0;
     vk.diag.indirect_sentinel = (d.recording_flags & 0x2000u) != 0;
     vk.diag.indirect_guard = (d.recording_flags & 0x4000u) != 0;
     vk.diag.descriptor_guard = (d.recording_flags & 0x8000u) != 0;

@@ -109,6 +109,13 @@ void water_test() {
 } // namespace
 
 int main() {
+    static_assert(anr_supported(0x1002, "AMD Radeon RX 9070 XT"));
+    static_assert(anr_supported(0x10de, "GeForce RTX 3060"));
+    static_assert(anr_supported(0x10de, "NVIDIA GeForce RTX 4090"));
+    static_assert(anr_supported(0x10de, "NVIDIA GeForce RTX 5090"));
+    static_assert(!anr_supported(0x10de, "GeForce RTX 2080 Ti"));
+    static_assert(!anr_supported(0x10de, "GeForce GTX 1660"));
+    static_assert(!anr_supported(0x10de, "NVIDIA RTX 5000"));
     static_assert(affected(0x10de, "NVIDIA GeForce RTX 3060"));
     static_assert(affected(0x10de, "GeForce RTX 3080 Ti Laptop GPU"));
     static_assert(affected(0x10de, "NVIDIA GeForce RTX 4070 Ti SUPER"));

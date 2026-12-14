@@ -29,6 +29,9 @@ struct VkDeviceContext::FrameDumpState {
     void* staging_map = nullptr;
     uint64_t staging_cap = 0;
 
+    vk_detail::DumpSlot anr_ui{};
+    uint64_t anr_ui_next_ns = 0;
+    uint32_t anr_snapshot_reported = 0;
     vk_detail::DumpSlot dump_ring[kDumpRingSlots]{};
     uint32_t dump_cursor = 0;
     vk_detail::DumpSlot health_ring[kHealthRingSlots]{};

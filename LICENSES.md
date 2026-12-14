@@ -59,15 +59,12 @@ provider but does not extract or convert the DLL. To repackage, use this release
 the sidecar's compiled catalog maps shader requests to those files and checks hashes
 when it loads them. AMD does not sponsor this project.
 
-## Bundled vkx renderer, custom shaders and the DLSS 5 drop-in
+## Bundled vkx renderer and the DLSS 5 drop-in
 
 The vkx renderer (`vkx-native/`) is donated code, built into `libvkx.a` and linked into the
 runner. The release bundles the libraries it needs beyond glibc and the driver in `lib/deps/`:
 SDL3 (zlib), libzstd (BSD-3-Clause/GPL-2.0 dual), liburing (MIT/LGPL-2.1 dual) and the C++
 runtime. The build also uses glslc (Apache-2.0) at build time.
-
-The custom shader pack in `lib/vkx-shaders/` is the donated renderer's built shaders, staged
-from a build input (`NATIV64_VKX_SHADERS`); the public source does not hold it.
 
 NVIDIA's DLSS 5 neural rendering library (`nvngx_dlssnr.dll`) is **not** bundled: it is
 NVIDIA's proprietary binary with no redistribution licence. It is a user drop-in (see the
@@ -98,3 +95,10 @@ The native Radeon integrations use d4r and dlssg-amd. See `licenses/d4r/` and
 code uses the FidelityFX SDK terms listed above. Distribution of provider binaries,
 model data and compiled caches is separate from the source code license. Do not assume
 that permission to redistribute source covers any of these files.
+
+ANR FG V.B20 (Apex Neural Rendering frame generation) is included unmodified in
+`lib/anr-fg/`: `nvngx_dlssg.dll`, its INI, two JSON tables and 26 data packs. It comes from
+the `anr-fg-V.B20-addon.zip` asset of <https://github.com/apex-compute/ANR/releases/tag/FG-V.B20>
+(SHA-256 `750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae`) and is
+redistributed with Apex Neural Rendering's permission. The archive's installer scripts are
+not included. See `licenses/anr-fg-NOTICE.txt` and `licenses/anr-fg-README.txt`.

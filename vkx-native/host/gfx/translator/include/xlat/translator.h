@@ -641,6 +641,10 @@ struct Description {
 // fact into the module; none changes what a program computes, and all are off for the portable module (kVersion 60
 // output byte-identical). A capability is part of Output::key.
 struct TargetCaps {
+    // Not a device capability but an encoding policy kept with them so it is part of the key: emit chained multi-exit
+    // blocks as nested selections only, never as single-iteration OpLoopMerge break scopes (spv_emit_cfg.cpp pre-pass
+    // B). That is the shape dxil-spirv emits; the break scopes were added for Blackwell (SM120) barrier pressure.
+    bool no_flat_break_scopes = false;
     // VK_NV_raw_access_chains: one vector OpRawAccessChainNV + OpLoad/OpStore for an aligned multi-dword buf_ssbo
     // access in place of a dword loop.
     bool raw_access_chains = false;

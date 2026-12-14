@@ -154,8 +154,7 @@ inline constexpr uint64_t kSyntheticRtPoolFrameTag = 0x5254000000000000ull;
 inline constexpr uint64_t kRtPoolChunkFrames = 1024ull;
 
 // Default generous virtual RT-pool capacity (0x5400 = 21,504 x 64 KiB = 1,344 MiB = 21 x 64 MiB chunks).
-// Supports live growth up to 4K/DLAA without restart while keeping unmapped chunks at 0 VRAM; overridable via
-// VKX_RT_POOL_MB.
+// This is a baseline. Larger render sizes raise it without backing unused chunks in VRAM.
 inline constexpr uint64_t kDefaultVirtualRtPoolFrames = 0x5400ull;
 
 // Aligns a queried DLSS optimal render width to a multiple of 16 pixels (clamped within [16, max_dim & ~15]).
@@ -176,7 +175,7 @@ uint32_t dlss_align_rage_render_dim(uint32_t dim, uint32_t max_dim) noexcept;
 
 // Computes the required 64-KiB RT-pool physical frame count for Object 7's internal render dimensions
 // (stock Series X is 0x2c60 = 710.0 MiB, which fits <=1920x1080 render; Quality 2560x1440 requires 718.5 MiB
-// and DLAA 3840x2160 requires ~1.1-1.3 GiB).
+// and native 3840x2160 HDR can exceed 1.6 GiB).
 uint64_t dlss_rt_pool_frames_for_render(uint32_t render_w, uint32_t render_h) noexcept;
 
 // Queries the virtual 64-KiB RT-pool frame capacity to reserve in 64 MiB chunks (defaults to

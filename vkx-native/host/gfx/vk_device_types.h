@@ -231,6 +231,7 @@ struct FgBundle {
     std::shared_ptr<AmdFg> amd;
     std::shared_ptr<XeFg> intel;
     std::shared_ptr<RadeonFg> radeon;
+    std::shared_ptr<FgImage> cropped_output; // only padded NGX/ANR frames, local origin (0,0)
     std::shared_ptr<FgImage> history[2];
     bool ready() const { return bool(radeon) || bool(intel) || bool(amd) || bool(motion) || bool(fg_handle); }
     std::shared_ptr<void> fg_handle; // NVSDK_NGX_Handle* with deleter calling release_fg_handle

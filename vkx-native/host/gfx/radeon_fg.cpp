@@ -1,4 +1,5 @@
 #include "gfx/radeon_fg.h"
+#include "gfx/anr_fg.h"
 #include "../../sdk/radeon_fg/parameters.h"
 
 #include <algorithm>
@@ -39,10 +40,10 @@ bool error(std::string& why, const char* message) {
     return false;
 }
 
-bool ngx_ok(uint32_t code, const char* operation, std::string& why) {
-    if ((code & 0xfff00000) != 0xbad00000) return true;
+bool ngx_ok(uint32_t code, const char* operation, std::string& why, bool anr = false) {
+    if (anr ? code == 1 : (code & 0xfff00000) != 0xbad00000) return true;
     char text[96];
-    std::snprintf(text, sizeof(text), "Radeon DLSS-G %s failed (0x%08x)", operation, code);
+    std::snprintf(text, sizeof(text), "%s %s failed (0x%08x)", anr ? "ANR FG" : "Radeon DLSS-G", operation, code);
     return error(why, text);
 }
 
@@ -281,6 +282,7 @@ bool RadeonFgRuntime::check_install(const fs::path& root, uint32_t id, std::stri
 struct RadeonFgRuntime::State {
     std::mutex mutex;
     Library nvml, library;
+    std::unique_ptr<AnrFg> anr;
     ProviderDispatch dispatch{};
     uint32_t max_generated = 1;
     Params init;
@@ -364,6 +366,16 @@ std::shared_ptr<RadeonFgRuntime> RadeonFgRuntime::open(const fs::path& root, con
     return std::shared_ptr<RadeonFgRuntime>(new RadeonFgRuntime(std::move(state)));
 }
 
+std::shared_ptr<RadeonFgRuntime> RadeonFgRuntime::from_anr(std::unique_ptr<AnrFg> anr, VkDevice dev,
+                                                           PFN_vkCmdPipelineBarrier barrier) {
+    auto state = std::make_shared<State>();
+    state->dispatch.device = dev;
+    state->dispatch.barrier = barrier;
+    state->max_generated = anr->maximum;
+    state->anr = std::move(anr);
+    return std::shared_ptr<RadeonFgRuntime>(new RadeonFgRuntime(std::move(state)));
+}
+
 uint32_t RadeonFgRuntime::max_generated() const {
     return state_->max_generated;
 }
@@ -383,7 +395,8 @@ RadeonFg::RadeonFg(std::unique_ptr<Feature> feature) : feature_(std::move(featur
 RadeonFg::~RadeonFg() {
     std::lock_guard lock(feature_->runtime->mutex);
     ProviderCall call(feature_->runtime->dispatch);
-    feature_->runtime->release(feature_->handle);
+    if (feature_->runtime->anr) feature_->runtime->anr->release(feature_->handle);
+    else feature_->runtime->release(feature_->handle);
 }
 
 std::shared_ptr<RadeonFg> RadeonFgRuntime::create(VkCommandBuffer cmd, const DlssFgCreateParams& desc, bool lite,
@@ -395,6 +408,10 @@ std::shared_ptr<RadeonFg> RadeonFgRuntime::create(VkCommandBuffer cmd, const Dls
         why = "Unsupported Radeon DLSS-G create parameters";
         return {};
     }
+    if (state_->anr && (desc.width < 640 || desc.height < 360 || desc.width > 7680 || desc.height > 4320)) {
+        why = "ANR FG V.B20 requires 640x360 through 7680x4320";
+        return {};
+    }
     auto f = std::make_unique<RadeonFg::Feature>();
     f->runtime = state_;
     f->desc = desc;
@@ -403,6 +420,7 @@ std::shared_ptr<RadeonFg> RadeonFgRuntime::create(VkCommandBuffer cmd, const Dls
     auto& p = f->params;
     p.Set("CreationNodeMask", desc.creation_node_mask);
     p.Set("VisibilityNodeMask", desc.visibility_node_mask);
+    if (state_->anr) { p.Set("Width", desc.width); p.Set("Height", desc.height); }
     p.Set("DLSSG.Width", desc.width);
     p.Set("DLSSG.Height", desc.height);
     p.Set("DLSSG.BackbufferFormat", unsigned(desc.backbuffer_format));
@@ -419,9 +437,9 @@ std::shared_ptr<RadeonFg> RadeonFgRuntime::create(VkCommandBuffer cmd, const Dls
     uint32_t code;
     {
         ProviderCall call(state_->dispatch, cmd);
-        code = state_->create(state_->dispatch.device, cmd, 11, &p, &f->handle);
+        code = state_->anr ? state_->anr->create(cmd, p, &f->handle) : state_->create(state_->dispatch.device, cmd, 11, &p, &f->handle);
     }
-    if (!ngx_ok(code, "CreateFeature1", why)) return {};
+    if (!ngx_ok(code, "CreateFeature1", why, bool(state_->anr))) return {};
     if (!f->handle) {
         why = "DLSS-G CreateFeature1 returned no handle";
         return {};
@@ -433,7 +451,7 @@ bool RadeonFg::record(VkCommandBuffer cmd, const DlssFgEvalParams& input, std::s
     why.clear();
     auto& f = *feature_;
     std::lock_guard lock(f.runtime->mutex);
-    if (f.failed) return error(why, "Radeon DLSS-G feature failed; recreate before reuse");
+    if (f.failed) return error(why, "NGX FG feature failed; recreate before reuse");
     if (!cmd || !input.multi_frame_count || input.multi_frame_count > f.runtime->max_generated ||
         !input.multi_frame_index || input.multi_frame_index > input.multi_frame_count)
         return error(why, "Invalid DLSS-G command buffer or generated frame index");
@@ -449,7 +467,7 @@ bool RadeonFg::record(VkCommandBuffer cmd, const DlssFgEvalParams& input, std::s
         (d.format != VK_FORMAT_R32_SFLOAT && d.format != VK_FORMAT_D32_SFLOAT &&
          d.format != VK_FORMAT_D32_SFLOAT_S8_UINT) ||
         input.ui.image || input.ui_alpha.image || input.output_real.image)
-        return error(why, "Unsupported Radeon DLSS-G images; expected GENERAL and a distinct storage output");
+        return error(why, "Unsupported NGX FG images; expected GENERAL and a distinct storage output");
     const Rect back{input.backbuffer_subrect_x, input.backbuffer_subrect_y,
                     input.backbuffer_subrect_w ? input.backbuffer_subrect_w : b.width,
                     input.backbuffer_subrect_h ? input.backbuffer_subrect_h : b.height};
@@ -475,7 +493,7 @@ bool RadeonFg::record(VkCommandBuffer cmd, const DlssFgEvalParams& input, std::s
     f.motion = resource(m);
     f.output = resource(o, true);
     p.Set("DLSSG.Backbuffer", &f.back);
-    p.Set("DLSSG.HUDLess", input.hudless.image ? &f.hudless : &f.back);
+    p.Set("DLSSG.HUDLess", h.image != b.image ? &f.hudless : &f.back);
     p.Set("DLSSG.Depth", &f.depth);
     p.Set("DLSSG.MVecs", &f.motion);
     p.Set("DLSSG.OutputInterpolated", &f.output);
@@ -491,9 +509,9 @@ bool RadeonFg::record(VkCommandBuffer cmd, const DlssFgEvalParams& input, std::s
     p.Set("DLSSG.ClipToLensClip", v.clip_to_lens_clip);
     p.Set("DLSSG.ClipToPrevClip", v.clip_to_prev_clip);
     p.Set("DLSSG.PrevClipToClip", v.prev_clip_to_clip);
-    // The FFX capture seam supplies motion in pixels, but DLSS-G uses normalized motion.
-    p.Set("DLSSG.MvecScaleX", v.mv_scale_x / float(mv.w));
-    p.Set("DLSSG.MvecScaleY", v.mv_scale_y / float(mv.h));
+    // ANR consumes pixel scales (nr-record FORMAT.md); Linux DLSS-G uses normalized motion.
+    p.Set("DLSSG.MvecScaleX", f.runtime->anr ? v.mv_scale_x : v.mv_scale_x / float(mv.w));
+    p.Set("DLSSG.MvecScaleY", f.runtime->anr ? v.mv_scale_y : v.mv_scale_y / float(mv.h));
     p.Set("DLSSG.JitterOffsetX", v.jitter_offset_x);
     p.Set("DLSSG.JitterOffsetY", v.jitter_offset_y);
     p.Set("DLSSG.CameraPinholeOffsetX", v.camera_pinhole_offset_x);
@@ -511,8 +529,8 @@ bool RadeonFg::record(VkCommandBuffer cmd, const DlssFgEvalParams& input, std::s
     p.Set("DLSSG.CameraFar", v.camera_far);
     p.Set("DLSSG.CameraFOV", v.camera_fov);
     p.Set("DLSSG.CameraAspectRatio", v.camera_aspect_ratio);
-    // Both supported swapchain formats are already display-encoded (sRGB/PQ), not scene-linear HDR.
-    p.Set("DLSSG.ColorBuffersHDR", 0u);
+    // ANR uses this flag to select the PQ model. The Linux feature expects display-encoded buffers.
+    p.Set("DLSSG.ColorBuffersHDR", unsigned(f.runtime->anr && b.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32));
     p.Set("DLSSG.DepthInverted", unsigned(v.depth_inverted));
     p.Set("DLSSG.CameraMotionIncluded", unsigned(v.camera_motion_included));
     p.Set("DLSSG.NotRenderingGameFrames", unsigned(v.not_rendering_game_frames));
@@ -528,6 +546,7 @@ bool RadeonFg::record(VkCommandBuffer cmd, const DlssFgEvalParams& input, std::s
     p.Set("DLSSG." name "SubrectWidth", rect.w);                                                                       \
     p.Set("DLSSG." name "SubrectHeight", rect.h)
     RECT("InputBackbuffer", back);
+    if (f.runtime->anr) { RECT("Backbuffer", back); }
     RECT("HUDLess", back);
     RECT("OutputInterpolated", out);
     RECT("Depth", depth);
@@ -535,18 +554,40 @@ bool RadeonFg::record(VkCommandBuffer cmd, const DlssFgEvalParams& input, std::s
 #undef RECT
     // The layer binds sampled and storage descriptors with GENERAL. In subrect
     // mode the presenter already emits these dependencies around interpolation.
-    auto barrier = [&] {
-        if (!v.manage_barriers) return;
+    auto barrier = [&](bool before) {
+        if (!v.manage_barriers && !f.runtime->anr) return;
+        std::array<VkImageMemoryBarrier, 4> inputs{};
+        uint32_t count = 0;
+        // V.B20 transitions its borrowed inputs to GENERAL and back. It expects
+        // color as shader-read and the OptiScaler guidance copies as transfer
+        // destinations, even when the presenter owns subrect clears.
+        if (f.runtime->anr) {
+            for (const auto* image : {&b, &d, &m, &h}) {
+                if (std::any_of(inputs.begin(), inputs.begin() + count,
+                                [&](const auto& entry){ return entry.image == image->image; })) continue;
+                auto& entry = inputs[count++];
+                entry.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                const auto expected = image == &b ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                   : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                entry.oldLayout = before ? VK_IMAGE_LAYOUT_GENERAL : expected;
+                entry.newLayout = before ? expected : VK_IMAGE_LAYOUT_GENERAL;
+                entry.srcQueueFamilyIndex = entry.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                entry.image = image->image;
+                entry.subresourceRange = image->subresource_range;
+                if (image->barrier_aspect_mask) entry.subresourceRange.aspectMask = image->barrier_aspect_mask;
+                entry.srcAccessMask = entry.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            }
+        }
         VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         memory.srcAccessMask = memory.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         f.runtime->dispatch.barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
-                                    &memory, 0, nullptr, 0, nullptr);
+                                    &memory, 0, nullptr, count, inputs.data());
     };
-    barrier();
+    barrier(true);
     ProviderCall call(f.runtime->dispatch);
-    const auto code = f.runtime->evaluate(cmd, f.handle, &p, nullptr);
-    barrier();
-    f.failed = !ngx_ok(code, "EvaluateFeature", why);
+    const auto code = f.runtime->anr ? f.runtime->anr->evaluate(cmd, f.handle, p) : f.runtime->evaluate(cmd, f.handle, &p, nullptr);
+    barrier(false);
+    f.failed = !ngx_ok(code, "EvaluateFeature", why, bool(f.runtime->anr));
     return !f.failed;
 }
 

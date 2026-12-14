@@ -16,7 +16,7 @@
 //! - `NATIV64_WINDOW` and `NATIV64_WINDOW_SIZE`: fullscreen, or the window's size.
 //! - `NATIV64_OUTPUT`: the screen to open on by connector name, full screen there (over both).
 //! - `NATIV64_GPU`: the Vulkan device to run on (a part of its name: the launcher's card identity).
-//! - vkx's own, `NATIV64_VKX_*` (the launcher's "vkx (experimental)" section): the graphics
+//! - vkx's own, `NATIV64_VKX_*` (the launcher's "vkx" section): the graphics
 //!   preset, DLSS frame generation, ray reconstruction, neural rendering and its DLL, the GPU
 //!   memory checking mode.
 //! - `NATIV64_VKX_PIPELINE_CACHE`: the folder of vkx's pipeline caches (the driver's
@@ -44,7 +44,7 @@
 //! `NATIV64_VKX_REFLEX` controls the NVIDIA driver mode. Keep the frame marker rule even
 //! with Reflex off: the same hook drives the host frame cap without the driver.
 
-use crate::device::{BREADCRUMB_MODES, Dlss, HDR_MODES, HUD_CORNERS, HUD_LEVELS, Hud};
+use crate::device::{BREADCRUMB_MODES, Dlss, HDR_MODES, HUD_CORNERS, HUD_LEVELS, Hud, VSYNC_MODES};
 use crate::patches::Switches;
 use std::ffi::{CString, c_char};
 
@@ -63,12 +63,15 @@ pub struct Settings {
     pub reflex: u32,
     pub disable_anti_lag: bool,
     pub motion_fg: bool,
+    pub anr_generated: u32,
     pub amd_fg: bool,
     pub radeon_fg_dir: Option<std::path::PathBuf>,
     pub xefg: Option<std::path::PathBuf>,
     pub fg_pacing: bool,
     pub custom_compute_only: bool,
     pub rt_pool_lookback: u32,
+    /// NATIV64_VKX_RT_POOL_NO_ALIAS=index:A-B, phase:A-B, buffers or images: vkx.h 0.43 rt_pool_isolate.
+    pub rt_pool_isolate: u32,
     pub profile_lazy: bool,
     pub no_batch_shader: u64,
     pub nvperf: Option<String>,
@@ -88,6 +91,9 @@ pub struct Settings {
     /// F7 takes two frames' passes into a capture folder, the draws under the screen's centre one
     /// by one (`NATIV64_VKX_CAPTURE`, vkx.h 0.26).
     pub capture: bool,
+    /// `NATIV64_VKX_CAPTURE_WATCH` (`x,y[:r[,ry]]` in display pixels): where F7's patch is
+    /// read instead of the centre. None: the centre.
+    pub capture_watch_at: Option<String>,
     /// Recording and capture are Play-only. Prepare shares shader instrumentation.
     pub diagnostics: crate::device::Diagnostics,
     /// The shared port's built shaders (`<hash>.spv` and `.desc`, phase 2's override builder);
@@ -109,6 +115,8 @@ pub struct Settings {
     pub hud: Hud,
     /// HDR10 output (`NATIV64_VKX_HDR`), an index of [`HDR_MODES`]: vkx.h's `VKX_HDR_*`.
     pub hdr: u32,
+    /// Swapchain present mode (`NATIV64_VKX_VSYNC`), an index of [`VSYNC_MODES`]: vkx.h's `VKX_VSYNC_*`.
+    pub vsync: u32,
     /// What did not map, said once per run.
     pub notes: Vec<String>,
 }
@@ -254,7 +262,40 @@ const NO_UPDATE_COMPACTION: u32 = 0x20000;
 const LOOP_GUARD: u32 = 0x40000;
 const SAMPLER_FAULTS: u32 = 0x80000;
 const PERFORMANCE_HISTORY: u32 = 0x100000;
+// ABI 0.38 RTX 30/40 push probes. Compute re-emit also disables compute batching in vkx.
+const COMPUTE_REEMIT: u32 = 0x200000;
+const NULL_TABLE_GUARD: u32 = 0x400000;
+const NV_DIAGNOSTICS: u32 = 0x800000;
+const PUSH_HISTORY: u32 = 0x1000000;
+// vkd3d-proton paths: descriptor buffers, dxil-spirv control-flow shape, no raw access chains, and the two
+// state probes above. It changes translations, so Prepare must build with it too.
+const PROVEN_PATHS: u32 = 0x2000000;
+/// vkx.h 0.41 bit 26, a diagnosis: the render-target pool shares no memory between targets.
+const RT_POOL_NO_ALIAS: u32 = 0x4000000;
+/// vkx.h 0.42 bit 27, a diagnosis: with checking, log every pooled target read after another target
+/// overwrote its bytes (reader and writer named) and keep running.
+const POOL_HAZARDS: u32 = 0x8000000;
+const PUSH_PROBES: u32 = COMPUTE_REEMIT | NULL_TABLE_GUARD | NV_DIAGNOSTICS | PUSH_HISTORY | PROVEN_PATHS;
 const SHADER_PROBES: u32 = DESCRIPTOR_GUARD | HEAP_WATCH | LOOP_GUARD | SAMPLER_FAULTS;
+
+/// The vkx.h 0.43 rt_pool_isolate word: kind in bits 0..3, low 4..15, high 16..27 (inclusive), tag 0xA in 28..31.
+fn rt_pool_isolate(value: &str) -> Option<u32> {
+    let word = |kind: u32, lo: u32, hi: u32| (0xA << 28) | (hi << 16) | (lo << 4) | kind;
+    let number = |t: &str| match t.trim().strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => t.trim().parse::<u32>().ok(),
+    }.filter(|n| *n <= 0xfff);
+    match value {
+        "buffers" => return Some(word(3, 0, 0)),
+        "images" => return Some(word(4, 0, 0)),
+        _ => {}
+    }
+    let (kind, range) = value.split_once(':')?;
+    let kind = match kind { "index" => 1, "phase" => 2, _ => return None };
+    let (a, b) = range.split_once('-').unwrap_or((range, range));
+    let (lo, hi) = (number(a)?, number(b)?);
+    (lo <= hi).then(|| word(kind, lo, hi))
+}
 
 fn reemit_mask(value: &str) -> Option<u32> {
     match value.trim() {
@@ -452,6 +493,16 @@ pub fn from_env_at(
     s.profile_lazy = on("NATIV64_VKX_PROFILE_LAZY") || (rtx_compat && automatic("NATIV64_VKX_PROFILE_LAZY"));
     s.nvperf = get("NATIV64_VKX_NVPERF").filter(|v| !matches!(v.trim(), "" | "off" | "0"));
     s.nvperf_metrics = get("NATIV64_VKX_NVPERF_METRICS");
+    if let Some(value) = get("NATIV64_VKX_RT_POOL_NO_ALIAS").map(|v| v.trim().to_string()) {
+        match rt_pool_isolate(&value) {
+            Some(word) => {
+                s.rt_pool_isolate = word;
+                s.diagnostics.recording_flags |= RT_POOL_NO_ALIAS;
+            }
+            None if matches!(value.as_str(), "on" | "1" | "yes" | "off" | "0" | "no" | "") => {}
+            None => s.notes.push("NATIV64_VKX_RT_POOL_NO_ALIAS needs on, index:A-B, phase:A-B, buffers or images".into()),
+        }
+    }
     if let Some(value) = get("NATIV64_VKX_RT_POOL_LOOKBACK") {
         match value.trim().parse::<u32>() {
             Ok(n @ 0..=8) => s.rt_pool_lookback = n,
@@ -480,12 +531,20 @@ pub fn from_env_at(
             s.notes.push("Radeon DLSS-G is missing its native library, Vulkan layer or model cache".into());
         }
     }
-    s.motion_fg = s.radeon_fg_dir.is_some() || s.xefg.is_some() || s.amd_fg || (s.fsr.version != 0 && on("NATIV64_VKX_MOTION_FG"));
+    if s.fsr.version != 0 || s.dlss.sr != 0 {
+        s.anr_generated = match get("NATIV64_VKX_MOTION_FG").as_deref().map(str::trim) {
+            Some("anr") => 1,
+            Some(mode @ ("anr3" | "anr4" | "anr5" | "anr6")) => u32::from(mode.as_bytes()[3] - b'1'),
+            _ => 0,
+        };
+        if s.anr_generated != 0 { s.dlss.fg = 0; }
+    }
+    s.motion_fg = s.anr_generated != 0 || s.radeon_fg_dir.is_some() || s.xefg.is_some() || s.amd_fg || (s.fsr.version != 0 && on("NATIV64_VKX_MOTION_FG"));
     if s.fsr.version != 0 && s.dlss.fg != 0 {
         s.notes.push("DLSS frame generation with FidelityFX is not available".into());
         s.dlss.fg = 0;
     }
-    s.fg_pacing = s.dlss.fg != 0 && on("NATIV64_VKX_FG_PACING");
+    s.fg_pacing = (s.dlss.fg != 0 || s.anr_generated != 0) && on("NATIV64_VKX_FG_PACING");
     s.dlss.rr = on("NATIV64_VKX_DLSS_RR");
     s.dlss.nr = s.fsr.version == 0 && on("NATIV64_VKX_DLSS_NR");
     s.dlss.nr_dll = get("NATIV64_VKX_DLSS_NR_DLL")
@@ -517,8 +576,20 @@ pub fn from_env_at(
         );
         s.rr_pretransp = false;
     }
-    s.checking = on("NATIV64_VKX_CHECKING");
+    // The hazard log reads the pool accesses checking records.
+    s.checking = on("NATIV64_VKX_CHECKING") || on("NATIV64_VKX_POOL_HAZARDS");
     s.capture = on("NATIV64_VKX_CAPTURE");
+    if let Some(at) = get("NATIV64_VKX_CAPTURE_WATCH").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        // x,y[:r[,ry]]: decimal numbers only; vkx checks the point against the display size.
+        let ok = at.split_once(':').map_or(at.as_str(), |(p, _)| p).split(',').count() == 2
+            && at.split([',', ':']).count() <= 4
+            && at.split([',', ':']).all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+        if ok {
+            s.capture_watch_at = Some(at);
+        } else {
+            s.notes.push("NATIV64_VKX_CAPTURE_WATCH needs x,y[:radius[,vertical radius]]; using the centre".into());
+        }
+    }
     if s.capture {
         if let Err(why) = capture_options(&get, &mut s.diagnostics) {
             s.notes.push(format!("capture disabled: {why}"));
@@ -530,8 +601,8 @@ pub fn from_env_at(
     s.diagnostics.fault_checkpoints = on("NATIV64_VKX_FAULT_CHECKPOINTS").into();
     s.diagnostics.sync_validation = on("NATIV64_VKX_SYNC_VALIDATION").into();
     s.diagnostics.log_probes = on("NATIV64_VKX_PROBES").into();
+    // Auto: whatever Safe Vulkan Paths adds below (Compatibility), else off.
     if automatic("NATIV64_VKX_REEMIT") {
-        if rtx_compat { s.diagnostics.recording_flags |= DRAW_GROUPS | LATE_RESET; }
     } else if let Some(value) = get("NATIV64_VKX_REEMIT") {
         match reemit_mask(&value) {
             Some(mask) => s.diagnostics.recording_flags = mask,
@@ -539,9 +610,6 @@ pub fn from_env_at(
         }
     }
     if on("NATIV64_VKX_INDIRECT_SENTINEL") { s.diagnostics.recording_flags |= INDIRECT_SENTINEL; }
-    if rtx_compat && automatic("NATIV64_VKX_INDIRECT_GUARD") {
-        s.diagnostics.recording_flags |= INDIRECT_GUARD;
-    }
     for (name, bit) in [
         ("NATIV64_VKX_INDIRECT_GUARD", INDIRECT_GUARD),
         ("NATIV64_VKX_DESCRIPTOR_GUARD", DESCRIPTOR_GUARD),
@@ -550,8 +618,23 @@ pub fn from_env_at(
         ("NATIV64_VKX_LOOP_GUARD", LOOP_GUARD),
         ("NATIV64_VKX_SAMPLER_FAULTS", SAMPLER_FAULTS),
         ("NATIV64_VKX_PERFORMANCE_HISTORY", PERFORMANCE_HISTORY),
+        ("NATIV64_VKX_COMPUTE_REEMIT", COMPUTE_REEMIT),
+        ("NATIV64_VKX_NULL_TABLE_GUARD", NULL_TABLE_GUARD),
+        ("NATIV64_VKX_NV_DIAGNOSTICS", NV_DIAGNOSTICS),
+        ("NATIV64_VKX_PUSH_HISTORY", PUSH_HISTORY),
+        ("NATIV64_VKX_PROVEN_PATHS", PROVEN_PATHS),
+        ("NATIV64_VKX_RT_POOL_NO_ALIAS", RT_POOL_NO_ALIAS),
+        ("NATIV64_VKX_POOL_HAZARDS", POOL_HAZARDS),
     ] {
         if on(name) { s.diagnostics.recording_flags |= bit; }
+    }
+    // Safe Vulkan Paths (vkd3d-proton's paths where vkx can take them) are fixed on for GeForce
+    // RTX 30 and 40 series; Prepare gets the same translations through device_base.
+    if rtx_compat { s.diagnostics.recording_flags |= PROVEN_PATHS; }
+    // Safe Vulkan Paths also refresh graphics state before draws (Compatibility) and skip indirect
+    // dispatches with impossible sizes. The developer switches can add to that, never remove it.
+    if s.diagnostics.recording_flags & PROVEN_PATHS != 0 {
+        s.diagnostics.recording_flags |= DRAW_GROUPS | LATE_RESET | INDIRECT_GUARD;
     }
     if let Some(value) = get("NATIV64_VKX_NO_BATCH_SHADER") {
         let text = value.trim();
@@ -589,41 +672,19 @@ pub fn from_env_at(
             s.notes.push(format!("{var}={v}: not one of preset, {}; left at the preset's", values.join(", ")));
         }
     }
-    // The shared port's shaders: the setting's folder, `off` for the translator alone, else the
-    // first default folder there is (lib/vkx-shaders/ of the package, then the data folder's).
+    // Shaders: vkx translates every program. No custom set ships or is looked up; a typed
+    // folder of custom shaders (`<hash>.spv` and `.desc`) still loads on a GeForce RTX 50.
     match get("NATIV64_VKX_SHADERS").as_deref().map(str::trim) {
-        Some("off") => {}
-        _ if !custom_shaders_available(s.device_name.as_deref()) => {
+        None | Some("" | "off") => {}
+        Some(_) if !custom_shaders_available(s.device_name.as_deref()) => {
             s.notes.push("Custom shaders require a selected GeForce RTX 50-series model; using Translated".into());
         }
-        Some(p) if !p.is_empty() => s.shader_overrides = Some(p.into()),
-        _ => {
-            s.shader_overrides = crate::trust::package_candidates(exe, &get, "vkx-shaders")
-                .into_iter()
-                .find(|d| d.is_dir());
-            if s.shader_overrides.is_none() {
-                s.notes.push(format!(
-                    "no shared-port shaders in {}: every program goes through the translator",
-                    crate::trust::package_candidates(exe, &get, "vkx-shaders")
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-        }
+        Some(p) => s.shader_overrides = Some(p.into()),
     }
     s.custom_compute_only = s.shader_overrides.is_some()
         && get("NATIV64_VKX_CUSTOM_SCOPE").as_deref().map(str::trim) == Some("compute");
-    // The launcher requests auto. Resolve it after the shader directory lookup so a
-    // missing pack also gets the translated-shader workaround. Unset keeps CLI behaviour.
-    let disable_batch = match get("NATIV64_VKX_NO_COMPUTE_BATCH").as_deref().map(str::trim) {
-        Some("auto") => s.shader_overrides.is_none(),
-        None if rtx_compat => true,
-        Some("on" | "1" | "yes") => true,
-        _ => false,
-    };
-    if disable_batch { s.diagnostics.recording_flags |= NO_COMPUTE_BATCH; }
+    // Compute batching is always on: the square shadows that made translated runs disable it
+    // were unscaled held indirect dispatches (vkx 5c7cd3c). NATIV64_VKX_NO_COMPUTE_BATCH is gone.
     s.pipeline_cache = pipeline_cache_dir(&get);
     // The performance overlay: its level and corner, and the shader-building line.
     let pick = |var: &str, names: &[&str], notes: &mut Vec<String>| -> u32 {
@@ -650,6 +711,7 @@ pub fn from_env_at(
     s.breadcrumbs = pick("NATIV64_VKX_BREADCRUMBS", &BREADCRUMB_MODES, &mut s.notes);
     s.interface_plane = pick("NATIV64_VKX_INTERFACE_PLANE", &["on", "off"], &mut s.notes) == 0;
     s.hdr = pick("NATIV64_VKX_HDR", &HDR_MODES, &mut s.notes);
+    s.vsync = pick("NATIV64_VKX_VSYNC", &VSYNC_MODES, &mut s.notes);
     if rtx_compat && s.hdr == 0 { s.hdr = 2; }
     s
 }
@@ -683,7 +745,7 @@ impl Settings {
             shader_overrides: self.shader_overrides.clone(),
             custom_compute_only: self.custom_compute_only,
             diagnostics: crate::device::Diagnostics {
-                recording_flags: self.diagnostics.recording_flags & SHADER_PROBES,
+                recording_flags: self.diagnostics.recording_flags & (SHADER_PROBES | PROVEN_PATHS),
                 ..Default::default()
             },
             checking: self.checking,
@@ -746,7 +808,10 @@ impl Settings {
     pub fn capture_watch(&self) -> Option<String> {
         if self.diagnostics.shader_count != 0 { return None; }
         let (w, h) = self.display?;
-        Some(format!("{w}x{h}:{},{}:4", w / 2, h / 2))
+        Some(match &self.capture_watch_at {
+            Some(at) => format!("{w}x{h}:{at}"),
+            None => format!("{w}x{h}:{},{}:4", w / 2, h / 2),
+        })
     }
 
     pub fn capture_summary(&self) -> String {
@@ -866,7 +931,8 @@ impl Settings {
             let name = match self.fsr.version { 6 => "Radeon preset M", 5 => "Intel XeSS", 4 => "FidelityFX 4", _ => "FidelityFX 3.1" };
             lines.push(format!("{name} scale {}", self.fsr.scale));
         }
-        if self.radeon_fg_dir.is_some() { lines.push("Radeon DLSS-G 2x, software pacing".into()); }
+        if self.anr_generated != 0 { lines.push(format!("ANR FG (beta) {}x, software pacing {}", self.anr_generated + 1, self.fg_pacing)); }
+        else if self.radeon_fg_dir.is_some() { lines.push("Radeon DLSS-G 2x, software pacing".into()); }
         else if self.xefg.is_some() { lines.push("Intel XeFG 2x, software pacing".into()); }
         else if self.amd_fg { lines.push("AMD FSR frame generation 2x, software pacing".into()); }
         else if self.motion_fg { lines.push("motion frame generation 2x, software pacing".into()); }
@@ -882,6 +948,12 @@ impl Settings {
             lines.push("performance history: last 60 seconds".into());
         }
         let flags = d.recording_flags & !PERFORMANCE_HISTORY;
+        if flags & PUSH_PROBES != 0 {
+            lines.push(format!("push probes proven_paths={} compute_reemit={} null_table_guard={} nv_diagnostics={} push_history={}",
+                flags & PROVEN_PATHS != 0, flags & COMPUTE_REEMIT != 0, flags & NULL_TABLE_GUARD != 0,
+                flags & NV_DIAGNOSTICS != 0, flags & PUSH_HISTORY != 0));
+        }
+        let flags = flags & !PUSH_PROBES;
         if flags & !0x3fff != 0 || self.no_batch_shader != 0 {
             lines.push(format!("compute controls indirect_guard={} descriptor_guard={} heap_watch={} no_update_compaction={} loop_guard={} sampler_faults={} no_batch_shader={:016x}",
                 flags & INDIRECT_GUARD != 0, flags & DESCRIPTOR_GUARD != 0, flags & HEAP_WATCH != 0,
@@ -1050,17 +1122,20 @@ mod tests {
                           ("NATIV64_VKX_CUSTOM_SCOPE", "compute"), ("NATIV64_VKX_NO_COMPUTE_BATCH", "auto")]);
             assert_eq!(s.device_base().shader_overrides.is_some(), allowed, "{gpu}");
             assert_eq!(s.custom_compute_only, allowed, "{gpu}");
-            assert_eq!(s.diagnostics.recording_flags & NO_COMPUTE_BATCH != 0, !allowed, "{gpu}");
+            assert_eq!(s.diagnostics.recording_flags & NO_COMPUTE_BATCH, 0, "{gpu}");
         }
     }
 
     #[test]
-    fn the_shared_ports_shaders_setting_default_folders_and_off() {
+    fn shaders_are_translated_unless_a_folder_is_typed() {
         let tmp = std::env::temp_dir().join(format!("n64-vkx-shaders-{}", std::process::id()));
         let pkg = tmp.join("pkg");
         let data = tmp.join("data");
         let release = pkg.join("nativ64/target/larp/release");
         std::fs::create_dir_all(&release).unwrap();
+        // Folders where earlier releases found a bundled set are never read now.
+        std::fs::create_dir_all(data.join("nativ64/vkx-shaders")).unwrap();
+        std::fs::create_dir_all(pkg.join("lib/vkx-shaders")).unwrap();
         let exe = release.join("nativ64-run");
         let at = |pairs: &[(&str, &str)]| {
             let mut m: HashMap<String, String> =
@@ -1069,38 +1144,18 @@ mod tests {
             m.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
             from_env_at(|k| m.get(k).cloned(), Some(&exe))
         };
-        // None anywhere: the translator alone, said once.
-        let s = at(&[]);
-        assert_eq!(s.shader_overrides, None);
-        assert!(
-            s.notes
-                .iter()
-                .any(|n| n.contains("every program goes through the translator")),
-            "{:?}",
-            s.notes
-        );
-        assert!(s.lines().iter().any(|l| l == "shaders translator only"));
-        // The data folder's, then the package's before it.
-        std::fs::create_dir_all(data.join("nativ64/vkx-shaders")).unwrap();
-        assert_eq!(
-            at(&[]).shader_overrides,
-            Some(data.join("nativ64/vkx-shaders"))
-        );
-        std::fs::create_dir_all(pkg.join("lib/vkx-shaders")).unwrap();
-        for model in ["GeForce RTX 4070 Laptop GPU", "NVIDIA", "Radeon RX 9070", ""] {
-            assert!(at(&[("NATIV64_GPU", model)]).shader_overrides.is_none());
+        for set in [None, Some(""), Some("off"), Some(" off ")] {
+            let s = match set { None => at(&[]), Some(v) => at(&[("NATIV64_VKX_SHADERS", v)]) };
+            assert_eq!(s.shader_overrides, None, "{set:?}");
+            assert!(s.notes.is_empty(), "{:?}", s.notes);
+            assert!(s.lines().iter().any(|l| l == "shaders translator only"));
         }
-        let s = at(&[]);
-        assert_eq!(s.shader_overrides, Some(pkg.join("lib/vkx-shaders")));
-        assert!(s.notes.is_empty(), "{:?}", s.notes);
-        // The setting's folder over both; `off` is the translator alone with no note.
-        assert_eq!(
-            at(&[("NATIV64_VKX_SHADERS", "/x/y")]).shader_overrides,
-            Some("/x/y".into())
-        );
-        let s = at(&[("NATIV64_VKX_SHADERS", "off")]);
-        assert_eq!(s.shader_overrides, None);
-        assert!(s.notes.is_empty(), "{:?}", s.notes);
+        assert_eq!(at(&[("NATIV64_VKX_SHADERS", "/x/y")]).shader_overrides, Some("/x/y".into()));
+        for model in ["GeForce RTX 4070 Laptop GPU", "NVIDIA", "Radeon RX 9070", ""] {
+            let s = at(&[("NATIV64_GPU", model), ("NATIV64_VKX_SHADERS", "/x/y")]);
+            assert!(s.shader_overrides.is_none(), "{model}");
+            assert!(s.notes.iter().any(|n| n.contains("RTX 50-series")), "{model}");
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1139,6 +1194,41 @@ mod tests {
         let near = env(&[("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "0.77")]);
         assert_eq!(near.dlss.sr, 2);
         assert_eq!(near.notes.len(), 1, "{:?}", near.notes);
+    }
+
+    #[test]
+    fn anr_selects_one_generator_without_changing_safe_paths() {
+        for gpu in ["Radeon RX 9070 XT", "GeForce RTX 3060", "RTX 4070", "RTX 5090"] {
+            for provider in ["fsr", "dlss"] {
+                let base = [("LARP_UPSCALER", provider), ("NATIV64_GPU", gpu)];
+                let before = env(&base);
+                assert_eq!(before.anr_generated, 0);
+                for (i, mode) in ["anr", "anr3", "anr4", "anr5", "anr6"].into_iter().enumerate() {
+                    let s = env(&[base[0], base[1], ("NATIV64_VKX_MOTION_FG", mode), ("NATIV64_VKX_DLSS_FG", "2x")]);
+                    assert_eq!(s.anr_generated, i as u32 + 1);
+                    assert!(s.motion_fg && !s.amd_fg && s.xefg.is_none() && s.radeon_fg_dir.is_none());
+                    assert_eq!(s.dlss.fg, 0);
+                    assert_eq!(s.switches().dlss_hudless_capture, 1);
+                    assert_eq!(s.switches().frame_generation, 1);
+                    assert_eq!(s.device_base().diagnostics, before.device_base().diagnostics);
+                }
+            }
+        }
+        assert!(!env(&[("NATIV64_VKX_MOTION_FG", "anr")]).motion_fg);
+        assert!(!env(&[("NATIV64_VKX_MOTION_FG", "anr7"), ("LARP_UPSCALER", "fsr")]).motion_fg);
+    }
+
+    #[test]
+    fn anr_spacing_is_opt_in_for_both_upscaler_paths() {
+        for sr in ["fsr", "dlss"] {
+            for (choice, expected) in [("off", false), ("on", true)] {
+                let s = env(&[("LARP_UPSCALER", sr), ("NATIV64_VKX_MOTION_FG", "anr4"),
+                              ("NATIV64_VKX_FG_PACING", choice)]);
+                assert_eq!(s.fg_pacing, expected);
+                assert!(!s.device_base().fg_pacing);
+                assert_eq!(s.dlss.fg, 0);
+            }
+        }
     }
 
     #[test]
@@ -1328,6 +1418,28 @@ mod tests {
     }
 
     #[test]
+    fn push_probes_are_independent_runtime_switches() {
+        for (name, bit) in [("COMPUTE_REEMIT", COMPUTE_REEMIT), ("NULL_TABLE_GUARD", NULL_TABLE_GUARD),
+                            ("NV_DIAGNOSTICS", NV_DIAGNOSTICS), ("PUSH_HISTORY", PUSH_HISTORY)] {
+            // (PROVEN_PATHS is checked below: unlike these, it reaches Prepare.)
+            let s = env(&[(&format!("NATIV64_VKX_{name}"), "on")]);
+            assert_eq!(s.diagnostics.recording_flags, bit, "{name}");
+            // Prepare builds the same shaders: none of these change a translation.
+            assert_eq!(s.device_base().diagnostics.recording_flags, 0, "{name}");
+            assert!(s.lines().iter().any(|l| l.starts_with("push probes")), "{name}");
+        }
+        assert_eq!(env(&[]).diagnostics.recording_flags & PUSH_PROBES, 0);
+        // The vkd3d-proton paths change translations: Prepare must build the same ones.
+        let s = env(&[("NATIV64_VKX_PROVEN_PATHS", "on")]);
+        assert_eq!(s.diagnostics.recording_flags, DRAW_GROUPS | LATE_RESET | INDIRECT_GUARD | PROVEN_PATHS);
+        assert_eq!(s.device_base().diagnostics.recording_flags, PROVEN_PATHS);
+        // Elsewhere the refresh and guard stay off unless chosen.
+        assert_eq!(env(&[("NATIV64_GPU", "RTX 5090"), ("NATIV64_VKX_REEMIT", "auto"),
+                         ("NATIV64_VKX_INDIRECT_GUARD", "auto")]).diagnostics.recording_flags, 0);
+        assert!(s.lines().iter().any(|l| l.contains("proven_paths=true")));
+    }
+
+    #[test]
     fn compute_controls_are_independent_and_prepare_only_instruments_shaders() {
         for (i, name) in ["INDIRECT_GUARD", "DESCRIPTOR_GUARD", "HEAP_WATCH", "NO_UPDATE_COMPACTION",
                           "LOOP_GUARD", "SAMPLER_FAULTS"].into_iter().enumerate() {
@@ -1364,9 +1476,9 @@ mod tests {
     }
 
     #[test]
-    fn automatic_batching_follows_the_shader_source_and_keeps_other_probes() {
-        for (shaders, setting, disabled) in [("off", "auto", true), ("custom-dir", "auto", false),
-                                              ("off", "off", false), ("custom-dir", "on", true)] {
+    fn batching_is_always_on_and_ignores_the_old_switch() {
+        for (shaders, setting, disabled) in [("off", "auto", false), ("custom-dir", "auto", false),
+                                              ("off", "off", false), ("custom-dir", "on", false), ("off", "on", false)] {
             let s = env(&[("NATIV64_GPU", "RTX 5090"), ("NATIV64_VKX_SHADERS", shaders), ("NATIV64_VKX_NO_COMPUTE_BATCH", setting),
                           ("NATIV64_VKX_REEMIT", "reported")]);
             assert_eq!(s.diagnostics.recording_flags & NO_COMPUTE_BATCH != 0, disabled);
@@ -1375,7 +1487,7 @@ mod tests {
         }
         let missing = env(&[("NATIV64_VKX_SHADERS", ""), ("NATIV64_VKX_NO_COMPUTE_BATCH", "auto")]);
         assert!(missing.shader_overrides.is_none());
-        assert_eq!(missing.diagnostics.recording_flags, NO_COMPUTE_BATCH);
+        assert_eq!(missing.diagnostics.recording_flags, 0);
     }
 
     #[test]
@@ -1383,13 +1495,15 @@ mod tests {
         for gpu in ["GeForce RTX 3060", "NVIDIA GeForce RTX 3080 Ti", "RTX 4090 D", "GeForce RTX 4070 Laptop GPU"] {
             let s = env(&[("NATIV64_GPU", gpu), ("NATIV64_VKX_REEMIT", "auto"),
                           ("NATIV64_VKX_INDIRECT_GUARD", "auto"), ("NATIV64_VKX_HDR", "auto")]);
-            assert_eq!(s.diagnostics.recording_flags, DRAW_GROUPS | LATE_RESET | NO_COMPUTE_BATCH | INDIRECT_GUARD);
+            assert_eq!(s.diagnostics.recording_flags, DRAW_GROUPS | LATE_RESET | INDIRECT_GUARD | PROVEN_PATHS);
             assert!(s.profile_lazy && s.hdr == 2 && s.shader_overrides.is_none());
-            assert_eq!(s.device_base().diagnostics.recording_flags, 0);
+            assert_eq!(s.device_base().diagnostics.recording_flags, PROVEN_PATHS);
             let manual = env(&[("NATIV64_GPU", gpu), ("NATIV64_VKX_REEMIT", "off"), ("NATIV64_VKX_HDR", "on"),
-                               ("NATIV64_VKX_PROFILE_LAZY", "off"), ("NATIV64_VKX_INDIRECT_GUARD", "off")]);
+                               ("NATIV64_VKX_PROFILE_LAZY", "off"), ("NATIV64_VKX_INDIRECT_GUARD", "off"),
+                               ("NATIV64_VKX_PROVEN_PATHS", "off")]);
             assert!(!manual.profile_lazy && manual.hdr == 1);
-            assert_eq!(manual.diagnostics.recording_flags, NO_COMPUTE_BATCH);
+            // Safe Vulkan Paths, with the refresh and guard they include, cannot be turned off here.
+            assert_eq!(manual.diagnostics.recording_flags, DRAW_GROUPS | LATE_RESET | INDIRECT_GUARD | PROVEN_PATHS);
         }
         for gpu in ["NVIDIA", "NVIDIA GeForce RTX 5090", "RTX 4000 Ada Generation", "AMD Radeon RX 9070 XT"] {
             let s = env(&[("NATIV64_GPU", gpu), ("NATIV64_VKX_REEMIT", "auto"), ("NATIV64_VKX_INDIRECT_GUARD", "auto")]);
@@ -1413,7 +1527,7 @@ mod tests {
         }
         let s = env(&[("NATIV64_VKX_REEMIT", "0X001"), ("NATIV64_VKX_NO_COMPUTE_BATCH", "on"),
                       ("NATIV64_VKX_INDIRECT_SENTINEL", "on")]);
-        assert_eq!(s.diagnostics.recording_flags, 0x3001);
+        assert_eq!(s.diagnostics.recording_flags, 0x2001);
         assert!(!s.capture && !s.checking);
         assert_eq!(s.device_base().diagnostics.recording_flags, 0);
         assert!(!s.device_base().read_env);
@@ -1461,11 +1575,48 @@ mod tests {
     }
 
     #[test]
+    fn the_pool_hazard_log_sets_bit_27_and_checking() {
+        let s = env(&[("NATIV64_VKX_POOL_HAZARDS", "on")]);
+        assert_eq!(s.diagnostics.recording_flags & POOL_HAZARDS, POOL_HAZARDS);
+        assert!(s.checking);
+        assert_eq!(s.device_base().diagnostics.recording_flags & POOL_HAZARDS, 0);
+    }
+
+    #[test]
+    fn the_pool_sharing_switch_takes_a_filter() {
+        let s = env(&[("NATIV64_VKX_RT_POOL_NO_ALIAS", "index:0-330")]);
+        assert_eq!(s.diagnostics.recording_flags & RT_POOL_NO_ALIAS, RT_POOL_NO_ALIAS);
+        assert_eq!(s.rt_pool_isolate, 0xA000_0000 | (330 << 16) | 1);
+        assert_eq!(env(&[("NATIV64_VKX_RT_POOL_NO_ALIAS", "phase:0x87-0xff")]).rt_pool_isolate,
+                   0xA000_0000 | (0xff << 16) | (0x87 << 4) | 2);
+        assert_eq!(env(&[("NATIV64_VKX_RT_POOL_NO_ALIAS", "buffers")]).rt_pool_isolate, 0xA000_0003);
+        assert_eq!(env(&[("NATIV64_VKX_RT_POOL_NO_ALIAS", "on")]).rt_pool_isolate, 0);
+        let bad = env(&[("NATIV64_VKX_RT_POOL_NO_ALIAS", "index:9-2")]);
+        assert_eq!((bad.rt_pool_isolate, bad.diagnostics.recording_flags & RT_POOL_NO_ALIAS), (0, 0));
+        assert!(bad.notes.iter().any(|n| n.starts_with("NATIV64_VKX_RT_POOL_NO_ALIAS")));
+    }
+
+    #[test]
+    fn the_pool_sharing_switch_sets_bit_26_for_play_only() {
+        assert_eq!(env(&[]).diagnostics.recording_flags & RT_POOL_NO_ALIAS, 0);
+        let s = env(&[("NATIV64_VKX_RT_POOL_NO_ALIAS", "on")]);
+        assert_eq!(s.diagnostics.recording_flags & RT_POOL_NO_ALIAS, RT_POOL_NO_ALIAS);
+        assert_eq!(s.device_base().diagnostics.recording_flags & RT_POOL_NO_ALIAS, 0);
+    }
+
+    #[test]
     fn the_capture_watches_the_centre_of_the_display() {
         assert!(!env(&[]).capture);
         let s = env(&[("NATIV64_VKX_CAPTURE", "on"), ("LARP_RESOLUTION", "3440x1440")]);
         assert!(s.capture);
         assert_eq!(s.capture_watch().as_deref(), Some("3440x1440:1720,720:4"));
+        let at = env(&[("NATIV64_VKX_CAPTURE", "on"), ("LARP_RESOLUTION", "3840x2160"),
+                       ("NATIV64_VKX_CAPTURE_WATCH", "1920,1950:240,120")]);
+        assert_eq!(at.capture_watch().as_deref(), Some("3840x2160:1920,1950:240,120"));
+        let bad = env(&[("NATIV64_VKX_CAPTURE", "on"), ("LARP_RESOLUTION", "3840x2160"),
+                        ("NATIV64_VKX_CAPTURE_WATCH", "1920;1950")]);
+        assert_eq!(bad.capture_watch().as_deref(), Some("3840x2160:1920,1080:4"));
+        assert!(bad.notes.iter().any(|n| n.starts_with("NATIV64_VKX_CAPTURE_WATCH")), "{:?}", bad.notes);
     }
 
     #[test]
@@ -1508,6 +1659,17 @@ mod tests {
         let s = env(&[("NATIV64_VKX_HDR", "maybe")]);
         assert_eq!(s.hdr, 0);
         assert!(s.notes.iter().any(|n| n.contains("NATIV64_VKX_HDR=maybe")), "{:?}", s.notes);
+    }
+
+    #[test]
+    fn vsync_is_auto_on_or_off() {
+        assert_eq!(env(&[]).vsync, 0);
+        for (v, mode) in [("auto", 0), ("on", 1), ("off", 2)] {
+            assert_eq!(env(&[("NATIV64_VKX_VSYNC", v)]).vsync, mode, "{v}");
+        }
+        let s = env(&[("NATIV64_VKX_VSYNC", "sometimes")]);
+        assert_eq!(s.vsync, 0);
+        assert!(s.notes.iter().any(|n| n.contains("NATIV64_VKX_VSYNC=sometimes")), "{:?}", s.notes);
     }
 
 }

@@ -11,6 +11,7 @@ layout(push_constant) uniform Push {
     vec2 tap;
     uint encoding; // PerfHudEncoding: 0 sRGB values as they are, 1 BT.2020 PQ (HDR10), 2 linear
     float white;   // what 1.0 becomes: paper white over 10,000 nits for PQ, a linear scale otherwise
+    uint generating;
 } pc;
 layout(location = 0) in vec2 in_uv;
 layout(location = 0) out vec4 out_colour;
@@ -32,12 +33,19 @@ void main() {
     else
         c = 0.25 * (texture(plane, in_uv - pc.tap) + texture(plane, in_uv + vec2(pc.tap.x, -pc.tap.y)) +
                     texture(plane, in_uv + vec2(-pc.tap.x, pc.tap.y)) + texture(plane, in_uv + pc.tap));
+    // Hide residual RGB in the last RGBA8 step of a HUD fade. Menus without
+    // motion data still support additive artwork at zero coverage.
+    if (pc.generating != 0u && c.a < 1.5 / 255.0) {
+        out_colour = vec4(0.0);
+        return;
+    }
     if (pc.encoding != 0u) {
-        if (c.a <= 0.0) {
-            out_colour = vec4(0.0);
+        if (c == vec4(0.0)) {
+            out_colour = c;
             return;
         }
-        vec3 s = srgb_to_linear(clamp(c.rgb / c.a, 0.0, 1.0));
+        float weight = c.a > 0.0 ? c.a : 1.0;
+        vec3 s = srgb_to_linear(clamp(c.rgb / weight, 0.0, 1.0));
         if (pc.encoding == 1u) {
             // BT.709 primaries to BT.2020 (columns: where a 709 red, green and blue land).
             const mat3 to_2020 = mat3(0.6274040, 0.0690970, 0.0163916, 0.3292820, 0.9195400, 0.0880132, 0.0433136,
@@ -46,7 +54,7 @@ void main() {
         } else {
             s *= pc.white;
         }
-        c.rgb = s * c.a;
+        c.rgb = s * weight;
     }
     out_colour = c;
 }

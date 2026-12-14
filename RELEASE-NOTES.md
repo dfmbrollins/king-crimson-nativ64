@@ -1,5 +1,70 @@
 # Release notes
 
+## 1.6.0
+
+### Rendering
+
+- **vkx always translates the game's shaders.** The custom shader pack is no longer included. On
+  GeForce RTX 50 series you can still type the full path of your own shader folder under **Shaders**.
+- **Compute batching is always on, on every card.** The square shadows that batching caused with
+  translated shaders are fixed, so the switch is gone. Radeon profiles now batch too. Tell us if you
+  see square shadows or other new artifacts on Radeon.
+- **Safe Vulkan Paths** is a new option under **Settings > Graphics > vkx**. It sends work to the GPU
+  the way vkd3d-proton does where vkx can. It is always on for GeForce RTX 30 and 40 series and
+  costs about 10% performance. Run **Prepare** again after changing it. The `vkx RTX 30/40 state
+  diagnostics` profile is gone because Safe Vulkan Paths covers it.
+- **VSync** is a new option under **Settings > Graphics > vkx**. Auto keeps vkx's own pacing. Try
+  **On** if frame times look uneven at a steady 60 fps on a screen without VRR.
+- vkx is no longer labelled experimental.
+- **ANR FG 2x to 6x (beta)** is a new choice under **Settings > Graphics > vkx > Frame
+  interpolation** on Radeon RX 5000 series and newer and on GeForce RTX 30, 40 and 50 series. It is
+  Apex Neural Rendering's frame generation, included in the package, so there is nothing to
+  download. It needs an upscaler (FSR, XeSS, Radeon preset M or DLSS) and replaces DLSS frame
+  generation for that run.
+- Four built-in profiles use ANR: `vkx 4K DLSS + ANR 2x` and `vkx 4K DLSS + ANR 4x` for
+  GeForce RTX 30, 40 and 50 series, and `vkx AMD 4K FSR 4 (experimental) + ANR 2x` and `vkx AMD 4K FSR 4 (experimental) + ANR 4x`.
+  ANR works with HDR and with **Menu and HUD scaling**, and its generated frames stay aligned when
+  the picture is pillarboxed. The frame-rate cap counts rendered frames. **Space generated frames**
+  is off by default; try it if frames arrive in bursts.
+- The performance overlay's **Frame Gen** row names the generator, for example
+  "2x ANR FG · 47 FPS rendered".
+- On Radeon cards, a small garbled block at the bottom centre of the screen is gone. It showed while
+  the HUD was faded out. The fix uses about 250 MB more video memory at 4K.
+
+### Saves
+
+- **Import saves** starts a scan as soon as it opens. It checks the usual larp, Victory and VictoryX
+  folders, Wine and Proton prefixes, then your drives. A progress bar shows where it is looking,
+  and each save set appears in the list as soon as it is found. You can preview a set before the
+  scan ends. Cancel keeps what was found.
+- **Export saves** writes your saves for larp, Victory or VictoryX, into a folder, a prefix or a ZIP.
+  These engines use the same save format, so the export is a copy in their folder layout.
+- The command line can back up, list and restore your saves (`--backup-saves`, `--list-backups`,
+  `--restore-saves`).
+
+### Weather
+
+- **Settings > Sound and game > Starting weather** holds Sunny, Clear, Cloudy, Overcast, Rain or Fog
+  from the start of each game you load. Live, the default, leaves the weather to the game's
+  forecast. Forced rain now rains rather than only clouding over.
+- With Cheats on, the cheats menu has a **Weather** row. Live hands the weather back to the game.
+- The weather fixes under **Game bug fixes** now apply in vkx as well as larp. They stop the
+  weather from standing still for days or turning over at once after a mission hands it back.
+  The idea and the game calls come from the PengVIn mod menu and from larp-weather-fix.
+
+### Launcher
+
+- On Radeon, AMD Anti-Lag 2 shows as Off while vkx frame generation runs. Turning frame generation
+  off restores your saved choice.
+- **Smooth Motion** moved out of the Frame generation box to an On/Off switch under
+  **Settings > Graphics**. It limits the game to 30 fps, and NVIDIA's driver adds a frame between
+  rendered frames.
+- **Delete shader cache and prepare again** now works under vkx too. It clears the compiled
+  pipelines and the driver caches, then rebuilds every pipeline your runs have recorded.
+
+**GeForce RTX 30 and 40 series support is still alpha.** Logs from `vkx RTX 30/40 diagnostics`
+help, including successful runs.
+
 ## 1.5.6
 
 **Menus, the map and the HUD now fit your screen by default in vkx.** This fixes the oversized interface at 1080p and 1440p on both AMD and NVIDIA. The game world still renders at your chosen resolution.

@@ -702,6 +702,7 @@ void Translator::ensure_cb_open() {
         stop_close("vkBeginCommandBuffer failed");
     rec_->segments[seg_idx_].cmd = cmd_;
     cb_open_ = true;
+    forget_push_shadow(); // push data is undefined in a new command buffer
     ctx_.open_segment_marks(cmd_, rec_->diag_rec_id, seg_idx_, !nvperf_ranges_);
     if (__builtin_expect(nvperf_ranges_, 0)) {
         auto& meta = ensure_nvperf_seg_meta_cold();

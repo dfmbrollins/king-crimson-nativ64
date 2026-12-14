@@ -31,10 +31,12 @@ enum class PresentSkip : uint8_t {
 const char* present_skip_name(PresentSkip why) noexcept;
 
 // One display worker owns this clock. Measure cadence at the producer, before any
-// pacing delay. Anchor deadlines to the first ready copy, not to the previous sleep.
+// pacing delay. With a real-frame cap, GPU or acquire stalls spend the same
+// budget. Never start a new interval when an already-late copy reaches display.
 class GeneratedFrameClock {
   public:
-    uint64_t delay_ns(uint64_t frame, uint32_t index, uint32_t count, uint64_t produced, uint64_t now) {
+    uint64_t delay_ns(uint64_t frame, uint32_t index, uint32_t count, uint64_t produced, uint64_t now,
+                      uint64_t period = 0) {
         if (count < 2 || count > 6 || index >= count) {
             *this = {};
             return 0;
@@ -45,7 +47,8 @@ class GeneratedFrameClock {
             // No history on startup, after a missed burst, a mode change or a long loading stall.
             interval_ = consecutive && elapsed >= 4'000'000 && elapsed <= 66'666'667 ? elapsed : 0;
             previous_ = produced;
-            start_ = now;
+            if (period && interval_ > period) interval_ = period;
+            start_ = period && produced && produced <= now ? produced : now;
             frame_ = frame;
             count_ = count;
             return 0;

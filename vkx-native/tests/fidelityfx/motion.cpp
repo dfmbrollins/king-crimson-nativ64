@@ -25,6 +25,7 @@ using namespace host::gfx;
 #include "gfx/d3d12_xs.h"
 #include "gfx/vk_backend.h"
 #include "gfx/radeon_fg.h"
+#include "hdr_present.h"
 extern "C" int vkx_test_xefg(unsigned vendor) {
 #else
 int main(int argc, char **argv) {
@@ -39,8 +40,10 @@ int main(int argc, char **argv) {
     VkCommandBuffer cmd{};
 #if defined(VKX_TEST_XEFG)
     auto *dev = host::gfx::active_device();
+    if (const char* hdr = std::getenv("VKX_TEST_FG_HDR"); dev && hdr)
+        return DlssLifecycleTestAccess::hdr_present(*dev, hdr);
     if (dev) {
-        CHECK((dev->config().intel_fg || dev->radeon_fg_runtime()) && dev->dlss_fg_active());
+        CHECK((dev->config().intel_fg || dev->radeon_fg_runtime() || !dev->config().motion_fg) && dev->dlss_fg_active());
         d = dev->device();
         g = dev->physical_device();
     } else
@@ -170,21 +173,39 @@ int main(int argc, char **argv) {
         heaps.push_back(m);
         return m;
     };
-    constexpr uint32_t rw = 320, rh = 192, ow = 512, oh = 320;
+#if defined(VKX_TEST_XEFG)
+    const bool native = dev && !dev->config().motion_fg;
+    const bool neural = native || (dev && dev->config().anr_worker);
+    const uint32_t generated = neural ? dev->dlss_fg_multi_frame_count() : 1;
+    if (neural && !native) CHECK(generated == dev->config().anr_generated);
+    CHECK(generated && generated <= 5);
+    const bool uhd = std::getenv("VKX_TEST_FG_4K");
+    // Isolate evaluation cost at the 3440x1412 window's active picture size.
+    const bool pq = neural && std::getenv("VKX_TEST_FG_PQ10");
+    const uint32_t ow = pq ? 2510 : neural ? (uhd ? 3840 : 1920) : 512;
+    const uint32_t oh = pq ? 1412 : neural ? (uhd ? 2160 : 1080) : 320;
+    const uint32_t rw = pq ? 2560 : neural ? ow / 2 : 320, rh = pq ? 1440 : neural ? oh / 2 : 192;
+#else
+    constexpr uint32_t rw = 320, rh = 192, ow = 512, oh = 320, generated = 1;
+    constexpr bool neural = false, pq = false;
+#endif
 #if defined(VKX_TEST_XEFG)
     const bool rgba8 = true;
 #else
     const bool rgba8 = std::getenv("VKX_TEST_RGBA8") != nullptr;
 #endif
     DlssSrEvalParams p{};
-    DlssImageResource *views[] = {&p.color, &p.depth, &p.motion_vectors, &p.output};
+    DlssImageResource hudless{};
+    std::vector<DlssImageResource*> views{&p.color, &p.depth, &p.motion_vectors, &p.output};
+    if (neural) views.push_back(&hudless);
     unsigned i = 0;
     for (auto r : views) {
         bool dst = i == 3;
-        r->width = (dst || !i) ? ow : rw;
-        r->height = (dst || !i) ? oh : rh;
+        r->width = (i >= 3 || !i) ? ow : rw;
+        r->height = (i >= 3 || !i) ? oh : rh;
         r->format = i == 1   ? VK_FORMAT_R32_SFLOAT
                     : i == 2 ? VK_FORMAT_R16G16_SFLOAT
+                    : pq     ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
                     : rgba8  ? VK_FORMAT_R8G8B8A8_UNORM
                              : VK_FORMAT_R16G16B16A16_SFLOAT;
         r->read_write = dst;
@@ -211,7 +232,7 @@ int main(int argc, char **argv) {
     VkBuffer buf;
     VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     b.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    b.size = ow * oh * 8;
+    b.size = ow * oh * 8 * generated;
     VK(vkCreateBuffer(d, &b, 0, &buf));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(d, buf, &req);
@@ -222,7 +243,15 @@ int main(int argc, char **argv) {
 #if defined(VKX_TEST_XEFG)
     std::shared_ptr<RadeonFg> radeon;
     std::shared_ptr<XeFg> ctx;
-    if (dev && dev->radeon_fg_runtime()) {
+    void* handle = nullptr;
+    if (native) {
+        std::string why;
+        CHECK(dev->run_now([&](VkCommandBuffer init) {
+            dev->ngx_for_fg_test().create_fg_handle(init, {ow, oh, p.output.format, rw, rh, true}, handle, &why);
+        }));
+        if (!handle) fprintf(stderr, "DLSS-G: %s\n", why.c_str());
+        CHECK(handle);
+    } else if (dev && dev->radeon_fg_runtime()) {
         std::string why;
         CHECK(dev->run_now([&](VkCommandBuffer init) {
             radeon = dev->radeon_fg_runtime()->create(init, {ow, oh, p.output.format, rw, rh, true}, false, why);
@@ -240,7 +269,22 @@ int main(int argc, char **argv) {
 #endif
     fprintf(stderr, "created FG\n");
 
-    for (int frame = 0; frame < 6; frame++) {
+    VkQueryPool queries{};
+    VkPhysicalDeviceProperties props{};
+    const bool timing = neural && std::getenv("VKX_TEST_FG_TIMING");
+    if (timing) {
+        VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        q.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        q.queryCount = generated * 2;
+        VK(vkCreateQueryPool(d, &q, nullptr, &queries));
+        vkGetPhysicalDeviceProperties(g, &props);
+    }
+    double elapsed = 0;
+#if defined(VKX_TEST_XEFG)
+    double native_error = 0, unmodified_error = 0;
+#endif
+    const int frames = timing ? 16 : 6;
+    for (int frame = 0; frame < frames; frame++) {
         auto record_frame = [&](VkCommandBuffer cmd) -> int {
             i = 0;
             for (auto r : views) {
@@ -260,27 +304,30 @@ int main(int argc, char **argv) {
                     c.float32[2] = .75f;
                     c.float32[3] = 1.f;
                 }
-                if (i == 1)
-                    c.float32[0] = .5f;
-                if (i == 2)
-                    c.float32[0] = -8.f / ow;
-                if (i == 0) {
-                    auto pix = static_cast<_Float16 *>(data);
-                    for (int y = 0; y < oh; ++y)
-                        for (int x = 0; x < ow; ++x) {
-                            float value = 0.15f + 0.70f * ((x - 8 * frame + 512) % 128) / 127.f;
-                            int at = (y * ow + x) * 4;
-                            if (rgba8) {
-                                auto *bytes = static_cast<uint8_t *>(data);
-                                for (int k = 0; k < 3; ++k)
-                                    bytes[at + k] = uint8_t(std::lround(255 * value));
-                                bytes[at + 3] = 255;
-                            } else {
-                                for (int k = 0; k < 3; ++k)
-                                    pix[at + k] = value;
-                                pix[at + 3] = 1.f;
+                if (i == 1) c.float32[0] = .5f;
+                if (i == 2) c.float32[0] = -8.f / ow;
+                if (i == 0 || i == 4) {
+                    if (i == 0) {
+                        auto pix = static_cast<_Float16*>(data);
+                        for (int y = 0; y < int(oh); ++y)
+                            for (int x = 0; x < int(ow); ++x) {
+                                float value = 0.15f + 0.70f * ((x - 8 * frame + 512) % 128) / 127.f;
+                                int at = (y * ow + x) * 4;
+                                if (pq) {
+                                    auto code = uint32_t(std::lround(1023 * value));
+                                    static_cast<uint32_t*>(data)[at / 4] = 0xc0000000u | (code * 0x100401u);
+                                } else if (rgba8) {
+                                    auto* bytes = static_cast<uint8_t*>(data);
+                                    for (int k = 0; k < 3; ++k)
+                                        bytes[at + k] = uint8_t(std::lround(255 * value));
+                                    bytes[at + 3] = 255;
+                                } else {
+                                    for (int k = 0; k < 3; ++k)
+                                        pix[at + k] = value;
+                                    pix[at + 3] = 1.f;
+                                }
                             }
-                        }
+                    }
                     VkBufferImageCopy copy{};
                     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                     copy.imageExtent = {ow, oh, 1};
@@ -291,6 +338,9 @@ int main(int argc, char **argv) {
             }
             DlssFgEvalParams eval{};
             eval.backbuffer = p.color;
+            eval.color_buffers_hdr = pq;
+            // Exercise the no-HUD fallback as well as a distinct color copy.
+            if (frame != 2) eval.hudless = hudless;
             eval.depth = p.depth;
             eval.motion_vectors = p.motion_vectors;
             eval.output_interpolated = p.output;
@@ -301,30 +351,50 @@ int main(int argc, char **argv) {
             eval.backbuffer_frame_id = frame + 1;
             eval.reset = frame == 3;
             std::string error;
+            if (timing) vkCmdResetQueryPool(cmd, queries, 0, generated * 2);
+            for (unsigned index = 0; index < generated; ++index) {
+                eval.multi_frame_count = generated;
+                eval.multi_frame_index = index + 1;
+                if (timing) {
+                    // Exclude the uploads and the preceding slot's readback from the interval.
+                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                                         0, nullptr, 0, nullptr, 0, nullptr);
+                    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, index * 2);
+                }
 #if defined(VKX_TEST_XEFG)
-            if (radeon && frame == 0) eval.reset = true;
-            if (!(radeon ? radeon->record(cmd, eval, error) : ctx->record(cmd, eval, error))) {
-                fprintf(stderr, "FG error: %s\n", error.c_str());
-                return 2;
-            }
+                if ((radeon || native) && frame == 0) eval.reset = true;
+                if (native) {
+                    // Same -8 output pixels, in the native NGX normalized convention.
+                    eval.mv_scale_x = eval.mv_scale_y = 1.f;
+                    if (!eval.hudless.valid()) eval.hudless = eval.backbuffer;
+                }
+                if (!(native   ? dev->ngx_for_fg_test().evaluate_fg(cmd, handle, eval, &error)
+                      : radeon ? radeon->record(cmd, eval, error)
+                               : ctx->record(cmd, eval, error))) {
+                    fprintf(stderr, "FG error: %s\n", error.c_str());
+                    return 2;
+                }
 #else
-            if (frame == 4) {
-                CHECK(!ctx->record(cmd, eval, 16.67f, 1.f, error));
-                CHECK(error.find("in flight") != std::string::npos);
-            }
-            held[frame % 4].reset();
-            held[frame % 4] = ctx->record(cmd, eval, 16.67f, 1.f, error);
-            CHECK(held[frame % 4]);
+                if (frame == 4) {
+                    CHECK(!ctx->record(cmd, eval, 16.67f, 1.f, error));
+                    CHECK(error.find("in flight") != std::string::npos);
+                }
+                held[frame % 4].reset();
+                held[frame % 4] = ctx->record(cmd, eval, 16.67f, 1.f, error);
+                CHECK(held[frame % 4]);
 #endif
-            VkMemoryBarrier read{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            read.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-            read.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &read,
-                                 0, 0, 0, 0);
-            VkBufferImageCopy reg{};
-            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg.imageExtent = {ow, oh, 1};
-            vkCmdCopyImageToBuffer(cmd, p.output.image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &reg);
+                if (timing) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, index * 2 + 1);
+                VkMemoryBarrier read{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                read.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                read.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                                     &read, 0, 0, 0, 0);
+                VkBufferImageCopy reg{};
+                reg.bufferOffset = index * ow * oh * 4;
+                reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                reg.imageExtent = {ow, oh, 1};
+                vkCmdCopyImageToBuffer(cmd, p.output.image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &reg);
+            }
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -348,31 +418,61 @@ int main(int argc, char **argv) {
             VK(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE));
             VK(vkQueueWaitIdle(queue));
         }
-        auto pix = static_cast<_Float16 *>(data);
-        double midpoint = 0, current = 0;
-        int n = 0;
-        for (int y = 32; y < oh - 32; y++)
-            for (int x = 64; x < ow - 64; x++) {
-                int pos = (x - 8 * frame + 512) % 128;
-                if (pos < 16 || pos > 108)
-                    continue;
-                float v = rgba8 ? static_cast<uint8_t *>(data)[(y * ow + x) * 4] / 255.f : float(pix[(y * ow + x) * 4]);
-                CHECK(std::isfinite(v));
-                midpoint += fabs(v - (.15 + .70 * (pos + 4) / 127.));
-                current += fabs(v - (.15 + .70 * pos / 127.));
-                ++n;
+        if (timing && frame >= 4) {
+            uint64_t ticks[10]{};
+            VK(vkGetQueryPoolResults(d, queries, 0, generated * 2, sizeof(ticks), ticks, sizeof(uint64_t),
+                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+            for (unsigned j = 0; j < generated; ++j)
+                elapsed += double(ticks[2 * j + 1] - ticks[2 * j]) * props.limits.timestampPeriod / 1e6;
+        }
+        for (unsigned index = 0; index < generated; ++index) {
+            auto pix = static_cast<_Float16*>(data);
+            double midpoint = 0, current = 0;
+            int n = 0;
+            for (int y = 32; y < int(oh) - 32; y += timing ? 64 : 1)
+                for (int x = 64; x < int(ow) - 64; x++) {
+                    int pos = (x - 8 * frame + 512) % 128;
+                    if (pos < 16 || pos > 108) continue;
+                    const auto at = (index * oh + y) * ow + x;
+                    float v = pq ? (static_cast<uint32_t*>(data)[at] & 1023) / 1023.f
+                              : rgba8 ? static_cast<uint8_t*>(data)[at * 4] / 255.f
+                                      : float(pix[(y * ow + x) * 4]);
+                    CHECK(std::isfinite(v));
+                    midpoint += fabs(v - (.15 + .70 * (pos + 8. * (generated - index) / (generated + 1)) / 127.));
+                    current += fabs(v - (.15 + .70 * pos / 127.));
+                    ++n;
+                }
+            fprintf(stderr, "frame=%d index=%u/%u phase error=%.6f current error=%.6f\n", frame, index + 1, generated,
+                    midpoint / n, current / n);
+            const double tolerance = rgba8 ? .004 : .001;
+#if defined(VKX_TEST_XEFG)
+            // DLSS-G can lag the target phase after a reset. Compare its aggregate
+            // phase error against copying the input, without relaxing ANR's checks.
+            if (native && frame != 0 && frame != 3) {
+                native_error += midpoint;
+                unmodified_error += current;
+                continue;
             }
-        fprintf(stderr, "frame=%d midpoint error=%.6f current error=%.6f\n", frame, midpoint / n, current / n);
-        const double tolerance = rgba8 ? .004 : .001;
-        if (frame == 0 || frame == 3)
-            CHECK(current / n < tolerance);
-        else
-            CHECK(midpoint / n < tolerance && midpoint < current * .5);
+#endif
+            if (frame == 0 || frame == 3)
+                CHECK(current / n < tolerance);
+            else
+                CHECK(midpoint / n < tolerance && midpoint < current * .5);
+        }
+    }
+#if defined(VKX_TEST_XEFG)
+    if (native) CHECK(native_error < unmodified_error);
+#endif
+    if (timing) {
+        fprintf(stderr, "GPU %ux%u %ux %.4f ms/generated (%u samples)\n", ow, oh, generated + 1,
+                elapsed / (generated * (frames - 4)), generated * (frames - 4));
+        vkDestroyQueryPool(d, queries, nullptr);
     }
 #if !defined(VKX_TEST_XEFG)
     for (auto &slot : held)
         slot.reset();
 #else
+    if (native) dev->ngx_for_fg_test().release_fg_handle(handle);
     radeon.reset();
 #endif
     ctx.reset();

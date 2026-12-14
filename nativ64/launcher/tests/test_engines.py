@@ -1,4 +1,4 @@
-"""The engine switch: larp, or vkx (experimental) with a suitable runner and an AMD or NVIDIA card.
+"""The engine switch: larp, or vkx with a suitable runner and an AMD or NVIDIA card.
 Each engine shows its own settings and has its own profile list; the values of the other's stay.
 The runners here are scripts of the tests that answer `--check --engines`; nothing starts a
 title. sysfs, pci.ids and the config folder are the test's own (a temporary home)."""
@@ -10,7 +10,7 @@ from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from helpers import close_window  # noqa: E402
+from helpers import close_window, wait_for  # noqa: E402
 from PySide6 import QtWidgets  # noqa: E402
 from test_card import CARDS_HERE, PCI_IDS, CardHome  # noqa: E402
 
@@ -158,7 +158,7 @@ class Fallback(EngineHome):
         c.store.set_engine("vkx")  # saved when the computer had an NVIDIA card
         self.assertEqual(c.engine, "larp")
         note = c.engine_note()
-        self.assertEqual(note, "vkx (experimental) is chosen but needs an AMD or NVIDIA graphics card: this session "
+        self.assertEqual(note, "vkx is chosen but needs an AMD or NVIDIA graphics card: this session "
                                "uses larp. The choice stays saved.")
         composed = c.compose(RUN)
         self.assertIn(note, composed.notes)
@@ -199,6 +199,25 @@ class Fallback(EngineHome):
                 self.assertEqual(env[key], "/extra" if i < 2 else "off")
                 self.assertEqual("NATIV64_VKX_CUSTOM_SCOPE" in env, i < 2)
                 self.assertEqual(c.store.values()[key], "/saved")
+
+    def test_safe_vulkan_paths_are_fixed_on_for_geforce_30_and_40(self):
+        key = "NATIV64_VKX_PROVEN_PATHS"
+        for i, (model, fixed) in enumerate((("GeForce RTX 4070", True), ("GeForce RTX 3060", True),
+                                            ("GeForce RTX 4090 D", True), ("GeForce RTX 5090", False),
+                                            ("RTX 4000 Ada Generation", False), ("", False))):
+            with self.subTest(model=model):
+                self.fake_machine(NVIDIA_ONLY, where=f"safe{i}", ids=PCI_IDS.replace("GeForce RTX 5090", model))
+                c, _ = self.core(engine=None)
+                self.fake_larp_binary(VKX_RUNNER)
+                self.assertEqual(c.engine, "vkx")
+                c.store.set_many({key: None}, extra="")  # the store outlives each subtest's machine
+                self.assertEqual(c.compose().safe_vulkan_paths_fixed, fixed)
+                self.assertEqual(c.compose().environ({})[key], "on" if fixed else "off")
+                c.store.set_many({key: "off"}, extra=f"{key}=off")
+                self.assertEqual(c.compose().environ({key: "off"})[key], "on" if fixed else "off")
+                self.assertEqual(c.store.values()[key], "off")
+                c.store.set_many({key: "on"}, extra="")
+                self.assertEqual(c.compose().environ({})[key], "on")
 
     def test_driver_model_fills_in_a_missing_pci_name_by_address(self):
         from nativ64_launcher.cards import detect_cards
@@ -432,7 +451,7 @@ class Compose(EngineHome):
     def test_the_header_names_the_engine(self):
         self.c.set_engine("vkx")
         header = self.c.run_compose()(RUN).header
-        self.assertTrue(any(h.startswith("engine: vkx (experimental)") for h in header), header)
+        self.assertTrue(any(h.startswith("engine: vkx") for h in header), header)
 
 
 class Migration(EngineHome):
@@ -502,7 +521,7 @@ class Profiles(EngineHome):
         self.assertEqual(c.preparer.card(), "Radeon RX 9070")
         env = c.compose(RUN).environ({})
         self.assertEqual(env["NATIV64_VKX_SHADERS"], "off")
-        self.assertEqual(env["NATIV64_VKX_NO_COMPUTE_BATCH"], "auto")
+        self.assertNotIn("NATIV64_VKX_NO_COMPUTE_BATCH", env)
         c.store.set("NATIV64_VKX_SHADERS", "/custom")
         self.assertEqual(c.compose().set["NATIV64_VKX_SHADERS"], "off")
 
@@ -537,7 +556,7 @@ class Profiles(EngineHome):
             self.assertFalse(any(k.startswith(("__GL_", "NVPRESENT_")) for k in env))
             self.assertNotIn("LD_PRELOAD", env)
             self.assertEqual(env["NATIV64_VKX_SHADERS"], "off")
-            self.assertEqual(env["NATIV64_VKX_NO_COMPUTE_BATCH"], "on")
+            self.assertNotIn("NATIV64_VKX_NO_COMPUTE_BATCH", env)
             self.assertEqual(env["LARP_RESOLUTION"], resolution)
             self.assertEqual(env["LARP_FRAME_RATE"], "60")
             self.assertEqual(env.get("LARP_UPSCALER", "off"), "off")
@@ -546,7 +565,7 @@ class Profiles(EngineHome):
             c.load_preset("vkx 1440p DLSS")
             self.assertEqual(c.card(), self.paths.card_name("nvidia"))
             self.assertNotIn("DRI_PRIME", c.compose().set)
-            self.assertNotIn("NATIV64_VKX_SHADERS", c.compose().set)
+            self.assertEqual(c.compose().set["NATIV64_VKX_SHADERS"], "off")
 
     def test_amd_diagnostics_keep_radeon_and_translated_shaders(self):
         self.c.set_engine("vkx")
@@ -568,10 +587,22 @@ class Profiles(EngineHome):
         self.c.store.set_many({"LARP_MNK": None}, extra="LARP_MNK=0")
         self.assertEqual(self.c.compose(RUN).environ({})["LARP_MNK"], "0")
 
+    def test_starting_weather_and_title_fixes_reach_both_engines(self):
+        for engine in ("vkx", "larp"):
+            self.c.set_engine(engine)
+            self.c.store.set_many({"NATIV64_WEATHER": None, "NATIV64_TITLE_FIXES": None})
+            env = self.c.compose(RUN).environ({})
+            self.assertNotIn("NATIV64_WEATHER", env)
+            self.c.store.set_many({"NATIV64_WEATHER": "rain", "NATIV64_TITLE_FIXES": "1"})
+            env = self.c.compose(RUN).environ({})
+            self.assertEqual((env["NATIV64_WEATHER"], env["NATIV64_TITLE_FIXES"]), ("rain", "1"), engine)
+        weather = self.c.table.by_id("NATIV64_WEATHER")
+        self.assertEqual([c.value for c in weather.choices], ["", "sunny", "clear", "cloudy", "overcast", "rain", "fog"])
+
     def test_vkx_recording_choices_and_defaults(self):
         self.c.set_engine("vkx")
         defaults = {"NATIV64_VKX_HUD_TRANSPARENCY": "10", "NATIV64_VKX_REFLEX": "on", "NATIV64_VKX_FG_PACING": "off", "NATIV64_VKX_CUSTOM_SCOPE": "all",
-                    "NATIV64_VKX_NO_COMPUTE_BATCH": "auto", "NATIV64_VKX_REEMIT": "auto",
+                    "NATIV64_VKX_REEMIT": "auto",
                     "NATIV64_VKX_INDIRECT_GUARD": "auto",
                     "NATIV64_VKX_INDIRECT_SENTINEL": "off", "NATIV64_VKX_FAULT_HISTORY": "off",
                     "NATIV64_VKX_FAULT_CHECKPOINTS": "off"}
@@ -601,7 +632,7 @@ class Profiles(EngineHome):
             self.assertEqual(e["LARP_RESOLUTION"], "1920x1080")
             self.assertEqual(e["LARP_UPSCALER"], "off")
             for k in ("CHECKING", "FAULT_HISTORY", "FAULT_CHECKPOINTS", "INDIRECT_SENTINEL", "INDIRECT_GUARD",
-                      "NO_COMPUTE_BATCH", "PERFORMANCE_HISTORY", "PROBES", "CAPTURE"):
+                      "PERFORMANCE_HISTORY", "PROBES", "CAPTURE"):
                 self.assertEqual(e["NATIV64_VKX_" + k], "on", k)
             for k in ("LOOP_GUARD", "DESCRIPTOR_GUARD", "SAMPLER_FAULTS", "SYNC_VALIDATION"):
                 self.assertEqual(e.get("NATIV64_VKX_" + k, "off"), "on" if deep else "off", k)
@@ -613,30 +644,27 @@ class Profiles(EngineHome):
         run = self.c.compose(RUN)
         self.assertFalse(run.hang_watch)
         self.assertEqual(run.set["NATIV64_VKX_SHADERS"], "off")
-        for k in ("REEMIT", "INDIRECT_GUARD", "HDR", "NO_COMPUTE_BATCH"):
+        self.assertNotIn("NATIV64_VKX_NO_COMPUTE_BATCH", run.set)
+        for k in ("REEMIT", "INDIRECT_GUARD", "HDR"):
             self.assertEqual(run.set["NATIV64_VKX_" + k], "auto", k)
         for k in ("CHECKING", "FAULT_HISTORY", "FAULT_CHECKPOINTS", "INDIRECT_SENTINEL", "LOOP_GUARD",
                   "PROBES", "SYNC_VALIDATION", "SAMPLER_FAULTS", "PERFORMANCE_HISTORY", "CAPTURE"):
             self.assertEqual(run.set.get("NATIV64_VKX_" + k, "off"), "off", k)
 
-    def test_saved_batching_profile_still_works_after_builtin_removal(self):
+    def test_a_saved_profile_that_disabled_batching_still_loads_and_batching_stays_on(self):
         self.c.set_engine("vkx")
         name = "vkx Square shadows (disable batching)"
-        self.assertNotIn(name, self.c.presets.names())
         self.c.presets.save(name, {"values": {"NATIV64_VKX_NO_COMPUTE_BATCH": "on"}, "changes_only": True})
         exported = self.root / "shadow.json"
         self.c.presets.export_to(name, exported)
         imported = self.c.presets.import_from(exported)
         for profile in (name, imported):
-            for shader in ("", "off"):
-                self.c.store.set_many({"LARP_RESOLUTION": "3440x1440", "NATIV64_VKX_SHADERS": shader,
-                                       "NATIV64_VKX_PRESET": "high", "NATIV64_VKX_NO_COMPUTE_BATCH": "off"},
-                                      extra="TEST_SETTING=7")
-                before = self.c.store.values()
-                self.c.load_preset(profile)
-                self.assertEqual(self.c.store.values(), {**before, "NATIV64_VKX_NO_COMPUTE_BATCH": "on"})
-                self.assertEqual(self.c.store.extra(), "TEST_SETTING=7")
-                self.assertEqual(self.c.compose(RUN).set["NATIV64_VKX_NO_COMPUTE_BATCH"], "on")
+            self.c.store.set_many({"LARP_RESOLUTION": "3440x1440", "NATIV64_VKX_PRESET": "high"},
+                                  extra="TEST_SETTING=7")
+            self.c.load_preset(profile)
+            self.assertEqual(self.c.store.extra(), "TEST_SETTING=7")
+            self.assertEqual(self.c.store.values()["NATIV64_VKX_PRESET"], "high")
+            self.assertNotIn("NATIV64_VKX_NO_COMPUTE_BATCH", self.c.compose(RUN).set)
 
     def test_a_vkx_preset_holds_vkx_settings_only_and_its_own_file(self):
         self.c.set_engine("vkx")
@@ -723,7 +751,7 @@ class Window(EngineHome):
     def test_the_switch_is_on_the_play_page_and_flips_the_options(self):
         self.window()
         self.assertTrue(self.w.run_page.isAncestorOf(self.row.engine))
-        self.assertEqual([self.row.engine.itemText(i) for i in range(2)], ["larp", "vkx (experimental)"])
+        self.assertEqual([self.row.engine.itemText(i) for i in range(2)], ["larp", "vkx"])
         self.assertEqual(self.shown(), self.expected("larp"))
         self.assertFalse(self.shown() & VKX_ONLY)
         self.flip("vkx")
@@ -868,6 +896,54 @@ class Window(EngineHome):
         self.assertEqual(up.currentData(), "fsr4")
         self.assertEqual(self.c.compose().set["LARP_UPSCALER"], "fsr4")
 
+    def test_radeon_anti_lag_shows_effective_off_without_changing_the_preference(self):
+        self.window(engine="vkx")
+        key = "NATIV64_VKX_ANTI_LAG"
+        self.c.store.set_many({"card": "amd", "LARP_UPSCALER": "fsr4"})
+        self.s.refresh()
+        anti = self.s.combos[key]
+        interp = self.s.combos["NATIV64_VKX_MOTION_FG"]
+        for saved in ("on", "off"):
+            anti.setCurrentIndex(anti.findData(saved))
+            original = anti.currentText()
+            interp.setCurrentIndex(interp.findData("on"))
+            for refresh in (False, True):
+                if refresh:
+                    self.s.refresh()
+                self.assertFalse(anti.isEnabled())
+                self.assertEqual(anti.currentData(), "off")
+                self.assertIn("frame generation", anti.currentText())
+                self.assertEqual(self.c.store.values()[key], saved)
+            interp.setCurrentIndex(interp.findData("off"))
+            self.assertTrue(anti.isEnabled())
+            self.assertEqual(anti.currentText(), original)
+            self.assertEqual(anti.currentData(), saved)
+            self.assertEqual(self.s.rows[key][1].text(), self.c.table.by_id(key).description)
+
+        self.c.store.set_many({key: "on"}, extra="NATIV64_VKX_MOTION_FG=1")
+        self.s.refresh()
+        self.assertFalse(anti.isEnabled())
+        self.assertEqual(anti.currentData(), "off")
+        self.c.store.set_many({}, extra="")
+        self.s.refresh()
+        self.assertTrue(anti.isEnabled())
+        self.assertEqual(anti.currentData(), "on")
+
+    def test_smooth_motion_is_a_graphics_switch_not_a_frame_generator(self):
+        smooth = "NVPRESENT_ENABLE_SMOOTH_MOTION"
+        for engine in ("vkx", "larp"):
+            self.window(runner=VKX_RUNNER, engine=engine)
+            self.s.refresh()
+            combo = self.s.combos[smooth]
+            self.assertEqual(combo.parent().title(), "Graphics")
+            self.assertEqual([combo.itemText(i) for i in range(combo.count())], ["Off (default)", "On"])
+            self.assertIn("30 fps", self.s.rows[smooth][1].text())
+        self.window(runner=VKX_RUNNER, engine="vkx")
+        self.s.refresh()
+        frame_gen = [box for box, _ in self.s.section_boxes if box.title() == "Frame generation"]
+        self.assertTrue(frame_gen)
+        self.assertFalse(any(box.isVisibleTo(self.w) for box in frame_gen))
+
     def test_vulkan_frame_generation_does_not_stack_with_smooth_motion(self):
         smooth = "NVPRESENT_ENABLE_SMOOTH_MOTION"
         native = "NATIV64_VKX_DLSS_FG"
@@ -888,6 +964,53 @@ class Window(EngineHome):
             self.assertIn(smooth, child.unset)
             self.assertNotIn(smooth, child.environ({smooth: "1"}))
             self.assertEqual(child.lines(), child.for_base({smooth: "1"}).lines())
+
+    def test_anr_requires_runner_support_and_excludes_other_generators(self):
+        self.window(runner=VKX_RUNNER, engine="vkx")
+        key = "NATIV64_VKX_MOTION_FG"
+        native = "NATIV64_VKX_DLSS_FG"
+        self.assertNotIn("anr", self.c.interpolators("fsr", "amd"))
+        self.c._engines = (0, "engines: larp vkx\nvkx anr: available\n", "")
+        for model in ("GeForce RTX 2080 Ti", "GeForce GTX 1660", "NVIDIA"):
+            self.paths.cards["nvidia"] = model
+            self.c.store.set_many({"card": "nvidia", "LARP_UPSCALER": "fsr", key: "anr"})
+            self.s.refresh()
+            self.assertEqual(self.s.combos[key].findData("anr"), -1)
+            self.assertEqual(self.c.compose().set[key], "off")
+        for model in ("GeForce RTX 3060", "RTX 4070", "RTX 5090"):
+            self.paths.cards["nvidia"] = model
+            self.s.refresh()
+            self.assertGreaterEqual(self.s.combos[key].findData("anr"), 0)
+        for card, sr in (("amd", "fsr"), ("nvidia", "fsr"), ("nvidia", "dlss")):
+            self.c.store.set_many({"card": card, "LARP_UPSCALER": sr, native: "3x"})
+            self.s.refresh()
+            fg = self.s.combos[key]
+            for choice in ("anr", "anr3", "anr4", "anr5", "anr6"):
+                self.assertGreaterEqual(fg.findData(choice), 0)
+                fg.setCurrentIndex(fg.findData(choice))
+                run = self.c.run_compose()("<run dir>")
+                self.assertEqual(run.set[key], choice)
+                self.assertEqual(run.set[native], "off")
+                self.assertNotIn("VK_ADD_LAYER_PATH", run.set)
+                self.assertTrue(run.generates_frames({}))
+                self.assertFalse(self.s.combos[native].isEnabled())
+                self.assertFalse(self.s.combos["NVPRESENT_ENABLE_SMOOTH_MOTION"].isEnabled())
+        fg.setCurrentIndex(fg.findData("off"))
+        self.assertEqual(self.c.compose().set[native], "3x")
+        self.assertNotIn("anr", self.c.interpolators("off", "nvidia"))
+
+    def test_anr_spacing_follows_the_switch_on_both_cards(self):
+        runner = VKX_RUNNER.replace("exit 0", 'echo "vkx anr: available"\nexit 0')
+        self.window(runner=runner, engine="vkx")
+        key = "NATIV64_VKX_FG_PACING"
+        for card in ("amd", "nvidia"):
+            self.c.store.set_many({"card": card, "LARP_UPSCALER": "fsr", "NATIV64_VKX_MOTION_FG": "anr", key: "off"})
+            self.s.refresh()
+            self.assertIn(key, self.shown())
+            self.assertEqual(self.c.compose().set[key], "off")
+            box = self.s.combos[key]
+            box.setCurrentIndex(box.findData("on"))
+            self.assertEqual(self.c.compose().set[key], "on")
 
     def test_intel_interpolation_excludes_dlss_generation(self):
         self.window(runner=VKX_RUNNER.replace("exit 0", 'echo "vkx xefg: available"\necho "vkx xess: available"\nexit 0'), engine="vkx")
@@ -1033,7 +1156,7 @@ class Window(EngineHome):
         self.flip("vkx")
         self.assertTrue(tabs.isTabVisible(page), "vkx's prepare is the shared port's prebuild")
         self.assertFalse(run.shader_details.isHidden())
-        self.assertTrue(run.rebuild.isVisible() is False and page.rebuild.isHidden(), "clearing is larp's")
+        self.assertFalse(page.rebuild.isHidden(), "vkx can clear its pipeline store too")
         self.assertEqual(page.about.text(), self.gui.PreparePage.ABOUT["vkx"])
         self.assertEqual(run.summary.text(), self.gui.FIRST_RUN["vkx"])
         cache = self.c.vkx_pipeline_cache()
@@ -1042,7 +1165,7 @@ class Window(EngineHome):
         self.w.tick()
         self.assertIn("Not prepared yet", run.shaders.text())
         self.assertIn("Nothing cached yet.", run.shaders.text())
-        with self.assertRaises(PrepareError):
+        with self.assertRaisesRegex(PrepareError, "changed"):
             self.c.prepare(clear=object())
         # A prebuild that ended: its stamp, as the runner writes it.
         binary = self.w.prepare_binary
@@ -1083,6 +1206,45 @@ class Window(EngineHome):
         self.assertFalse(page.rebuild.isHidden())
         self.assertEqual(run.summary.text(), self.gui.FIRST_RUN["larp"])
 
+    def test_clearing_under_vkx_deletes_binaries_and_keeps_what_prepare_builds_from(self):
+        import fcntl
+        from nativ64_launcher.prepare import PrepareError
+        from unittest.mock import patch
+        self.enterContext(patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "vkx-cache")}))
+        self.window()
+        self.flip("vkx")
+        cache = self.c.vkx_pipeline_cache()
+        cache.mkdir(parents=True)
+        gone = ["pipelines.bin.idx", "pipelines.bin.dat", "pipelines.bin.idx.ded5754b184ed9bb",
+                "pipelines.bin.dat.ded5754b184ed9bb", "vk_pipeline_cache.bin", "samplers.bin", "prepare-stamp.txt"]
+        kept = ["pipelines.capture", "gpl_used_stages.bin", "gpl_used_pruned.bin", "gpl_post_boot_psos.bin",
+                "compute_used.bin", "nativ64.lock", "heavy.lock", "pipelines.bin.lock"]
+        for name in gone + kept:
+            (cache / name).write_bytes(b"x" * 4096)
+        mesa = self.c.preparer.cache / "mesa-cache"
+        (mesa / "a").mkdir(parents=True)
+        (mesa / "a" / "b").write_bytes(b"y" * 4096)
+        plan = self.c.cache_inventory()
+        names = [n for n, _ in plan.entries]
+        self.assertEqual(sorted(names), sorted([f"vkx-pipelines/{n}" for n in gone] + ["larp-cache/mesa-cache"]))
+        self.assertTrue(all((cache / n).exists() for n in gone), "a preview deletes nothing")
+        # A run holding the store's lock: nothing goes.
+        with (cache / "pipelines.bin.lock").open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(PrepareError, "using the shader cache"):
+                self.c.cache_inventory()
+        (cache / "samplers.bin").write_bytes(b"z" * 8192)
+        with self.assertRaisesRegex(PrepareError, "changed"):
+            self.c.prepare(clear=plan)
+        self.assertTrue((cache / "pipelines.bin.dat").exists())
+        self.c.prepare(clear=self.c.cache_inventory())
+        wait_for(lambda: not self.c.preparer.running())  # the fixture's runner exits at once
+        for child in self.c.preparer._children:
+            child.wait()
+        self.assertEqual([n for n in gone if (cache / n).exists()], [])
+        self.assertEqual([n for n in kept if not (cache / n).exists()], [])
+        self.assertFalse(mesa.exists())
+
     def test_hidden_values_survive_a_round_trip(self):
         self.window()
         self.c.store.set_many({"LARP_FRAME_RATE": "60", "card": "amd"})
@@ -1108,7 +1270,7 @@ class Window(EngineHome):
         self.assertEqual(self.row.preset.currentData(), "NVIDIA 1080p")
         self.flip("vkx")
         self.assertEqual(self.s.preset.currentData(), "MyVkx")
-        self.assertIn("vkx (experimental)", self.s.profile_list.text())
+        self.assertIn("vkx", self.s.profile_list.text())
 
     def test_off_while_a_run_is_up_and_disabled_with_a_reason(self):
         self.window()
@@ -1120,7 +1282,7 @@ class Window(EngineHome):
         self.window(nodes=())
         item = self.row.engine.model().item(self.row.engine.findData("vkx"))
         self.assertFalse(item.isEnabled())
-        self.assertEqual(self.row.engine_note.text(), "vkx (experimental): needs an AMD or NVIDIA graphics card")
+        self.assertEqual(self.row.engine_note.text(), "vkx: needs an AMD or NVIDIA graphics card")
 
     def test_amd_defaults_to_vkx_without_starting_on_a_dlss_profile(self):
         self.window(nodes=AMD_ONLY, engine=None)
@@ -1129,7 +1291,7 @@ class Window(EngineHome):
         self.assertEqual(self.row.preset.currentData(), "vkx AMD 1080p")
         self.row.load_btn.click()
         self.assertEqual(self.c.compose().card, "amd")
-        self.assertEqual(self.c.compose().set["NATIV64_VKX_NO_COMPUTE_BATCH"], "on")
+        self.assertNotIn("NATIV64_VKX_NO_COMPUTE_BATCH", self.c.compose().set)
         self.assertFalse(self.w.run_page.card.isHidden())
 
     def test_the_fallback_line_shows_on_the_play_page(self):

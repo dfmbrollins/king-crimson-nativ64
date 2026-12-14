@@ -69,6 +69,8 @@ pub(super) struct Menu {
     edit: Option<usize>,
     clock: Option<ClockDraft>,
     bookmark_row: Option<usize>,
+    /// The weather row's pick, set with Enter (`cheats::script::weather`).
+    weather: Option<cheats::script::weather::Weather>,
     delete_id: Option<u64>,
     /// What was held at the last poll.
     held: u32,
@@ -249,10 +251,39 @@ fn keep_cursor_in_view(s: &mut State) {
     }
 }
 
+/// The Cheats page's weather row: after the catalog's, not one of its IDs.
+const WEATHER_ROW: usize = usize::MAX;
+
 /// Cursor positions are rows, never catalog IDs.
 fn visible_cheats() -> Vec<usize> {
-    larp_game::cheats::ITEMS.iter().enumerate()
-        .filter_map(|(id, item)| (item.action != Action::SavePosition || cheats::available(id).is_ok()).then_some(id)).collect()
+    let mut rows: Vec<usize> = larp_game::cheats::ITEMS.iter().enumerate()
+        .filter_map(|(id, item)| (item.action != Action::SavePosition || cheats::available(id).is_ok()).then_some(id)).collect();
+    if cheats::script::weather_available() { rows.push(WEATHER_ROW); }
+    rows
+}
+
+/// The weather row's pick shown: the last one chosen, Live until then.
+fn weather_draft(s: &State) -> cheats::script::weather::Weather {
+    s.menu.weather.unwrap_or(cheats::script::weather::Weather::Live)
+}
+
+/// Left/Right choose the weather, Enter sets it at the title's next script tick.
+fn act_on_weather(s: &mut State, act: u32) -> bool {
+    let draft = weather_draft(s);
+    if act & (LEFT | RIGHT) != 0 {
+        s.menu.weather = Some(draft.step(if act & LEFT != 0 { -1 } else { 1 }));
+    } else if act & CONFIRM != 0 {
+        s.menu.note = Some(match cheats::script::request_weather(draft) {
+            Ok(()) => {
+                println!("settings       menu: weather {} picked", draft.label());
+                format!("Weather {}: set at the game's next update.", draft.label())
+            }
+            Err(why) => why.text().to_owned(),
+        });
+    } else {
+        return false;
+    }
+    true
 }
 
 fn act_on_cheats(s: &mut State, act: u32) {
@@ -284,6 +315,9 @@ fn act_on_cheats(s: &mut State, act: u32) {
             }
         }
         return; // Left/Right browse tabs only outside the editor.
+    }
+    if id == WEATHER_ROW && act_on_weather(s, act) {
+        return; // Left/Right choose the weather on its row; Up/Down still move.
     }
     if s.menu.send.is_some() && act & (LEFT | RIGHT | PREV_PAGE | NEXT_PAGE) != 0 {
         return; // No larp settings tabs on vkx. Clock adjustment above still uses the arrows.
@@ -392,23 +426,31 @@ fn cheats_panel(s: &State) -> Panel {
             continue;
         };
         let selected = top + slot == at;
-        let item = &items[row_id];
-        let (value, tone) = cheat_state(row_id);
+        let (label, value, tone) = if row_id == WEATHER_ROW {
+            ("Weather", format!("< {} >", weather_draft(s).label()), Tone::Value)
+        } else {
+            let (value, tone) = cheat_state(row_id);
+            (items[row_id].label, value.to_owned(), tone)
+        };
         rows.push(row(
             if selected { Band::Selected } else { Band::Plain },
             vec![
-                span(LABEL_AT, item.label, if selected { Tone::Heading } else { Tone::Text }),
+                span(LABEL_AT, label, if selected { Tone::Heading } else { Tone::Text }),
                 span(VALUE_AT, value, tone),
             ],
         ));
     }
     rows.push(rule());
-    let mut about = wrap(items[id].about, (COLUMNS - 2) as usize);
+    const WEATHER_ABOUT: &str = "Holds the chosen weather until you pick Live, which hands it back to the game's own forecast.";
+    let about = if id == WEATHER_ROW { WEATHER_ABOUT } else { items[id].about };
+    let mut about = wrap(about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let detail = match (cheats::available(id), s.menu.clock.as_ref().map(|d| d.phase), items[id].action) {
+    let detail = if id == WEATHER_ROW {
+        "Left/Right choose, Enter sets it at the game's next update. Missions can still change it.".to_owned()
+    } else { match (cheats::available(id), s.menu.clock.as_ref().map(|d| d.phase), items[id].action) {
         (Err(why), _, _) => why.text().to_owned(),
         (_, Some(ClockPhase::Waiting), _) => "Waiting for the title clock...".into(),
         (_, Some(ClockPhase::Editing { minute, sampled: (h, m, s), .. }), _) => {
@@ -418,7 +460,7 @@ fn cheats_panel(s: &State) -> Panel {
         }
         (_, None, Action::ClockPicker) => "Enter to choose a time. Earlier times advance the date.".into(),
         _ => "Runs once per press, at the title's next update. Single player only.".into(),
-    };
+    } };
     let mut effect = wrap(&detail, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {

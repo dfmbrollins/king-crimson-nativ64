@@ -283,6 +283,45 @@ std::vector<VkDeviceContext::UnfinishedRecording> VkDeviceContext::unfinished_re
     return found;
 }
 
+namespace {
+// diag.push_history: the push bytes of the compute dispatches among ops [first, last] (and the two before, for
+// comparison), as 8-byte words at their offsets. "?" marks a byte never pushed in that command buffer.
+// Layout: 0 resource heap, 8 sampler heap, 16..63 arguments, 64 dispatch, 80..119 table blocks 0..4, 120 range table,
+// 128 zero span, 144 quad sample mask, 168 heap trace, 176 native heap words index, 180 expected heap words.
+void print_push_history(const Recording& rec, FILE* out, size_t first, size_t last) {
+    if (rec.push_history.empty())
+        return;
+    const size_t lo = first >= 2 ? first - 2 : 0;
+    size_t shown = 0;
+    for (const Recording::PushSnapshot& s : rec.push_history) {
+        if (s.op < lo || s.op > last)
+            continue;
+        if (++shown > 24) {
+            std::fputs("    push: more dispatches not shown\n", out);
+            break;
+        }
+        std::fprintf(out, "    push op %u pso=0x%016llx stage=0x%016llx%s\n", s.op,
+                     static_cast<unsigned long long>(s.pso_hash), static_cast<unsigned long long>(s.stage_hash),
+                     s.op < first ? " (finished)" : "");
+        for (uint32_t row = 0; row < Recording::PushSnapshot::kBytes; row += 48) {
+            std::fprintf(out, "      %3u:", row);
+            for (uint32_t w = row; w < row + 48; w += 8) {
+                char word[17];
+                for (int b = 7; b >= 0; --b) {
+                    const uint32_t i = w + uint32_t(b);
+                    const bool known = (s.defined[i / 8] >> (i % 8)) & 1u;
+                    std::snprintf(word + 2 * (7 - b), 3, known ? "%02x" : "??", s.bytes[i]);
+                }
+                std::fprintf(out, " %s", word);
+            }
+            std::fputc('\n', out);
+        }
+    }
+    if (rec.push_history_dropped)
+        std::fprintf(out, "    push: %u later dispatches not kept\n", rec.push_history_dropped);
+}
+} // namespace
+
 // For every in-flight submission: each recording's breadcrumb; then the operations of each recording that began an
 // operation it never finished (that operation marked ">>"), on any submission, not just a queue's oldest: one waiting
 // on another queue lets a later one run first. Caller holds completion_.mutex.
@@ -323,6 +362,7 @@ void VkDeviceContext::report_breadcrumbs(FILE* out, bool lost, DeviceFaultAddres
                      qi, static_cast<unsigned long long>(completion_.in_flight[qi][u.entry].vk_serial),
                      rec->diag_rec_id, int(finished) - 1, first, last);
         print_op_trace(*this, *rec, out, first, last, faults);
+        print_push_history(*rec, out, first, last);
     }
     std::fflush(out);
 }

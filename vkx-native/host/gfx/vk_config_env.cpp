@@ -441,17 +441,10 @@ bool capture(FrameCaptureConfig& cfg) {
             DIAG(gfx_capture_config, "var=GFX_CAPTURE_INDEX_LOOKUP text=%s", diag::quote(q, sizeof q, s));
         }
     }
-    // GFX_CAPTURE_WATCH=<width>x<height>:<x>,<y>[:<radius>]
+    // GFX_CAPTURE_WATCH=<width>x<height>:<x>,<y>[:<radius>[,<vertical radius>]]
     flag("GFX_CAPTURE_WATCH_DRAWS", cfg.watch_draws);
     if (const char* s = env("GFX_CAPTURE_WATCH")) {
-        unsigned ww = 0, wh = 0, wx = 0, wy = 0, wr = 8;
-        if (std::sscanf(s, "%ux%u:%u,%u:%u", &ww, &wh, &wx, &wy, &wr) >= 4 && ww && wh && wx < ww && wy < wh) {
-            cfg.watch_w = ww;
-            cfg.watch_h = wh;
-            cfg.watch_x = wx;
-            cfg.watch_y = wy;
-            cfg.watch_radius = std::min(wr, 64u);
-        } else {
+        if (!cfg.parse_watch(s)) {
             char q[256];
             DIAG(gfx_capture_config, "var=GFX_CAPTURE_WATCH text=%s", diag::quote(q, sizeof q, s));
         }

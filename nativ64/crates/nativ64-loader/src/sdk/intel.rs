@@ -57,6 +57,11 @@ fn register_root_signatures() -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn ensure_vulkan() -> Result<(), String> {
+    static VULKAN: OnceLock<Result<(),String>> = OnceLock::new();
+    VULKAN.get_or_init(register_vulkan).clone()
+}
+
 fn register_vulkan() -> Result<(), String> {
     static HANDLE: u8 = 0;
     if registered_module("vulkan-1.dll").is_some() {
@@ -114,7 +119,7 @@ impl Xess {
             sdk.export(name)?;
         }
         ensure_root_signatures()?;
-        register_vulkan()?;
+        ensure_vulkan()?;
         #[cfg(test)]
         eprintln!("XeSS: exports checked, attaching DLL");
         module::init(loaded.base)?;

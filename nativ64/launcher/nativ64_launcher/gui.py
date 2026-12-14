@@ -16,12 +16,13 @@ from PySide6.QtCore import Qt, Signal
 from . import WINDOW_TITLE, checksums, dependencies, history, saves, theme, ziplogs
 from . import core as core_mod
 from . import prepare as prep
-from .compose import VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES, VKX_NVIDIA_ONLY, dlss_fg_modes, geforce_series
+from .compose import ANR_MODES, VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES, VKX_NVIDIA_ONLY, dlss_fg_modes, geforce_series
 from .core import Core, PAD_PREFERENCE, picker_rows
 from .issue_report import ReportDialog
 from .larp_saves import Importer
 from .updates import UpdateCard
-from .save_import_dialog import ImportDialog
+from .save_export import Exporter
+from .save_import_dialog import ExportDialog, ImportDialog, TransferDialog
 from .paths import mask_user, write_game_dir
 from .runs import RunError, RunRecord
 from .settings import ENGINE_LABELS, ENGINES
@@ -354,11 +355,21 @@ class SettingsPage(QtWidgets.QWidget):
                 combo.setEnabled(custom)
                 combo.lineEdit().setReadOnly(not custom)
                 self.rows[s.id][1].setText(s.description if custom else
-                    "This card uses Translated shaders. Custom requires a GeForce RTX 50-series card.")
+                    "This card uses Translated shaders. A custom shader folder requires a GeForce RTX 50-series card.")
                 if not custom:
                     combo.blockSignals(True)
                     combo.clear()
                     combo.addItem("Translated", "off")
+                    combo.blockSignals(False)
+                    continue
+            if s.id == "NATIV64_VKX_PROVEN_PATHS":
+                fixed = vkx and launch.safe_vulkan_paths_fixed
+                combo.setEnabled(not fixed)
+                self.rows[s.id][1].setText("Always on for GeForce RTX 30 and 40 series." if fixed else s.description)
+                if fixed:
+                    combo.blockSignals(True)
+                    combo.clear()
+                    combo.addItem("On", "on")
                     combo.blockSignals(False)
                     continue
             if s.free and combo.lineEdit().hasFocus():
@@ -384,7 +395,7 @@ class SettingsPage(QtWidgets.QWidget):
                     v = "off"
             if vkx and s.id == "NATIV64_VKX_MOTION_FG":
                 provider = self.core.compose().environ(os.environ).get("LARP_UPSCALER", "off")
-                allowed = self.core.interpolators(provider, values["card"])
+                allowed = self.core.interpolators(provider, values["card"], launch.set.get("NATIV64_GPU"))
                 choices = [c for c in choices if c.value in allowed]
                 if v not in allowed:
                     v = s.default
@@ -489,7 +500,7 @@ class SettingsPage(QtWidgets.QWidget):
         fsr = provider in {"fsr", "fsr4", "2", "xess", "d4r"}
         interp = self.combos["NATIV64_VKX_MOTION_FG"]
         if c.engine == "vkx":
-            available = self.core.interpolators(provider, c.card)
+            available = self.core.interpolators(provider, c.card, env.get("NATIV64_GPU"))
             if {interp.itemData(i) for i in range(interp.count())} != available:
                 interp.blockSignals(True)
                 interp.clear()
@@ -504,10 +515,25 @@ class SettingsPage(QtWidgets.QWidget):
         self.combos[smooth].setEnabled(not blocked)
         self.rows[smooth][1].setText("Off for this run. Turn off vkx frame generation to use Smooth Motion."
                                      if blocked else self.core.table.by_id(smooth).description)
+        anti = "NATIV64_VKX_ANTI_LAG"
+        combo = self.combos[anti]
+        anti_blocked = blocked and c.card == "amd"
+        if anti_blocked or not combo.isEnabled():
+            # Changing the displayed choice must not write Off into the user's preset.
+            switch = self.core.table.by_id(anti)
+            with QtCore.QSignalBlocker(combo):
+                combo.setItemText(combo.findData("off"), "Off (disabled during frame generation)"
+                                  if anti_blocked else switch.choice_for("off").label)
+                combo.setCurrentIndex(combo.findData("off" if anti_blocked else self.core.store.values()[anti]))
+            combo.setEnabled(not anti_blocked)
+            self.rows[anti][1].setText("Turn off Frame interpolation to restore your saved Anti-Lag setting."
+                                       if anti_blocked else switch.description)
         fg = env.get("NATIV64_VKX_MOTION_FG", "off")
-        self.combos["NATIV64_VKX_ANTI_LAG"].setEnabled(not (fsr and fg in {"on", "amd", "xefg", "radeon"}))
+        if c.engine == "vkx":
+            for widget in self.rows["NATIV64_VKX_FG_PACING"]:
+                widget.setVisible(c.card != "amd" or fg in ANR_MODES)
         for key in VKX_DLSS_SWITCHES:
-            blocked_fg = key == "NATIV64_VKX_DLSS_FG" and (fg == "xefg" or self.combos[key].count() < 2)
+            blocked_fg = key == "NATIV64_VKX_DLSS_FG" and (fg in {"xefg", *ANR_MODES} or self.combos[key].count() < 2)
             self.combos[key].setEnabled(not fsr and not blocked_fg)
         sections = {"DLSS options": provider in {"dlss", "1"},
                     "FSR options": fsr,
@@ -722,7 +748,7 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         self.about.setWordWrap(True)
         self.current = Label()
         self.current.setTextFormat(Qt.TextFormat.PlainText)
-        # The engine: larp, or vkx (experimental) where the runner and card allow it.
+        # The engine: larp, or vkx where the runner and card allow it.
         self.engine = QtWidgets.QComboBox()
         self.engine.setAccessibleName("Engine")
         for e in ENGINES:
@@ -1413,7 +1439,9 @@ class SavesPage(QtWidgets.QWidget):
         self.status.setWordWrap(True)
         self.backup_btn = QtWidgets.QPushButton("Back up now")
         self.restore_btn = QtWidgets.QPushButton("Restore chosen backup…")
-        self.import_btn = QtWidgets.QPushButton("Import from larp (Wine/Windows)…")
+        self.import_btn = QtWidgets.QPushButton("Import saves…")
+        self.export_btn = QtWidgets.QPushButton("Export saves…")
+        self.export_btn.clicked.connect(self._export_saves)
         self.import_btn.clicked.connect(self._import_saves)
         self.open_btn = QtWidgets.QPushButton("Open save folder")
         self.refresh_btn = QtWidgets.QPushButton("Refresh")
@@ -1434,8 +1462,8 @@ class SavesPage(QtWidgets.QWidget):
         bar = QtWidgets.QGridLayout()
         bar.setColumnStretch(0, 1)
         bar.addWidget(self.status, 0, 0, 2, 1)
-        for row, buttons in enumerate(((self.refresh_btn, self.open_btn, self.import_btn),
-                                       (self.backup_btn, self.restore_btn))):
+        for row, buttons in enumerate(((self.import_btn, self.export_btn, self.open_btn),
+                                       (self.backup_btn, self.restore_btn, self.refresh_btn))):
             line = QtWidgets.QHBoxLayout()
             line.addStretch(1)
             for b in buttons:
@@ -1461,11 +1489,12 @@ class SavesPage(QtWidgets.QWidget):
             root = self.core.save_root()
         except ValueError as e:
             self.where.setText(f"Cannot determine save folder: {e}")
-            for b in (self.open_btn, self.backup_btn, self.restore_btn, self.import_btn):
+            for b in (self.open_btn, self.backup_btn, self.restore_btn, self.import_btn, self.export_btn):
                 b.setEnabled(False)
             return
         self.open_btn.setEnabled(True)
         self.import_btn.setEnabled(True)
+        self.export_btn.setEnabled(bool(saves.top_items(root)))
         self.recovery_notice = saves.recovery_notice(root)
         self.where.setText(f'Save folder: {root}\n{self.recovery_notice}'.rstrip())
         for e in saves.listing(root):
@@ -1492,6 +1521,14 @@ class SavesPage(QtWidgets.QWidget):
 
     def _selection(self) -> None:
         self.restore_btn.setEnabled(self._chosen() is not None and not self.run_up())
+
+    def _export_saves(self) -> None:
+        try:
+            dialog = ExportDialog(Exporter(self.core), self)
+            dialog.exec()
+            dialog.deleteLater()
+        except (ValueError, RunError, OSError) as e:
+            self.status.setText(f"Cannot export saves: {e}")
 
     def _import_saves(self) -> None:
         try:
@@ -1831,7 +1868,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.saves.refresh()
 
     def closeEvent(self, event):
-        dialog = self.findChild(ImportDialog)
+        dialog = self.findChild(TransferDialog)
         if dialog is not None and dialog.isVisible():
             if dialog.scanning:
                 dialog.request_cancel()
@@ -1875,10 +1912,10 @@ class MainWindow(QtWidgets.QMainWindow):
         """Prepare's wording, its cache-clearing buttons (larp's) and the first-run line follow the
         engine; vkx's prepare fills its pipeline store."""
         vkx = getattr(self, "vkx", False)
-        # Clearing the cache is larp's (its caches; vkx's store is one folder).
-        self.run_page.rebuild.setVisible(not vkx)
-        self.prepare_page.rebuild.setVisible(not vkx)
-        self.prepare_page.tip.setVisible(not vkx)
+        # Both engines can clear: larp its caches, vkx its pipeline store's binaries and the driver caches.
+        self.run_page.rebuild.setVisible(True)
+        self.prepare_page.rebuild.setVisible(True)
+        self.prepare_page.tip.setVisible(True)
         self.prepare_page.about.setText(PreparePage.ABOUT["vkx" if vkx else "larp"])
         self.vkx_cache = self.core.vkx_pipeline_cache() if vkx else None
         if self.run_page.summary.text() in FIRST_RUN.values():
@@ -2073,8 +2110,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.not_started(str(e))
             return
         names = "\n".join(name for name, _ in inventory.entries) or "No cache files found."
-        prompt = (f"Delete these entries in {self.core.preparer.cache} ({human_size(inventory.size)} on disk)?"
-                  f"\n\n{names}\n\nPreparing again takes about 12 minutes or more. The first drive may stutter.")
+        if getattr(self, "vkx", False):
+            where = f"{self.core.vkx_pipeline_cache() or 'the pipeline cache'} and {self.core.preparer.cache}"
+            after = ("Prepare then rebuilds every pipeline the game has used. That takes several minutes. "
+                     "Play without preparing and the first minutes stutter.")
+        else:
+            where = str(self.core.preparer.cache)
+            after = "Preparing again takes about 12 minutes or more. The first drive may stutter."
+        prompt = (f"Delete these entries in {where} ({human_size(inventory.size)} on disk)?"
+                  f"\n\n{names}\n\n{after}")
         buttons = QtWidgets.QMessageBox.StandardButton
         if QtWidgets.QMessageBox.question(self, "Rebuild shader cache?", mask_user(prompt),
                                           buttons.Yes | buttons.Cancel, buttons.Cancel) == buttons.Yes:

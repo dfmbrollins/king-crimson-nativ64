@@ -160,7 +160,7 @@ pub fn provider(source_pe: &[u8], check_only: bool) -> Provider {
             None => eprintln!("nativ64-larp: title TLS template byte 8: no TLS directory in the image"),
         }
         let check = glue::check_build(patcher);
-        let cheat_digest = if check.is_ok() && hooks::cheats_on() {
+        let cheat_digest = if check.is_ok() && (hooks::cheats_on() || hooks::weather_requested()) {
             patcher.source().and_then(hooks::source_sha256)
         } else { None };
         hooks::install(patcher, check, range_source_matches, cheat_digest, check_only);
@@ -171,7 +171,7 @@ pub fn provider(source_pe: &[u8], check_only: bool) -> Provider {
 /// direct mouse camera, menu and map, DualSense effects and button prompts.
 /// The same build check and source PE check as [`provider`].
 pub fn vkx_provider(source_pe: &[u8]) -> Option<Provider> {
-    if !hooks::input_requested() { return None; }
+    if !hooks::vkx_sets_requested() { return None; }
     let range_source_matches = hooks::range_allocator::matches_source(source_pe);
     Some(Provider::new(move |patcher| {
         let check = glue::check_build(patcher);

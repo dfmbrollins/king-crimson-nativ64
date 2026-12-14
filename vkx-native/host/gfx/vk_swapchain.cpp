@@ -1075,8 +1075,9 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
             }
             if (ev.key.scancode == SDL_SCANCODE_F7 && config_.capture_hotkey) {
                 trigger_capture_burst(0, 2);
-                DIAG_ALWAYS(gfx_capture_burst, "key=f7 pass_frames=2 watch=%ux%u:%u,%u", config_.capture.watch_w,
-                            config_.capture.watch_h, config_.capture.watch_x, config_.capture.watch_y);
+                DIAG_ALWAYS(gfx_capture_burst, "key=f7 pass_frames=2 watch=%ux%u:%u,%u:%u,%u", config_.capture.watch_w,
+                            config_.capture.watch_h, config_.capture.watch_x, config_.capture.watch_y,
+                            config_.capture.watch_rx, config_.capture.watch_ry);
                 return;
             }
             if (ev.key.scancode == SDL_SCANCODE_F10 && config_.diag_hotkeys) {

@@ -87,6 +87,11 @@ int main(void) {
     check("start_refuses_bad_config", vkx_start(&(VkxStartConfig){4}) == -1 &&
                                           vkx_start(&(VkxStartConfig){.struct_size = sizeof(VkxStartConfig),
                                                                       .window_mode = 9}) == -1);
+    VkxStartConfig anr = {.struct_size = offsetof(VkxStartConfig, anr_worker), .fsr = 3,
+                          .fsr_scale = 0.5f, .motion_fg = 5, .anr_generated = 1};
+    check("anr_requires_0_40_tail", vkx_start(&anr) == -1);
+    anr.struct_size = sizeof anr;
+    check("anr_requires_worker", vkx_start(&anr) == -1);
     check("not_started", vkx_started() == 0);
     VkxDeviceInfo no_dev = {sizeof no_dev};
     check("no_device_info_before_start", vkx_device_info(&no_dev) == -1);

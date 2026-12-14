@@ -1,5 +1,8 @@
 """Import and scan fixtures. The round trip runs when the checkout's runner is built."""
 
+import hashlib
+import json
+import zipfile
 import errno
 import io
 import os
@@ -17,6 +20,7 @@ from helpers import TempHome
 from nativ64_launcher import cli, larp_saves, saves
 from nativ64_launcher.larp_saves import Importer, Row, deep, resolve
 from nativ64_launcher.paths import REPO_DIR
+from nativ64_launcher.save_export import Exporter, upstream_destination
 
 ID = 'A0B1C2D3'
 USER = '0009000000000001'
@@ -83,6 +87,57 @@ class ImportTests(TempHome):
         self.assertEqual({h.path for h in hits}, {proton, bottle, self.src})
         self.assertEqual({h.kind for h in hits}, {'LARP_DATA_DIR', 'Proton 1234', 'Bottles'})
 
+    def test_flatpak_nested_proton_heroic_and_portable_sources(self):
+        steam = self.home / '.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps'
+        steam.mkdir(parents=True)
+        library = self.root / 'Steam Games'
+        (steam / 'libraryfolders.vdf').write_text(f'"1" "{library}"')
+        compat = library / 'steamapps/compatdata/999'
+        prefix = compat / 'pfx'
+        suffix = 'drive_c/users/user/AppData/Local/LARP/Data'
+        proton = fixture(prefix / suffix)
+        bottle = fixture(self.home / '.var/app/com.usebottles.bottles/data/bottles/bottles/Test' / suffix)
+        heroic = fixture(self.home / 'Games/Heroic/Prefixes/default/Test/pfx' / suffix)
+        portable = fixture(self.paths.game / 'data')
+        wine = fixture(self.root / 'custom' / suffix)
+        custom = fixture(self.root / 'proton/pfx' / suffix)
+        env = {'WINEPREFIX': str(self.root / 'custom'), 'STEAM_COMPAT_DATA_PATH': str(self.root / 'proton')}
+        with patch.dict(os.environ, env), patch.object(self.imp, 'convert', return_value=[Row('Slot', REL, 100, '')]):
+            hits = list(self.imp.discover())
+            self.assertEqual({h.path for h in hits}, {proton, bottle, heroic, portable, wine, custom})
+            self.assertTrue(all('1 save' in h.description() and 'Newest:' in h.description() for h in hits))
+            self.assertEqual(resolve(compat, ID), proton)
+            other = fixture(prefix / 'drive_c/users/second/AppData/Local/larp/data')
+            self.assertEqual({h.path for h in self.imp.discover(folder=compat)}, {proton, other})
+            self.assertEqual({h.path for h in self.imp.discover(True, roots=[self.root])},
+                             {proton, other, bottle, heroic, wine, custom, self.src, portable})
+
+    def test_deep_recognizes_portable_tree_without_install_and_nested_saves_folder(self):
+        folder = self.root / 'removable/saves'
+        exported = fixture(folder)
+        self.assertEqual(resolve(folder, ID), exported)
+        self.assertEqual(list(deep([folder], self.paths.saves, ID, lambda _: None, lambda: False)),
+                         [('Exported saves', exported)])
+
+    def test_namespace_and_lowercase_title_config(self):
+        (self.paths.game / 'MicrosoftGame.Config').write_text(
+            f'<Game xmlns="urn:x"><TitleId>{ID.lower()}</TitleId>'
+            '<ExecutableList><Executable Name="bin/Example.exe"/></ExecutableList></Game>')
+        title = larp_saves.Title.read(self.paths.game)
+        self.assertEqual((title.id, title.stem), (ID, 'Example'))
+        self.assertEqual(title.config_id, '00000000-0000-0000-0000-0000a0b1c2d3')
+
+    def test_folder_counter_includes_empty_probes_and_unthrottled_walk(self):
+        prefix = self.home / '.wine'
+        prefix.mkdir()
+        walk_root = self.root / 'drive'
+        (walk_root / 'empty/nested').mkdir(parents=True)
+        known, walked = [], []
+        self.assertEqual(list(self.imp.discover(progress=known.append)), [])
+        self.assertIn(str(prefix), known)
+        self.assertEqual(list(self.imp.discover(True, roots=[walk_root], progress=walked.append)), [])
+        self.assertEqual(walked, [str(walk_root), str(walk_root / 'empty'), str(walk_root / 'empty/nested')])
+
     def test_deep_bounds_cancel_and_skip_errors(self):
         beside = self.src.parents[2]
         (beside / 'bin').mkdir()
@@ -90,9 +145,9 @@ class ImportTests(TempHome):
         (beside / 'loop').symlink_to(beside)
         blocked = self.root / 'unreadable'
         fixture(blocked / 'larp/data')
-        fixture(self.root / 'other/data')  # no bin/larp.exe
+        (self.root / 'other/data' / ID / 'saves').mkdir(parents=True)  # unrelated empty tree
         fixture(self.root / 'wrong/larp/data', '12345678')
-        fixture(self.root / '.cache/larp/data')
+        cached = fixture(self.root / '.cache/larp/data')
         fixture(self.paths.saves / 'larp/data')
         empty = fixture(self.root / 'bad/larp/data')
         scan = os.scandir
@@ -111,7 +166,8 @@ class ImportTests(TempHome):
             failed = next(h for h in hits if h.path == empty)
             self.assertEqual((failed.count, failed.newest), (0, 0))
             self.assertIn('bad save', failed.description())
-            self.assertEqual([(h.kind, h.path, h.count, h.newest) for h in hits if not h.problems], [('beside larp', self.src, 1, 50)])
+            self.assertEqual({(h.kind, h.path, h.count, h.newest) for h in hits if not h.problems},
+                             {('beside larp', self.src, 1, 50), ('Drive scan', cached, 1, 50)})
             self.assertTrue(progress)
             self.assertEqual(list(deep([self.root], self.paths.saves, ID, lambda _: None, lambda: True)), [])
 
@@ -156,13 +212,14 @@ class ImportTests(TempHome):
             self.assertTrue(any(os.readlink(p) == str(root) for p in Path('/proc/self/fd').glob('*') if p.exists()))
             walker.close()
 
-    def test_only_windows_mounts_added_as_extra_roots(self):
+    def test_windows_and_library_mounts_added_as_extra_roots(self):
         mounts = '\n'.join(f'12 1 4:3 / /vol/{kind}\\040drive rw - {kind} /dev/disk rw'
                            for kind in ('ntfs', 'ntfs3', 'fuseblk', 'ext4'))
+        mounts += '\n13 1 4:4 / /media/Games rw - ext4 /dev/games rw'
         with patch.object(Path, 'read_text', return_value=mounts), patch.dict(os.environ, {'USER': 'tester'}):
             roots = larp_saves.scan_roots(self.home)
         self.assertEqual(roots, [self.home, Path('/mnt'), Path('/media'), Path('/run/media/tester'),
-                                 Path('/vol/ntfs drive'), Path('/vol/ntfs3 drive'), Path('/vol/fuseblk drive')])
+                                 Path('/vol/ntfs drive'), Path('/vol/ntfs3 drive'), Path('/vol/fuseblk drive'), Path('/media/Games')])
 
     def test_no_import_while_the_native_title_is_running(self):
         with patch.object(self.app, 'run_up', return_value=True):
@@ -606,7 +663,7 @@ for preview in (True, False):
             return out.getvalue()
 
         with patch.dict(os.environ, self.env | {'LARP_DATA_DIR': str(self.src.parent.parent), 'NATIV64_D3D12': 'not-a-renderer'}, clear=True):
-            self.assertIn('1 containers', run())
+            self.assertIn('1 save', run())
             before = {p: p.read_bytes() for p in self.src.rglob('*') if p.is_file()}
             # No --config: the source's `default` provider goes to the title's own configuration id.
             own = self.target.parents[1] / larp_saves.Title(ID, 'x').config_id / self.target.name
@@ -629,3 +686,221 @@ for preview in (True, False):
             self.assertEqual((backup[0] / self.target.relative_to(self.paths.saves)).read_bytes(), original)
             (self.src / USER / 'default/broken~hash').mkdir()
             self.assertIn('failed (no committed version)', run(str(self.src), '--dry-run', expected=1))
+
+    def command(self, *args, expected=0):
+        out = io.StringIO()
+        code = cli.main(list(map(str, args)), core=self.app, out=out, err=out)
+        self.assertEqual(code, expected, out.getvalue())
+        return out.getvalue()
+
+    def test_cli_backup_list_restore_and_refuse_outside_name(self):
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(b'old')
+        self.command('--backup-saves')
+        name = self.command('--list-backups').strip()
+        self.target.write_bytes(b'new')
+        self.command('--restore-saves', '../bad', expected=1)
+        self.assertEqual(self.target.read_bytes(), b'new')
+        self.assertIn('Restored', self.command('--restore-saves', name))
+        self.assertEqual(self.target.read_bytes(), b'old')
+        self.assertIn('before-restore', self.command('--list-backups'))
+
+    def test_zip_contains_only_native_containers_and_portable_metadata(self):
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(b'bytes')
+        self.target.with_suffix('.tmp').write_text('ignore')
+        (self.paths.saves / 'other.sav').write_text('ignore')
+        self.command('--backup-saves')
+        out = self.root / 'exports/saves.zip'
+        self.assertIn('Exported 1 save', self.command('--export-zip', out))
+        with zipfile.ZipFile(out) as z:
+            name = self.target.relative_to(self.paths.saves).as_posix()
+            self.assertEqual(set(z.namelist()), {'manifest.json', name})
+            self.assertEqual(z.read(name), b'bytes')
+            self.assertEqual(json.loads(z.read('manifest.json')), dict(format='nativ64-saves-1', title_id=ID,
+                containers=[dict(path=name, modified_ns=self.target.stat().st_mtime_ns, size=5,
+                                 sha256=hashlib.sha256(b'bytes').hexdigest())]))
+        original = out.read_bytes()
+        self.command('--export-zip', out, expected=1)
+        self.assertEqual(out.read_bytes(), original)
+
+    def test_export_rejects_busy_linked_and_overlapping_files(self):
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(b'bytes')
+        out = self.root / 'out.zip'
+        with larp_saves.tx.locked(self.paths.saves):
+            self.command('--export-zip', out, expected=1)
+        with patch.object(self.app, 'run_up', return_value=True):
+            self.command('--export-zip', out, expected=1)
+        self.command('--export-zip', self.paths.saves / 'bad.zip', expected=1)
+        self.assertFalse((self.paths.saves / 'bad.zip').exists())
+        self.target.with_name('evil.sav').symlink_to(self.target)
+        self.command('--export-zip', out, expected=1)
+        self.assertFalse(out.exists())
+        self.assertFalse(list(self.root.glob('.export-work-*')))
+
+    def test_export_refuses_ambiguous_user_or_linked_prefix_destination(self):
+        app = self.root / 'app'
+        users = app / 'pfx/drive_c/users'
+        for name in ['Public', 'first', 'second']:
+            (users / name).mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'Wine user'):
+            upstream_destination(app, self.imp.title)
+        (users / 'second').rmdir()
+        (users / 'first/AppData').symlink_to(self.root)
+        with self.assertRaisesRegex(ValueError, 'Linked'):
+            upstream_destination(app, self.imp.title)
+
+    def test_export_does_not_replace_destination_created_during_copy(self):
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(b'bytes')
+        out = self.root / 'out.zip'
+        publish = larp_saves.tx.publish
+
+        def competing_writer(*args):
+            out.write_bytes(b'keep')
+            publish(*args)
+
+        with patch.object(larp_saves.tx, 'publish', side_effect=competing_writer):
+            self.command('--export-zip', out, expected=1)
+        self.assertEqual(out.read_bytes(), b'keep')
+        self.assertFalse(list(self.root.glob('.export-work-*')))
+
+    def test_cancelled_export_leaves_no_archive(self):
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(b'bytes')
+        out = self.root / 'out.zip'
+        with self.assertRaisesRegex(ValueError, 'Cancelled'):
+            Exporter(self.app).run(out, True, lambda: any(self.root.glob('.export-work-*')))
+        self.assertFalse(out.exists())
+        self.assertFalse(list(self.root.glob('.export-work-*')))
+
+    @unittest.skipUnless((REPO_DIR / 'target/larp/release/nativ64-run').is_file(), 'requires the converter')
+    def test_cli_automatic_import_export_prefix_and_folder_restore_same_containers(self):
+        self.paths.repo = REPO_DIR
+        title = self.imp.title
+        src = self.src.rename(self.src.with_name('Saves'))
+        (src / USER / 'default').rename(src / USER / title.config_id.upper())
+        extra = src / USER / 'Mixed%2ECase/Other'
+        extra.mkdir(parents=True)
+        (extra / 'blob').write_bytes(b'other')
+        own = self.imp.destination / USER / title.config_id / self.target.name
+        preview = self.command('--import-saves', src, '--dry-run')
+        self.assertIn(str(own), preview)
+        self.assertIn('2 to add, 0 to replace, 0 to keep', preview)
+        self.assertFalse(self.paths.saves.exists())
+        self.command('--import-saves', src)
+        original = {p.relative_to(self.imp.destination): p.read_bytes() for p in self.imp.destination.rglob('*.sav')}
+        self.assertEqual(len(original), 2)
+        self.assertTrue(own.is_file())
+        self.assertIn('2 to keep', self.command('--import-saves', src, '--dry-run'))
+        self.assertIn('2 to replace', self.command('--import-saves', src, '--dry-run', '--overwrite'))
+        prefix = self.root / 'compat/pfx'
+        profile = prefix / 'drive_c/users/steamuser'
+        profile.mkdir(parents=True)
+        for dest, data in [(self.root / 'export', self.root / 'export'), (prefix, profile / 'AppData/Local/larp/data')]:
+            self.assertIn('Exported 2 saves', self.command('--export-saves', dest))
+            self.assertIn('already exists', self.command('--export-saves', dest, expected=1))
+            self.assertTrue((data / ID / 'saves' / USER / title.config_id).is_dir())
+            # Keep a live unrelated file so the import must back up the entire root.
+            shutil.rmtree(self.imp.destination)
+            (self.paths.saves / 'other').write_text('keep')
+            self.command('--import-saves', dest)
+            self.assertEqual(original, {p.relative_to(self.imp.destination): p.read_bytes()
+                                        for p in self.imp.destination.rglob('*.sav')})
+            self.assertIn('before-import', self.command('--list-backups'))
+        own.write_bytes(b'bad')
+        self.command('--export-saves', self.root / 'broken', expected=1)
+        self.assertFalse((self.root / 'broken').exists())
+
+    def family_trees(self, base):
+        return {fixture(base / 'larp/data'): 'larp',
+                fixture(base / 'Victory/Data'): 'Victory',
+                fixture(base / 'VictoryX/game/data'): 'VictoryX',
+                fixture(base / 'VictoryX/data'): 'VictoryX'}
+
+    def test_all_builds_in_prefixes_and_manual_multi_build_selection(self):
+        expected = {}
+        for prefix in [self.home / '.wine', self.home / 'Games/test',
+                       self.home / 'Games/Heroic/Prefixes/default/test/pfx',
+                       self.home / '.local/share/bottles/bottles/Test',
+                       self.home / '.var/app/com.usebottles.bottles/data/bottles/bottles/Test',
+                       self.home / '.local/share/Steam/steamapps/compatdata/12/pfx',
+                       self.home / '.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/compatdata/34/pfx']:
+            local = prefix / 'drive_c/users/user/AppData/Local'
+            trees = self.family_trees(local)
+            expected.update(trees)
+            self.assertEqual(set(larp_saves.resolve_all(prefix, ID)), set(trees))
+            self.assertEqual(len(larp_saves.resolve_all(local / 'VictoryX', ID)), 2)
+            self.assertEqual(resolve(local / 'VictoryX/game', ID), local / 'VictoryX/game/data' / ID / 'saves')
+            self.assertEqual(resolve(local / 'Victory', ID), local / 'Victory/Data' / ID / 'saves')
+        with patch.object(self.imp, 'convert', return_value=[Row('Slot', REL, 100, '')]):
+            hits = list(self.imp.discover())
+            self.assertEqual({h.path: h.family for h in hits}, expected)
+            self.assertEqual(len(hits), len(expected))
+            self.assertTrue(all(h.description().startswith(h.family + ' | ') for h in hits))
+            self.assertEqual({h.path: h.family for h in self.imp.discover(folder=prefix)}, trees)
+
+    def test_linux_cache_appdata_and_family_environment_overrides(self):
+        expected = self.family_trees(self.home / '.cache')
+        env = {'XDG_CACHE_HOME': str(self.root / 'xdg'), 'LOCALAPPDATA': str(self.root / 'local')}
+        for base in env.values():
+            expected.update(self.family_trees(Path(base)))
+        for key, family in [('LARP_DATA_DIR', 'larp'), ('VICTORY_DATA_DIR', 'Victory'),
+                            ('VICTORYX_DATA_DIR', 'VictoryX'), ('VICTORY_HOME', 'Victory')]:
+            base = self.root / key
+            env[key] = str(base)
+            expected[fixture(base / 'data' if key == 'VICTORY_HOME' else base)] = family
+        with patch.dict(os.environ, env), patch.object(self.imp, 'convert', return_value=[Row('Slot', REL, 100, '')]):
+            self.assertEqual({h.path: h.family for h in self.imp.discover()}, expected)
+
+    def test_deep_only_enters_known_cache_data_and_never_follows_cache_links(self):
+        drive = self.root / 'disk'
+        cache = drive / 'user/.cache'
+        expected = self.family_trees(cache)
+        forbidden = [cache / 'browser', cache / 'larp/shaders', cache / 'VictoryX/game/cache']
+        for directory in forbidden:
+            fixture(directory / 'victory/data')
+        link = drive / 'other/.cache/victory'
+        link.parent.mkdir(parents=True)
+        link.symlink_to(cache / 'Victory')
+        scan = os.scandir
+
+        def guard(path):
+            self.assertNotIn(path, [*forbidden, link])
+            return scan(path)
+
+        with patch.object(os, 'scandir', side_effect=guard), patch.object(self.imp, 'convert', return_value=[Row('Slot', REL, 100, '')]):
+            hits = list(self.imp.discover(True, roots=[drive]))
+        self.assertEqual({h.path: h.family for h in hits}, expected)
+
+    def test_save_family_only_applies_to_tree_exports(self):
+        for args in (['--import-saves'], ['--export-zip', 'out.zip'], ['--list-backups']):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+                cli.main([*args, '--save-family', 'victory'], core=self.app)
+            self.assertEqual(failure.exception.code, 2)
+
+    @unittest.skipUnless((REPO_DIR / 'target/larp/release/nativ64-run').is_file(), 'requires the converter')
+    def test_all_prefix_targets_use_same_versioned_format_and_round_trip(self):
+        self.paths.repo = REPO_DIR
+        self.command('--import-saves', self.src)
+        native = self.imp.destination / USER / self.imp.title.config_id / self.target.name
+        original = native.read_bytes()
+        prefix = self.home / '.wine'
+        local = prefix / 'drive_c/users/user/AppData/Local'
+        local.mkdir(parents=True)
+        snapshots = []
+        for family, suffix in [('larp', 'larp/data'), ('Victory', 'victory/data'), ('VictoryX', 'VictoryX/game/data')]:
+            self.command('--export-saves', prefix, '--save-family', family.lower())
+            tree = local / suffix / ID / 'saves'
+            config = tree / USER / self.imp.title.config_id
+            manifest, = config.glob('Slot~*/v1/manifest')
+            self.assertEqual(manifest.read_bytes(), b''.join(struct.pack('<I', len(s)) + s for s in (b'Slot', b'Slot One', b'A.B')))
+            self.assertEqual((manifest.parent / '0').read_bytes(), b'hi\xff')
+            snapshots.append({p.relative_to(tree): p.read_bytes() for p in tree.rglob('*') if p.is_file()})
+            self.assertIn(f'{family} | Wine prefix', self.command('--import-saves'))
+            native.unlink()
+            self.command('--import-saves', local / suffix)
+            self.assertEqual(native.read_bytes(), original)
+        self.assertEqual(snapshots[0], snapshots[1])
+        self.assertEqual(snapshots[0], snapshots[2])

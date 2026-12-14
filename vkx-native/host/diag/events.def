@@ -315,6 +315,7 @@ EV(gpu_indirect_arg_violation, "gpu.indirect_arg_violation", E, "-",
 EV(gpu_indirect_sentinel_overrun, "gpu.indirect_sentinel_overrun", E, "-",
    "The indirect-argument sentinel's report ring wrapped before the host read it: lost= clamped records have no gpu.indirect_arg_violation event.",
    "Violations are frequent: read the surviving gpu.indirect_arg_violation events and their writers.")
+EV(gpu_null_table_push, "gpu.null_table_push", W, "-", "RTX 30/40 probe: a table-block push address was 0 and the zero span was pushed instead.", "blocks= names the blocks; pso= and stage= name the program that was bound.")
 EV(gpu_stall, "gpu.stall", E, "-", "A GPU wait exceeded its watchdog limit.", "gpu/stall.txt: inspect the queue and the oldest unfinished command.")
 EV(gpu_vk_error, "gpu.vulkan_error", E, "-", "A Vulkan operation failed.", "Check the operation, queue and VkResult against nearby validation events.")
 EV(metrics_sampler, "metrics.sampler", I, "-", "The CPU sampler's samples so far and its cost: handler time over the CPU time it sampled; the drain thread's CPU time, context switches recorded and lost.", "-")

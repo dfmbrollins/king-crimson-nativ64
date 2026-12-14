@@ -19,9 +19,9 @@ from pathlib import Path
 TABLE = Path(__file__).with_name("switches.toml")
 PROFILES = Path(__file__).with_name("profiles.toml")
 KEY = re.compile(r"^[A-Z0-9_]+$")
-# The engines a run can use: larp (Direct3D 12 over vkd3d-proton) and vkx (experimental).
+# The engines a run can use: larp (Direct3D 12 over vkd3d-proton) and vkx.
 ENGINES = ("larp", "vkx")
-ENGINE_LABELS = {"larp": "larp", "vkx": "vkx (experimental)"}
+ENGINE_LABELS = {"larp": "larp", "vkx": "vkx"}
 
 
 @dataclass

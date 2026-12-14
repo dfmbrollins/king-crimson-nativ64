@@ -1445,6 +1445,7 @@ Translator::IndirectArgsPrep Translator::prep_indirect_args(IndirectSentinel::Ki
     pdi.offset = 0u;
     pdi.data = {&push, sizeof(push)};
     record_cmd(ctx_.cmd_push_data(), &pdi);
+    shadow_push(0u, &push, uint32_t(sizeof push));
     record_cmd(vkCmdDispatch, (c->max_count + 63u) / 64u, 1u, 1u);
 
     // The consumer's argument fetch, and with the sentinel the host's read of the ring once the batch retires.
@@ -1560,6 +1561,7 @@ void Translator::dispatch_indirect(const CmdExecuteIndirect* c, uint32_t stride,
     if (__builtin_expect(shader_run_selected_, 0))
         note_shader_run_dispatch(c->max_count);
     for (uint32_t i = 0; i < c->max_count; ++i) {
+        note_push_history();
         record_cmd(vkCmdDispatchIndirect, ind_buf, ind_off + uint64_t(i) * ind_stride);
         ++stats_.dispatches;
     }

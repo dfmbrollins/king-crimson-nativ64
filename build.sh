@@ -464,22 +464,6 @@ vkx() {
     cmake --build "$bld" --target vkx --parallel "$JOBS"
 }
 
-# The custom shader pack (the donated renderer's built shaders). Without it vkx translates every
-# program itself; with it the glass and the rest draw as played. A build-time path, never game files.
-vkx_shaders() {
-    local src=${NATIV64_VKX_SHADERS:-} dest="$STAGE/lib/vkx-shaders" n
-    if [[ -z $src ]]; then
-        say "No custom shader pack (NATIV64_VKX_SHADERS): vkx translates every program itself."
-        return
-    fi
-    n=$(find -L "$src" -maxdepth 1 -name '*.spv' | wc -l)
-    ((n > 0)) || die "NATIV64_VKX_SHADERS=$src has no .spv files"
-    mkdir -p "$dest"
-    find -L "$src" -maxdepth 1 -type f \( -name '*.spv' -o -name '*.desc' -o -name '*.meta' \) \
-        -exec cp -t "$dest/" -- {} +
-    say "custom shaders: $n programs staged in lib/vkx-shaders"
-}
-
 # 7. nativ64-run
 
 cargo_config() {  # cargo_config <file> <cfg> <rpath...>: rustflags and build variables
@@ -569,10 +553,10 @@ stage_rest() {
     # Optional pre-staged provider installation. Keep every provider beside the
     # actual runner so --check, Play and AppImage discovery use the same path.
     # Do not keep providers from a previous build when making a source-only installation.
-    rm -rf -- "${n:?}/target/larp/release/lib/"{xess,xefg,d4r,radeon-fg}
+    rm -rf -- "${n:?}/target/larp/release/lib/"{xess,xefg,d4r,radeon-fg,anr-fg}
     if [[ -n ${NATIV64_PROVIDER_STAGE:-} ]]; then
         local provider folder
-        for provider in xess xefg d4r radeon-fg; do
+        for provider in xess xefg d4r radeon-fg anr-fg; do
             folder="$NATIV64_PROVIDER_STAGE/$provider"
             [[ -f $folder/SHA256SUMS && ! -L $folder ]] || die "missing $provider manifest"
             [[ -z $(find "$folder" ! -type f ! -type d -print -quit) ]] || die "invalid $provider files"
@@ -631,7 +615,6 @@ main() {
     fsr4
     vkx
     larp
-    vkx_shaders
     stage_rest
     say "staged in build/stage; start it with ./run.sh (./run.sh --self-check checks it without game files)"
 }
