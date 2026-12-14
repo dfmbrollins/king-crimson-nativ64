@@ -758,6 +758,8 @@ struct Input {
     // group's allocation word, primitive words and the live output channels to a record at push byte 32; 2 = phase 2,
     // a copy-mesh with the mesh shell's own output epilogue fed from that record (push bytes 64: this draw's
     // InstanceRecord address; the records' base at its +104). 0 = off (the default).
+    // 4 (gate 67, 5B): as 2, its push words at 152/160 (a native-v1 pipeline's direct bases), no table blocks;
+    // 5: the complement of 2/4: a group with a record outputs nothing, one without runs the program's body (as 3)
     uint8_t mesh_split = 0;
     bool mesh_capture = false; // tests: the mesh shell also stores what it outputs (stage_mesh.cpp, kMeshCapture*) at
                                // the address in specialization constants 1000 (low) and 1001 (high)

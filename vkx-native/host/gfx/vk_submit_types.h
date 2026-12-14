@@ -192,6 +192,7 @@ struct AdmittedBatch {
     bool is_split_cont = false;
     bool blocked_mid = false;
     bool split_after_signal = false;
+    bool p3_split = false; // gate 79: ends right after a deferred-join-eligible DLSS segment
     bool host_writes = false;
     // Marker segments admitted past, and waits a marker/sync cell in this batch satisfied.
     uint32_t merged_unwaited_markers = 0;

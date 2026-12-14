@@ -22,6 +22,7 @@
 #include <string>
 #include <unordered_set>
 
+#include "gfx/vk_census.h"
 #include "gfx/backing_span.h"
 #include "gfx/cmd_recorder.h"
 #include "gfx/d3d12_xs_internal.h"
@@ -1438,7 +1439,15 @@ class Translator final : public NativeRootViewResolver {
     VkPipeline bound_graphics_ = VK_NULL_HANDLE;
     bool last_op_compute_ = false;
     void close_segment_command_buffers();
+    // gate 67c: a draw in a GPU census granule (set by census_draw): its pipeline bind takes the census twin if one
+    // is registered (census::gfx_lookup), with the granule's bitmaps
+    census::Granule* census_gfx_g_ = nullptr;
+    VkPipeline census_bind_gfx(VkPipeline pipeline);
     void bind_guest_pipeline(bool compute, VkPipeline pipeline) {
+        if (__builtin_expect(census_gfx_g_ != nullptr, 0) && !compute) {
+            pipeline = census_bind_gfx(pipeline);
+            census_gfx_g_ = nullptr;
+        }
         const VkPipelineBindPoint point = compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
         VkPipeline& bound = compute ? bound_compute_ : bound_graphics_;
         if (compute)
@@ -1567,6 +1576,23 @@ class Translator final : public NativeRootViewResolver {
         }
     }
     void split_auto_note_bind();
+    // perf-frametime gate 67: access census (vk_census.h, vk_translate_census.cpp)
+  public:
+    void census_draw();
+    // M-b Phase 2a (gate 73): the current segment is an offload segment; per-op and per-pass state machine
+    bool mb_off_ = false;
+    void mb_pre_op(CmdOp op);
+    void mb_pass_changed();
+    void mb_end_offload(bool join_now);
+    void census_depth(Image* depth_written); // gate 69
+  private:
+    census::Granule* census_granule();
+    void census_dispatch();
+    void census_copy(const Image* dst, const Image* src, uint64_t dst_va, uint64_t src_va, uint64_t bytes);
+    void census_clear(const HostDescriptor& d, DescriptorKind kind);
+    Recording* census_rec_ = nullptr;
+    int census_cur_ = -1;
+    uint32_t census_op_ = 0;
     __attribute__((noinline)) void bind_changed(bool compute);
     uint64_t last_pushed_zero_span_addr_ = 0;
     // The native binding ABI's heap-words SSBO index (push byte 176, native_binding_abi.h) for the bound resource heap:

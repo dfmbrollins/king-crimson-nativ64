@@ -1653,7 +1653,10 @@ struct MeshShell final : RootShell {
         ctx.m.op0(spv::OpBranchConditional, {ok, l_rec, l_none});
         ctx.m.label(l_rec);
         ctx.cur_gen++;
-        {
+        if (ctx.opts.mesh_split == 5) { // gate 67 (5B): the complement draw: a recorded group outputs nothing
+            if (v_alloc)
+                if_then(ctx, ctx.bin_op(spv::OpIEqual, ctx.t_bool, t, ctx.c32(0)), [&] { ctx.wg_store_u32(v_alloc, ctx.c32(0)); });
+        } else {
             const uint32_t pool = addr_u64(ctx, add64(ctx, inst_rec, 104));
             const uint32_t rec = add64(ctx, rec_word(ctx, pool, off), 64);
             const uint32_t a = psb_load(ctx, rec);
@@ -1682,7 +1685,7 @@ struct MeshShell final : RootShell {
         ctx.m.op0(spv::OpBranch, {merge});
         ctx.m.label(l_none);
         ctx.cur_gen++;
-        if (ctx.opts.mesh_split == 3)
+        if (ctx.opts.mesh_split == 3 || ctx.opts.mesh_split == 5)
             ctx.m.op(spv::OpFunctionCall, ctx.t_void, {body_fn}); // in place: the original mesh body
         else if (v_alloc)
             if_then(ctx, ctx.bin_op(spv::OpIEqual, ctx.t_bool, t, ctx.c32(0)), [&] { ctx.wg_store_u32(v_alloc, ctx.c32(0)); });

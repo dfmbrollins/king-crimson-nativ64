@@ -870,12 +870,15 @@ void mark_last_rebind_per_slot(const uint32_t* indices, size_t count, std::vecto
         *probes += p;
 }
 
-VkCommandBuffer VkDeviceContext::take_fixup_buffer_locked(uint64_t serial, uint32_t vk_q, bool force_universal) {
+VkCommandBuffer VkDeviceContext::take_fixup_buffer_locked(uint64_t serial, uint32_t vk_q, bool force_universal,
+                                                         bool force_compute) {
     // A command buffer runs only on a queue of its pool's family: a compute queue's own RT ops stay on that queue
     // instead of leaving the lane for q0 (submit_family_batch) around every native AS build, copy or table publish.
     // Submit-time universal-only work (e.g. NGX DLSS evaluations) passes `force_universal = true` so its CB allocates
     // from the universal pool while still retiring against `(vk_q, serial)`.
-    const bool compute = !force_universal && dedicated_compute() && vk_q != 0;
+    // gate 77: force_compute: a compute-pool buffer retiring against (vk_q, serial) of a queue-0 batch (an M-b fork,
+    // always joined before that batch's completion signal)
+    const bool compute = !force_universal && dedicated_compute() && (vk_q != 0 || force_compute);
     std::vector<FixupBuffer>& fixups = compute ? submit_bufs_.compute_fixups : submit_bufs_.fixups;
     size_t& fixup_cursor = compute ? submit_bufs_.compute_fixup_cursor : submit_bufs_.fixup_cursor;
     uint64_t done[kMaxQueues] = {};

@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <thread>
+#include "gfx/vk_census.h"
+#include "gfx/ab_toggle.h"
+#include "xlat/heap_trace.h"
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -450,6 +453,297 @@ bool split_auto_on() {
 struct SplitAutoState;
 SplitAutoState& sas();
 void split_auto_verdict(uint64_t ms, uint64_t ps, bool ok, uint32_t inflight);
+// ---- 5B stage 1 (perf-frametime gate 67): a split twin's native pixel pairing ----
+// The game's native pack pixel shader (GFX_NATIVE_PS_DIR's override of this pixel program, `abi native-v1`) behind the
+// lean copy-mesh (mesh_split 2: no fallback body, so it reads no root views and no descriptors), as one native-v1
+// pipeline. Built only when provably safe; otherwise the twin keeps its translated pixel shader:
+//   - the pixel override is native-v1 and declares no push word in bytes 64..79 (the copy-mesh's record pointers);
+//   - the lean copy-mesh declares no descriptor binding and has the twin's record layout;
+//   - every input component the native pixel shader reads is an output component of the copy-mesh.
+namespace {
+struct IfaceSlot {
+    uint32_t loc, comp, width;
+    bool per_prim;
+};
+// Locations / components / widths of a stage's Input or Output interface variables (storage 1 Input, 3 Output).
+std::vector<IfaceSlot> spirv_interface(const std::vector<uint32_t>& w, uint32_t storage) {
+    std::unordered_map<uint32_t, uint32_t> loc, comp, ptr_to, vec_n, arr_of;
+    std::unordered_set<uint32_t> perprim;
+    std::vector<std::pair<uint32_t, uint32_t>> vars; // (id, pointer type)
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            break;
+        if (op == 71 && n >= 4 && w[i + 2] == 30) // Location
+            loc[w[i + 1]] = w[i + 3];
+        if (op == 71 && n >= 4 && w[i + 2] == 31) // Component
+            comp[w[i + 1]] = w[i + 3];
+        if (op == 71 && n >= 3 && w[i + 2] == 5271) // PerPrimitiveEXT
+            perprim.insert(w[i + 1]);
+        if (op == 32 && n >= 4)
+            ptr_to[w[i + 1]] = w[i + 3];
+        if (op == 23 && n >= 4)
+            vec_n[w[i + 1]] = w[i + 3];
+        if ((op == 28 || op == 29) && n >= 3)
+            arr_of[w[i + 1]] = w[i + 2];
+        if (op == 59 && n >= 4 && w[i + 3] == storage)
+            vars.push_back({w[i + 2], w[i + 1]});
+        i += n;
+    }
+    std::vector<IfaceSlot> out;
+    for (const auto& [id, pt] : vars) {
+        const auto l = loc.find(id);
+        if (l == loc.end())
+            continue;
+        uint32_t t = ptr_to.count(pt) ? ptr_to[pt] : 0;
+        if (arr_of.count(t))
+            t = arr_of[t]; // a mesh output array per vertex / primitive
+        const uint32_t width = vec_n.count(t) ? vec_n[t] : 1u;
+        out.push_back({l->second, comp.count(id) ? comp[id] : 0u, width, perprim.count(id) != 0});
+    }
+    return out;
+}
+// The instruction ranges [begin, end) of the functions reachable from the module's entry points (OpFunctionCall
+// edges): a dead function (the copy-mesh's unused body) is never executed, so the guards below skip it.
+std::vector<std::pair<size_t, size_t>> spirv_reachable_functions(const std::vector<uint32_t>& w) {
+    std::unordered_map<uint32_t, std::pair<size_t, size_t>> range;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> calls;
+    std::vector<uint32_t> entries;
+    uint32_t cur = 0;
+    size_t begin = 0;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            return {{5, w.size()}}; // malformed: scan everything
+        if (op == 15 && n >= 3)
+            entries.push_back(w[i + 2]);
+        if (op == 54 && n >= 3) {
+            cur = w[i + 2];
+            begin = i;
+        }
+        if (op == 57 && n >= 4 && cur)
+            calls[cur].push_back(w[i + 3]);
+        if (op == 56 && cur) {
+            range[cur] = {begin, i + n};
+            cur = 0;
+        }
+        i += n;
+    }
+    std::vector<std::pair<size_t, size_t>> out;
+    std::unordered_set<uint32_t> seen;
+    while (!entries.empty()) {
+        const uint32_t f = entries.back();
+        entries.pop_back();
+        if (!seen.insert(f).second)
+            continue;
+        if (const auto it = range.find(f); it != range.end())
+            out.push_back(it->second);
+        for (const uint32_t c : calls[f])
+            entries.push_back(c);
+    }
+    return out;
+}
+// A descriptor-bound variable the module's code references (an operand inside a function), "" when none. A declared
+// but unreferenced one is harmless; a referenced one may take its address from push data (the table blocks' mappings),
+// which the native root arguments overwrite.
+std::string spirv_referenced_binding(const std::vector<uint32_t>& w) {
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> bound; // id -> (set, binding)
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            return "malformed module";
+        if (op == 71 && n >= 4 && w[i + 2] == 34)
+            bound[w[i + 1]].first = w[i + 3];
+        if (op == 71 && n >= 4 && w[i + 2] == 33)
+            bound[w[i + 1]].second = w[i + 3];
+        i += n;
+    }
+    for (const auto& [b, e] : spirv_reachable_functions(w))
+        for (size_t i = b; i < e;) {
+            const uint32_t n = w[i] >> 16;
+            if (!n)
+                return "malformed module";
+            for (uint32_t k = 1; k < n; ++k)
+                if (const auto it = bound.find(w[i + k]); it != bound.end())
+                    return "set " + std::to_string(it->second.first) + " binding " + std::to_string(it->second.second);
+            i += n;
+        }
+    return {};
+}
+// Byte offsets of the push-constant members a module accesses (OpAccessChain / OpInBoundsAccessChain on a PushConstant
+// variable with a constant first index); false when an access is not through a constant member index.
+bool spirv_push_accesses(const std::vector<uint32_t>& w, std::vector<uint32_t>& offsets) {
+    std::unordered_map<uint32_t, uint32_t> ptr_to, consts;
+    std::unordered_map<uint64_t, uint32_t> member_off; // (struct << 32 | member) -> offset
+    std::unordered_map<uint32_t, uint32_t> push_var_struct;
+    for (size_t i = 5; i < w.size();) { // declarations
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            return false;
+        if (op == 72 && n >= 5 && w[i + 3] == 35)
+            member_off[uint64_t(w[i + 1]) << 32 | w[i + 2]] = w[i + 4];
+        if (op == 32 && n >= 4)
+            ptr_to[w[i + 1]] = w[i + 3];
+        if (op == 43 && n >= 4)
+            consts[w[i + 2]] = w[i + 3];
+        if (op == 59 && n >= 4 && w[i + 3] == 9)
+            push_var_struct[w[i + 2]] = ptr_to.count(w[i + 1]) ? ptr_to[w[i + 1]] : 0u;
+        i += n;
+    }
+    for (const auto& [fb, fe] : spirv_reachable_functions(w))
+    for (size_t i = fb; i < fe;) { // accesses in reachable code only
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > fe)
+            return false;
+        if ((op == 65 || op == 66) && n >= 4) {
+            const auto pv = push_var_struct.find(w[i + 3]);
+            if (pv != push_var_struct.end()) {
+                if (n < 5 || !consts.count(w[i + 4]))
+                    return false;
+                const auto mo = member_off.find(uint64_t(pv->second) << 32 | consts[w[i + 4]]);
+                if (mo == member_off.end())
+                    return false;
+                offsets.push_back(mo->second);
+            }
+        }
+        if (op == 61 && n >= 4 && push_var_struct.count(w[i + 3]))
+            return false; // a load of the whole block
+        i += n;
+    }
+    return true;
+}
+bool spirv_push_member_in(const std::vector<uint32_t>& w, uint32_t lo, uint32_t hi) {
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            return true;
+        if (op == 72 && n >= 5 && w[i + 3] == 35 && w[i + 4] >= lo && w[i + 4] < hi) // OpMemberDecorate Offset
+            return true;
+        i += n;
+    }
+    return false;
+}
+} // namespace
+
+// The interface words (location L component C at bit 4L + C) of a pixel shader's declared inputs.
+InterfaceWords native_input_words(const std::vector<uint32_t>& spirv) {
+    InterfaceWords w;
+    for (const IfaceSlot& s : spirv_interface(spirv, 1))
+        for (uint32_t c = s.comp; c < s.comp + s.width && c < 4u; ++c) {
+            const uint32_t bit = 4u * s.loc + c;
+            if (bit < 128u)
+                w.bits[bit >> 6] |= 1ull << (bit & 63u);
+        }
+    return w;
+}
+
+VkPipeline build_native_pairing(XsDevice* dev, const GraphicsPipelineDesc& d, const void* ps_ptr, uint64_t ps_size,
+                                const void* ms_ptr, uint64_t ms_size, TranslationContext mc, const ProgramTranslation& p1,
+                                const HeapGraphicsPipeline& hp_translated, VkPipeline& rest_out) {
+    rest_out = VK_NULL_HANDLE;
+    auto refuse = [&](const char* why) {
+        std::fprintf(stderr, "[gfx] native pixel pairing for MS %016llx PS %016llx: not built (%s)\n",
+                     static_cast<unsigned long long>(d.ms.hash_fnv1a), static_cast<unsigned long long>(d.ps.hash_fnv1a),
+                     why);
+        return VkPipeline(VK_NULL_HANDLE);
+    };
+    TranslationContext tc = make_translation_context(dev);
+    configure_stage_translation(tc, ProgramStage::Pixel, vertex_translation_payload(true, false), false);
+    tc.dual_src_blend = blends_dual_source(d);
+    tc.full_precision_rt_mask = full_precision_rt_mask(d);
+    const bool v1lean = natpix_v1lean(); // gate 69 bisect: lean copy-mesh + translated pixel shader, all v1
+    tc.native_ps = v1lean ? 0 : 1;
+    ProgramTranslation nps;
+    if (!find_translation(d.ps.hash_fnv1a, ps_ptr, ps_size, tc, nps))
+        return refuse("no native pixel translation");
+    if (!v1lean && !nps.native_abi)
+        return refuse("the pixel override is not native-v1");
+    if (!v1lean && spirv_push_member_in(nps.spirv, 152, 168))
+        return refuse("the native pixel shader declares push bytes 152..167");
+    mc.mesh_split = v1lean ? 2 : 4; // lean, its words at 152/160 (v1lean: at 64)
+    ProgramTranslation copy2;
+    if (!find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, copy2))
+        return refuse("no lean copy-mesh translation");
+    if (copy2.split_record_words != p1.split_record_words)
+        return refuse("lean copy-mesh record layout differs");
+    if (const std::string b = v1lean ? std::string() : spirv_referenced_binding(copy2.spirv); !b.empty())
+        return refuse(("the lean copy-mesh uses a descriptor binding (" + b + ")").c_str());
+    {   // the native root arguments fill bytes 0..151: the copy-mesh may read only its own words (152..167)
+        std::vector<uint32_t> offs;
+        if (!spirv_push_accesses(copy2.spirv, offs))
+            return refuse("the lean copy-mesh's push accesses are not all constant members");
+        for (const uint32_t o : offs)
+            if (!v1lean && (o < 152u || o >= 168u))
+                return refuse("the lean copy-mesh reads push bytes outside 152..167");
+        if (offs.empty())
+            return refuse("the lean copy-mesh reads no record words");
+    }
+    if (!v1lean && (!mc.prune_outputs || !mc.live_outputs.contains(native_input_words(nps.spirv))))
+        return refuse("the copy-mesh's live outputs miss components the native pixel shader reads"); // gate 70
+    const std::vector<IfaceSlot> outs = spirv_interface(copy2.spirv, 3), ins = spirv_interface(nps.spirv, 1);
+    for (const IfaceSlot& in : ins)
+        for (uint32_t c = in.comp; c < in.comp + in.width; ++c) {
+            bool covered = false;
+            for (const IfaceSlot& o : outs)
+                covered |= o.loc == in.loc && o.per_prim == in.per_prim && c >= o.comp && c < o.comp + o.width;
+            if (!covered)
+                return refuse("a native pixel input component the copy-mesh does not write");
+        }
+    if (const char* dd = std::getenv("GFX_NATPIX_DUMP_DIR"); dd && *dd) { // gate 77: the exact SPIR-V the driver gets
+        auto put = [&](const char* tag, const std::vector<uint32_t>& w) {
+            char path[1024];
+            std::snprintf(path, sizeof path, "%s/%016llx_%016llx_%s.spv", dd, static_cast<unsigned long long>(d.ms.hash_fnv1a),
+                          static_cast<unsigned long long>(d.ps.hash_fnv1a), tag);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fwrite(w.data(), 4, w.size(), f);
+                std::fclose(f);
+            }
+        };
+        put("native_ps", nps.spirv);
+        put("copy_mesh", copy2.spirv);
+        char path[1024];
+        std::snprintf(path, sizeof path, "%s/%016llx_%016llx_spec.txt", dd, static_cast<unsigned long long>(d.ms.hash_fnv1a),
+                      static_cast<unsigned long long>(d.ps.hash_fnv1a));
+        if (FILE* f = std::fopen(path, "w")) {
+            std::fprintf(f, "native_ps specialisation (%zu):\n", nps.specialisation.size());
+            for (const auto& [id, v] : nps.specialisation)
+                std::fprintf(f, "  id %u = %u\n", id, v);
+            std::fprintf(f, "copy_mesh specialisation (%zu):\n", copy2.specialisation.size());
+            for (const auto& [id, v] : copy2.specialisation)
+                std::fprintf(f, "  id %u = %u\n", id, v);
+            std::fprintf(f, "dual_src_blend %d quad_sample_mask %d\n", int(tc.dual_src_blend), int(tc.quad_sample_mask));
+            std::fclose(f);
+        }
+    }
+    HeapGraphicsPipeline hp = hp_translated;
+    hp.stage_count = 0;
+    hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_MESH_BIT_EXT, &copy2.spirv, &copy2.specialisation,
+                                   copy2.full_subgroups, copy2.required_subgroup_size, !v1lean};
+    hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_FRAGMENT_BIT, &nps.spirv, &nps.specialisation, false, 0, !v1lean};
+    // the complement (mode 5): the twin's translated pair, its copy-mesh drawing only the groups without a record
+    mc.mesh_split = 5;
+    ProgramTranslation copy5;
+    if (!find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, copy5))
+        return refuse("no complement copy-mesh translation");
+    if (copy5.split_record_words != p1.split_record_words)
+        return refuse("complement copy-mesh record layout differs");
+    HeapGraphicsPipeline hr = hp_translated;
+    hr.stages[0].spirv = &copy5.spirv;
+    hr.stages[0].specialisation = &copy5.specialisation;
+    std::string why;
+    const VkPipeline rest = dev->ctx->create_heap_graphics_pipeline(hr, why, dev->vk_cache, nullptr, "native pairing rest");
+    if (!rest)
+        return refuse(("complement: " + why).c_str());
+    const VkPipeline pipe = dev->ctx->create_heap_graphics_pipeline(hp, why, dev->vk_cache, nullptr, "native pixel pairing");
+    if (!pipe)
+        return refuse(why.c_str());
+    rest_out = rest;
+    std::fprintf(stderr, "[gfx] native pixel pairing ready: MS %016llx PS %016llx (%zu native inputs)\n",
+                 static_cast<unsigned long long>(d.ms.hash_fnv1a), static_cast<unsigned long long>(d.ps.hash_fnv1a),
+                 ins.size());
+    return pipe;
+}
+
 // The twins' build (both pipelines, in the background): listed twins (GFX_SPLIT_GEOMETRY) always, automatic ones
 // (gate 63) when the footprint law and the write facts allow (else the verdict is kept and nothing is compiled).
 void build_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry,
@@ -472,9 +766,20 @@ void build_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry
         ProgramTranslation ps;
         if (!find_translation(d.ps.hash_fnv1a, ps_ptr, ps_size, tc, ps))
             return fail("no pixel translation: " + ps.refusal);
+        // gate 70 (5B): with the native pixel pairing on, the twin's copy-meshes and phase 1 keep the components the
+        // native pixel shader reads as well (its code reads interpolants the translated one does not, e.g. TEXCOORD7
+        // at location 6 .w): live outputs = translated loads | native declared inputs. Both A/B phases share them.
+        InterfaceWords live = ps.input_words;
+        if (std::getenv("GFX_NATIVE_PS_DIR") && !natpix_v1lean() && (!natpix_only() || natpix_only() == d.ms.hash_fnv1a) &&
+            (!natpix_only_ps() || natpix_only_ps() == d.ps.hash_fnv1a)) {
+            TranslationContext ntc = tc;
+            ntc.native_ps = 1;
+            ProgramTranslation nps;
+            if (find_translation(d.ps.hash_fnv1a, ps_ptr, ps_size, ntc, nps) && nps.native_abi)
+                live = live | native_input_words(nps.spirv);
+        }
         TranslationContext mc = make_translation_context(dev);
-        configure_stage_translation(mc, ProgramStage::Mesh, vertex_translation_payload(true, false), false,
-                                    &ps.input_words);
+        configure_stage_translation(mc, ProgramStage::Mesh, vertex_translation_payload(true, false), false, &live);
         ProgramTranslation copy, p1;
         mc.mesh_split = 3; // the copy-mesh with the program's body in place for a group without a record (exact)
         if (!find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, copy))
@@ -556,6 +861,9 @@ void build_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry
                 twin->reads_images = true;
             i += n;
         }
+        if (std::getenv("GFX_NATIVE_PS_DIR") && (!natpix_only() || natpix_only() == d.ms.hash_fnv1a) &&
+            (!natpix_only_ps() || natpix_only_ps() == d.ps.hash_fnv1a)) // gate 67 (5B)
+            twin->native_copy = build_native_pairing(dev, d, ps_ptr, ps_size, ms_ptr, ms_size, mc, p1, hp, twin->native_rest);
         entry->split_twin = std::move(twin);
         entry->split_ready.store(true, std::memory_order_release);
         std::fprintf(stderr, "[gfx] split twin ready%s: MS %016llx PS %016llx, record %u words, frame %llu, built in %.0f ms (%s)\n",
@@ -1082,7 +1390,12 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
         } else if (!desc.vs.present()) {
             return refuse("no vertex program");
         }
-        if (!packet && dev->ctx->supports_gpl()) {
+        // gate 70 (diagnostic): a pipeline with a listed census program (GFX_CENSUS_GFX) is built monolithically, so its
+        // instrumented census twin can be made (VkDeviceContext::census_gfx_twin); every other pipeline keeps GPL
+        const bool census_mono = census::enabled() && (census::gfx_wants(desc.ms.hash_fnv1a) ||
+                                                       census::gfx_wants(desc.vs.hash_fnv1a) ||
+                                                       census::gfx_wants(desc.ps.hash_fnv1a));
+        if (!packet && dev->ctx->supports_gpl() && !census_mono) {
             build_graphics_gpl(dev, entry, desc, rip, record, compile_name, allow_prune, mesh, rect, timing, out_miss);
             return;
         }

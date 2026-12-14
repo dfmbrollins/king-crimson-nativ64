@@ -285,6 +285,7 @@ void Translator::flush_pending_clears() {
 void Translator::clear_rtv(const CmdClearRtv* c) {
     ImageView* v = view_of(c->rtv, DescriptorKind::Rtv, "ClearRenderTargetView");
     use_image(v->image, /*volatile_uav_ref=*/false, /*is_write=*/true);
+    Recording::p3_note(rec_->p3_rt_images, reinterpret_cast<uint64_t>(v->image->image)); // gate 79
     if (__builtin_expect(pending_twin_count_ != 0, 0))
         flush_pending_twins_for_image(v->image);
     trigger_intralist_pool_handoff(v->image, kDomClear | kDomAttachment);
@@ -379,6 +380,14 @@ void Translator::clear_rtv(const CmdClearRtv* c) {
 void Translator::clear_dsv(const CmdClearDsv* c) {
     ImageView* v = view_of(c->dsv, DescriptorKind::Dsv, "ClearDepthStencilView");
     use_image(v->image, /*volatile_uav_ref=*/false, /*is_write=*/true);
+    if (rec_->p3_dsv_clears.size() < 32) // gate 79
+        rec_->p3_dsv_clears.push_back(
+            {reinterpret_cast<uint64_t>(v->image->image),
+             {uint8_t(c->clear_flags), uint8_t(c->stencil & 0xFFu), uint16_t(c->num_rects), c->depth,
+              uint16_t(v->key.base_mip), uint16_t(v->key.mip_count), uint16_t(v->key.base_layer),
+              uint16_t(v->key.layer_count)}});
+    else
+        Recording::p3_note(rec_->p3_ds_written, reinterpret_cast<uint64_t>(v->image->image)); // too many: a write
     const bool depth = (c->clear_flags & 1u) && (v->image->aspects & VK_IMAGE_ASPECT_DEPTH_BIT);
     const bool stencil = (c->clear_flags & 2u) && (v->image->aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
     if (!depth && !stencil)

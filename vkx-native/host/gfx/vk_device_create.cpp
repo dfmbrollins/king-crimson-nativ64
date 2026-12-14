@@ -1524,9 +1524,27 @@ bool VkDeviceContext::create_instance_and_device() {
     dci2.pNext = &f2;
     VkDeviceQueueCreateInfo families[4] = {qci, qci, qci, qci};
     uint32_t fam_count = 1;
+    // gate 73 (GFX_MB=1): one more compute-family queue for M-b offload segments, outside the lane table
+    uint32_t mb_queue_index = UINT32_MAX, flag_queue_index = UINT32_MAX;
     if (dedicated_compute()) {
         families[fam_count].queueCount = (vk_queue_count_ - 1u) + (present_family_ == compute_family_ ? 1u : 0u);
         families[fam_count].queueFamilyIndex = compute_family_;
+        const char* e_mb = std::getenv("GFX_MB");
+        const char* e_p3 = std::getenv("GFX_MB_P3");
+        const bool want_mb = (e_mb && *e_mb == '1') || (e_p3 && *e_p3 == '1');
+        if (want_mb) {
+            uint32_t nqf = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(phys_, &nqf, nullptr);
+            std::vector<VkQueueFamilyProperties> qfp(nqf);
+            vkGetPhysicalDeviceQueueFamilyProperties(phys_, &nqf, qfp.data());
+            if (compute_family_ < nqf && families[fam_count].queueCount < qfp[compute_family_].queueCount &&
+                families[fam_count].queueCount < kMaxQueues + 1u)
+                mb_queue_index = families[fam_count].queueCount++;
+            // gate 77 (GFX_MB_P3): one more, idle, for the game's frame flag (never behind an M-b fork's wait)
+            if (e_p3 && *e_p3 == '1' && mb_queue_index != UINT32_MAX && compute_family_ < nqf &&
+                families[fam_count].queueCount < qfp[compute_family_].queueCount)
+                flag_queue_index = families[fam_count].queueCount++;
+        }
         ++fam_count;
     }
     if (want_transfer_q) {
@@ -1620,6 +1638,16 @@ bool VkDeviceContext::create_instance_and_device() {
     caps_.high_global_priority = try_high_prio;
     for (uint32_t q = 0; q < vk_queue_count_; ++q)
         vkGetDeviceQueue(device_, family_for_queue(q), dedicated_compute() && q ? q - 1 : q, &queues_[q]);
+    mb_queue_ = VK_NULL_HANDLE;
+    if (mb_queue_index != UINT32_MAX) {
+        vkGetDeviceQueue(device_, compute_family_, mb_queue_index, &mb_queue_);
+        std::fprintf(stderr, "[gfx] M-b: offload queue = compute family %u index %u\n", compute_family_, mb_queue_index);
+    }
+    flag_queue_ = VK_NULL_HANDLE;
+    if (flag_queue_index != UINT32_MAX) {
+        vkGetDeviceQueue(device_, compute_family_, flag_queue_index, &flag_queue_);
+        std::fprintf(stderr, "[gfx] M-b P3: frame-flag queue = compute family %u index %u\n", compute_family_, flag_queue_index);
+    }
     queue_ = queues_[0];
     vkGetDeviceQueue(device_, present_family_, present_queue_index, &present_vk_queue_);
     mem_queue_ = VK_NULL_HANDLE;

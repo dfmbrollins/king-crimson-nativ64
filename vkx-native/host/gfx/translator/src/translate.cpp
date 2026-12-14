@@ -845,7 +845,8 @@ struct Translator::Impl {
         parts.shell = in.compute_shell ? Shell::compute : Shell::graphics;
         // Split phase 1 is batched like batched_compute_dispatch: the table blocks (push 80..119) are one draw's, so its
         // uniform blocks load through each draw's own root arguments (perf-frametime).
-        parts.table_blocks = in.table_blocks && !in.compute_shell && !in.batched_compute_dispatch && in.mesh_split != 1;
+        parts.table_blocks = in.table_blocks && !in.compute_shell && !in.batched_compute_dispatch && in.mesh_split != 1 &&
+                             in.mesh_split != 4; // gate 67 (5B): the native pairing's copy-mesh reads no tables
         parts.mesh_capture = in.mesh_capture && !in.compute_shell;
         parts.mesh_split = in.compute_shell ? 0 : in.mesh_split;
         parts.device_flushes_denormals = in.device_flushes_denormals;

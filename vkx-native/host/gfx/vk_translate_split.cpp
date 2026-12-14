@@ -718,6 +718,12 @@ void zc_fold(const uint8_t* chunk) {
         }
     }
     const int ph = m.phase_b ? 1 : 0;
+    if (w[0] || w[4]) { // gate 67 (5B): an overflow: its groups draw through the complement (exact); counted
+        static std::atomic<uint32_t> n{0};
+        if (n.fetch_add(1, std::memory_order_relaxed) < 8)
+            std::fprintf(stderr, "[gfx] split prologue overflow (index runs %u, pool groups %u, frame %u, phase %c): those "
+                                 "groups draw with the program's body\n", w[0], w[4], unsigned(m.frame), m.phase_b ? 'B' : 'A');
+    }
     {   // gate 47c passive histogram
         const uint32_t first = g_zc_first_frame.load(std::memory_order_relaxed);
         const int st = (first && m.frame >= first + kZcSteadyAfter) ? 1 : 0;
@@ -1274,6 +1280,10 @@ void Translator::zc_record_prologue(uint64_t pos) {
     std::lock_guard<std::mutex> lock(g_acc_mu);
     g_acc_pool_bytes += 64u + uint64_t(pool_words) * 4u;
     if (++g_acc_prologues % 300u == 0u || g_acc_prologues == 1u) {
+        if (std::getenv("GFX_NATIVE_PS_DIR")) // gate 67 (5B stage 1)
+            std::fprintf(stderr, "[gfx] native pixel pairing: frame %u, %llu split draws through it%s\n", g_acc_frame,
+                         static_cast<unsigned long long>(natpix_draws().load(std::memory_order_relaxed)),
+                         natpix_killed().load(std::memory_order_relaxed) ? " (OFF: an overflow)" : "");
         const double frames = std::max(1u, g_acc_frame - g_acc_first_frame) / 2.0; // phase B frames (half)
         std::fprintf(stderr, "[gfx] split geometry (zero-cut): frame %u prologues %llu (used %llu), split draws %llu, "
                              "whole (no slot / hazard) %llu; per phase-B frame: records %.2f MiB, groups %.0f (index "

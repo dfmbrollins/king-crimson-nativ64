@@ -288,6 +288,46 @@ vk_detail::DeviceScratchSlab* VkDeviceContext::create_device_slab(uint64_t cap, 
     return s;
 }
 
+// perf-frametime gate 67: the access census arena (vk_census.h): host-visible device-local memory (ReBAR), mapped for
+// the life of the process (a diagnostic; never freed).
+bool VkDeviceContext::census_arena(uint64_t bytes, uint64_t& device_address, uint8_t*& map) {
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    gpu_memory_.card().share_between_queues(bci);
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(device_, &bci, nullptr, &buf) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, buf, &req);
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    const VkMemoryPropertyFlags want =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    bool allocated = false;
+    for (uint32_t i = 0; i < mem_props_.memoryTypeCount && !allocated; ++i) {
+        if (!(req.memoryTypeBits & (1u << i)) || (mem_props_.memoryTypes[i].propertyFlags & want) != want)
+            continue;
+        VkMemoryAllocateFlagsInfo afi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+        afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &afi};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = i;
+        allocated = gpu_memory_.card().allocate(memory::MemClass::Internal, ai, &mem) == VK_SUCCESS;
+    }
+    void* p = nullptr;
+    if (!allocated || vkBindBufferMemory(device_, buf, mem, 0) != VK_SUCCESS ||
+        vkMapMemory(device_, mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
+        vkDestroyBuffer(device_, buf, nullptr);
+        if (allocated)
+            gpu_memory_.card().free(mem);
+        return false;
+    }
+    VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf};
+    device_address = vkGetBufferDeviceAddress(device_, &bdai);
+    map = static_cast<uint8_t*>(p);
+    return true;
+}
+
 void VkDeviceContext::destroy_device_slab(vk_detail::DeviceScratchSlab* s) {
     if (s->buffer)
         vkDestroyBuffer(device_, s->buffer, nullptr);

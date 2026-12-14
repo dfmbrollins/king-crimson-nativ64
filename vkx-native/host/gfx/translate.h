@@ -235,6 +235,11 @@ struct ShaderUsedTableSlots;
 const RootLayout* pipeline_own_root_layout(const void* com_pso, bool compute) noexcept;
 // Compute shader's FSSM XBSC_UsedResourceInfo static table slots (populated when GFX_CAPTURE_PACKET is enabled).
 VkPipeline pipeline_heap_trace(const void* com_pso);
+// perf-frametime gate 67: a compute pipeline's access-census variant (xlat::instrument_census), built in the background
+// from the pipeline's creation when GFX_CENSUS is set; VK_NULL_HANDLE until built (or when it cannot be).
+VkPipeline pipeline_census(const void* com_pso);
+VkPipeline pipeline_census_gfx(const void* com_pso); // gate 67c: GFX_CENSUS_GFX graphics variant, or null
+void census_request(const void* com_pso); // queue its census variant's background build (once)
 const ShaderUsedTableSlots* pipeline_used_table_slots(const void* com_pso) noexcept;
 // Graphics pipeline UAV table slots decoded from its own stages' PRIV/RTS0 signatures (known==false if any stage lacks
 // an embedded signature, in which case callers fall back to the bound/creation root signature).
@@ -318,6 +323,12 @@ struct SplitTwin {
     uint32_t words = 0;
     uint64_t ms_hash = 0;
     bool auto_twin = false; // perf-frametime gate 63: an automatic twin (not listed in GFX_SPLIT_GEOMETRY)
+    // perf-frametime gate 67 (5B stage 1): the native-v1 pairing: the lean copy-mesh (mode 2, no fallback body) with the
+    // game's native pack pixel shader (GFX_NATIVE_PS_DIR); null when the pairing is not proven safe for this twin
+    VkPipeline native_copy = VK_NULL_HANDLE;
+    // its complement (mesh_split 5, translated, v1): the groups without a record run the program's body, so a split draw
+    // through the pairing is exact even when its index run or pool overflowed (drawn right after the native draw)
+    VkPipeline native_rest = VK_NULL_HANDLE;
 };
 // perf-frametime gate 63: the pipeline layer's hook for automatic split twins: the translator calls it when a mesh
 // pipeline without twins is bound in its 3rd frame (vk_translate_split.cpp keeps it; d3d12_pipelines_graphics.cpp sets it).

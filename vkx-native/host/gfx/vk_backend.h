@@ -121,6 +121,7 @@ class VkDeviceContext {
     void split_arena_stats(uint64_t& bytes, uint64_t& growths, uint32_t& retired_alive) const;
     vk_detail::DeviceScratchSlab* create_device_slab(uint64_t cap, const char* what);
     void destroy_device_slab(vk_detail::DeviceScratchSlab* s);
+    bool census_arena(uint64_t bytes, uint64_t& device_address, uint8_t*& map); // gate 67 (vk_census.h)
     static constexpr uint64_t kPersistentSlabBytes = 64ull << 20;   // split pools: the largest size class
     static constexpr uint64_t kPersistentMinSlabBytes = 4ull << 20; // the smallest
     // gate 48: 44 MiB between 32 and 64 (g47c: every steady position peaked under 40 MiB; +1/16 headroom fits 44)
@@ -185,6 +186,7 @@ class VkDeviceContext {
     uint32_t queue_family() const noexcept { return family_; }
     VkQueue queue() const noexcept { return queue_; }
     VkQueue mem_queue() const noexcept { return mem_queue_; }
+    VkQueue mb_queue() const noexcept { return mb_queue_; } // gate 73: M-b offload queue (compute family), or null
     VkQueue vk_queue(uint32_t q) const noexcept { return q < vk_queue_count_ ? queues_[q] : queue_; }
     memory::Submitter& submitter() noexcept { return submitter_; }
     ImageReaper& image_reaper() noexcept { return image_reaper_; }
@@ -621,6 +623,7 @@ class VkDeviceContext {
                                              VkPipelineCache cache = VK_NULL_HANDLE, bool* in_cache = nullptr,
                                              std::string_view name = "graphics pipeline",
                                              std::vector<PipelineBinaryBlob>* capture_out = nullptr);
+    void census_gfx_twin(const HeapGraphicsPipeline& p, VkPipeline pipe, std::string_view name); // gate 67c
     VkPipeline restore_heap_graphics_pipeline(const HeapGraphicsPipeline& p,
                                               const std::vector<PipelineBinaryBlob>& blobs, std::string& why);
     // VK_EXT_graphics_pipeline_library parts and sub-microsecond fast link (areas/design/pipeline-miss.md).
@@ -639,6 +642,20 @@ class VkDeviceContext {
                                            std::string& why);
     VkPipeline create_gpl_fragment_output(const GplFragmentOutputDesc& d, std::string& why);
     VkPipeline link_gpl_pipeline(const VkPipeline* libs, uint32_t lib_count, std::string& why);
+    // gate 69: the census twins of GPL libraries / links (GFX_CENSUS_GFX), around the *_impl builders
+    VkPipeline create_gpl_pre_raster_impl(const GplPreRasterDesc& d, std::string& why, VkPipelineCache cache,
+                                          bool* in_cache, std::string_view name,
+                                          std::vector<PipelineBinaryBlob>* capture_out);
+    VkPipeline restore_gpl_pre_raster_impl(const GplPreRasterDesc& d, const std::vector<PipelineBinaryBlob>& blobs,
+                                           std::string& why);
+    VkPipeline create_gpl_fragment_shader_impl(const GplFragmentShaderDesc& d, std::string& why, VkPipelineCache cache,
+                                               bool* in_cache, std::string_view name,
+                                               std::vector<PipelineBinaryBlob>* capture_out);
+    VkPipeline restore_gpl_fragment_shader_impl(const GplFragmentShaderDesc& d,
+                                                const std::vector<PipelineBinaryBlob>& blobs, std::string& why);
+    VkPipeline link_gpl_pipeline_impl(const VkPipeline* libs, uint32_t lib_count, std::string& why);
+    void census_pr_twin(const GplPreRasterDesc& d, VkPipeline lib);
+    void census_fs_twin(const GplFragmentShaderDesc& d, VkPipeline lib);
     // GDK-GFX-01: lightweight cached helper fragment shader (generated once per device) for depth-only draws under
     // OMSetSampleMaskX — reads FragCoord + push offset 144 and demotes masked-out pixels before late depth/stencil.
     const std::vector<uint32_t>& quad_sample_mask_helper_spirv();
@@ -1249,7 +1266,8 @@ class VkDeviceContext {
     void destroy_image(Image* img);
     // A one-time command buffer, retired by `serial` on `vk_q`, from the command pool of `vk_q`'s queue family
     // (or the universal family when `force_universal` is true, e.g. submit-time NGX DLSS evaluations).
-    VkCommandBuffer take_fixup_buffer_locked(uint64_t serial, uint32_t vk_q = 0, bool force_universal = false);
+    VkCommandBuffer take_fixup_buffer_locked(uint64_t serial, uint32_t vk_q = 0, bool force_universal = false,
+                                             bool force_compute = false);
     VkCommandBuffer
     record_fixup_cb_locked(uint64_t q0_serial, const std::vector<VkImageMemoryBarrier2>& init_barriers,
                            const std::vector<Image*>& stale, PreparedFixup& prepared,
@@ -1793,6 +1811,58 @@ class VkDeviceContext {
     VkQueue queues_[kMaxQueues]{};
     VkQueue queue_ = VK_NULL_HANDLE;     // alias for queues_[0]
     VkQueue mem_queue_ = VK_NULL_HANDLE; // dedicated queue in family_ for GpuMemory copies/binds (or null -> queue_)
+    VkQueue mb_queue_ = VK_NULL_HANDLE;  // gate 73 (GFX_MB=1): one extra compute-family queue outside the lane table
+    VkQueue flag_queue_ = VK_NULL_HANDLE; // gate 77 (GFX_MB_P3=1): an idle compute queue for the frame flag's signal
+    uint64_t mb_forks_submitted_ = 0, mb_forks_refused_ = 0; // gate 73 (submit worker thread)
+    uint64_t p3_dlss_forks_ = 0;                             // gate 77
+    // gate 79 (GFX_P3_HOLE): Full Phase 3, all on gfx_submit. Frame N's DLSS evaluate forks onto the M-b queue reading
+    // a depth snapshot, with no join in its batch: the batch's retire (and its DLSS buffer's reuse) waits for an empty
+    // queue-0 join submission posted when frame N's tail, held on lane 0, is released. Before then frame N's hoistable
+    // tail lists (GFX_P3_HOIST) and, after its Present, frame N+1's lane-0 lists up to the one carrying pass
+    // GFX_P3_STOP run in the hole. Depth: the tail's ClearDepthStencilView on it is applied ahead of the hole; at
+    // release the tail gets frame N's depth back (snapshot) and frame N+1's comes back after the tail's last list.
+    struct P3Hole {
+        VkSemaphore sem = VK_NULL_HANDLE; // the DLSS fork timeline (values assigned here)
+        uint64_t value = 0;
+        uint64_t join_value = 0;
+        bool has_stash = false;
+        Retire stash;                           // the DLSS batch's retire
+        std::vector<VkCommandBuffer> stash_cbs; // its compute-pool DLSS buffers
+        bool hold = false, seen_present = false, hole_started = false;
+        uint64_t hold_t0 = 0;
+        uint32_t hole_items = 0, hoisted = 0;
+        VkImage depth = VK_NULL_HANDLE;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        VkImageAspectFlags depth_aspects = 0;
+        uint32_t depth_w = 0, depth_h = 0;
+        std::shared_ptr<vk_detail::FgImage> snap, n1;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        struct RingCb {
+            VkCommandBuffer cb = VK_NULL_HANDLE;
+            uint64_t tag = 0; // queue-0 serial after which it is free (UINT64_MAX: taken, not yet submitted)
+            uint8_t kind = 0; // what it last timed (1 snapshot, 2 stencil pre-clear, 3 restore, 4 copy-back)
+        };
+        VkQueryPool qpool = VK_NULL_HANDLE; // two timestamps per ring buffer
+        uint64_t copy_ns[5]{}, copy_n[5]{};
+        char last_passes[64]{};
+        uint32_t verify_why = 0;
+        std::vector<RingCb> ring;
+        VkCommandBuffer cb_restore = VK_NULL_HANDLE, cb_post = VK_NULL_HANDLE; // reserved when the hole begins
+        uint64_t hole_us_sum = 0;
+        uint64_t n_holds = 0, n_holes = 0, n_items = 0, n_hoisted = 0, n_restores = 0, n_snap_refused = 0;
+        uint64_t n_rel[8]{}; // release reasons (p3_release)
+        uint64_t n_refuse[8]{}, n_refuse_total = 0; // why a P3 DLSS fork kept its in-batch join (prerecord)
+    } p3_;
+    VkCommandBuffer p3_take_cb();
+    void p3_tag_cb(VkCommandBuffer cb, uint64_t serial);
+    void p3_ts(VkCommandBuffer cb, uint8_t kind, bool end);
+    static void p3_full_barrier(VkCommandBuffer cb);
+    bool p3_prepare_snapshot_locked(const Image* depth, VkCommandBuffer& copy_in);
+    void p3_join_now(VkCommandBuffer restore_cb);
+    void p3_release(uint32_t reason);
+    int p3_try_bypass(ParkedItem& item);
+    bool p3_hole_begin(ParkedItem& first);
+    void p3_tick();
     VkQueue present_vk_queue_ = VK_NULL_HANDLE; // dedicated present+copy queue owned exclusively by gfx_present
     uint32_t mem_queue_timeline_idx_ = 0;
     memory::Submitter submitter_;

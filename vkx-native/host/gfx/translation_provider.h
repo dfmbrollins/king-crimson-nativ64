@@ -490,6 +490,9 @@ struct alignas(8) TranslationFacts {
     bool ignore_overrides = false;
     // Split geometry (GFX_SPLIT_GEOMETRY, perf-frametime): xlat::Input::mesh_split (1 phase-1 compute, 2 copy-mesh).
     uint8_t mesh_split = 0;
+    // perf-frametime gate 67 (5B): a pixel program's override comes from GFX_NATIVE_PS_DIR's set first (the native pack
+    // pixel shaders a split draw's copy-mesh pairs with); part of the facts, so such translations are cached apart.
+    uint8_t native_ps = 0;
 
     bool operator==(const TranslationFacts&) const = default;
 };

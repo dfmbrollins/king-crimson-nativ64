@@ -45,6 +45,24 @@ std::set<uint64_t> g_pass_over;
 TranslatorConfig g_cfg; // register_translation_provider's; what provide() translates with
 
 gfx::ShaderOverrides g_overrides = gfx::load_builtin_shader_overrides();
+// perf-frametime gate 67 (5B): the native pack pixel shaders (GFX_NATIVE_PS_DIR), for translations with native_ps
+const gfx::ShaderOverrides& native_ps_overrides() {
+    static const gfx::ShaderOverrides set = [] {
+        const char* d = std::getenv("GFX_NATIVE_PS_DIR");
+        return d && *d ? gfx::load_shader_overrides(d, true) : gfx::ShaderOverrides{};
+    }();
+    return set;
+}
+// The override for `hash` under these facts: a native_ps translation looks in the native pixel set first.
+const gfx::ShaderOverride* override_for(uint64_t hash, const gfx::TranslationFacts& f) {
+    if (f.native_ps) {
+        const auto& n = native_ps_overrides();
+        if (const auto it = n.stages.find(hash); it != n.stages.end())
+            return &it->second;
+    }
+    const auto it = g_overrides.stages.find(hash);
+    return it == g_overrides.stages.end() ? nullptr : &it->second;
+}
 uint64_t provider_version(uint64_t external_ov);
 uint64_t g_base_provider_version = provider_version(0);
 uint64_t g_provider_version = g_base_provider_version;
@@ -421,8 +439,8 @@ bool populate_program_translation(uint64_t hash, const gfx::TranslationContext& 
     out.spirv = std::move(o.spirv);
     AppliedOverride ov;
     if (allow_overrides) {
-        if (const auto it = g_overrides.stages.find(hash); it != g_overrides.stages.end()) {
-            const gfx::ShaderOverride& entry = it->second;
+        if (const gfx::ShaderOverride* ovp = override_for(hash, ctx)) { // gate 67 (5B): native_ps first
+            const gfx::ShaderOverride& entry = *ovp;
             const bool batched = ctx.batched_compute_dispatch;
             const std::string& ov_path = batched ? entry.batched_path : entry.path;
             const std::string& ov_err = batched ? entry.batched_error : entry.error;
@@ -494,10 +512,10 @@ bool translate_lifted_override(uint64_t hash, const void* bytes, uint64_t size, 
                                gfx::ProgramTranslation& out, std::vector<xlat::LiteralSampler>& out_samplers, bool& ok,
                                bool& allow_fallback_override) {
     allow_fallback_override = true;
-    const auto it = g_overrides.stages.find(hash);
-    if (it == g_overrides.stages.end())
+    const gfx::ShaderOverride* ovp = override_for(hash, ctx); // gate 67 (5B): native_ps first
+    if (!ovp)
         return false;
-    const gfx::ShaderOverride& entry = it->second;
+    const gfx::ShaderOverride& entry = *ovp;
     const bool batched = ctx.batched_compute_dispatch;
     if (!(batched ? entry.batched_digest : entry.digest))
         return false;
@@ -603,17 +621,15 @@ ProvideCacheKey make_provide_cache_key(uint64_t hash, uint64_t size, const gfx::
         key_facts.xlat_fast_math = g_cfg.xlat_fast_math;
     uint64_t digest = 0;
     if (!ctx.ignore_overrides) {
-        const auto ov = g_overrides.stages.find(hash);
-        if (ov != g_overrides.stages.end()) {
+        if (const gfx::ShaderOverride* ov = override_for(hash, ctx)) { // gate 67 (5B): native_ps first
             if (ctx.batched_compute_dispatch) {
                 // Distinguish an overridden stage missing `.batched.spv` from an un-overridden stage (digest=0) so the
                 // cache never serves a stale stock batched translation across provider reloads.
-                digest =
-                    ov->second.batched_digest ? ov->second.batched_digest : (ov->second.digest ^ 0x4e4f424154434831ull);
+                digest = ov->batched_digest ? ov->batched_digest : (ov->digest ^ 0x4e4f424154434831ull);
                 if (!digest)
                     digest = 1;
             } else {
-                digest = ov->second.digest;
+                digest = ov->digest;
             }
         }
     }

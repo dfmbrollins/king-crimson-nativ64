@@ -236,10 +236,12 @@ struct SubmitBuffersState {
     struct SplitFork {
         uint32_t fork_at = 0, join_at = 0;
         VkCommandBuffer pre = VK_NULL_HANDLE;
+        bool mb = false; // gate 73: an M-b offload segment (the M-b queue; join_at UINT32_MAX = the batch's end)
+        uint64_t p3_signal = 0; // gate 79: signals the P3 DLSS timeline at this value; no join in this batch
     };
     std::vector<SplitFork> split_forks; // the batch being assembled
-    VkSemaphore split_sem[2]{};         // timelines: [0] graphics -> compute (fork), [1] compute -> graphics (join)
-    uint64_t split_sem_value[2]{};
+    VkSemaphore split_sem[3]{};         // timelines: [0] graphics -> compute (fork), [1] compute -> graphics (join),
+    uint64_t split_sem_value[3]{};      // [2] M-b queue -> graphics (gate 73: its own, as one queue signals it)
 };
 
 // Submit-worker FIFO queue, park/unpark coordination, and sequence tracking.

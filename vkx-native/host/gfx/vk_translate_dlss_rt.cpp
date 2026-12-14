@@ -81,6 +81,15 @@ void Translator::cmd_dlss_evaluate(const DlssEvaluateDesc& desc) {
     has_rt_or_dlss_ops_ = true;
     pgo_enabled_this_close_ = false;
     const uint32_t this_op = prepare_work_op(kCmdOpDlssEvaluate, true, classify_consumer(kCmdOpDlssEvaluate));
+    if (__builtin_expect(census::enabled(), 0)) { // gate 67: DLSS's inputs read, its output written (flag 16)
+        for (const Image* img : {desc.color, desc.depth, desc.motion_vectors, desc.exposure, desc.reactive})
+            if (img)
+                census_copy(nullptr, img, 0, 0, 0);
+        if (desc.output)
+            census_copy(desc.output, nullptr, 0, 0, 0);
+        if (census::Granule* g = census_granule())
+            g->flags |= 16u;
+    }
     emit_dlss_evaluate(desc);
     unbarriered_cs_unknown_ = true;
     if (__builtin_expect(nvperf_ranges_, 0))
@@ -94,6 +103,14 @@ void Translator::cmd_dlss_rr_capture(const DlssRrCaptureDesc& desc) {
     has_rt_or_dlss_ops_ = true;
     pgo_enabled_this_close_ = false;
     const uint32_t this_op = prepare_work_op(kCmdOpDlssRrCapture, true, classify_consumer(kCmdOpDlssRrCapture));
+    if (__builtin_expect(census::enabled(), 0)) { // gate 67: the RR capture reads its guides (flag 16)
+        for (const Image* img : {desc.gbuf0_albedo, desc.gbuf1_normal_rough, desc.gbuf2_specular, desc.depth,
+                                 desc.specular_hit_dist, desc.source})
+            if (img)
+                census_copy(nullptr, img, 0, 0, 0);
+        if (census::Granule* g = census_granule())
+            g->flags |= 16u;
+    }
     emit_dlss_rr_capture(desc);
     unbarriered_cs_unknown_ = true;
     if (__builtin_expect(nvperf_ranges_, 0))

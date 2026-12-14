@@ -1,4 +1,7 @@
 #include "gfx/vk_translate_internal.h"
+#include "gfx/ab_toggle.h"
+#include <atomic>
+#include <cstdio>
 
 namespace host::gfx {
 
@@ -842,6 +845,60 @@ void Translator::cmd_set_render_pass_id(uint16_t pass_id) {
         return;
     flush_cs_run_if_active();
     cur_pass_id_ = pass_id;
+    if (__builtin_expect(mb_enabled(), 0)) // gate 73
+        mb_pass_changed();
+}
+
+// ---- M-b Phase 2a (perf-frametime gate 73): cross-list segment offload, recording side ----
+// A planned pass's dispatches go into their own compute-family segment (mb_offload), forked onto the M-b queue at
+// submission; the first segment of a planned join pass carries mb_join. Each segment starts with its own entry
+// dependency (begin_segment_work), so the queue-0 segment after an offload and the offload segment itself are both
+// self-contained; the fork / join semaphores cover queue 0 <-> M-b queue. Any work op inside an offload pass other
+// than a dispatch ends the offload with an immediate join (fail closed).
+void Translator::mb_end_offload(bool join_now) {
+    split_segment(true); // the next segment: graphics family again
+    mb_off_ = false;
+    if (join_now)
+        rec_->segments.back().mb_join = true;
+}
+void Translator::mb_pass_changed() {
+    if (!rec_ || rec_->compute_family)
+        return;
+    const MbPlan& plan = mb_plan();
+    if (mb_off_ && !plan.is_offload(cur_pass_id_))
+        mb_end_offload(false);
+    if (!mb_off_ && plan.is_join(cur_pass_id_) && mb_on(rec_->closed_frame) && !rec_->segments.back().mb_join) {
+        if (cb_open_ || seg_has_work_)
+            split_segment(true);
+        rec_->segments.back().mb_join = true;
+    }
+}
+void Translator::mb_pre_op(CmdOp op) {
+    if (!rec_ || rec_->compute_family)
+        return; // the game's own compute lists already run on the compute queues
+    const MbPlan& plan = mb_plan();
+    if (mb_off_) {
+        if (op != CmdOp::Dispatch || !plan.is_offload(cur_pass_id_)) {
+            mb_end_offload(true); // fail closed: queue 0 waits for the offload before this op
+            static std::atomic<uint32_t> n{0};
+            if (n.fetch_add(1, std::memory_order_relaxed) < 16)
+                std::fprintf(stderr, "[gfx] M-b: fail closed in pass %u at op %u (frame %llu): immediate join\n",
+                             unsigned(cur_pass_id_), unsigned(op), static_cast<unsigned long long>(rec_->closed_frame));
+        }
+        return;
+    }
+    if (op == CmdOp::Dispatch && plan.is_offload(cur_pass_id_) && mb_on(rec_->closed_frame) && ctx_.dedicated_compute() &&
+        ctx_.mb_queue() != VK_NULL_HANDLE) {
+        split_segment(false); // a new segment, recorded into a compute-family command buffer
+        compute_family_ = true;
+        rec_->segments.back().compute_family = true;
+        rec_->segments.back().mb_offload = true;
+        mb_off_ = true;
+    } else if (plan.is_join(cur_pass_id_) && mb_on(rec_->closed_frame) && !rec_->segments.back().mb_join) {
+        if (cb_open_ || seg_has_work_)
+            split_segment(true);
+        rec_->segments.back().mb_join = true;
+    }
 }
 
 void Translator::cmd_image_barrier(const CmdImageBarrier& b) {

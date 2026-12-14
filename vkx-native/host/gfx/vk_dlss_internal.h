@@ -54,9 +54,34 @@ void derive_fg_camera_matrices(const FgCameraMatrixInput& cur, const FgCameraMat
                                float fallback_fov_y, float fallback_aspect, float fallback_near, float fallback_far,
                                bool depth_inverted, FgDerivedCameraMatrices& out) noexcept;
 
+// gate 77 (GFX_MB_P3): set while recording a DLSS evaluate for the compute queue: graphics-only stages and accesses are
+// stripped (their producers ran on queue 0 before the fork, which the fork's semaphore covers)
+inline thread_local bool tl_dlss_compute_queue = false;
+// gate 79 (GFX_P3_HOLE): the FG/NR depth capture copies from this snapshot of the DLSS depth input instead (the
+// evaluate's own depth input is redirected to it in its eval params)
+inline thread_local VkImage tl_p3_depth_src = VK_NULL_HANDLE;
+inline void dlss_compute_masks(VkPipelineStageFlags2& s, VkAccessFlags2& a) noexcept {
+    constexpr VkPipelineStageFlags2 keep = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                                           VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
+                                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    constexpr VkAccessFlags2 drop = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+                                    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT;
+    s &= keep;
+    a &= ~drop;
+    if (!s) {
+        s = VK_PIPELINE_STAGE_2_NONE;
+        a = 0;
+    }
+}
 inline void fill_dlss_image_barrier(VkImageMemoryBarrier2& b, VkImage img, VkImageAspectFlags asp, VkImageLayout layout,
                                     VkPipelineStageFlags2 src_s, VkAccessFlags2 src_a, VkPipelineStageFlags2 dst_s,
                                     VkAccessFlags2 dst_a) noexcept {
+    if (__builtin_expect(tl_dlss_compute_queue, 0)) {
+        dlss_compute_masks(src_s, src_a);
+        dlss_compute_masks(dst_s, dst_a);
+    }
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     b.srcStageMask = src_s;
     b.srcAccessMask = src_a;

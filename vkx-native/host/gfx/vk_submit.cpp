@@ -1,3 +1,4 @@
+#include "gfx/ab_toggle.h"
 #include "diag/diag.h"
 #include <fcntl.h>
 #include <time.h>
@@ -1073,8 +1074,11 @@ void VkDeviceContext::publish_frame_flag(uint64_t cell_va, uint64_t generation) 
         } else {
             // Empty vkQueueSubmit2 on q0 (NEVER vkSignalSemaphore) preserves Vulkan's Host Write Ordering Guarantees
             // for all prior FlushRangeE host commits before any waiting list runs on any queue.
+            // gate 77 (GFX_MB_P3): the frame flag's signal from its own idle compute queue: still a queue submission
+            // (host write ordering kept), no longer queued behind the previous frame's queue-0 work
+            const bool p3 = flag_queue_ != VK_NULL_HANDLE && mb_p3_on(frame_number());
             memory::Submitter::SubmitJob job{
-                queues_[0],
+                p3 ? flag_queue_ : queues_[0],
                 {},
                 {},
                 {sig},

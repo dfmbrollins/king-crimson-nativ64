@@ -1,5 +1,6 @@
 #include "diag/diag.h"
 #include "diag/game_phases.h"
+#include "gfx/ab_toggle.h"
 #include "gfx/d3d12_xs_internal.h"
 #include "gfx/hitch_report.h"
 #include "gfx/pipeline_capture.h"
@@ -374,6 +375,38 @@ GFX_MS_ABI void queue_execute_lists(XsCommandQueue* self, uint32_t count, XsComm
 #endif
     ctx.sync_barrier_census_into_submit_stats();
     VkResult failure = VK_SUCCESS;
+    if (__builtin_expect(self->lane == 0 && n > 1 && p3_hole_enabled(), 0) && mb_p3_on(ctx.frame_number())) {
+        // gate 79 (GFX_P3_HOLE): frame N's hoistable tail lists (GFX_P3_HOIST) go first, in their own execution, so
+        // they can run ahead of the DLSS evaluate while the rest of the tail is held
+        const uint64_t* hm = p3_hoist_mask();
+        Recording* hoist[256];
+        Recording* rest[256];
+        uint32_t nh = 0, nr = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            bool any = false, within = true;
+            for (const auto& seg : recs[i]->segments) {
+                if (seg.has_unknown_pass) {
+                    within = false;
+                    break;
+                }
+                for (int w = 0; w < 4; ++w) {
+                    within &= (seg.pass_mask[w] & ~hm[w]) == 0;
+                    any |= seg.pass_mask[w] != 0;
+                }
+            }
+            if (i > 0 && any && within)
+                hoist[nh++] = recs[i];
+            else
+                rest[nr++] = recs[i];
+        }
+        if (nh && nr) {
+            if (!ctx.execute(hoist, nh, &failure, VK_NULL_HANDLE, nullptr, self->lane, nullptr))
+                stopf(CALLER, "ExecuteCommandLists: vkQueueSubmit2 failed (%d); the queue call cannot report it",
+                      int(failure));
+            std::memcpy(recs, rest, nr * sizeof(Recording*));
+            n = nr;
+        }
+    }
     if (!ctx.execute(recs, n, &failure, VK_NULL_HANDLE, nullptr, self->lane, track ? &ticket : nullptr))
         stopf(CALLER, "ExecuteCommandLists: vkQueueSubmit2 failed (%d); the queue call cannot report it", int(failure));
     const uint64_t t_enq1 = track ? xs_mono_ns() : 0;

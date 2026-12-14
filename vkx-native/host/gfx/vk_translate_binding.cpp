@@ -277,6 +277,8 @@ void Translator::launch_dispatch_impl(const CmdDraw* c, const DispatchShape& sha
             last_pipe_mode_ = CapturePipeMode::Generic;
         const VkPipeline eff_pipe = has_groups ? select_effective_pipeline(true, pipe, allow_pgo) : pipe;
         bind_guest_pipeline(true, eff_pipe);
+        if (__builtin_expect(census::enabled(), 0) && has_groups)
+            census_dispatch(); // perf-frametime gate 67
     }
     if (has_groups) {
         record_pool_desc_scan(true, "Dispatch");
@@ -303,6 +305,8 @@ void Translator::launch_dispatch_impl(const CmdDraw* c, const DispatchShape& sha
 }
 
 bool Translator::try_hold_compute_dispatch(const CmdDraw* c, const DispatchShape& shape) {
+    if (__builtin_expect(census::enabled(), 0)) // gate 67: every dispatch alone (its own census variant)
+        return false;
     auto reject = [&](VkDeviceContext::ComputeInstancingReject why) noexcept {
         note_cs_reject(why);
         return false;
@@ -519,6 +523,8 @@ bool Translator::try_hold_compute_dispatch(const CmdDraw* c, const DispatchShape
 
 bool Translator::try_hold_indirect_dispatch(const CmdExecuteIndirect* c, uint32_t stride,
                                             const PreResolvedIndirectSpans* pre) {
+    if (__builtin_expect(census::enabled(), 0)) // gate 67: every dispatch alone (its own census variant)
+        return false;
     constexpr uint32_t kMaxIndirectInstancesPerRun = 256u; // matches indirect_batch_prep.comp local_size_x
     static_assert(kMaxIndirectInstancesPerRun <= batched_cs::kMaxInstancesPerRun);
     if (c->count_address != 0 || c->max_count != 1u || stride < 12u || sentinel_on_)

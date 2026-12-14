@@ -29,9 +29,23 @@
 #include "gfx/vk_resources.h"
 
 namespace host::gfx {
+namespace census {
+struct RecCensus;
+}
 
 inline constexpr uint32_t kVkMaxQueues = 5;
 inline constexpr uint32_t kVkLogicalLanes = 5; // 0: direct/copy, 1..4: async compute 0..3
+// gate 79 (GFX_P3_HOLE): the DLSS depth input's VkImage (0: none), set on gfx_submit, read by the translator
+inline std::atomic<uint64_t> g_p3_depth_image{0};
+// gate 79: the DLSS evaluate's other images (colour, motion vectors, output, exposure, reactive): a frame N+1 list that
+// renders into or clears one ends the hole (it would race the evaluate)
+inline std::atomic<uint64_t> g_p3_guard_images[5]{};
+inline bool p3_is_guard_image(uint64_t img) noexcept {
+    for (const auto& g : g_p3_guard_images)
+        if (img && g.load(std::memory_order_relaxed) == img)
+            return true;
+    return false;
+}
 
 struct Recording;
 struct NvPerfRangeMeta;
@@ -402,6 +416,10 @@ struct Recording {
         std::vector<FaultHistory::DeviceUse> buffer_uses; // populated only when detailed fault tracing is enabled
         uint32_t diag_rec_id = 0;                         // owning recording id for per-segment last-use stamping
         bool compute_family = false;
+        // M-b Phase 2a (perf-frametime gate 73): an offload segment (a planned compute-only pass, compute family,
+        // forked onto the M-b queue) / the first segment queue 0 joins pending offloads before
+        bool mb_offload = false;
+        bool mb_join = false;
         // Native RT ops admitted in queue submission order immediately after `cmd`. They are not recorded at the call
         // (DESIGN.md §4) because RtManager's guest-VA -> AS maps, the BLAS snapshot a TLAS's instance patch reads,
         // overlap eviction and TLAS slot writes change in submission order, which Close() order does not follow
@@ -574,6 +592,31 @@ struct Recording {
     // on reset/destroy (including abandoned unsubmitted recordings) the vector is cleared without calling
     // `complete_to_host()`.
     std::vector<std::shared_ptr<memory::CopyBackLease>> copy_backs;
+    // gate 79 (GFX_P3_HOLE): this list's ClearDepthStencilView calls on, and depth-attachment writes to, the P3 depth
+    // image (the DLSS depth input; g_p3_depth_image)
+    struct P3DsvClear {
+        uint8_t flags = 0;
+        uint8_t stencil = 0;
+        uint16_t nrects = 0;
+        float depth = 0.0f;
+        uint16_t base_mip = 0, mip_count = 0, base_layer = 0, layer_count = 0;
+    };
+    // gate 79 (p3h7): recorded for every list, whatever image: render targets drawn into or cleared, depth-stencil
+    // attachments bound writable, and ClearDepthStencilView calls (with their image)
+    std::vector<uint64_t> p3_rt_images, p3_ds_written;
+    std::vector<std::pair<uint64_t, P3DsvClear>> p3_dsv_clears;
+    static void p3_note(std::vector<uint64_t>& v, uint64_t img) {
+        if (!img || (!v.empty() && v.back() == UINT64_MAX))
+            return;
+        if (v.size() >= 64) { // overflow: from here on, any image (UINT64_MAX matches everything in the P3 checks)
+            v.push_back(UINT64_MAX);
+            return;
+        }
+        for (uint64_t x : v)
+            if (x == img)
+                return;
+        v.push_back(img);
+    }
     // DLSS-FG HUD-less captures recorded into this list at Close() time; validated against writer frontiers and
     // committed into `fg_hudless_valid_` at submit time (vk_submit_batch.cpp) in strict GPU submission order so
     // parallel subrender Close() ordering never races with preceding PostFX submissions or PresentX.
@@ -653,6 +696,7 @@ struct Recording {
     // Checking-mode render sanity sentinel DLSS input capture slot (`UINT32_MAX`: none; released in reset_recording).
     uint32_t sanity_dlss_slot = UINT32_MAX;
     uint32_t diag_rec_id = 0; // monotonic recording id for NV checkpoint attribution
+    std::shared_ptr<census::RecCensus> census; // perf-frametime gate 67: access census of this recording (GFX_CENSUS)
     uint32_t breadcrumb_slot =
         UINT32_MAX;             // its slot in the device's breadcrumbs (VkDeviceContext::take_breadcrumb_slot)
     bool has_witnesses = false; // true when DescriptorHeapStore holds submit-time witnesses for this recording

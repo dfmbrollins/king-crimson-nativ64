@@ -1,3 +1,4 @@
+#include "gfx/ab_toggle.h"
 #include <fcntl.h>
 #include <time.h>
 
@@ -86,7 +87,9 @@ void VkDeviceContext::submit_worker_loop() {
                         const uint64_t deadline = (earliest_since != UINT64_MAX && earliest_since <= UINT64_MAX - limit)
                                                       ? earliest_since + limit
                                                       : now + limit;
-                        const uint64_t wait_ns = (deadline > now) ? (deadline - now) : 0ull;
+                        uint64_t wait_ns = (deadline > now) ? (deadline - now) : 0ull;
+                        if (p3_.hold && wait_ns > 200'000ull)
+                            wait_ns = 200'000ull; // gate 79: the hold's release checks
                         if (wait_ns > 0) {
                             submit_q_.cv.wait_for(lock, std::chrono::nanoseconds(wait_ns), [&] {
                                 return !submit_q_.queue.empty() || submit_q_.worker_paused_for_test ||
@@ -191,6 +194,8 @@ void VkDeviceContext::submit_worker_loop() {
             }
             if (have_op)
                 process_submit_op(op);
+            if (__builtin_expect(p3_.hold || p3_.has_stash, 0))
+                p3_tick(); // gate 79
             const bool single_q = (vk_queue_count_ <= 1u);
             if (submit_q_.parked_lanes.load(std::memory_order_acquire) > 0) {
                 if (device_lost_.load(std::memory_order_acquire)) {
@@ -661,6 +666,8 @@ void VkDeviceContext::try_unpark_lanes() {
     while (progress && !device_lost_.load(std::memory_order_acquire)) {
         progress = false;
         for (uint32_t lane = 0; lane < kLogicalLanes; ++lane) {
+            if (lane == 0 && (p3_.hold || p3_.has_stash))
+                continue; // gate 79: the held tail waits for its release; a pending join for p3_tick
             while (!lane_park_.parked[lane].empty()) {
                 ParkedItem& front = lane_park_.parked[lane].front();
                 const uint32_t old_r = front.rec_idx, old_s = front.seg_idx;
@@ -682,6 +689,8 @@ void VkDeviceContext::try_unpark_lanes() {
                 }
                 lane_park_.parked[lane].pop_front();
                 progress = true;
+                if (__builtin_expect(lane == 0 && p3_.has_stash && !p3_.hold, 0))
+                    p3_join_now(VK_NULL_HANDLE); // gate 79: a deferred-join DLSS batch left the queue here: join now
                 if (lane_park_.parked[lane].empty()) {
                     lane_unparked(lane);
                     submit_q_.parked_lanes.fetch_and(~(1u << lane), std::memory_order_acq_rel);
@@ -701,7 +710,7 @@ void VkDeviceContext::check_parked_timeouts() {
     const uint64_t now = now_monotonic_ns();
     const uint64_t limit = memory::gpu_wait_limit_ns();
     for (uint32_t lane = 0; lane < kLogicalLanes; ++lane) {
-        if (lane_park_.parked[lane].empty())
+        if (lane_park_.parked[lane].empty() || (lane == 0 && p3_.hold))
             continue;
         if (now - lane_park_.parked_since_ns[lane] <= limit)
             continue;
@@ -724,6 +733,307 @@ void VkDeviceContext::check_parked_timeouts() {
                       static_cast<unsigned long long>(cell_va), static_cast<unsigned long long>(datum),
                       static_cast<unsigned long long>(actual));
         stop_loudly(buf, 0);
+    }
+}
+
+
+// gate 79 (GFX_P3_HOLE): Full Phase 3, worker side (see P3Hole in vk_backend.h)
+namespace {
+bool p3_item_has_pass(const vk_detail::ParkedItem& it, uint32_t p) {
+    if (p >= 256)
+        return false;
+    for (const Recording* rec : it.recs)
+        for (const auto& seg : rec->segments)
+            if ((seg.pass_mask[p >> 6] >> (p & 63)) & 1ull)
+                return true;
+    return false;
+}
+bool p3_item_within(const vk_detail::ParkedItem& it, const uint64_t* m) {
+    bool any = false;
+    for (const Recording* rec : it.recs)
+        for (const auto& seg : rec->segments) {
+            if (seg.has_unknown_pass)
+                return false;
+            for (int i = 0; i < 4; ++i) {
+                if (seg.pass_mask[i] & ~m[i])
+                    return false;
+                any |= seg.pass_mask[i] != 0;
+            }
+        }
+    return any;
+}
+template <class Ring> void p3_free_cb(Ring& ring, VkCommandBuffer& cb) {
+    for (auto& r : ring)
+        if (r.cb == cb) {
+            r.tag = 0;
+            r.kind = 0;
+        }
+    cb = VK_NULL_HANDLE;
+}
+enum P3Release : uint32_t { kRelStop = 0, kRelTimeout, kRelStarve, kRelNonExec, kRelPark, kRelVerify, kRelLimit, kRelStop2 };
+} // namespace
+
+// The first frame N+1 list is about to enter the hole: check the held tail's use of the depth image (tracked at
+// record time) and apply its ClearDepthStencilView calls on it ahead of the hole, as frame N+1 would see them.
+bool VkDeviceContext::p3_hole_begin(ParkedItem& first) {
+    std::vector<Recording::P3DsvClear> clears;
+    const uint64_t dimg = reinterpret_cast<uint64_t>(p3_.depth);
+    for (const ParkedItem& p : lane_park_.parked[0]) {
+        if (p.kind != ParkedItem::Kind::Execute)
+            continue;
+        for (size_t ri = p.rec_idx; ri < p.recs.size(); ++ri) {
+            const Recording* rec = p.recs[ri];
+            for (uint64_t w : rec->p3_ds_written)
+                if (w == dimg || w == UINT64_MAX) {
+                    p3_.verify_why = 2; // the tail draws into it
+                    return false;
+                }
+            for (const auto& [cimg, c] : rec->p3_dsv_clears) {
+                if (cimg != dimg)
+                    continue;
+                if (c.nrects != 0 || c.base_mip != 0 || c.base_layer != 0 || c.mip_count > 1 || c.layer_count > 1) {
+                    p3_.verify_why = 3;
+                    return false;
+                }
+                clears.push_back(c);
+            }
+        }
+    }
+    VkCommandBuffer pre = VK_NULL_HANDLE;
+    p3_.cb_restore = p3_take_cb();
+    p3_.cb_post = p3_take_cb();
+    if (!clears.empty())
+        pre = p3_take_cb();
+    if (!p3_.cb_restore || !p3_.cb_post || (!clears.empty() && !pre)) {
+        p3_.verify_why = 4;
+        p3_free_cb(p3_.ring, p3_.cb_restore);
+        p3_free_cb(p3_.ring, p3_.cb_post);
+        if (pre)
+            p3_free_cb(p3_.ring, pre);
+        return false;
+    }
+    if (pre) {
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(pre, &bi);
+        p3_full_barrier(pre);
+        p3_ts(pre, 2, false);
+        for (const auto& c : clears) {
+            VkImageAspectFlags a = 0;
+            if ((c.flags & 1u) && (p3_.depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT))
+                a |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if ((c.flags & 2u) && (p3_.depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT))
+                a |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (!a)
+                continue;
+            const VkClearDepthStencilValue v{c.depth, c.stencil};
+            const VkImageSubresourceRange r{a, 0, 1, 0, 1};
+            vkCmdClearDepthStencilImage(pre, p3_.depth, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+            p3_full_barrier(pre);
+        }
+        p3_ts(pre, 2, true);
+        vkEndCommandBuffer(pre);
+        first.p3_pre_cb = pre;
+    }
+    p3_.hole_started = true;
+    ++p3_.n_holes;
+    return true;
+}
+
+// 0: hold it (the caller parks it behind the tail); 1: submitted past the tail; 2: the hold was released (the caller
+// queues it as usual, behind the released tail)
+int VkDeviceContext::p3_try_bypass(ParkedItem& item) {
+    {
+        uint64_t m[4]{};
+        for (const Recording* rec : item.recs)
+            for (const auto& seg : rec->segments)
+                for (int i = 0; i < 4; ++i)
+                    m[i] |= seg.pass_mask[i];
+        int n = 0, k = 0;
+        for (uint32_t p = 0; p < 256 && k < 8; ++p)
+            if ((m[p >> 6] >> (p & 63)) & 1ull) {
+                n += std::snprintf(p3_.last_passes + n, sizeof p3_.last_passes - n, "%s%u", k ? "," : "", p);
+                ++k;
+            }
+        if (!k)
+            std::snprintf(p3_.last_passes, sizeof p3_.last_passes, "-");
+    }
+    const bool hoist = !p3_.seen_present && p3_item_within(item, p3_hoist_mask());
+    if (!hoist && !p3_.seen_present)
+        return 0;
+    if (!hoist) {
+        // the hole ends at the first frame N+1 list that renders into an image the evaluate uses, or that was recorded
+        // before the P3 tracking began (GFX_P3_STOP: also at a pass id; 0, the default, disables that)
+        bool guard = false;
+        for (const Recording* rec : item.recs)
+            for (uint64_t img : rec->p3_rt_images)
+                if (img == UINT64_MAX || p3_is_guard_image(img))
+                    guard = true;
+        if (guard || (p3_stop_pass() && p3_item_has_pass(item, p3_stop_pass()))) {
+            p3_release(kRelStop);
+            return 2;
+        }
+        if (p3_.hole_items >= p3_max_items()) {
+            p3_release(kRelLimit);
+            return 2;
+        }
+        if (!p3_.hole_started && !p3_hole_begin(item)) {
+            p3_release(kRelVerify);
+            return 2;
+        }
+    }
+    item.p3_bypass = true;
+    bool ok = false;
+    {
+        ImageReaper::SubmitBusyGuard reaper_guard(image_reaper_);
+        ok = try_submit_item(item, /*allow_park=*/false);
+    }
+    if (ok) {
+        if (hoist) {
+            ++p3_.hoisted;
+            ++p3_.n_hoisted;
+        } else {
+            ++p3_.hole_items;
+            ++p3_.n_items;
+        }
+        return 1;
+    }
+    item.p3_bypass = false; // its rest runs behind the tail
+    p3_release(kRelPark);
+    return 2;
+}
+
+void VkDeviceContext::p3_release(uint32_t reason) {
+    if (!p3_.hold)
+        return;
+    p3_.hold = false;
+    ++p3_.n_rel[std::min<uint32_t>(reason, 7u)];
+    p3_.hole_us_sum += (now_monotonic_ns() - p3_.hold_t0) / 1000u;
+    auto& parked = lane_park_.parked[0];
+    ParkedItem* last_exec = nullptr;
+    for (ParkedItem& p : parked) {
+        p.p3_dlss_rest = false;
+        if (p.kind == ParkedItem::Kind::Execute)
+            last_exec = &p;
+    }
+    VkCommandBuffer restore = VK_NULL_HANDLE;
+    if (p3_.hole_started && last_exec && p3_.cb_restore && p3_.cb_post) {
+        // the tail sees frame N's depth (the snapshot); frame N+1's comes back after the tail's last list
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        restore = p3_.cb_restore;
+        vkBeginCommandBuffer(restore, &bi);
+        p3_full_barrier(restore);
+        p3_ts(restore, 3, false);
+        VkImageCopy r{};
+        r.srcSubresource = r.dstSubresource = {p3_.depth_aspects, 0, 0, 1};
+        r.extent = {p3_.depth_w, p3_.depth_h, 1};
+        vkCmdCopyImage(restore, p3_.depth, VK_IMAGE_LAYOUT_GENERAL, p3_.n1->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        p3_full_barrier(restore);
+        vkCmdCopyImage(restore, p3_.snap->image, VK_IMAGE_LAYOUT_GENERAL, p3_.depth, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        p3_full_barrier(restore);
+        p3_ts(restore, 3, true);
+        vkEndCommandBuffer(restore);
+        VkCommandBuffer post = p3_.cb_post;
+        vkBeginCommandBuffer(post, &bi);
+        p3_full_barrier(post);
+        p3_ts(post, 4, false);
+        vkCmdCopyImage(post, p3_.n1->image, VK_IMAGE_LAYOUT_GENERAL, p3_.depth, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        p3_full_barrier(post);
+        p3_ts(post, 4, true);
+        vkEndCommandBuffer(post);
+        last_exec->p3_post_cb = post;
+        p3_.cb_restore = p3_.cb_post = VK_NULL_HANDLE;
+        ++p3_.n_restores;
+    } else {
+        p3_free_cb(p3_.ring, p3_.cb_restore);
+        p3_free_cb(p3_.ring, p3_.cb_post);
+    }
+    p3_join_now(restore);
+    if (!parked.empty()) {
+        lane_park_.parked_since_ns[0] = now_monotonic_ns();
+        submit_q_.parked_lanes.fetch_or(1u, std::memory_order_acq_rel);
+    } else {
+        submit_q_.parked_lanes.fetch_and(~1u, std::memory_order_acq_rel);
+        submit_q_.space_cv.notify_all();
+        submit_q_.drained_cv.notify_all();
+    }
+    if (p3_.n_holds <= 40u) {
+        static const char* const kWhy[8] = {"stop", "timeout", "starve", "non-exec", "park", "verify", "limit", "dlss-done"};
+        std::fprintf(stderr,
+                     "[gfx] P3: hold %llu released (%s): %u hole lists, %u hoisted, %zu held, present %d, %llu us; "
+                     "last list passes %s; verify %u\n",
+                     (unsigned long long)p3_.n_holds, kWhy[std::min<uint32_t>(reason, 7u)], p3_.hole_items,
+                     p3_.hoisted, parked.size(), int(p3_.seen_present),
+                     (unsigned long long)((now_monotonic_ns() - p3_.hold_t0) / 1000u), p3_.last_passes,
+                     p3_.verify_why);
+    }
+    if (p3_.n_holds % 250u == 1u) {
+        std::fprintf(stderr,
+                     "[gfx] P3: holds %llu holes %llu (avg %.2f lists, %.2f hoisted, %.0f us held) restores %llu "
+                     "snapshot refusals %llu | releases: stop %llu timeout %llu starve %llu non-exec %llu park %llu "
+                     "verify %llu limit %llu dlss-done %llu\n",
+                     (unsigned long long)p3_.n_holds, (unsigned long long)p3_.n_holes,
+                     p3_.n_holes ? double(p3_.n_items) / double(p3_.n_holes) : 0.0,
+                     p3_.n_holds ? double(p3_.n_hoisted) / double(p3_.n_holds) : 0.0,
+                     p3_.n_holds ? double(p3_.hole_us_sum) / double(p3_.n_holds) : 0.0,
+                     (unsigned long long)p3_.n_restores, (unsigned long long)p3_.n_snap_refused,
+                     (unsigned long long)p3_.n_rel[kRelStop], (unsigned long long)p3_.n_rel[kRelTimeout],
+                     (unsigned long long)p3_.n_rel[kRelStarve], (unsigned long long)p3_.n_rel[kRelNonExec],
+                     (unsigned long long)p3_.n_rel[kRelPark], (unsigned long long)p3_.n_rel[kRelVerify],
+                     (unsigned long long)p3_.n_rel[kRelLimit], (unsigned long long)p3_.n_rel[kRelStop2]);
+        std::fprintf(stderr, "[gfx] P3: GPU copy time (us avg): snapshot %.1f (%llu) pre-clear %.1f (%llu) restore %.1f "
+                             "(%llu) copy-back %.1f (%llu)\n",
+                     p3_.copy_n[1] ? p3_.copy_ns[1] / 1e3 / p3_.copy_n[1] : 0.0, (unsigned long long)p3_.copy_n[1],
+                     p3_.copy_n[2] ? p3_.copy_ns[2] / 1e3 / p3_.copy_n[2] : 0.0, (unsigned long long)p3_.copy_n[2],
+                     p3_.copy_n[3] ? p3_.copy_ns[3] / 1e3 / p3_.copy_n[3] : 0.0, (unsigned long long)p3_.copy_n[3],
+                     p3_.copy_n[4] ? p3_.copy_ns[4] / 1e3 / p3_.copy_n[4] : 0.0, (unsigned long long)p3_.copy_n[4]);
+    }
+}
+
+// Each worker turn: start a hold after a deferred-join DLSS batch, end one that has run its course, and post the
+// join of a deferred fork that no hold covers.
+void VkDeviceContext::p3_tick() {
+    if (device_lost_.load(std::memory_order_acquire)) {
+        p3_.hold = false;
+        return;
+    }
+    if (p3_.hold) {
+        const uint64_t now = now_monotonic_ns();
+        if (submit_q_.stop_worker.load(std::memory_order_acquire) || now - p3_.hold_t0 > p3_hold_max_ns()) {
+            p3_release(kRelTimeout);
+        } else {
+            // queue 0 has run everything posted and the evaluate is done (or no frame N+1 list came): stop holding
+            uint64_t q0 = 0, dl = 0;
+            (void)vkGetSemaphoreCounterValue(device_, timelines_[0], &q0);
+            (void)vkGetSemaphoreCounterValue(device_, p3_.sem, &dl);
+            if (dl >= p3_.join_value)
+                p3_release(kRelStop2); // the evaluate is done on the GPU: the tail goes now
+            else if (q0 >= q_submitted_[0].load(std::memory_order_acquire) && p3_.hole_items == 0)
+                p3_release(kRelStarve);
+        }
+        return;
+    }
+    if (p3_.has_stash) {
+        auto& pk = lane_park_.parked[0];
+        if ((pk.empty() || (pk.front().kind == ParkedItem::Kind::Execute && pk.front().p3_dlss_rest)) &&
+            !device_lost_.load(std::memory_order_acquire)) {
+            p3_.hold = true;
+            p3_.seen_present = false;
+            p3_.hole_started = false;
+            p3_.verify_why = 0;
+            std::snprintf(p3_.last_passes, sizeof p3_.last_passes, "-");
+            for (const ParkedItem& p : pk)
+                if (p.kind == ParkedItem::Kind::Present)
+                    p3_.seen_present = true;
+            p3_.hole_items = 0;
+            p3_.hoisted = 0;
+            p3_.hold_t0 = now_monotonic_ns();
+            ++p3_.n_holds;
+            submit_q_.parked_lanes.fetch_or(1u, std::memory_order_acq_rel); // drains wait for the held tail
+        } else {
+            p3_join_now(VK_NULL_HANDLE);
+        }
     }
 }
 
@@ -825,7 +1135,7 @@ void VkDeviceContext::process_submit_op(SubmitOp& op) {
         submit_buffer_nulls_fixup_on_worker();
         break;
     case SubmitOp::Kind::Signal:
-        if (!lane_park_.parked[op.lane].empty()) {
+        if (!lane_park_.parked[op.lane].empty() || (op.lane == 0 && p3_.hold)) { // gate 79: behind the held tail
             ParkedItem p;
             p.kind = ParkedItem::Kind::Signal;
             p.lane = op.lane;
@@ -843,7 +1153,9 @@ void VkDeviceContext::process_submit_op(SubmitOp& op) {
         process_execute_op(op);
         break;
     case SubmitOp::Kind::Present:
-        if (!lane_park_.parked[0].empty()) {
+        if (p3_.hold)
+            p3_.seen_present = true; // gate 79: frame N+1's lists follow
+        if (!lane_park_.parked[0].empty() || p3_.hold) {
             ParkedItem p;
             p.kind = ParkedItem::Kind::Present;
             p.lane = 0;
@@ -911,6 +1223,16 @@ void VkDeviceContext::process_execute_op(SubmitOp& op) {
     item.has_gate_wait = op.has_gate_wait;
     item.gate_wait = op.gate_wait;
 
+    if (__builtin_expect(item.lane == 0 && p3_.hold, 0)) { // gate 79
+        const int r = p3_try_bypass(item);
+        if (r == 1)
+            return;
+        if (r == 0) {
+            register_parked_pending_writer(item);
+            lane_park_.parked[0].push_back(std::move(item));
+            return;
+        }
+    }
     if (!lane_park_.parked[item.lane].empty()) {
         register_parked_pending_writer(item);
         lane_park_.parked[item.lane].push_back(std::move(item));
@@ -1071,12 +1393,18 @@ VkResult VkDeviceContext::submit_family_batch(uint32_t home, VkSubmitInfo2 batch
 // value); each prologue runs on the other queue between the two. Other-family runs (`away`) keep their linear
 // bridge, as submit_family_batch's. The batch's own waits go with its first submission, its signals with its last.
 VkResult VkDeviceContext::submit_split_forks(uint32_t home, VkSubmitInfo2 batch, const std::vector<BufferRun>& away,
-                                             const std::vector<vk_detail::SubmitBuffersState::SplitFork>& forks) {
-    if (forks.empty() || home != 0 || !dedicated_compute())
+                                             const std::vector<vk_detail::SubmitBuffersState::SplitFork>& forks_in) {
+    if (forks_in.empty() || home != 0 || !dedicated_compute())
         return submit_family_batch(home, batch, away);
+    // gate 73: an M-b fork no join marker met joins at the batch's end (before its completion signal, so its
+    // recording never retires while the M-b queue still runs it)
+    std::vector<vk_detail::SubmitBuffersState::SplitFork> forks = forks_in;
+    for (auto& f : forks)
+        if (f.join_at == UINT32_MAX || f.join_at > batch.commandBufferInfoCount)
+            f.join_at = batch.commandBufferInfoCount;
     check_batch_waits(home, batch);
     auto& sb = submit_bufs_;
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 3; ++i)
         if (!sb.split_sem[i]) {
             VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
             ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -1094,7 +1422,8 @@ VkResult VkDeviceContext::submit_split_forks(uint32_t home, VkSubmitInfo2 batch,
     std::vector<Ev> evs;
     for (uint32_t k = 0; k < forks.size(); ++k) {
         evs.push_back({forks[k].fork_at, 0, k});
-        evs.push_back({forks[k].join_at, 1, k});
+        if (!forks[k].p3_signal) // gate 79: a P3 fork joins later (p3_join_now)
+            evs.push_back({forks[k].join_at, 1, k});
     }
     for (uint32_t k = 0; k < away.size(); ++k)
         evs.push_back({away[k].first, 2, k});
@@ -1119,7 +1448,7 @@ VkResult VkDeviceContext::submit_split_forks(uint32_t home, VkSubmitInfo2 batch,
         return r;
     };
     auto submit_other = [&](const VkCommandBufferSubmitInfo* cbs, uint32_t n, const VkSemaphoreSubmitInfo& wait,
-                            const VkSemaphoreSubmitInfo& sig) {
+                            const VkSemaphoreSubmitInfo& sig, bool mb = false) {
         VkSubmitInfo2 o{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
         o.waitSemaphoreInfoCount = 1;
         o.pWaitSemaphoreInfos = &wait;
@@ -1128,13 +1457,14 @@ VkResult VkDeviceContext::submit_split_forks(uint32_t home, VkSubmitInfo2 batch,
         o.signalSemaphoreInfoCount = 1;
         o.pSignalSemaphoreInfos = &sig;
         ++direct_submit_calls_;
-        return vkQueueSubmit2(queues_[other], 1, &o, VK_NULL_HANDLE);
+        return vkQueueSubmit2(mb && mb_queue_ ? mb_queue_ : queues_[other], 1, &o, VK_NULL_HANDLE);
     };
     auto sem = [](VkSemaphore s, uint64_t v) {
         return VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, s, v,
                                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     };
     std::vector<uint64_t> joined(forks.size(), 0);
+    std::vector<int> joined_sem(forks.size(), 1); // gate 73: the join timeline each fork signals
     uint32_t forked_at = UINT32_MAX;
     uint64_t fork_val = 0;
     for (const Ev& e : evs) {
@@ -1148,16 +1478,20 @@ VkResult VkDeviceContext::submit_split_forks(uint32_t home, VkSubmitInfo2 batch,
             }
             if (r == VK_SUCCESS) {
                 const VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, forks[e.i].pre, 0};
-                const VkSemaphoreSubmitInfo s = sem(sb.split_sem[1], ++sb.split_sem_value[1]);
-                r = submit_other(&cbi, 1, sem(sb.split_sem[0], fork_val), s);
+                const int js = forks[e.i].mb && mb_queue_ ? 2 : 1; // gate 73: the M-b queue's own join timeline
+                const VkSemaphoreSubmitInfo s = forks[e.i].p3_signal && p3_.sem != VK_NULL_HANDLE
+                                                    ? sem(p3_.sem, forks[e.i].p3_signal) // gate 79
+                                                    : sem(sb.split_sem[js], ++sb.split_sem_value[js]);
+                r = submit_other(&cbi, 1, sem(sb.split_sem[0], fork_val), s, forks[e.i].mb);
                 joined[e.i] = s.value;
+                joined_sem[e.i] = js;
             }
         } else if (e.kind == 1) { // join: the commands from here wait for the prologue
             if (!joined[e.i])
                 stop_loudly("split geometry: a join before its fork's prologue was submitted", 0);
             if (cursor < e.at)
                 r = submit_home(e.at, nullptr, 0);
-            waits.push_back(sem(sb.split_sem[1], joined[e.i]));
+            waits.push_back(sem(sb.split_sem[joined_sem[e.i]], joined[e.i]));
         } else { // an other-family run, bridged as submit_family_batch does
             const auto [begin, end] = away[e.i];
             const VkSemaphoreSubmitInfo s = sem(sb.family_bridge[home], ++sb.family_bridge_value[home]);
@@ -2182,6 +2516,13 @@ bool VkDeviceContext::admit_batch_segments(ParkedItem& item, uint32_t vk_q, bool
             s = 0;
         } else {
             ++s;
+        }
+        if (__builtin_expect(seg.dlss_evals.size() == 1 && seg.dlss_nr_evals.empty() && r < item.recs.size() &&
+                                 vk_q == 0 && item.lane == 0 && p3_hole_enabled() && mb_queue_ != VK_NULL_HANDLE &&
+                                 dedicated_compute() && !p3_.has_stash && !p3_.hold && mb_p3_on(item.enqueue_frame),
+                             0)) {
+            batch.p3_split = true; // gate 79: the DLSS segment ends its batch; the item's rest goes behind the join
+            break;
         }
         if (!seg.signals.empty() && r < item.recs.size()) {
             if (marker_awaited_elsewhere(seg, item.lane, vk_q, &item, r, s)) {

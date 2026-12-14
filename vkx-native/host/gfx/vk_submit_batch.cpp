@@ -17,6 +17,8 @@
 #include "gfx/translate.h"
 #include "gfx/vk_backend.h"
 #include "gfx/ab_toggle.h"
+#include "gfx/vk_dlss_internal.h"
+#include "gfx/vk_census.h"
 #include "gfx/d3d12_xs.h"
 #include "gfx/xg_layout.h"
 #include "threads/guest_thread.h"
@@ -92,6 +94,9 @@ struct PreRecordedSegExtra {
     VkCommandBuffer handoff_cb = VK_NULL_HANDLE;
     VkCommandBuffer query_resets_cb = VK_NULL_HANDLE;
     VkCommandBuffer dlss_cb = VK_NULL_HANDLE;
+    bool dlss_mb = false; // gate 78 (GFX_MB_P3): dlss_cb is compute-pool, forked onto the M-b queue
+    uint64_t p3_signal = 0;                    // gate 79 (GFX_P3_HOLE): the fork's P3 timeline value (no join here)
+    VkCommandBuffer p3_copy_in = VK_NULL_HANDLE; // gate 79: depth -> snapshot, on queue 0 ahead of the fork
     VkCommandBuffer rt_cb = VK_NULL_HANDLE;
 };
 
@@ -1404,6 +1409,13 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
     submit_bufs_.scratch_cbs.clear();
     submit_bufs_.split_forks.clear();
     std::vector<std::pair<uint32_t, uint32_t>> split_fork_ends; // a culling segment's fork id -> the index after it
+    std::vector<uint32_t> mb_pending; // gate 73: M-b forks (indices in split_forks) not joined yet
+    auto mb_join_now = [&] {
+        for (const uint32_t k : mb_pending)
+            submit_bufs_.split_forks[k].join_at = uint32_t(submit_bufs_.scratch_cbs.size());
+        mb_pending.clear();
+    };
+    bool mb_join_next = false; // gate 77: join the pending forks before the next buffer queue 0 appends
     bool last_compute = dedicated_compute() && vk_q != 0; // the family of the buffer appended last
     auto push_cb = [&](VkCommandBuffer cmd, bool compute) {
         const uint32_t i = uint32_t(submit_bufs_.scratch_cbs.size());
@@ -1460,6 +1472,30 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
                     ends.push_back({s.split_fork_id, uint32_t(cbs.size())});
             }
         } fork_end{seg, split_fork_ends, submit_bufs_.scratch_cbs};
+        // gate 73: queue 0 waits for the pending offloads from a join segment, and before any segment that signals a
+        // game sync cell (a waiter on it, on any queue, may read what the offloads write)
+        if (__builtin_expect(!mb_pending.empty() && (seg.mb_join || !seg.signals.empty() || mb_join_next), 0)) {
+            mb_join_now();
+            mb_join_next = false;
+        }
+        if (__builtin_expect(seg.mb_offload, 0) && !seg.cb_skip) { // gate 73: fork it onto the M-b queue
+            const bool eligible = vk_q == 0 && dedicated_compute() && mb_queue_ != VK_NULL_HANDLE &&
+                                  seg.waits.empty() && seg.signals.empty() && seg.alias_events.empty() &&
+                                  seg.rt_ops.empty() && seg.dlss_evals.empty() && seg.dlss_nr_evals.empty() &&
+                                  !seg.pre_cmd && seg.emitted_pool_handoffs.empty() && !seg.host_writes;
+            if (eligible) {
+                mb_pending.push_back(uint32_t(submit_bufs_.split_forks.size()));
+                submit_bufs_.split_forks.push_back(
+                    {uint32_t(submit_bufs_.scratch_cbs.size()), UINT32_MAX, seg.cmd, true});
+                if (++mb_forks_submitted_ % 5000u == 1u)
+                    std::fprintf(stderr, "[gfx] M-b: %llu offload segments forked onto the M-b queue, %llu run in line\n",
+                                 static_cast<unsigned long long>(mb_forks_submitted_),
+                                 static_cast<unsigned long long>(mb_forks_refused_));
+                return;
+            }
+            mb_join_now(); // fail closed: an offload the M-b queue cannot take runs in line, in order
+            ++mb_forks_refused_;
+        }
         if (seg.cb_skip) {
             if (seg.crumb_reset_slot != UINT32_MAX)
                 reset_breadcrumb_on_host(seg.crumb_reset_slot, seg.diag_rec_id);
@@ -1551,6 +1587,11 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
     // Past this index, the buffers the batch's segments run (RT publish, resets, segment and RT buffers, the item's
     // extra): with none of them, no translated shader runs to write the fault mailbox.
     const size_t first_segment_cb = submit_bufs_.scratch_cbs.size();
+    if (__builtin_expect(batch.item && batch.item->p3_pre_cb != VK_NULL_HANDLE && vk_q == 0, 0)) { // gate 79
+        append(batch.item->p3_pre_cb, /*compute=*/false);
+        p3_tag_cb(batch.item->p3_pre_cb, vk_serial);
+        batch.item->p3_pre_cb = VK_NULL_HANDLE;
+    }
     // take_fixup_buffer_locked(.., vk_q) allocates from vk_q's own family, so RT command buffers never leave the lane.
     const bool home_compute = dedicated_compute() && vk_q != 0;
     bool rt_published = have_prerecorded ? tls_prerecorded_main.rt_published : false;
@@ -1581,8 +1622,29 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
             if (!seg->cb_skip || !seg->dlss_evals.empty() || !seg->dlss_nr_evals.empty())
                 bracket(GpuRun::List, seg_frame);
             append_segment_cb(*seg);
-            if (ex && ex->dlss_cb != VK_NULL_HANDLE)
-                append(ex->dlss_cb, /*compute=*/false);
+            if (ex && ex->dlss_cb != VK_NULL_HANDLE) {
+                if (ex->dlss_mb && ex->p3_signal) { // gate 79: snapshot on queue 0, then the fork; no join here
+                    if (ex->p3_copy_in) {
+                        append(ex->p3_copy_in, /*compute=*/false);
+                        p3_tag_cb(ex->p3_copy_in, vk_serial);
+                    }
+                    submit_bufs_.split_forks.push_back({uint32_t(submit_bufs_.scratch_cbs.size()), UINT32_MAX,
+                                                        ex->dlss_cb, true, ex->p3_signal});
+                    if (++p3_dlss_forks_ % 1000u == 1u)
+                        std::fprintf(stderr, "[gfx] P3: %llu DLSS evaluations forked with a deferred join\n",
+                                     static_cast<unsigned long long>(p3_dlss_forks_));
+                } else if (ex->dlss_mb) { // gate 78: fork onto the M-b queue, joined before queue 0's next buffer
+                    mb_pending.push_back(uint32_t(submit_bufs_.split_forks.size()));
+                    submit_bufs_.split_forks.push_back(
+                        {uint32_t(submit_bufs_.scratch_cbs.size()), UINT32_MAX, ex->dlss_cb, true});
+                    mb_join_next = true;
+                    if (++p3_dlss_forks_ % 1000u == 1u)
+                        std::fprintf(stderr, "[gfx] M-b P3: %llu DLSS evaluations forked onto the M-b queue (pre-recorded)\n",
+                                     static_cast<unsigned long long>(p3_dlss_forks_));
+                } else {
+                    append(ex->dlss_cb, /*compute=*/false);
+                }
+            }
             if (ex && ex->rt_cb != VK_NULL_HANDLE) {
                 bracket(GpuRun::Rt, seg_frame);
                 append(ex->rt_cb, home_compute);
@@ -1590,6 +1652,11 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
         }
         if (batch.item_finished && batch.item->extra)
             append(batch.item->extra, false);
+        if (__builtin_expect(batch.item_finished && batch.item->p3_post_cb != VK_NULL_HANDLE && vk_q == 0, 0)) {
+            append(batch.item->p3_post_cb, false); // gate 79: frame N+1's depth back, after the tail's last list
+            p3_tag_cb(batch.item->p3_post_cb, vk_serial);
+            batch.item->p3_post_cb = VK_NULL_HANDLE;
+        }
         if (tls_prerecorded_main.cpu_reads_tail_cb != VK_NULL_HANDLE)
             append(tls_prerecorded_main.cpu_reads_tail_cb, false);
         tls_prerecorded_main.reset();
@@ -1674,7 +1741,12 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
             if (__builtin_expect(!seg->dlss_rr_pre_transp_commits.empty(), 0))
                 dlss_rr_commit_pre_transp_captures_submit(seg->dlss_rr_pre_transp_commits, batch.item->enqueue_frame);
             if (__builtin_expect(!seg->dlss_evals.empty() || !seg->dlss_nr_evals.empty(), 0)) {
-                VkCommandBuffer dlss_cb = take_fixup_buffer_locked(vk_serial, vk_q, /*force_universal=*/true);
+                // gate 77 (GFX_MB_P3): DLSS on the M-b compute queue, a fork joined before queue 0's next buffer
+                const bool p3_dlss = vk_q == 0 && mb_queue_ != VK_NULL_HANDLE && dedicated_compute() &&
+                                     seg->dlss_nr_evals.empty() && mb_p3_on(batch.item->enqueue_frame);
+                VkCommandBuffer dlss_cb = p3_dlss ? take_fixup_buffer_locked(vk_serial, vk_q, false, /*force_compute=*/true)
+                                                  : take_fixup_buffer_locked(vk_serial, vk_q, /*force_universal=*/true);
+                dlss_detail::tl_dlss_compute_queue = p3_dlss;
                 if (!dlss_cb)
                     stop_loudly("submit_worker: vkAllocateCommandBuffers failed for DLSS evaluate", 0);
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1710,7 +1782,17 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
                 }
                 debug_labels_.end(dlss_cb);
                 vkEndCommandBuffer(dlss_cb);
-                append(dlss_cb, /*compute=*/false);
+                dlss_detail::tl_dlss_compute_queue = false;
+                if (p3_dlss) {
+                    mb_pending.push_back(uint32_t(submit_bufs_.split_forks.size()));
+                    submit_bufs_.split_forks.push_back({uint32_t(submit_bufs_.scratch_cbs.size()), UINT32_MAX, dlss_cb, true});
+                    mb_join_next = true; // until the queue-0 hole (step 4): the tail reads DLSS output right after
+                    if (++p3_dlss_forks_ % 1000u == 1u)
+                        std::fprintf(stderr, "[gfx] M-b P3: %llu DLSS evaluations forked onto the M-b queue\n",
+                                     static_cast<unsigned long long>(p3_dlss_forks_));
+                } else {
+                    append(dlss_cb, /*compute=*/false);
+                }
             }
             if (!seg->rt_ops.empty()) {
                 VkCommandBuffer rt_cb = take_fixup_buffer_locked(vk_serial, vk_q);
@@ -1841,6 +1923,11 @@ void VkDeviceContext::assemble_batch_commands_and_waits_locked(AdmittedBatch& ba
         }
         if (batch.item_finished && batch.item->extra)
             append(batch.item->extra, false);
+        if (__builtin_expect(batch.item_finished && batch.item->p3_post_cb != VK_NULL_HANDLE && vk_q == 0, 0)) {
+            append(batch.item->p3_post_cb, false); // gate 79: frame N+1's depth back, after the tail's last list
+            p3_tag_cb(batch.item->p3_post_cb, vk_serial);
+            batch.item->p3_post_cb = VK_NULL_HANDLE;
+        }
         if (!batch.cpu_reads.empty())
             if (VkCommandBuffer tail = record_cpu_reads_tail_locked(vk_q, vk_serial, batch.cpu_reads, entry))
                 append(tail, false);
@@ -2143,6 +2230,10 @@ void VkDeviceContext::submit_admitted_batch_and_retire(AdmittedBatch& batch, Que
     const uint32_t vk_q = batch.vk_q;
     std::vector<vk_detail::SubmitBuffersState::SplitFork> forks = std::move(submit_bufs_.split_forks); // perf-frametime
     submit_bufs_.split_forks.clear();
+    uint64_t p3_sig = 0; // gate 79: a deferred-join DLSS fork in this batch
+    for (const auto& f : forks)
+        if (f.p3_signal)
+            p3_sig = f.p3_signal;
     const bool folded_fixup = batch.folded_fixup.active;
     const uint64_t fix_vk_serial = batch.folded_fixup.vk_serial;
     const uint64_t vk_serial = folded_fixup ? batch.folded_fixup.main_vk_serial : commit.vk_serial();
@@ -2339,12 +2430,32 @@ void VkDeviceContext::submit_admitted_batch_and_retire(AdmittedBatch& batch, Que
     entry.wait_count = uint32_t(std::min<size_t>(batch.sem_waits.size(), 8));
     for (uint32_t wi = 0; wi < entry.wait_count; ++wi)
         entry.waits[wi] = {batch.sem_waits[wi].semaphore, batch.sem_waits[wi].value};
+    std::string census_line; // perf-frametime gate 67: census progress (submit_done once vkQueueSubmit2 returned)
+    if (__builtin_expect(census::enabled(), 0)) {
+        char cb[96];
+        for (size_t rr = item.rec_idx; rr <= batch.next_rec && rr < item.recs.size(); ++rr)
+            if (item.recs[rr] && item.recs[rr]->census) {
+                std::snprintf(cb, sizeof cb, " rec %u frame %llu", item.recs[rr]->census->rec_id,
+                              static_cast<unsigned long long>(item.recs[rr]->census->frame));
+                census_line += cb;
+            }
+        if (!census_line.empty())
+            for (const auto& w : batch.sem_waits) {
+                std::snprintf(cb, sizeof cb, " wait %llu", static_cast<unsigned long long>(w.value));
+                census_line += cb;
+            }
+    }
     memory::Submitter::SubmitJob job{
         queues_[vk_q],
         std::move(batch.sem_waits),
         submit_bufs_.scratch_cbs,
         std::move(job_signals),
-        [this, vk_q, vk_serial](VkResult res) {
+        [this, vk_q, vk_serial, census_line = std::move(census_line)](VkResult res) {
+            if (__builtin_expect(!census_line.empty(), 0)) {
+                std::fprintf(stderr, "[gfx] census: submit_done queue %u serial %llu result %d t %.1f ms:%s\n", vk_q,
+                             static_cast<unsigned long long>(vk_serial), int(res), census::wall_ms(), census_line.c_str());
+                std::fflush(stderr);
+            }
             if (res == VK_SUCCESS) {
                 note_vk_submitted(vk_q, vk_serial);
             } else {
@@ -2719,6 +2830,13 @@ void VkDeviceContext::submit_admitted_batch_and_retire(AdmittedBatch& batch, Que
     fixup.release_active_writers();
     const uint32_t posted_cbs = entry.cb_count;
     entry.recordings = std::move(batch.retire_recs);
+    if (__builtin_expect(p3_sig != 0, 0)) {
+        // gate 79: this batch's retire waits for the DLSS join (p3_join_now registers it with the join's serial)
+        p3_.stash = std::move(entry);
+        entry = Retire{};
+        p3_.has_stash = true;
+        p3_.join_value = p3_sig;
+    }
     if (folded_fixup) {
         commit.finish_pair_and_unlock(std::move(batch.folded_fixup.retire), fix_vk_serial, std::move(entry), vk_serial);
     } else {
@@ -3241,9 +3359,59 @@ bool VkDeviceContext::try_submit_item(ParkedItem& item, bool allow_park) {
                 // PostFX commits and strictly before subsequent CL_HUD / PresentX in a dedicated universal-family
                 // command buffer (never mixes classic NGX descriptor sets with VK_EXT_descriptor_heap, and never
                 // acquires dlss_mutex_ or calls run_now() / flush_gpu_memory() / wait_idle()).
-                VkCommandBuffer dlss_cb = take_fixup_buffer_locked(UINT64_MAX, vk_q, /*force_universal=*/true);
+                // gate 78 (GFX_MB_P3): the pre-recorded path too: a compute-pool buffer, forked onto the M-b queue
+                const bool p3_dlss = vk_q == 0 && mb_queue_ != VK_NULL_HANDLE && dedicated_compute() &&
+                                     seg->dlss_nr_evals.empty() && mb_p3_on(item.enqueue_frame);
+                // gate 79 (GFX_P3_HOLE): the deferred-join fork, reading a depth snapshot taken on queue 0 just before
+                VkCommandBuffer p3_copy_in = VK_NULL_HANDLE;
+                // (only as the item's last segment: nothing after it on queue 0 may read what the evaluate writes)
+                bool p3_hole = false;
+                if (p3_dlss && p3_hole_enabled()) {
+                    // segments after it in the batch may only carry barriers, markers or timestamps (nothing that
+                    // reads or writes memory, signals, or runs RT/DLSS work)
+                    bool tail_ok = true;
+                    for (size_t k = seg_ord + 1; k < batch.segs.size(); ++k) {
+                        const Recording::Segment* t = batch.segs[k];
+                        if (!t->cb_skip && (t->cb_content & ~(Recording::kSegCbBarrier | Recording::kSegCbMarker |
+                                                              Recording::kSegCbTimestamp)) != 0)
+                            tail_ok = false;
+                        if (!t->signals.empty() || !t->rt_ops.empty() || !t->dlss_evals.empty() ||
+                            !t->dlss_nr_evals.empty() || !t->query_resets.empty())
+                            tail_ok = false;
+                    }
+                    const uint32_t why = p3_.has_stash                     ? 0u
+                                         : p3_.hold                        ? 1u
+                                         : seg->dlss_evals.size() != 1     ? 2u
+                                         : !tail_ok                        ? 3u
+                                         : (!batch.item_finished && !batch.p3_split) ? 4u
+                                         : (batch.item_finished && batch.item->extra != VK_NULL_HANDLE)
+                                             ? 5u
+                                             : (p3_prepare_snapshot_locked(seg->dlss_evals[0].op.depth, p3_copy_in)
+                                                    ? 7u
+                                                    : 6u);
+                    p3_hole = why == 7u;
+                    if (p3_hole) {
+                        const DlssEvaluateDesc& o = seg->dlss_evals[0].op;
+                        const Image* g[5] = {o.color, o.motion_vectors, o.output, o.exposure, o.reactive};
+                        for (int k = 0; k < 5; ++k)
+                            g_p3_guard_images[k].store(g[k] ? reinterpret_cast<uint64_t>(g[k]->image) : 0,
+                                                       std::memory_order_relaxed);
+                    }
+                    if (!p3_hole && (++p3_.n_refuse[why], ++p3_.n_refuse_total % 500u == 1u))
+                        std::fprintf(stderr,
+                                     "[gfx] P3: %llu deferred-join refusals: stash %llu hold %llu evals %llu "
+                                     "not-last-seg %llu (seg %u of %zu) unfinished %llu extra %llu snapshot %llu\n",
+                                     (unsigned long long)p3_.n_refuse_total, (unsigned long long)p3_.n_refuse[0],
+                                     (unsigned long long)p3_.n_refuse[1], (unsigned long long)p3_.n_refuse[2],
+                                     (unsigned long long)p3_.n_refuse[3], seg_ord, batch.segs.size(),
+                                     (unsigned long long)p3_.n_refuse[4], (unsigned long long)p3_.n_refuse[5],
+                                     (unsigned long long)p3_.n_refuse[6]);
+                }
+                VkCommandBuffer dlss_cb = p3_dlss ? take_fixup_buffer_locked(UINT64_MAX, vk_q, false, /*force_compute=*/true)
+                                                  : take_fixup_buffer_locked(UINT64_MAX, vk_q, /*force_universal=*/true);
                 if (!dlss_cb)
                     stop_loudly("submit_worker: vkAllocateCommandBuffers failed for DLSS evaluate", 0);
+                dlss_detail::tl_dlss_compute_queue = p3_dlss;
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                 vkBeginCommandBuffer(dlss_cb, &bi);
@@ -3256,7 +3424,18 @@ bool VkDeviceContext::try_submit_item(ParkedItem& item, bool allow_park) {
                     vkCmdWriteTimestamp2(dlss_cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, fixup_ts_pool_, dlss_ts);
                 }
                 for (const Recording::DlssEvalOp& ev : seg->dlss_evals) {
-                    if (!dlss_sr_submit_record_evaluate(dlss_cb, ev, item.enqueue_frame, entry))
+                    bool ev_ok = false;
+                    if (p3_hole) { // gate 79: NGX and the FG/NR capture read the snapshot
+                        Recording::DlssEvalOp ev2 = ev;
+                        ev2.eval_params.depth.image = p3_.snap->image;
+                        ev2.eval_params.depth.view = p3_.snap->view;
+                        dlss_detail::tl_p3_depth_src = p3_.snap->image;
+                        ev_ok = dlss_sr_submit_record_evaluate(dlss_cb, ev2, item.enqueue_frame, entry);
+                        dlss_detail::tl_p3_depth_src = VK_NULL_HANDLE;
+                    } else {
+                        ev_ok = dlss_sr_submit_record_evaluate(dlss_cb, ev, item.enqueue_frame, entry);
+                    }
+                    if (!ev_ok)
                         stop_loudly("DlssEvaluate: submit-time NGX evaluation failed (see stderr)", 0);
                     // Its breadcrumb, once NGX's work has left the pipe: a loss inside NGX leaves the recording's slot
                     // at this operation (the translator writes none for it into the segment buffer, which runs first).
@@ -3282,8 +3461,18 @@ bool VkDeviceContext::try_submit_item(ParkedItem& item, bool allow_park) {
                 }
                 debug_labels_.end(dlss_cb);
                 vkEndCommandBuffer(dlss_cb);
+                dlss_detail::tl_dlss_compute_queue = false;
                 ex.dlss_cb = dlss_cb;
-                tls_prerecorded_main.stamp_list.push_back({dlss_cb, false});
+                ex.dlss_mb = p3_dlss;
+                if (p3_hole) {
+                    // gate 79: its reuse waits for the join (p3_join_now stamps it with the join's serial)
+                    ex.p3_signal = ++p3_.value;
+                    ex.p3_copy_in = p3_copy_in;
+                    p3_.stash_cbs.push_back(dlss_cb);
+                    entry.callbacks.push_back([s = p3_.snap, n = p3_.n1] {});
+                } else {
+                    tls_prerecorded_main.stamp_list.push_back({dlss_cb, p3_dlss});
+                }
                 any_ex = true;
             }
             if (!seg->rt_ops.empty()) {
@@ -3729,6 +3918,18 @@ bool VkDeviceContext::try_submit_item(ParkedItem& item, bool allow_park) {
         item.has_extra_wait = false;
         item.has_gate_wait = false;
 
+        if (__builtin_expect(batch.p3_split && p3_.has_stash, 0)) {
+            // gate 79: the deferred-join DLSS batch went out; the item's rest is held behind the join (p3_tick)
+            item.p3_dlss_rest = true;
+            if (allow_park) {
+                register_parked_pending_writer(item);
+                if (lane_park_.parked[item.lane].empty())
+                    lane_park_.parked_since_ns[item.lane] = now_monotonic_ns();
+                lane_park_.parked[item.lane].push_front(std::move(item));
+                submit_q_.parked_lanes.fetch_or(1u << 0, std::memory_order_acq_rel);
+            }
+            return false;
+        }
         if (batch.blocked_mid) {
             if (allow_park) {
                 park_lane_item(item, batch.blocked_cell, batch.blocked_datum);
@@ -3741,6 +3942,218 @@ bool VkDeviceContext::try_submit_item(ParkedItem& item, bool allow_park) {
         if (allow_park && batch.split_after_signal && submit_q_.parked_lanes.load(std::memory_order_acquire) > 0)
             try_unpark_lanes();
     }
+}
+
+
+// gate 79 (GFX_P3_HOLE): Full Phase 3, batch side (see P3Hole in vk_backend.h)
+VkCommandBuffer VkDeviceContext::p3_take_cb() {
+    uint64_t done = 0;
+    if (vkGetSemaphoreCounterValue(device_, timelines_[0], &done) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    for (size_t i = 0; i < p3_.ring.size(); ++i) {
+        auto& r = p3_.ring[i];
+        if (r.tag != UINT64_MAX && r.tag <= done) {
+            if (r.kind && p3_.qpool) { // its last use's GPU time (complete: its serial is done)
+                uint64_t ts[2]{};
+                if (vkGetQueryPoolResults(device_, p3_.qpool, uint32_t(i * 2), 2, sizeof ts, ts, sizeof ts[0],
+                                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+                    ts[1] >= ts[0]) {
+                    p3_.copy_ns[r.kind] += uint64_t(double(ts[1] - ts[0]) * timestamp_period_ns());
+                    ++p3_.copy_n[r.kind];
+                }
+            }
+            r.kind = 0;
+            vkResetCommandBuffer(r.cb, 0);
+            r.tag = UINT64_MAX;
+            return r.cb;
+        }
+    }
+    if (p3_.ring.size() >= 64)
+        return VK_NULL_HANDLE;
+    if (p3_.pool == VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        ci.queueFamilyIndex = family_;
+        if (vkCreateCommandPool(device_, &ci, nullptr, &p3_.pool) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = 128;
+        if (vkCreateQueryPool(device_, &qi, nullptr, &p3_.qpool) != VK_SUCCESS)
+            p3_.qpool = VK_NULL_HANDLE;
+    }
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = p3_.pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device_, &ai, &cb) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    p3_.ring.push_back({cb, UINT64_MAX});
+    return cb;
+}
+
+void VkDeviceContext::p3_ts(VkCommandBuffer cb, uint8_t kind, bool end) {
+    if (!p3_.qpool)
+        return;
+    for (size_t i = 0; i < p3_.ring.size(); ++i) {
+        if (p3_.ring[i].cb != cb)
+            continue;
+        if (!end) {
+            p3_.ring[i].kind = kind;
+            vkCmdResetQueryPool(cb, p3_.qpool, uint32_t(i * 2), 2);
+        }
+        vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p3_.qpool, uint32_t(i * 2 + (end ? 1 : 0)));
+        return;
+    }
+}
+
+void VkDeviceContext::p3_tag_cb(VkCommandBuffer cb, uint64_t serial) {
+    for (auto& r : p3_.ring)
+        if (r.cb == cb) {
+            r.tag = serial;
+            return;
+        }
+}
+
+void VkDeviceContext::p3_full_barrier(VkCommandBuffer cb) {
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+namespace {
+void p3_copy_image(VkCommandBuffer cb, VkImage src, VkImage dst, VkImageAspectFlags aspects, uint32_t w, uint32_t h) {
+    VkImageCopy r{};
+    r.srcSubresource = {aspects, 0, 0, 1};
+    r.dstSubresource = {aspects, 0, 0, 1};
+    r.extent = {w, h, 1};
+    vkCmdCopyImage(cb, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+}
+} // namespace
+
+bool VkDeviceContext::p3_prepare_snapshot_locked(const Image* depth, VkCommandBuffer& copy_in) {
+    copy_in = VK_NULL_HANDLE;
+    constexpr VkImageUsageFlags kXfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!depth || depth->image == VK_NULL_HANDLE || depth->mips != 1 || depth->layers != 1 || depth->samples != 1 ||
+        (depth->usage & kXfer) != kXfer || !(depth->aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+        ++p3_.n_snap_refused;
+        return false;
+    }
+    if (p3_.sem == VK_NULL_HANDLE) {
+        VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
+        if (vkCreateSemaphore(device_, &ci, nullptr, &p3_.sem) != VK_SUCCESS) {
+            ++p3_.n_snap_refused;
+            return false;
+        }
+    }
+    const auto old_snap = p3_.snap, old_n1 = p3_.n1;
+    if (!ensure_fg_image_ref(p3_.snap, depth->width, depth->height, depth->format,
+                             kXfer | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, depth->aspects, false) ||
+        !ensure_fg_image_ref(p3_.n1, depth->width, depth->height, depth->format, kXfer, VK_IMAGE_ASPECT_DEPTH_BIT,
+                             depth->aspects, false)) {
+        ++p3_.n_snap_refused;
+        return false;
+    }
+    VkCommandBuffer cb = p3_take_cb();
+    if (!cb) {
+        ++p3_.n_snap_refused;
+        return false;
+    }
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+    VkImageMemoryBarrier2 init[2]{};
+    uint32_t n_init = 0;
+    for (const auto& [img, old] : {std::pair{p3_.snap, old_snap}, std::pair{p3_.n1, old_n1}}) {
+        if (img == old)
+            continue; // already in GENERAL
+        VkImageMemoryBarrier2& b = init[n_init++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img->image;
+        b.subresourceRange = {depth->aspects, 0, 1, 0, 1};
+    }
+    if (n_init) {
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = n_init;
+        di.pImageMemoryBarriers = init;
+        vkCmdPipelineBarrier2(cb, &di);
+    }
+    p3_full_barrier(cb);
+    p3_ts(cb, 1, false);
+    p3_copy_image(cb, depth->image, p3_.snap->image, depth->aspects, depth->width, depth->height);
+    p3_full_barrier(cb);
+    p3_ts(cb, 1, true);
+    vkEndCommandBuffer(cb);
+    p3_.depth = depth->image;
+    p3_.depth_fmt = depth->format;
+    p3_.depth_aspects = depth->aspects;
+    p3_.depth_w = depth->width;
+    p3_.depth_h = depth->height;
+    g_p3_depth_image.store(reinterpret_cast<uint64_t>(depth->image), std::memory_order_relaxed);
+    copy_in = cb;
+    return true;
+}
+
+// An empty queue-0 submission that waits for the deferred DLSS fork: the DLSS batch's retire and its DLSS buffers
+// take this submission's serial, and everything after it on queue 0 runs after the evaluate. `restore_cb` (optional)
+// rides in it: frame N's depth back from the snapshot (and frame N+1's saved) for the tail.
+void VkDeviceContext::p3_join_now(VkCommandBuffer restore_cb) {
+    if (!p3_.has_stash)
+        return;
+    QueueCommit commit(*this, 0, nullptr);
+    const uint64_t serial = commit.vk_serial();
+    {
+        const uint64_t mask[4]{};
+        record_peer_batch_meta_locked(0, serial, mask, /*has_unknown_pass=*/true,
+                                      /*may_read_images=*/restore_cb != VK_NULL_HANDLE, /*may_access_buffers=*/false);
+    }
+    for (VkCommandBuffer c : p3_.stash_cbs)
+        stamp_fixup_buffer_serial(submit_bufs_, {c, true}, 0, serial);
+    p3_.stash_cbs.clear();
+    if (restore_cb)
+        p3_tag_cb(restore_cb, serial);
+    VkSemaphoreSubmitInfo sig{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, timelines_[0], serial,
+                              VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,    0};
+    std::vector<VkSemaphoreSubmitInfo> waits{{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, p3_.sem,
+                                              p3_.join_value, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0}};
+    std::vector<VkCommandBufferSubmitInfo> cbs;
+    if (restore_cb)
+        cbs.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, restore_cb, 0});
+    Retire r = std::move(p3_.stash);
+    p3_.stash = Retire{};
+    r.wait_count = 1;
+    r.waits[0] = {p3_.sem, p3_.join_value};
+    r.callbacks.push_back([s = p3_.snap, n = p3_.n1] {});
+    p3_.has_stash = false;
+    p3_.join_value = 0;
+    memory::Submitter::SubmitJob job{queues_[0], std::move(waits), std::move(cbs), {sig}, {},
+                                     memory::Submitter::Site::Fixup};
+    job.on_done = [this, sig](VkResult res) {
+        if (res == VK_SUCCESS) {
+            note_vk_submitted(0, sig.value);
+        } else if (res == VK_ERROR_DEVICE_LOST) {
+            stop_device_lost("vkQueueSubmit2.p3_join", 0, sig.value);
+        } else {
+            stop_loudly("P3: the DLSS join vkQueueSubmit2 failed on the submission thread", 0);
+        }
+    };
+    commit.post_and_publish([&] { submitter_.post_submit(std::move(job)); });
+    commit.finish_and_unlock(std::move(r));
 }
 
 } // namespace host::gfx

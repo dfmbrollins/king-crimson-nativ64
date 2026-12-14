@@ -1,4 +1,5 @@
 #include "gfx/vk_translate_internal.h"
+#include "gfx/ab_toggle.h"
 
 namespace host::gfx::xlat_detail {
 
@@ -1060,6 +1061,13 @@ void Translator::draw(const CmdDraw* c, bool indexed) {
         (dsv_depth_writable(active_dsv_, active_dsv_flags_) && (!info_.dyn || info_.dyn->depth_write_enable))
             ? active_dsv_->image
             : nullptr;
+    if (__builtin_expect(census_cur_ >= 0, 0)) // gate 69: the census depth write
+        census_depth(depth_written_img);
+    if (active_dsv_ && dsv_any_writable(active_dsv_, active_dsv_flags_)) // gate 79: attachment tracking
+        Recording::p3_note(rec_->p3_ds_written, reinterpret_cast<uint64_t>(active_dsv_->image->image));
+    for (uint32_t i = 0; i < active_rtv_count_ && i < 8; ++i)
+        if (active_rtvs_[i])
+            Recording::p3_note(rec_->p3_rt_images, reinterpret_cast<uint64_t>(active_rtvs_[i]->image->image));
     const bool dsv_writes = dsv_any_writable(active_dsv_, active_dsv_flags_);
     const bool has_rtv = active_rtv_count_ != 0;
     const bool has_dsv = active_dsv_ != nullptr;
@@ -1140,6 +1148,13 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
             (dsv_depth_writable(active_dsv_, active_dsv_flags_) && (!info_.dyn || info_.dyn->depth_write_enable))
                 ? active_dsv_->image
                 : nullptr;
+    if (__builtin_expect(census_cur_ >= 0, 0)) // gate 69: the census depth write
+        census_depth(depth_written_img);
+    if (active_dsv_ && dsv_any_writable(active_dsv_, active_dsv_flags_)) // gate 79: attachment tracking
+        Recording::p3_note(rec_->p3_ds_written, reinterpret_cast<uint64_t>(active_dsv_->image->image));
+    for (uint32_t i = 0; i < active_rtv_count_ && i < 8; ++i)
+        if (active_rtvs_[i])
+            Recording::p3_note(rec_->p3_rt_images, reinterpret_cast<uint64_t>(active_rtvs_[i]->image->image));
         const bool dsv_writes = dsv_any_writable(active_dsv_, active_dsv_flags_);
         const bool has_rtv = active_rtv_count_ != 0;
         const bool has_dsv = active_dsv_ != nullptr;
@@ -1169,7 +1184,25 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
             split_draw = false;
     }
     flush_ms_run_if_active();
+    // gate 67 (5B stage 1): a split draw whose twin has a native pixel pairing draws through it; its arguments are pushed
+    // in native-v1 form (the next draw's bind_arguments switches the binder back), with the heap-words index (byte 176)
+    // the native pixel shader reads. No heap-words SSBO: the translated copy-mesh pair, as before.
+    bool natpix = split_draw && !sentinel_on_ && info_.split->native_copy &&
+                  (info_.split->native_rest || !natpix_rest()) &&
+                  natpix_on(rec_->closed_frame);
+    if (natpix) {
+        ensure_binder();
+        push_native_heap_words();
+        natpix = native_heap_words_idx_ != 0u && native_heap_words_idx_ != UINT32_MAX;
+    }
+    const bool natpix_v1 = natpix && !info_.native_abi && !natpix_v1lean(); // v1lean: no native root form
+    if (natpix_v1)
+        info_.native_abi = true;
     bind_arguments(false);
+    if (natpix_v1)
+        info_.native_abi = false;
+    if (natpix)
+        natpix_draws().fetch_add(1, std::memory_order_relaxed);
     if (const uint64_t keys = uint64_t(info_.root_key) << 32 | binder_->bound_key(false); keys != key_checked_) {
         require_root_key(info_.root_key, binder_->bound_key(false), 61);
         key_checked_ = keys;
@@ -1204,7 +1237,7 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
     if (split_draw) {
         if (__builtin_expect(!heaps_bound_, 0))
             bind_descriptor_heaps();
-        bind_guest_pipeline(false, info_.split->copy);
+        bind_guest_pipeline(false, natpix ? info_.split->native_copy : info_.split->copy);
     } else {
         prepare_graphics_draw_pipeline();
     }
@@ -1234,13 +1267,32 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
         apply_draw_state(&at, topology_, false);
     st_.dirty |= input_assembly;
     flush_deferred_queries_in_rendering();
+    uint64_t words[2] = {};
     if (split_draw) { // the copy-mesh's words: this draw's InstanceRecord and its group's records (push 64, 72)
-        uint64_t words[2];
         if (zerocut)
             zc_add_draw(*info_.split, ind_bda, words);
         else
             split_add_draw(*info_.split, ind_bda, words);
-        push_data(64, words, 8);
+        push_data(natpix && !natpix_v1lean() ? 152u : 64u, words, 8); // gate 67 (5B): the native copy-mesh reads 152
+        if (__builtin_expect(info_.split->native_copy != VK_NULL_HANDLE, 0)) { // gate 69: the first draws' push state
+            static std::atomic<uint32_t> dumped[2];
+            if (dumped[natpix].fetch_add(1, std::memory_order_relaxed) < 4) {
+                const auto* b = static_cast<const uint8_t*>(binder_->push_block_data(false));
+                std::string hex;
+                char t[4];
+                for (uint32_t i = 0; i < 152; ++i) {
+                    std::snprintf(t, sizeof t, "%02x", b[i]);
+                    hex += t;
+                    if ((i & 7) == 7)
+                        hex += ' ';
+                }
+                std::fprintf(stderr, "[gfx] natpix dump %s frame %llu pso %p native_views %d heap_words %u record %016llx "
+                                     "push[0..151] %s\n",
+                             natpix ? "NATIVE" : "v1", static_cast<unsigned long long>(rec_->closed_frame), st_.pso,
+                             int(binder_->native_views(false)), native_heap_words_idx_,
+                             static_cast<unsigned long long>(words[0]), hex.c_str());
+            }
+        }
     }
     const bool can_coalesce = !split_draw && !capturing_ && !profiling_ && !sentinel_on_ &&
                               !ctx_.cmd_set_checkpoint_nv() && active_queries_ == 0 && !crumbs_;
@@ -1304,10 +1356,24 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
         flush_indirect_draw_run_if_active();
         record_cmd(mesh_indirect_fn_, ind_buf, ind_off, c->max_count, ind_stride);
     }
+    if (natpix && natpix_rest()) { // gate 67 (5B): the complement: groups without a record (overflow) through the translated mode-5 pair
+        bind_guest_pipeline(false, info_.split->native_rest);
+        bind_flags_ |= kBindNoInitial;
+        bind_arguments(false); // the twin's v1 form again (the native draw's views switched back)
+        push_data(64u, words, 8);
+        record_cmd(mesh_indirect_fn_, ind_buf, ind_off, c->max_count, ind_stride);
+    }
     Image* const depth_written_img =
         (dsv_depth_writable(active_dsv_, active_dsv_flags_) && (!info_.dyn || info_.dyn->depth_write_enable))
             ? active_dsv_->image
             : nullptr;
+    if (__builtin_expect(census_cur_ >= 0, 0)) // gate 69: the census depth write
+        census_depth(depth_written_img);
+    if (active_dsv_ && dsv_any_writable(active_dsv_, active_dsv_flags_)) // gate 79: attachment tracking
+        Recording::p3_note(rec_->p3_ds_written, reinterpret_cast<uint64_t>(active_dsv_->image->image));
+    for (uint32_t i = 0; i < active_rtv_count_ && i < 8; ++i)
+        if (active_rtvs_[i])
+            Recording::p3_note(rec_->p3_rt_images, reinterpret_cast<uint64_t>(active_rtvs_[i]->image->image));
     const bool dsv_writes = dsv_any_writable(active_dsv_, active_dsv_flags_);
     const bool has_rtv = active_rtv_count_ != 0;
     const bool has_dsv = active_dsv_ != nullptr;
@@ -1503,6 +1569,8 @@ void Translator::dispatch_indirect(const CmdExecuteIndirect* c, uint32_t stride,
     const VkPipeline eff_pipe = select_effective_pipeline(true, pipe, allow_pgo);
     record_pool_desc_scan(true, "ExecuteIndirect(Dispatch)");
     bind_guest_pipeline(true, eff_pipe);
+    if (__builtin_expect(census::enabled(), 0))
+        census_dispatch(); // perf-frametime gate 67
     std::vector<std::pair<uint32_t, ImageView*>> cap_uavs, cap_srvs;
     uint32_t cap_pre_idx = UINT32_MAX;
     PipelineProfileInfo cap_pi{};
@@ -1681,6 +1749,13 @@ void Translator::draw_indirect(const CmdExecuteIndirect* c, uint32_t stride, boo
         (dsv_depth_writable(active_dsv_, active_dsv_flags_) && (!info_.dyn || info_.dyn->depth_write_enable))
             ? active_dsv_->image
             : nullptr;
+    if (__builtin_expect(census_cur_ >= 0, 0)) // gate 69: the census depth write
+        census_depth(depth_written_img);
+    if (active_dsv_ && dsv_any_writable(active_dsv_, active_dsv_flags_)) // gate 79: attachment tracking
+        Recording::p3_note(rec_->p3_ds_written, reinterpret_cast<uint64_t>(active_dsv_->image->image));
+    for (uint32_t i = 0; i < active_rtv_count_ && i < 8; ++i)
+        if (active_rtvs_[i])
+            Recording::p3_note(rec_->p3_rt_images, reinterpret_cast<uint64_t>(active_rtvs_[i]->image->image));
     const bool dsv_writes = dsv_any_writable(active_dsv_, active_dsv_flags_);
     const bool has_rtv = active_rtv_count_ != 0;
     const bool has_dsv = active_dsv_ != nullptr;
@@ -1738,6 +1813,13 @@ void Translator::draw_mesh_direct(const CmdDraw* c) {
             (dsv_depth_writable(active_dsv_, active_dsv_flags_) && (!info_.dyn || info_.dyn->depth_write_enable))
                 ? active_dsv_->image
                 : nullptr;
+    if (__builtin_expect(census_cur_ >= 0, 0)) // gate 69: the census depth write
+        census_depth(depth_written_img);
+    if (active_dsv_ && dsv_any_writable(active_dsv_, active_dsv_flags_)) // gate 79: attachment tracking
+        Recording::p3_note(rec_->p3_ds_written, reinterpret_cast<uint64_t>(active_dsv_->image->image));
+    for (uint32_t i = 0; i < active_rtv_count_ && i < 8; ++i)
+        if (active_rtvs_[i])
+            Recording::p3_note(rec_->p3_rt_images, reinterpret_cast<uint64_t>(active_rtvs_[i]->image->image));
         const bool dsv_writes = dsv_any_writable(active_dsv_, active_dsv_flags_);
         const bool has_rtv = active_rtv_count_ != 0;
         const bool has_dsv = active_dsv_ != nullptr;
@@ -1784,6 +1866,13 @@ void Translator::draw_mesh_direct(const CmdDraw* c) {
         (dsv_depth_writable(active_dsv_, active_dsv_flags_) && (!info_.dyn || info_.dyn->depth_write_enable))
             ? active_dsv_->image
             : nullptr;
+    if (__builtin_expect(census_cur_ >= 0, 0)) // gate 69: the census depth write
+        census_depth(depth_written_img);
+    if (active_dsv_ && dsv_any_writable(active_dsv_, active_dsv_flags_)) // gate 79: attachment tracking
+        Recording::p3_note(rec_->p3_ds_written, reinterpret_cast<uint64_t>(active_dsv_->image->image));
+    for (uint32_t i = 0; i < active_rtv_count_ && i < 8; ++i)
+        if (active_rtvs_[i])
+            Recording::p3_note(rec_->p3_rt_images, reinterpret_cast<uint64_t>(active_rtvs_[i]->image->image));
     const bool dsv_writes = dsv_any_writable(active_dsv_, active_dsv_flags_);
     const bool has_rtv = active_rtv_count_ != 0;
     const bool has_dsv = active_dsv_ != nullptr;

@@ -212,37 +212,46 @@ void RootShell::declare_params(SpvEmitCtx& ctx, bool safe) {
     const bool nb_push = ctx.opts.native_buffer_caps.supports_zero_span();
     std::vector<uint32_t> fields = {st, ctx.t_u64, ctx.t_u64, arr};
     const bool split_copy = ctx.opts.mesh_split >= 2 && ctx.ir.stage == Stage::mesh;
-    if (split_copy) { // the copy-mesh's own words: this draw's InstanceRecord address (64), the records' base (72)
-        fields.push_back(ctx.t_u64);
-        fields.push_back(ctx.t_u64);
-    }
+    // Members in ascending Offset order (a block's members must not go backwards: gate 69, the native pairing's
+    // copy-mesh declared 152/160 before 120/128/136 and read a wrong record address). The copy-mesh's own words:
+    // this draw's InstanceRecord address and the records' base, at 64/72, or at 152/160 (mesh_split 4, the native-v1
+    // pairing's copy-mesh: the direct bases) after every other member.
+    const bool split_late = split_copy && ctx.opts.mesh_split == 4;
+    const uint32_t split_at = split_late ? 152u : 64u;
+    struct Member {
+        uint32_t offset;
+        int role; // 0 split word 0, 1 split word 1, 2 safe, 3 zero span, 4 witness
+    };
+    std::vector<Member> members;
+    if (split_copy && !split_late)
+        members.push_back({split_at, 0}), members.push_back({split_at + 8u, 1});
     if (safe)
-        fields.push_back(ctx.t_u64);
+        members.push_back({120u, 2});
     if (nb_push) {
-        fields.push_back(ctx.t_u64);
-        fields.push_back(ctx.t_u64);
+        members.push_back({native_buf::kZeroSpanPushOffset, 3});
+        members.push_back({native_buf::kNativeBufferWitnessPushOffset, 4});
     }
+    if (split_late)
+        members.push_back({split_at, 0}), members.push_back({split_at + 8u, 1});
+    for (size_t i = 0; i < members.size(); ++i)
+        fields.push_back(ctx.t_u64);
     spv::Module::put(ctx.m.globals, spv::OpTypeStruct, fields.data(), fields.size());
     ctx.m.decorate(st, spv::DecBlock);
     ctx.m.member_decorate(st, 0, spv::DecOffset, {0});
     ctx.m.member_decorate(st, 1, spv::DecOffset, {8});
     ctx.m.member_decorate(st, 2, spv::DecOffset, {16});
     uint32_t next_member = 3;
-    if (split_copy) {
-        ctx.m.member_decorate(st, next_member, spv::DecOffset, {64});
-        ctx.m.member_decorate(st, next_member + 1, spv::DecOffset, {72});
-        split_push_member = next_member;
-        next_member += 2;
-    }
-    if (safe) {
-        ctx.m.member_decorate(st, next_member, spv::DecOffset, {120});
-        ctx.writer_cache[kShellPushSafeKey] = next_member++;
-    }
-    if (nb_push) {
-        ctx.m.member_decorate(st, next_member, spv::DecOffset, {native_buf::kZeroSpanPushOffset});
-        ctx.writer_cache[kShellPushZeroSpanKey] = next_member++;
-        ctx.m.member_decorate(st, next_member, spv::DecOffset, {native_buf::kNativeBufferWitnessPushOffset});
-        ctx.writer_cache[kShellPushWitnessKey] = next_member++;
+    for (const Member& m : members) {
+        ctx.m.member_decorate(st, next_member, spv::DecOffset, {m.offset});
+        if (m.role == 0)
+            split_push_member = next_member; // the next member is word 1
+        else if (m.role == 2)
+            ctx.writer_cache[kShellPushSafeKey] = next_member;
+        else if (m.role == 3)
+            ctx.writer_cache[kShellPushZeroSpanKey] = next_member;
+        else if (m.role == 4)
+            ctx.writer_cache[kShellPushWitnessKey] = next_member;
+        ++next_member;
     }
     ctx.v_push = ctx.m.variable(ctx.m.t_ptr(spv::PushConstant, st), spv::PushConstant);
     ctx.interface.push_back(ctx.v_push);
