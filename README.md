@@ -26,7 +26,8 @@ including successful runs. Use a normal GeForce profile for play.
 
 Download the **AppImage** or **tarball** from the repository's **Releases** page, along
 with its matching `.sha256` file. Run the commands for **one** package in the download
-folder. If the checksum check fails, stop and download both files again.
+folder. If the checksum check fails, stop and download both files again. If a download
+button on the Releases page doesn't work, use the direct links in the release description.
 
 ### AppImage
 
@@ -170,7 +171,10 @@ speeding up the simulation. If the camera feels delayed, turn generation off and
 You can also select **Motion 2x** under **Frame interpolation**. It uses depth and motion
 vectors. AMD FSR generation adds optical flow. **ANR FG 2x to 6x (beta)** is Apex Neural
 Rendering's frame generation, included in the package for Radeon RX 5000 and newer and
-GeForce RTX 30, 40 and 50. It needs an upscaler. Choose one generator at a time. The launcher
+GeForce RTX 30, 40 and 50. It needs an upscaler and works with HDR and **Menu and HUD
+scaling**. The 60 FPS cap counts rendered frames, so ANR 2x can show up to 120. If generated
+frames arrive in bursts, set **Space generated frames** under **Settings > Graphics > vkx** to
+On. It can add a little latency. Choose one generator at a time. The launcher
 turns off NVIDIA Smooth Motion for runs with vkx frame generation without changing your
 saved preference. Smooth Motion, the On/Off switch under **Settings > Graphics**, limits the
 game to 30 fps and lets NVIDIA's driver add a frame between rendered frames.
@@ -521,6 +525,8 @@ licences. NGX is proprietary. See [LICENSES.md](LICENSES.md) for component terms
 - **byte** for the initial GeForce RTX 30 and 40 series progress.
 - [Ybucaille/nativ64](https://github.com/Ybucaille/nativ64) for the original loader and system services.
 - The author of the shared C++ port for the vkx renderer, translator, host core and custom shaders.
+- The PengVIn mod menu and sov87's larp-weather-fix for the weather calls behind
+  **Starting weather**, the Weather cheat and the weather fixes.
 - [VIctory](https://github.com/Marvisak/VIctory) and its forks, and
   [larp](https://github.com/gamingwithhomie/larp), its contributors and its AMD fork for the larp renderer.
 - [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) and
