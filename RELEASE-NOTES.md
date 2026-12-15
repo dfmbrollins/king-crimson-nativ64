@@ -151,6 +151,7 @@ This release uses patches and pull requests from:
   and sent a patch.
 - **DES**: pull request 28, the terrain, water-edge and texture flicker fixes.
 - **vodka**: pull request 1596, which the water-edge fix in pull request 28 adapts.
+- **mattebad**: the original work that vodka's pull request 1596 is adapted from.
 - **dfmbrollins**: the performance work from their fork: split geometry, ray tracing pool
   overlap, the F10 settings menu and scripted stick input for testing.
 - **PengVIn**: the memory pool and HDR calibration fixes, photo mode, the scene-cut hold,
