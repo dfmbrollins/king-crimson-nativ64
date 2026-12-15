@@ -200,8 +200,7 @@ struct Row {
 
 } // namespace
 
-// perf-frametime: NVIDIA 620.85.02 folds OpConvertUToF(OpBitFieldSExtract(..)) into a signed conversion (PengVIn
-// split_utof). Counts OpConvertUToF whose operand is, through OpBitcast / OpCopyObject, an OpBitFieldSExtract result
+// perf-frametime: NVIDIA 620.85.02 folds OpConvertUToF(OpBitFieldSExtract(..)) into a signed conversion. Counts OpConvertUToF whose operand is, through OpBitcast / OpCopyObject, an OpBitFieldSExtract result
 // [0], an OpShiftRightArithmetic result [1] or an OpSConvert result [2].
 static void utof_scan(const std::vector<uint32_t>& w, uint32_t out[3]) {
     out[0] = out[1] = out[2] = 0;

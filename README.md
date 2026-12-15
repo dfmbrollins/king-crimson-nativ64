@@ -1,3 +1,47 @@
+# King Crimson
+
+**King Crimson** is a performance-focused build of [nativ64 for Linux](https://git.gtahub.st/Panzanella/linux-native)
+1.6.1 (vkx renderer) with its own launcher, an in-game settings menu (F10) and a performance overlay (F9). It runs an
+Xbox Series title's x86-64 code directly on Linux. You need your own unpacked game files: this repository contains no
+game files or instructions for obtaining or decrypting them.
+
+**Download:** see [Releases](../../releases). Unpack, run `King Crimson`, choose your game folder, press Play. The
+release's `README.txt` has the details.
+
+Built and tested on a GeForce RTX 5070 (driver 620.85.02). The mixed shader pack and the tuning target GeForce
+RTX 50-series; on other cards the launcher uses Translated shaders, as nativ64 1.6.1 does.
+
+## What is different from nativ64 1.6.1
+
+- **Split geometry** for six heavy geometry-pass mesh programs (zero-cut, first-draw prologues, record arena), so
+  more of them are in flight on the GPU (`GFX_SPLIT_*`).
+- **Ray-tracing memory pool:** selective un-aliasing and narrower async fix-ups (`GFX_RT_POOL_BACKWARD_WINDOWS`).
+- **DLSS on the compute queue** with a one-frame overlap (`GFX_MB_P3`, `GFX_P3_HOLE`), only while frame
+  generation is off.
+- **Mixed shader pack** (`lib/vkx-shaders` in the release): colour geometry translated; compute, shadows and depth
+  from the custom shader pack nativ64 1.5.x shipped (the donated renderer's built shaders), with one pack shader
+  changed to per-thread scratch.
+- **King Crimson launcher** (`nativ64/launcher/king-crimson-launcher`), **F9 overlay** (CPU, RAM, GPU, VRAM, GPU power,
+  native and frame-generation FPS, 1% low) and **F10 menu** (DLSS mode and model preset, ray reconstruction, frame
+  generation, overlay), all in `vkx-native/abi/vkx_hud.cpp`. The runner's defaults are in `king_crimson_profile()`
+  (`nativ64/crates/nativ64-loader/src/bin/nativ64-run.rs`).
+
+The history keeps every upstream commit; the King Crimson work is the `Milestone`, `perf-frametime` and
+`King Crimson` commits on top, plus the merge of upstream 1.6.1.
+
+## Building the release
+
+Build `libvkx.a` and the runner as upstream's `build.sh` does (see [Build from source](#build-from-source) below),
+then assemble with `packaging/king-crimson/assemble.sh DEST MIXED_PACK NATIV64_RELEASE_DIR`, where
+`NATIV64_RELEASE_DIR` is an unpacked nativ64-linux 1.6.1 release (for its bundled libraries and licences).
+
+## Credits and licences
+
+All of nativ64 is the work of its authors; see upstream's README below, `LICENSES.md` and `licenses/`. King
+Crimson's changes are under the same terms as the files they change.
+
+---
+
 # nativ64 for Linux
 
 nativ64 runs an Xbox Series title's x86-64 code directly on Linux. It supplies the system

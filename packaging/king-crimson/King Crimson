@@ -49,4 +49,10 @@ for card, name in found.items():
     print(card, name)
 PY
 )
+# A desktop shortcut for this folder, wherever it was unpacked (rewritten if the folder moved).
+desktop="$here/King Crimson.desktop"
+if [[ ! -f $desktop ]] || ! grep -qxF "Path=$here" "$desktop" 2>/dev/null; then
+    printf '[Desktop Entry]\nType=Application\nName=King Crimson\nComment=Play with the King Crimson launcher\nExec="%s/King Crimson"\nPath=%s\nIcon=applications-games\nTerminal=false\nCategories=Game;\nStartupWMClass=king-crimson-launcher\n' \
+        "$here" "$here" >"$desktop" 2>/dev/null && chmod +x "$desktop" 2>/dev/null || true
+fi
 exec -a "King Crimson" python3 "$here/app/launcher/king-crimson-launcher" "$@"
