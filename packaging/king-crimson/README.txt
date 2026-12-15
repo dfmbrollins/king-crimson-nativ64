@@ -1,4 +1,4 @@
-King Crimson 1.0.0
+King Crimson 1.0.1
 ==================
 
 King Crimson is a performance-focused build of nativ64 for Linux 1.6.1 (vkx renderer), with its

@@ -2,6 +2,7 @@
 #include "gfx/rt_manager_internal.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -38,18 +39,20 @@ bool RtManager::alloc_buf(VkDeviceSize bytes, VkBufferUsageFlags usage, bool hos
                      : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
         host_visible ? hv : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
     };
-    uint32_t mt = UINT32_MAX;
+    // The memory type for each preference, in order (a preference no type satisfies, or one that names the same type
+    // as the one before it, is skipped).
+    uint32_t types[2] = {UINT32_MAX, UINT32_MAX};
+    uint32_t type_n = 0;
     for (VkMemoryPropertyFlags want : prefs) {
         for (uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
             if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & want) == want) {
-                mt = i;
+                if (type_n == 0 || types[type_n - 1] != i)
+                    types[type_n++] = i;
                 break;
             }
         }
-        if (mt != UINT32_MAX)
-            break;
     }
-    if (mt == UINT32_MAX) {
+    if (type_n == 0) {
         vkDestroyBuffer(device_, out.buffer, nullptr);
         out = {};
         return false;
@@ -60,11 +63,28 @@ bool RtManager::alloc_buf(VkDeviceSize bytes, VkBufferUsageFlags usage, bool hos
     if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
         mai.pNext = &afi;
     mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mt;
-    if (card_->allocate(memory::MemClass::Internal, mai, &out.memory) != VK_SUCCESS ||
-        vkBindBufferMemory(device_, out.buffer, out.memory, 0) != VK_SUCCESS) {
-        if (out.memory)
+    // A full card fails the preferred (device-local) type: the next preference (system memory the card reads over
+    // PCIe) holds the same bytes, so the operation goes on rather than stopping the game.
+    bool bound = false;
+    for (uint32_t t = 0; t < type_n && !bound; ++t) {
+        mai.memoryTypeIndex = types[t];
+        out.memory = VK_NULL_HANDLE;
+        if (card_->allocate(memory::MemClass::Internal, mai, &out.memory) == VK_SUCCESS &&
+            vkBindBufferMemory(device_, out.buffer, out.memory, 0) == VK_SUCCESS) {
+            bound = true;
+            if (t > 0) {
+                static std::atomic<uint32_t> fallbacks{0};
+                const uint32_t n = fallbacks.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 8 || (n & (n - 1)) == 0)
+                    DIAG(gpu_vk_error, "operation=vkAllocateMemory type=%s bytes=%llu code=fallback_system_memory n=%u",
+                         label, static_cast<unsigned long long>(req.size), n);
+            }
+        } else if (out.memory) {
             card_->free(out.memory);
+            out.memory = VK_NULL_HANDLE;
+        }
+    }
+    if (!bound) {
         vkDestroyBuffer(device_, out.buffer, nullptr);
         out = {};
         return false;
