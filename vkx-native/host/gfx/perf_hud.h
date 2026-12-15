@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -88,6 +89,12 @@ struct HudColour {
     uint8_t r, g, b, a;
 };
 
+// King Crimson: one row of a titled panel (the performance overlay and the settings menu).
+struct HudRow {
+    std::string label, value;
+    uint8_t style = 0; // 0 a row, 1 the selected row, 2 a quiet note (label only), 3 a value in the warning colour
+};
+
 class PerfHud {
   public:
     PerfHud();
@@ -103,6 +110,10 @@ class PerfHud {
     // valid until the next build() or notice().
     std::span<const PerfHudQuad> notice(std::string_view line, uint32_t width, uint32_t height, PerfHudCorner corner,
                                         int offset = 0);
+    // King Crimson: a titled panel of rows (label at the left, value at the right) in `corner`, or centred when
+    // `centred`; empty when the picture cannot hold it. The quads index atlas(), valid until the next call.
+    std::span<const PerfHudQuad> panel(std::string_view title, std::span<const HudRow> rows, uint32_t width,
+                                       uint32_t height, PerfHudCorner corner, bool centred = false);
 
     // What the numbers on screen say (refreshed with them): for tests, and for anything that wants the HUD's figures.
     struct Shown {

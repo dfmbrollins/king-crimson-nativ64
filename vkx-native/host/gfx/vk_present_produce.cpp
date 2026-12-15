@@ -396,6 +396,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             fg_skip_reason = "window_hidden";
         } else if (swapchain_recreate) {
             fg_skip_reason = "swapchain_recreate";
+        } else if (fg_user_paused_.load(std::memory_order_acquire)) {
+            fg_skip_reason = "user_off"; // King Crimson: frame generation switched off in the menu (1x presents)
         } else {
             fg_have_frame = true;
             fg_use_hudless = config_.display.dlss_hudless && hudless_was_valid && !fg_need_border_clear &&
@@ -407,11 +409,15 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             dlss_->fg_prev_camera = {};
             fg_reset_or_skipped = true;
             ++dlss_->fg_window_skipped;
+            if (!fg_skip_reason || fg_skip_reason[0] != 'u') { // the menu's switch: not a fault, nothing to report
             DIAG(gpu_dlss_fg_skipped, "reason=%s frame=%llu target=%ux%u subrect=%ux%u",
                  fg_skip_reason ? fg_skip_reason : "unknown", static_cast<unsigned long long>(cur_frame), tw, th,
                  fg_sub_w, fg_sub_h);
-            std::lock_guard<std::mutex> sl(stats_mutex_);
-            ++stats_.fg_skipped_frames;
+            {
+                std::lock_guard<std::mutex> sl(stats_mutex_);
+                ++stats_.fg_skipped_frames;
+            }
+            }
         } else {
             const bool was_needs_reset = dlss_->fg_needs_reset.exchange(false, std::memory_order_acq_rel);
             const bool fg_reset = meta.reset || was_needs_reset;

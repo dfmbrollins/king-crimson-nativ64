@@ -1535,7 +1535,7 @@ class MainWindow(QtWidgets.QMainWindow):
         side = QtWidgets.QVBoxLayout(sidebar)
         side.setContentsMargins(12, 18, 12, 14)
         side.setSpacing(2)
-        side.addWidget(theme.label("nativ64", "appName"))
+        side.addWidget(theme.label("King Crimson", "appName"))
         side.addWidget(theme.label("LAUNCHER", "appTag"))
         side.addSpacing(6)
         side.addWidget(self.tabs.nav, 1)
@@ -1936,8 +1936,8 @@ def save_window_icon(path: Path) -> None:
 
 def run_gui(core: Core) -> int:
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    app.setApplicationName("nativ64-launcher")
-    app.setDesktopFileName("nativ64-launcher")
+    app.setApplicationName("King Crimson")
+    app.setDesktopFileName("king-crimson-launcher")
     save_window_icon(core.paths.window_icon)
     w = MainWindow(core)
     w.show()

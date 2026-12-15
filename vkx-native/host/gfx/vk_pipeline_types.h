@@ -217,6 +217,10 @@ struct VkBackendConfig {
     // Optional main-thread hotkey callbacks (F12 screenshot, F9 performance HUD step). Null: pass keys through.
     void (*on_screenshot_hotkey)() = nullptr;
     void (*on_hud_toggle_hotkey)() = nullptr;
+    // King Crimson: the in-game settings menu (F10). Called first with every keyboard / mouse event of a visible
+    // window: kind 0 a key (SDL scancode), 1 a mouse event. 0: not the menu's, 1: consumed (the game never sees it),
+    // 2: consumed and the menu just opened (the window lets go of the keys the game holds).
+    int (*on_menu_input)(int kind, uint32_t scancode, bool down, bool repeat) = nullptr;
     // Optional hook invoked when PresentX changes the game content size or normalized [0, 1] letterbox/pillarbox
     // viewport rectangle inside the swapchain/window. Null: none.
     void (*on_present_viewport)(uint32_t src_w, uint32_t src_h, float vp_x0, float vp_y0, float vp_w,

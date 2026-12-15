@@ -435,7 +435,7 @@ group = "window"
 page = "display"
 label = "Window"
 description = "How the title window opens. Windowed opens a floating window smaller than the screen. On a 3440x1440 screen the automatic size is 1920x1080. You can still maximize it."
-default = ""
+default = "fullscreen"  # King Crimson: native size on the screen (was Maximized: 1280x720)
 choices = [
   { value = "", label = "Maximized" },
   { value = "fullscreen", label = "Full screen" },
@@ -1157,7 +1157,7 @@ page = "graphics"
 section = "vkx (experimental)"
 label = "NVIDIA Reflex"
 description = "On keeps input delay lowest. Off lets the graphics card queue a frame ahead: steadier and slightly shorter frame times when the card is the limit, with about one frame more input delay."
-default = "on"
+default = "off"  # King Crimson (Milestone 5A measured with Reflex off)
 choices = [
   { value = "on", label = "On" },
   { value = "off", label = "Off" },

@@ -292,6 +292,10 @@ class VkDeviceContext {
     CameraMatricesSnapshot camera_matrices() const noexcept;
     DlssFgMode dlss_fg_mode() const noexcept { return config_.dlss_fg_mode; }
     uint32_t dlss_fg_multi_frame_count() const noexcept { return dlss_fg_multi_frame_count_; }
+    // King Crimson: the menu's frame-generation switch, live (presents at 1x while paused; FG history resets).
+    bool dlss_fg_running() const noexcept { return dlss_fg_active_ && dlss_fg_multi_frame_count_ > 0; }
+    void set_fg_user_paused(bool paused) noexcept { fg_user_paused_.store(paused, std::memory_order_release); }
+    bool fg_user_paused() const noexcept { return fg_user_paused_.load(std::memory_order_acquire); }
     uint32_t dlss_fg_multi_frame_count_max() const noexcept { return dlss_fg_multi_frame_count_max_; }
     bool dlss_sr_query_optimal(uint32_t output_w, uint32_t output_h, uint32_t& out_render_w, uint32_t& out_render_h,
                                float& out_sharpness) const;
@@ -1639,6 +1643,7 @@ class VkDeviceContext {
     bool dlss_nr_active_ = false;
     bool dlss_fg_active_ = false;
     uint32_t dlss_fg_multi_frame_count_ = 0;
+    std::atomic<bool> fg_user_paused_{false}; // King Crimson
     uint32_t dlss_fg_multi_frame_count_max_ = 0;
     std::atomic<uint32_t> dlss_sr_render_w_{0};
     std::atomic<uint32_t> dlss_sr_render_h_{0};

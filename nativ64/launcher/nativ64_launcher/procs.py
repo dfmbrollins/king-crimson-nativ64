@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-TITLE = "nativ64-run"
+# The game program's process name: King Crimson's bin/King Crimson when the launcher runs from its folder.
+TITLE = os.path.basename(os.environ.get("KING_CRIMSON_BIN", "")) or "nativ64-run"
 
 
 @dataclass

@@ -205,12 +205,47 @@ class OwnSettings:
             self.loaded_profiles.pop(self.engine, None)
 
 
+# King Crimson: the settings the in-game menu (F10) can change; it writes them to ingame.conf beside settings.json,
+# and the launcher writes them there too, so whichever changed last wins at the launcher's next start.
+INGAME_KEYS = ("LARP_UPSCALER_SCALE", "LARP_DLSS_PRESET", "NATIV64_VKX_DLSS_RR", "NATIV64_VKX_DLSS_FG",
+               "NATIV64_VKX_HUD")
+
+
+def _ingame(path: Path) -> Path:
+    return path.parent / "ingame.conf"
+
+
+def _read_ingame(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        for line in _ingame(path).read_text(encoding="utf-8").splitlines():
+            if line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() in INGAME_KEYS:
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def _write_ingame(path: Path, values: dict[str, str]) -> None:
+    lines = ["# King Crimson: the in-game menu's settings (F10); the launcher keeps them in step"]
+    lines += [f"{k}={values.get(k, '')}" for k in INGAME_KEYS if k in values]
+    _atomic_write(_ingame(path), "\n".join(lines) + "\n")
+
+
 def read_own(path: Path) -> OwnSettings:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         return OwnSettings()
     values = {str(k): str(v) for k, v in dict(data.get("values", {})).items()}
+    try:  # the in-game menu's choices, when it wrote them after the launcher last saved
+        if _ingame(path).stat().st_mtime > path.stat().st_mtime:
+            values.update(_read_ingame(path))
+    except OSError:
+        pass
     ui = data.get("ui", {})
     loaded = {str(k): str(v) for k, v in dict(data.get("loaded_profiles", {})).items() if k in ENGINES and v}
     # Before the engines (one list): the loaded profile was larp's.
@@ -236,6 +271,7 @@ def write_own(path: Path, own: OwnSettings) -> None:
     if own.ui:
         data["ui"] = own.ui
     _atomic_write(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+    _write_ingame(path, own.values)
 
 
 class Store:

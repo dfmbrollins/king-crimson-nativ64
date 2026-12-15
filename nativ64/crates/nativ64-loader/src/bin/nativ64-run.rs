@@ -103,7 +103,43 @@ fn start_window_backend() -> ExitCode {
     }
 }
 
+/// King Crimson: the release profile of Milestone 5A, on unless the environment already says otherwise.
+/// Split geometry for the six pass-40 programs (zero-cut, record arena), queue-0 DLSS on the compute
+/// family with frame N+1's lists in its hole (Phase 3a), and the RT pool's backward windows. The two
+/// program lists split geometry needs ship beside the runner (lib/king-crimson).
+fn king_crimson_profile() {
+    fn put(k: &str, v: &str) {
+        if std::env::var_os(k).is_none() {
+            std::env::set_var(k, v);
+        }
+    }
+    put("GFX_SPLIT_GEOMETRY",
+        "9850742f2b707c25,e15e21a769835fc2,8b3f0a4d0ba6f64a,35d4ee0de9e180f4,cf96174e8c118da2,8d9ab5b4a5d093f7");
+    put("GFX_SPLIT_ZEROCUT", "1");
+    // Phase 3a only without DLSS frame generation: FG's depth / motion-vector copies are made inside the DLSS step,
+    // which Phase 3a moves to the compute queue, unordered with the generated frame's step on queue 0 (the next
+    // frame's DLSS could overwrite them first: generated frames from the wrong frame, a flicker in motion).
+    let fg = std::env::var("NATIV64_VKX_DLSS_FG").map(|v| v.trim().to_string()).unwrap_or_default();
+    if fg.is_empty() || fg == "off" {
+        put("GFX_MB_P3", "1");
+        put("GFX_P3_HOLE", "1");
+    }
+    put("GFX_RT_POOL_BACKWARD_WINDOWS", "1");
+    put("NATIV64_WINDOW_TITLE", "King Crimson");
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
+        for base in [dir.join("../lib/king-crimson"), dir.join("lib/king-crimson")] {
+            let (sf, nb) = (base.join("storefree.txt"), base.join("nobufwrite.txt"));
+            if sf.is_file() && nb.is_file() {
+                put("GFX_SPLIT_STOREFREE", &sf.to_string_lossy());
+                put("GFX_SPLIT_NOBUFWRITE", &nb.to_string_lossy());
+                break;
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    king_crimson_profile(); // first, before any thread starts
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The engines this runner can start (the launcher asks before offering vkx): one line.
     if args == ["--check", "--engines"] || args == ["--engines"] {
@@ -501,7 +537,7 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     let device = nativ64_vkx::device::Config {
         window: nativ64_vkx::device::Window::Visible,
         pipeline_cache,
-        title: std::env::var("NATIV64_WINDOW_TITLE").unwrap_or_else(|_| "nativ64".into()),
+        title: std::env::var("NATIV64_WINDOW_TITLE").unwrap_or_else(|_| "King Crimson".into()),
         set_event,
         // One owner: the launcher's settings (vkx_settings); vkx's GFX_* environment stays unread,
         // unless NATIV64_VKX_READ_ENV=1 asks for it (experiments and measurements).

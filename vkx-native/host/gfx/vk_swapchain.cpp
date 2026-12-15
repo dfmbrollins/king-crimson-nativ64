@@ -965,6 +965,33 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                 config_.on_window_close();
             return;
         }
+        // King Crimson: the settings menu (F10) takes the keyboard and mouse while it is open.
+        if (config_.on_menu_input && (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_HIDDEN) == 0) {
+            int menu = 0;
+            if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP)
+                menu = config_.on_menu_input(0, uint32_t(ev.key.scancode), ev.type == SDL_EVENT_KEY_DOWN, ev.key.repeat);
+            else if (ev.type == SDL_EVENT_MOUSE_MOTION || ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                     ev.type == SDL_EVENT_MOUSE_BUTTON_UP || ev.type == SDL_EVENT_MOUSE_WHEEL)
+                menu = config_.on_menu_input(1, 0, false, false);
+            if (menu == 2 && config_.on_window_event) {
+                // the game lets go of every key it holds, so nothing stays pressed behind the menu
+                int n = 0;
+                const bool* keys = SDL_GetKeyboardState(&n);
+                for (int sc = 0; keys && sc < n; ++sc) {
+                    if (!keys[sc] || sc == SDL_SCANCODE_F10)
+                        continue;
+                    SDL_Event up{};
+                    up.type = SDL_EVENT_KEY_UP;
+                    up.key.scancode = SDL_Scancode(sc);
+                    up.key.key = SDL_GetKeyFromScancode(SDL_Scancode(sc), SDL_KMOD_NONE, false);
+                    up.key.windowID = SDL_GetWindowID(window_state_.window);
+                    up.key.down = false;
+                    config_.on_window_event(&up);
+                }
+            }
+            if (menu != 0)
+                return;
+        }
         // Host hotkeys on a visible window (never leaked to guest input):
         //   - F11 / Alt+Enter: borderless fullscreen toggle (direct scanout + VRR)
         //   - F12: native PNG screenshot capture

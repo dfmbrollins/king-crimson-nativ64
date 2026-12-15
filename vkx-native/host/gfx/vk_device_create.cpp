@@ -105,7 +105,8 @@ bool VkDeviceContext::create_instance_and_device() {
     if (mode == WindowMode::Visible || mode == WindowMode::Hidden) {
         // Publish a Freedesktop-standard reverse-DNS Wayland app_id / X11 class so compositors (e.g. Hyprland
         // VRR/tearing rules) can match the window cleanly without overriding user-provided SDL_APP_ID.
-        SDL_SetHintWithPriority(SDL_HINT_APP_ID, "com.example.title", SDL_HINT_DEFAULT);
+        SDL_SetHintWithPriority(SDL_HINT_APP_ID, "king-crimson", SDL_HINT_DEFAULT); // King Crimson: the app id
+        SDL_SetHintWithPriority(SDL_HINT_APP_NAME, "King Crimson", SDL_HINT_DEFAULT);
         // A named screen goes first in SDL's list, so the primary display, where the new window goes full screen.
         if (!config_.output_name.empty())
             SDL_SetHint(SDL_HINT_VIDEO_DISPLAY_PRIORITY, config_.output_name.c_str());
@@ -289,7 +290,7 @@ bool VkDeviceContext::create_instance_and_device() {
         }
     }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "vkx-host";
+    app.pApplicationName = "King Crimson";
     app.apiVersion = VK_API_VERSION_1_4;
     VkDebugUtilsMessengerCreateInfoEXT dci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
     dci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;

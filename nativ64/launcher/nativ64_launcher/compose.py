@@ -266,6 +266,11 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
     card_src = "fixed" if c.card == NVIDIA else "card"
     put("NATIV64_GPU", paths.card_name(c.card), card_src)
     put("NATIV64_WINDOW_TITLE", WINDOW_TITLE, "fixed")
+    # King Crimson: the in-game menu (F10) writes its choices beside the launcher's settings, and the
+    # pipeline store lives in its folder (a set switch still wins)
+    put("KING_CRIMSON_CONFIG", str(paths.config), "fixed")
+    if engine != "larp" and not c.set.get("NATIV64_VKX_PIPELINE_CACHE"):
+        put("NATIV64_VKX_PIPELINE_CACHE", str(paths.state / "vkx-pipelines"), "engine")
     if paths.window_icon.is_file():
         put("NATIV64_WINDOW_ICON_PNG", str(paths.window_icon), "fixed")
     put("NATIV64_TIMEOUT", "0", "fixed")

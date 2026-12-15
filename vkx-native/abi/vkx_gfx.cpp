@@ -279,7 +279,8 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
         vkx::hud_configure(config->hud_level, config->hud_corner, config->compile_notice != 2);
     else
         vkx::hud_configure(VKX_HUD_OFF, VKX_HUD_TOP_LEFT, true);
-    cfg.vk.on_hud_toggle_hotkey = &vkx::hud_next_level;
+    cfg.vk.on_hud_toggle_hotkey = &vkx::kc_overlay_toggle; // King Crimson: F9 overlay
+    cfg.vk.on_menu_input = &vkx::kc_menu_input;            // King Crimson: F10 settings menu
     if (config->struct_size >= offsetof(VkxStartConfig, pipeline_capture_tag) + sizeof(config->pipeline_capture_tag)) {
         // A prebuild's device only builds into the store: the used pipelines are not restored (the shared port's
         // main sets prewarm_used_pipelines = !is_prebuild).
