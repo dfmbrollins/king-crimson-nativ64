@@ -29,7 +29,7 @@ What `build.sh` downloads and the release tarball carries, each under its own li
 texts are in the tarball's `licenses/` folder):
 
 - larp's replacement shaders (HLSL, compiled to DXIL in the tarball), GPL-3.0-or-later:
-  <https://github.com/gamingwithhomie/larp>
+  <https://git.gtahub.st/gamingwithhomie69/larpcity>
 - vkd3d-proton, LGPL-2.1-or-later: <https://github.com/HansKristian-Work/vkd3d-proton>
 - dxil-spirv, MIT: <https://github.com/HansKristian-Work/dxil-spirv>
 - the DLSS feature libraries (SR/FG/RR) in `lib/dlss/`, from the NVIDIA DLSS SDK v310.9.16,

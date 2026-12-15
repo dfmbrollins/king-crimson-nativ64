@@ -46,7 +46,7 @@ VKD3D_REV_V32=16ff748bd71a8662ac993fdf66f79370357608c4
 
 # larp's replacement shaders (HLSL), from upstream larp: the commit, and the git tree id of its
 # shaders/ folder, which is checked after the fetch (a content checksum of every file).
-LARP_URL=https://github.com/gamingwithhomie/larp.git
+LARP_URL=https://git.gtahub.st/gamingwithhomie69/larpcity.git
 LARP_COMMIT=235cae5c08e8c1fbb54bd790a488450a47d42b9a
 LARP_SHADERS_TREE=0872619b2c58858386e258f65fe29a25ae831952
 

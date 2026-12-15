@@ -534,7 +534,7 @@ licences. NGX is proprietary. See [LICENSES.md](LICENSES.md) for component terms
 - The PengVIn mod menu and sov87's larp-weather-fix for the weather calls behind
   **Starting weather**, the Weather cheat and the weather fixes.
 - [VIctory](https://github.com/Marvisak/VIctory) and its forks, and
-  [larp](https://github.com/gamingwithhomie/larp), its contributors and its AMD fork for the larp renderer.
+  [larp](https://git.gtahub.st/gamingwithhomie69/larpcity), its contributors and its AMD fork for the larp renderer.
 - [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) and
   [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv).
 - Microsoft's [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler) and
