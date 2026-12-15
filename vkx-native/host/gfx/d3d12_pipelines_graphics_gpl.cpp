@@ -43,6 +43,10 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
     //    once and publishes its input_words before dead-export pruning computes PrKey (avoiding translating the PS
     //    a second time in link_live_outputs).
     const GplCache::FsKey fsk = make_fs_key(desc);
+    if (__builtin_expect(ignores_overrides(desc), 0))
+        std::fprintf(stderr,
+                     "[shader-override] %s: the pack has only some of its stages; all of them run translated\n",
+                     entry->identity.c_str());
     auto fs_slot = gpl.fs.get_or_add(fsk);
     bool fs_compiled = false;
     bool fs_compiled_now = false;
@@ -180,6 +184,7 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
             tc.stage = ProgramStage::Pixel;
             tc.dual_src_blend = fsk.dual_src_blend;
             tc.full_precision_rt_mask = fsk.full_precision_rt_mask;
+            tc.ignore_overrides = fsk.ignore_overrides;
             const auto t_x0 = std::chrono::steady_clock::now();
             const bool found = find_translation(desc.ps.hash_fnv1a, desc.ps.guest_ptr, desc.ps.size_bytes, tc, tps);
             timing.xlat += std::chrono::steady_clock::now() - t_x0;
@@ -491,6 +496,7 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
         }
         std::vector<RecordedLiteralSampler> recorded_samplers;
         TranslationContext tc = make_translation_context(dev, store ? &recorded_samplers : nullptr);
+        tc.ignore_overrides = prk.ignore_overrides;
         struct Named {
             const char* name;
             const ShaderProgramRef* ref;

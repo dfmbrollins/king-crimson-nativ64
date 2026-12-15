@@ -147,6 +147,7 @@ MonoGraphicsOutcome build_or_restore_mono_graphics(XsDevice* dev, PipelineEntry&
 
     std::vector<RecordedLiteralSampler> recorded_samplers;
     TranslationContext tc = make_translation_context(dev, store ? &recorded_samplers : nullptr);
+    tc.ignore_overrides = ignores_overrides(desc);
     ProgramTranslation t[5];
     HeapGraphicsPipeline p{};
     p.mesh = mesh;
@@ -760,6 +761,7 @@ void build_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry
         const void* ms_ptr = ms_bytes.empty() ? d.ms.guest_ptr : ms_bytes.data();
         const uint64_t ms_size = ms_bytes.empty() ? d.ms.size_bytes : ms_bytes.size();
         TranslationContext tc = make_translation_context(dev);
+        tc.ignore_overrides = ignores_overrides(d); // the twin follows the pipeline it stands in for
         configure_stage_translation(tc, ProgramStage::Pixel, vertex_translation_payload(true, false), false);
         tc.dual_src_blend = blends_dual_source(d);
         tc.full_precision_rt_mask = full_precision_rt_mask(d);
@@ -779,6 +781,7 @@ void build_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry
                 live = live | native_input_words(nps.spirv);
         }
         TranslationContext mc = make_translation_context(dev);
+        mc.ignore_overrides = tc.ignore_overrides;
         configure_stage_translation(mc, ProgramStage::Mesh, vertex_translation_payload(true, false), false, &live);
         ProgramTranslation copy, p1;
         mc.mesh_split = 3; // the copy-mesh with the program's body in place for a group without a record (exact)
@@ -1471,6 +1474,7 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
         }
 
         TranslationContext tc = make_translation_context(dev);
+        tc.ignore_overrides = ignores_overrides(desc);
         struct Named {
             const char* name;
             const ShaderProgramRef* ref;

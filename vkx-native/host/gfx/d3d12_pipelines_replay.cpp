@@ -43,6 +43,7 @@ AliasRebindResult rebind_graphics_pipeline_aliases(void* com_device, const Graph
             tc.stage = ProgramStage::Pixel;
             tc.dual_src_blend = fsk.dual_src_blend;
             tc.full_precision_rt_mask = fsk.full_precision_rt_mask;
+            tc.ignore_overrides = fsk.ignore_overrides;
             ProgramTranslation tps;
             if (find_translation(desc.ps.hash_fnv1a, desc.ps.guest_ptr, desc.ps.size_bytes, tc, tps) &&
                 tps.stage == ProgramStage::Pixel &&
@@ -86,6 +87,7 @@ AliasRebindResult rebind_graphics_pipeline_aliases(void* com_device, const Graph
         } else {
             std::vector<RecordedLiteralSampler> recorded_samplers;
             TranslationContext tc = make_translation_context(dev, &recorded_samplers);
+            tc.ignore_overrides = prk.ignore_overrides;
             struct Named {
                 const ShaderProgramRef* ref;
                 ProgramStage stage;
@@ -219,6 +221,15 @@ uint8_t full_precision_rt_mask_from_d3d(const D3D12RtFormatArray& rtf) noexcept 
     return mask;
 }
 
+// ignores_overrides (d3d12_pipelines_keys.cpp) from a captured header.
+bool header_ignores_overrides(const CapturedPipelineHeader& h) noexcept {
+    std::array<uint64_t, 6> hashes{};
+    size_t n = 0;
+    for (int s : {0, 1, 2, 3, 4, 6})
+        hashes[n++] = h.program_size[s] != 0 ? h.program_hash[s] : 0;
+    return runtime_config().vk.diag.mixes_native_overrides(hashes);
+}
+
 GplCache::PrKey make_pr_key_from_header(const CapturedPipelineHeader& h) noexcept {
     const bool mesh = h.program_size[6] != 0;
     GplCache::PrKey prk{};
@@ -245,6 +256,7 @@ GplCache::PrKey make_pr_key_from_header(const CapturedPipelineHeader& h) noexcep
     prk.polygon_mode = h.rasterizer.fill_mode == 2u ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
     prk.depth_clamp = h.rasterizer.depth_clip_enable == 0;
     prk.conservative_raster = h.rasterizer.conservative_raster;
+    prk.ignore_overrides = header_ignores_overrides(h) && library_has_scoped_override(pr_library_stages(prk));
     return prk;
 }
 
@@ -258,6 +270,7 @@ GplCache::FsKey make_fs_key_from_header(const CapturedPipelineHeader& h) noexcep
     fsk.samples = sample_count_from_d3d(h.sample_desc.count);
     fsk.dual_src_blend = fsk.has_ps && blend_rt0_dual_source(h.rt0_blend);
     fsk.full_precision_rt_mask = fsk.has_ps ? full_precision_rt_mask_from_d3d(h.rt_formats) : uint8_t(0);
+    fsk.ignore_overrides = header_ignores_overrides(h) && library_has_scoped_override(fs_library_stages(fsk));
     return fsk;
 }
 
@@ -295,7 +308,7 @@ void classify_captured_pipelines(void* com_device, const PipelineCaptureIndex& c
     const unsigned threads = std::max(1u, opts.threads);
     const DiagConfig& diag = runtime_config().vk.diag;
     auto header_stage_overridden = [&](const CapturedPipelineHeader& h) noexcept {
-        if (!diag.shader_override)
+        if (!diag.shader_override || header_ignores_overrides(h))
             return false;
         for (int s : {0, 1, 2, 3, 4, 6})
             if (h.program_size[s] != 0 && diag.shader_is_overridden(h.program_hash[s]))
@@ -414,7 +427,7 @@ void classify_captured_pipelines(void* com_device, const PipelineCaptureIndex& c
         auto resolve_worker = [&] {
             for (size_t idx; (idx = next.fetch_add(1, std::memory_order_relaxed)) < unique_fs.size();) {
                 UniqueFs& u = unique_fs[idx];
-                const bool ps_overridden = diag.shader_is_overridden(u.fsk.ps_hash);
+                const bool ps_overridden = !u.fsk.ignore_overrides && diag.shader_is_overridden(u.fsk.ps_hash);
                 if (!ps_overridden) {
                     if (stored_pixel_input_words_readonly(dev, u.fsk, u.live_words, /*stock=*/false)) {
                         u.has_live = true;

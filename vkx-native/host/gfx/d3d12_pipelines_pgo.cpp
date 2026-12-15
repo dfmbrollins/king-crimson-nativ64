@@ -540,6 +540,7 @@ void pgo_build_fragment_library(XsDevice* dev, const ShaderProgramRef& program, 
     tc.stage = ProgramStage::Pixel;
     tc.dual_src_blend = spec_fsk.dual_src_blend;
     tc.full_precision_rt_mask = spec_fsk.full_precision_rt_mask;
+    tc.ignore_overrides = spec_fsk.ignore_overrides;
     tc.user_data_consts = facts.user_data_consts;
     if (!find_translation(program.hash_fnv1a, program.guest_ptr, program.size_bytes, tc, tps))
         return;
@@ -644,6 +645,7 @@ static VkPipeline build_non_gpl_pgo_pipeline(XsDevice* dev, const GplCache::PgoS
                                              const PgoSpecFacts& facts) {
     const GraphicsPipelineDesc& desc = rec.non_gpl_desc;
     TranslationContext tc = make_translation_context(dev);
+    tc.ignore_overrides = ignores_overrides(desc);
     struct Named {
         const ShaderProgramRef* ref;
         ProgramStage stage;

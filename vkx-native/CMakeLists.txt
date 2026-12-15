@@ -366,6 +366,14 @@ add_executable(vkx_interface_plane_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/interf
 target_include_directories(vkx_interface_plane_test PRIVATE ${G}/translator/include ${CMAKE_CURRENT_SOURCE_DIR}/shim/app ${H}/app)
 target_link_libraries(vkx_interface_plane_test PRIVATE vkx)
 
+# A pipeline a custom shader folder has only some stages of runs translated as a whole. Uses the GPU; run by hand.
+add_executable(vkx_mixed_pack_pipeline_test EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/mixed_pack_pipeline_test.cpp)
+target_include_directories(vkx_mixed_pack_pipeline_test PRIVATE ${G}/translator/include ${H})
+target_link_libraries(vkx_mixed_pack_pipeline_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_mixed_pack_pipeline_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
+
 # The custom shaders vkx skips stay out of a loaded folder.
 add_executable(vkx_custom_shader_skip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/custom_shader_skip_test.cpp)
 target_include_directories(vkx_custom_shader_skip_test PRIVATE ${H})

@@ -252,6 +252,12 @@ StoreKey store_key_compute_with_facts(uint64_t hash, uint64_t size, const PgoSpe
     return base;
 }
 
+bool ignores_overrides(const GraphicsPipelineDesc& desc) noexcept {
+    const auto hash = [](const ShaderProgramRef& r) { return r.present() ? r.hash_fnv1a : uint64_t(0); };
+    return runtime_config().vk.diag.mixes_native_overrides(
+        std::array{hash(desc.vs), hash(desc.ms), hash(desc.hs), hash(desc.ds), hash(desc.gs), hash(desc.ps)});
+}
+
 GplCache::PrKey make_pr_key(const GraphicsPipelineDesc& desc) noexcept {
     const bool mesh = desc.ms.present();
     const bool rect = desc.d3d_topology_type == kConsoleRectListType;
@@ -271,6 +277,8 @@ GplCache::PrKey make_pr_key(const GraphicsPipelineDesc& desc) noexcept {
     prk.polygon_mode = desc.vk_raster_state.polygonMode;
     prk.depth_clamp = desc.vk_raster_state.depthClampEnable != VK_FALSE;
     prk.conservative_raster = desc.d3d_rasterizer.conservative_raster;
+    // Only a library that holds an overridden stage gets another key: the others are the translation already.
+    prk.ignore_overrides = ignores_overrides(desc) && library_has_scoped_override(pr_library_stages(prk));
     return prk;
 }
 
@@ -327,6 +335,7 @@ GplCache::FsKey make_fs_key(const GraphicsPipelineDesc& desc) noexcept {
     std::memcpy(&fsk.min_sample_shading_bits, &desc.vk_multisample_state.minSampleShading, sizeof(uint32_t));
     fsk.dual_src_blend = fsk.has_ps && blends_dual_source(desc);
     fsk.full_precision_rt_mask = fsk.has_ps ? full_precision_rt_mask(desc) : uint8_t(0);
+    fsk.ignore_overrides = ignores_overrides(desc) && library_has_scoped_override(fs_library_stages(fsk));
     return fsk;
 }
 
@@ -399,6 +408,8 @@ StoreKey store_key_pr(const GplCache::PrKey& k) noexcept {
         lo = GplCache::mix(lo, 0x42415443484d5331ull);
         hi = mix2(hi, 0x42415443484d5332ull);
     }
+    if (k.ignore_overrides) // PrHash carries it in lo
+        hi = mix2(hi, 0x53544f434b505232ull);
     return {lo, hi};
 }
 
@@ -438,6 +449,10 @@ StoreKey store_key_fs(const GplCache::FsKey& k) noexcept {
         lo = GplCache::mix(lo, 0x4241544348465331ull);
         hi = mix2(hi, 0x4241544348465332ull);
     }
+    if (k.ignore_overrides) {
+        lo = GplCache::mix(lo, 0x53544f434b465331ull);
+        hi = mix2(hi, 0x53544f434b465332ull);
+    }
     return {lo, hi};
 }
 
@@ -459,7 +474,7 @@ StoreKey store_key_mono_gfx(const GraphicsPipelineDesc& desc, uint64_t desc_hash
 
 bool mono_gfx_can_use_alias(const GraphicsPipelineDesc& desc) noexcept {
     const DiagConfig& diag = runtime_config().vk.diag;
-    if (!diag.shader_override || !diag.shader_override_scoped)
+    if (!diag.shader_override || !diag.shader_override_scoped || ignores_overrides(desc))
         return false;
     const ShaderProgramRef* refs[6] = {&desc.vs, &desc.ms, &desc.hs, &desc.ds, &desc.gs, &desc.ps};
     bool any_overridden = false;
@@ -548,11 +563,13 @@ bool library_has_scoped_override(const LibraryStages& stages) noexcept {
 }
 
 PipelineAliases pr_aliases(const GplCache::PrKey& prk, bool vrs) noexcept {
-    return library_aliases(store_key_pr(prk), pr_library_stages(prk), vrs, prk.batched);
+    return library_aliases(store_key_pr(prk), prk.ignore_overrides ? LibraryStages{} : pr_library_stages(prk), vrs,
+                           prk.batched);
 }
 
 PipelineAliases fs_aliases(const GplCache::FsKey& fsk, bool vrs) noexcept {
-    return library_aliases(store_key_fs(fsk), fs_library_stages(fsk), vrs, fsk.batched);
+    return library_aliases(store_key_fs(fsk), fsk.ignore_overrides ? LibraryStages{} : fs_library_stages(fsk), vrs,
+                           fsk.batched);
 }
 
 PipelineAliases mono_gfx_aliases(const GraphicsPipelineDesc& desc, const StoreKey& skey, bool vrs) noexcept {

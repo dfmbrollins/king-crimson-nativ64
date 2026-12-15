@@ -46,6 +46,7 @@ bool prebuild_fs_to_store(XsDevice* dev, const GraphicsPipelineDesc& desc, const
         tc.stage = ProgramStage::Pixel;
         tc.dual_src_blend = fsk.dual_src_blend;
         tc.full_precision_rt_mask = fsk.full_precision_rt_mask;
+        tc.ignore_overrides = fsk.ignore_overrides;
         ProgramTranslation tps;
         const bool ok_tr = find_translation(desc.ps.hash_fnv1a, desc.ps.guest_ptr, desc.ps.size_bytes, tc, tps);
         if (!ok_tr) {
@@ -175,6 +176,7 @@ bool prebuild_pr_to_store(XsDevice* dev, const GraphicsPipelineDesc& desc, const
         }
         std::vector<RecordedLiteralSampler> recorded_samplers;
         TranslationContext tc = make_translation_context(dev, &recorded_samplers);
+        tc.ignore_overrides = prk.ignore_overrides;
         struct Named {
             const char* name;
             const ShaderProgramRef* ref;

@@ -453,6 +453,7 @@ VkPipeline ensure_quad_sample_mask_entry(XsDevice* dev, PipelineEntry& e) {
         const bool mesh = desc.ms.present();
         const bool rect = desc.d3d_topology_type == kConsoleRectListType;
         TranslationContext tc = make_translation_context(dev);
+        tc.ignore_overrides = ignores_overrides(desc);
         HeapGraphicsPipeline gp{};
         gp.mesh = mesh;
         gp.desc = &desc;

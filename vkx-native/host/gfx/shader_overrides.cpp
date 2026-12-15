@@ -1275,12 +1275,16 @@ void ShaderOverrides::apply(DiagConfig& diag) const {
     diag.shader_override_scoped = scoped;
     diag.shader_override_digests.clear();
     diag.shader_override_digests.reserve(stages.size());
+    diag.shader_native_overrides.clear();
     diag.shader_batched_override_digests.clear();
     diag.shader_batched_families.clear();
     diag.shader_override_schedule.clear();
     diag.shader_override_schedule.reserve(stages.size());
     for (const auto& [hash, stage] : stages) {
         diag.shader_override_digests.emplace_back(hash, stage.digest);
+        // A packed entry's `.desc` is still compressed: taken as native-v1 (at worst a mixed pipeline is translated).
+        if (stage.digest && (stage.pack || stage.description.find("abi native-v1") != std::string::npos))
+            diag.shader_native_overrides.push_back(hash);
         if (stage.batched_digest) {
             diag.shader_batched_override_digests.emplace_back(hash, stage.batched_digest);
             if (stage.batched_family_id)

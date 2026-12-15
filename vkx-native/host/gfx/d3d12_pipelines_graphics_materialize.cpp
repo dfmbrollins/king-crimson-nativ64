@@ -156,6 +156,7 @@ void ensure_pr_lib(XsDevice* dev, GplCache::PrSlot& slot) {
         }
         std::vector<RecordedLiteralSampler> recorded_samplers;
         TranslationContext tc = make_translation_context(dev, store ? &recorded_samplers : nullptr);
+        tc.ignore_overrides = slot.prk.ignore_overrides;
         ProgramTranslation t[4];
         GplPreRasterDesc prd{};
         prd.polygon_mode = slot.prk.polygon_mode;
@@ -397,6 +398,7 @@ void ensure_fs_lib(XsDevice* dev, GplCache::FsSlot& slot) {
             tc.stage = ProgramStage::Pixel;
             tc.dual_src_blend = slot.fsk.dual_src_blend;
             tc.full_precision_rt_mask = slot.fsk.full_precision_rt_mask;
+            tc.ignore_overrides = slot.fsk.ignore_overrides;
             if (!find_translation(ref.hash_fnv1a, ref.guest_ptr, ref.size_bytes, tc, tps)) {
                 slot.refusal = std::string("no translated GPU program for ") + program_identity("PS", ref) +
                                (tps.refusal.empty() ? "" : ": " + tps.refusal);
@@ -619,8 +621,10 @@ void materialize_graphics(XsDevice* dev, PipelineEntry& entry) {
         const DiagConfig& diag = runtime_config().vk.diag;
         const bool stage_overridden =
             diag.shader_override &&
-            ((link->fs_slot->fsk.has_ps && diag.shader_is_overridden(link->fs_slot->fsk.ps_hash)) ||
-             (pr_slot->prk.main_hash != 0 && diag.shader_is_overridden(pr_slot->prk.main_hash)));
+            ((link->fs_slot->fsk.has_ps && !link->fs_slot->fsk.ignore_overrides &&
+              diag.shader_is_overridden(link->fs_slot->fsk.ps_hash)) ||
+             (pr_slot->prk.main_hash != 0 && !pr_slot->prk.ignore_overrides &&
+              diag.shader_is_overridden(pr_slot->prk.main_hash)));
         const bool want_upgrade = link->upgrade_prk.prune_outputs;
         const bool want_retry = link->retry_prune_on_materialize && !stage_overridden && !pr_slot->prk.prune_outputs &&
                                 link->fs_slot->fsk.has_ps && link->fs_slot->ps_bytes &&

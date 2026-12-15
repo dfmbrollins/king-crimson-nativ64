@@ -500,7 +500,8 @@ void record_gpl_library_stages(XsDevice* dev, const StoreKey& key, uint32_t kind
 void record_gpl_manifest_pr(XsDevice* dev, const GplCache::PrSlot& slot) {
     if (slot.store_key.lo == 0 && slot.store_key.hi == 0)
         return;
-    record_gpl_library_stages(dev, slot.store_key, 0u, pr_library_stages(slot.prk));
+    if (!slot.prk.ignore_overrides) // its key alone leads to the stock alias (prewarm_library_alias_key)
+        record_gpl_library_stages(dev, slot.store_key, 0u, pr_library_stages(slot.prk));
     const GplManifestRecord rec{slot.store_key.lo,
                                 slot.store_key.hi,
                                 0u,
@@ -516,7 +517,8 @@ void record_gpl_manifest_fs(XsDevice* dev, const GplCache::FsSlot& slot) {
     const bool has_stage = slot.fsk.has_ps || slot.fsk.quad_sample_mask;
     if (!has_stage || (slot.store_key.lo == 0 && slot.store_key.hi == 0))
         return;
-    record_gpl_library_stages(dev, slot.store_key, 1u, fs_library_stages(slot.fsk));
+    if (!slot.fsk.ignore_overrides)
+        record_gpl_library_stages(dev, slot.store_key, 1u, fs_library_stages(slot.fsk));
     const GplManifestRecord rec{slot.store_key.lo,
                                 slot.store_key.hi,
                                 1u,

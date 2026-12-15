@@ -380,6 +380,7 @@ void build_batched_mesh_pipeline_for_entry(XsDevice* dev, PipelineEntry& e) {
                 std::vector<RecordedLiteralSampler> recorded_samplers;
                 TranslationContext tc = make_translation_context(dev, store ? &recorded_samplers : nullptr);
                 configure_stage_translation(tc, ProgramStage::Mesh, 0, false);
+                tc.ignore_overrides = prk.ignore_overrides;
                 tc.batched_compute_dispatch = true;
                 ProgramTranslation t;
                 if (!find_translation(prk.main_hash, ms_ptr, prk.main_size, tc, t) || t.stage != ProgramStage::Mesh ||
@@ -498,6 +499,7 @@ void build_batched_mesh_pipeline_for_entry(XsDevice* dev, PipelineEntry& e) {
                     tc.stage = ProgramStage::Pixel;
                     tc.dual_src_blend = fsk.dual_src_blend;
                     tc.full_precision_rt_mask = fsk.full_precision_rt_mask;
+                    tc.ignore_overrides = fsk.ignore_overrides;
                     tc.batched_compute_dispatch = true;
                     ProgramTranslation tps;
                     if (!find_translation(fsk.ps_hash, ps_ptr, ps_sz, tc, tps) || tps.stage != ProgramStage::Pixel ||
@@ -766,6 +768,7 @@ QsmFsBuildOutcome build_or_restore_qsm_fs(XsDevice* dev, const GplCache::FsKey& 
         tc.stage = ProgramStage::Pixel;
         tc.dual_src_blend = fsk.dual_src_blend;
         tc.full_precision_rt_mask = fsk.full_precision_rt_mask;
+        tc.ignore_overrides = fsk.ignore_overrides;
         tc.quad_sample_mask = true;
         if (!find_translation(fsk.ps_hash, ps_ptr, ps_sz, tc, tps) || tps.stage != ProgramStage::Pixel) {
             out.refusal = tps.refusal.empty() ? "no translated pixel shader for quad_sample_mask" : tps.refusal;

@@ -102,7 +102,7 @@ void upgrade_fs_sidecar_input_words(XsDevice* dev, const StoreKey& ckey, const P
 
 bool stage_is_overridden(const GraphicsPipelineDesc& desc) noexcept {
     const DiagConfig& diag = runtime_config().vk.diag;
-    if (!diag.shader_override)
+    if (!diag.shader_override || ignores_overrides(desc))
         return false;
     return (desc.ps.present() && diag.shader_is_overridden(desc.ps.hash_fnv1a)) ||
            (desc.vs.present() && diag.shader_is_overridden(desc.vs.hash_fnv1a)) ||
@@ -129,6 +129,7 @@ bool translate_pixel_slot(XsDevice* dev, const GplCache::FsKey& fsk, const Shade
     tc.root_image_classes = fsk.root_image_classes;
     tc.root_buffer_meta = fsk.root_buffer_meta;
     tc.root_image_meta = fsk.root_image_meta;
+    tc.ignore_overrides = fsk.ignore_overrides;
     if (!find_translation(ps.hash_fnv1a, ps.guest_ptr, ps.size_bytes, tc, t) || t.stage != ProgramStage::Pixel)
         return false;
     if (dev->gpl_cache) {
@@ -149,7 +150,7 @@ bool stock_pixel_input_words(XsDevice* dev, const GplCache::FsKey& fsk, const Sh
     if (!fsk.has_ps)
         return true;
     const DiagConfig& diag = runtime_config().vk.diag;
-    if (!diag.shader_is_overridden(ps.hash_fnv1a))
+    if (fsk.ignore_overrides || !diag.shader_is_overridden(ps.hash_fnv1a))
         return pixel_input_words(dev, fsk, ps, out, allow_translate);
     if (dev->gpl_cache)
         if (const auto slot = dev->gpl_cache->fs.find(fsk);
@@ -213,7 +214,7 @@ bool resolve_pixel_input_words_pair(XsDevice* dev, const GplCache::FsKey& fsk, c
     if (!fsk.has_ps)
         return true;
     const DiagConfig& diag = runtime_config().vk.diag;
-    const bool ps_overridden = diag.shader_is_overridden(ps.hash_fnv1a);
+    const bool ps_overridden = !fsk.ignore_overrides && diag.shader_is_overridden(ps.hash_fnv1a);
     if (!ps_overridden) {
         if (!pixel_input_words(dev, fsk, ps, out_live, allow_translate))
             return false;

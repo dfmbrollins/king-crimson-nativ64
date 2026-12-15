@@ -174,6 +174,9 @@ struct DiagConfig {
     // A zero digest marks a named file that could not be loaded. Wildcard overrides have no reusable aliases.
     using OverrideDigest = std::pair<uint64_t, uint64_t>;
     std::vector<OverrideDigest> shader_override_digests;
+    // Sorted program hashes whose override is `abi native-v1`: a graphics pipeline is native-v1 as a whole or not at
+    // all, so a pipeline with such a stage next to one without translates every stage (mixes_native_overrides).
+    std::vector<uint64_t> shader_native_overrides;
     // Sorted (program_hash, batched_digest) for stages that also provide a valid `<16-hex>.batched.spv`.
     std::vector<OverrideDigest> shader_batched_override_digests;
     // Bitmask flags for BatchedFamilyEntry::flags and ShaderOverride::batched_flags.
@@ -217,6 +220,19 @@ struct DiagConfig {
             return false;
         const auto it = find_shader_batched_override(hash);
         return it != shader_batched_override_digests.end() && it->first == hash && it->second != 0;
+    }
+    bool shader_is_native_override(uint64_t hash) const noexcept {
+        return shader_override && shader_override_scoped &&
+               std::binary_search(shader_native_overrides.begin(), shader_native_overrides.end(), hash);
+    }
+    // Whether a graphics pipeline of these programs (0 = no such stage) has both a native-v1 override and a stage
+    // without one. Such a pipeline cannot link: it ignores its overrides and runs translated as a whole.
+    template <typename Hashes> bool mixes_native_overrides(const Hashes& hashes) const noexcept {
+        bool native = false, other = false;
+        for (const uint64_t h : hashes)
+            if (h)
+                (shader_is_native_override(h) ? native : other) = true;
+        return native && other;
     }
     uint64_t shader_override_digest(uint64_t hash) const noexcept {
         const auto it = find_shader_override(hash);

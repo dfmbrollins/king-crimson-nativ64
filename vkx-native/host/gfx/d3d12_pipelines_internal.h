@@ -102,6 +102,9 @@ struct GplCache {
         InterfaceWords live_outputs;
         // Tier 1 Multi-Draw Mesh-Shader Folding: companion `.batched.spv` PR library (false = exact generic key).
         bool batched = false;
+        // The pipeline mixes native-v1 overrides with stages that have none, and this library holds an overridden
+        // stage: it is built from the translation instead (false = exact generic key).
+        bool ignore_overrides = false;
         bool operator==(const PrKey&) const = default;
     };
     struct FsKey {
@@ -121,6 +124,9 @@ struct GplCache {
         bool quad_sample_mask = false;
         // Tier 1 Multi-Draw Mesh-Shader Folding: companion `.batched.spv` FS library (false = exact generic key).
         bool batched = false;
+        // The pipeline mixes native-v1 overrides with stages that have none, and this library holds an overridden
+        // stage: it is built from the translation instead (false = exact generic key).
+        bool ignore_overrides = false;
         bool operator==(const FsKey&) const = default;
     };
     struct FoKey {
@@ -242,6 +248,8 @@ struct GplCache {
                 h = mix(mix(mix(h, 0x5052554e45505231ull), k.live_outputs.bits[0]), k.live_outputs.bits[1]);
             if (k.batched)
                 h = mix(h, 0x42415443484d5331ull);
+            if (k.ignore_overrides)
+                h = mix(h, 0x53544f434b505231ull);
             return size_t(h);
         }
     };
@@ -260,6 +268,8 @@ struct GplCache {
                 h = mix(h, 0x51534d41534b4653ull);
             if (k.batched)
                 h = mix(h, 0x4241544348465331ull);
+            if (k.ignore_overrides)
+                h = mix(h, 0x53544f434b465331ull);
             return size_t(h);
         }
     };
@@ -896,6 +906,8 @@ StoreKey store_key_pr(const GplCache::PrKey& k) noexcept;
 StoreKey store_key_fs(const GplCache::FsKey& k) noexcept;
 StoreKey store_key_mono_gfx(const GraphicsPipelineDesc& desc, uint64_t desc_hash, uint32_t root_key,
                             bool depth_clip_enable_ext, uint32_t eds3_fo_mask) noexcept;
+// The pipeline has native-v1 overrides for some stages only: every stage is translated (one root-view form).
+bool ignores_overrides(const GraphicsPipelineDesc& desc) noexcept;
 bool stage_is_overridden(const GraphicsPipelineDesc& desc) noexcept;
 // Overridden mesh pipelines compile monolithically (deferred + PipelineBinaryStore cached) so the driver prunes dead
 // mesh outputs, unused components, and dead MS arithmetic across the MS<->PS boundary (eliminating the Blackwell
