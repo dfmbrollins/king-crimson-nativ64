@@ -160,6 +160,7 @@ void delegated_device_and_display(VkBackendConfig& c) {
     if (const char* v = env("GFX_VK_DEVICE"))
         c.device.name = same_word(v, "auto") ? std::string() : std::string(v);
     flag("GFX_PRESENT_METERING", c.display.present_metering);
+    flag("GFX_FG_PACING", c.display.fg_pacing);
     flag("GFX_DLSS_HUDLESS", c.display.dlss_hudless);
     flag("GFX_DLSS_RR_PRETRANSP", c.display.dlss_rr_pretransp);
     text("GFX_DUMP_FRAMES_DIR", c.display.dump_frames_dir);
@@ -590,6 +591,15 @@ bool standalone_env_flag(const VkBackendConfig& cfg, const char* name, bool conf
     if (cfg.read_standalone_env)
         flag(name, v);
     return v;
+}
+
+bool mesa_wsi_debug_set() noexcept {
+    const char* v = std::getenv("MESA_VK_WSI_DEBUG");
+    return v && *v;
+}
+
+void use_mesa_wsi_copy_path() noexcept {
+    setenv("MESA_VK_WSI_DEBUG", "buffer", 1);
 }
 
 } // namespace host::gfx

@@ -34,8 +34,18 @@ class Table(unittest.TestCase):
             NATIV64_VKD3D_DESCRIPTOR_HEAP VKD3D_DISABLE_EXTENSIONS NATIV64_VKX_CHECKING NATIV64_VKX_FAULT_HISTORY
             NATIV64_VKX_FAULT_CHECKPOINTS NATIV64_VKX_BREADCRUMBS NATIV64_VKX_PERFORMANCE_HISTORY NATIV64_VKX_CAPTURE
             NATIV64_VKX_PUSH_HISTORY NATIV64_VKX_NV_DIAGNOSTICS NATIV64_VKX_COMPUTE_REEMIT
-            NATIV64_VKX_NULL_TABLE_GUARD NATIV64_VKX_REEMIT NATIV64_VKX_INDIRECT_GUARD""".split()))
+            NATIV64_VKX_NULL_TABLE_GUARD NATIV64_VKX_REEMIT NATIV64_VKX_INDIRECT_GUARD
+            NATIV64_VKX_DESCRIPTOR_GUARD NATIV64_VKX_HEAP_WATCH NATIV64_VKX_NO_UPDATE_COMPACTION
+            NATIV64_VKX_LOOP_GUARD NATIV64_VKX_SAMPLER_FAULTS NATIV64_VKX_INDIRECT_SENTINEL
+        NATIV64_VKX_DLSS_COMPUTE NATIV64_VKX_TEXTURE_LOD_BIAS""".split()))
         self.assertEqual(table.by_id("NATIV64_VKX_PROVEN_PATHS").page, "graphics")
+
+    def test_slow_options_and_defaults_from_2026_12_15(self):
+        table = load_table()
+        self.assertEqual(table.by_id("NATIV64_VKX_SPLIT_GEOMETRY").default, "auto")
+        self.assertEqual(table.by_id("NATIV64_VKX_RT_POOL_UNALIAS").default, "auto")
+        for v in ("NATIV64_VKX_REEMIT", "NATIV64_VKX_INDIRECT_GUARD"):
+            self.assertNotIn("follows Safe Vulkan Paths", table.by_id(v).description)
 
     def test_one_entry_adds_a_switch(self):
         data = TABLE.read_text() + '''
@@ -264,3 +274,102 @@ class VictoryFile(TempHome):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InGameMenu(unittest.TestCase):
+    """vkx's F10 menu writes ingame.conf beside settings.json; the newer of the two wins at the next start."""
+
+    def test_the_launcher_keeps_ingame_conf_in_step_and_takes_newer_menu_choices(self):
+        import os
+        from nativ64_launcher.settings import INGAME_KEYS, OwnSettings, read_own, write_own
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "settings.json"
+            write_own(path, OwnSettings(values={"LARP_DLSS_PRESET": "K", "LARP_MNK": "1"}))
+            conf = (Path(d) / "ingame.conf").read_text(encoding="utf-8").splitlines()
+            self.assertIn("LARP_DLSS_PRESET=K", conf)
+            self.assertFalse(any(line.startswith("LARP_MNK") for line in conf))
+            self.assertIn("NATIV64_VKX_DLSS_FG", INGAME_KEYS)
+            # The menu changed the preset after the launcher saved: it wins.
+            (Path(d) / "ingame.conf").write_text("# menu\nLARP_DLSS_PRESET=M\nBOGUS=1\n", encoding="utf-8")
+            st = path.stat()
+            os.utime(Path(d) / "ingame.conf", (st.st_atime + 5, st.st_mtime + 5))
+            own = read_own(path)
+            self.assertEqual(own.values["LARP_DLSS_PRESET"], "M")
+            self.assertNotIn("BOGUS", own.values)
+            # Older than settings.json: ignored.
+            os.utime(Path(d) / "ingame.conf", (st.st_atime - 5, st.st_mtime - 5))
+            self.assertEqual(read_own(path).values["LARP_DLSS_PRESET"], "K")
+
+
+class InGameMenuPages(unittest.TestCase):
+    """switches.toml's in-game pages: one source for vkx's F10 menu and for what the launcher takes back."""
+
+    def test_pages_and_rows(self):
+        table = load_table()
+        self.assertEqual([p.id for p in table.ingame_pages],
+                         ["upscaling", "framegen", "display", "game", "performance"])
+        game = next(p for p in table.ingame_pages if p.id == "game")
+        sections = [s for s in table.switches if s.section == "vkx game settings" and s.applies("vkx")]
+        self.assertEqual(game.switches[0].var, "NATIV64_VKX_PRESET")
+        self.assertEqual(game.switches[1:], sections)
+        for page in table.ingame_pages:
+            for sw in page.switches:
+                self.assertTrue(sw.applies("vkx") and sw.apply == "env" and sw.var, sw.id)
+        labels = " ".join(p.label for p in table.ingame_pages)
+        self.assertNotIn("King", labels)
+
+    def test_a_bad_page_is_refused(self):
+        from nativ64_launcher.settings import _ingame_pages
+        table = load_table()
+        for entry in ({"id": "x", "label": "X", "rows": ["NO_SUCH_VAR"]},
+                      {"id": "x", "label": "X", "rows": ["LARP_SHARPENING"]},  # larp's
+                      {"id": "x", "label": "X", "rows": ["NATIV64_VKX_HDR", "NATIV64_VKX_HDR"]}):
+            with self.assertRaises(ValueError):
+                _ingame_pages(table, [entry])
+
+    def test_the_description_lists_every_row_with_its_start_value_and_choices(self):
+        from nativ64_launcher.settings import ingame_menu
+        table = load_table()
+        text = ingame_menu(table, {"NATIV64_VKX_MOTION_FG": "anr", "LARP_UPSCALER_SCALE": "0.7"})
+        lines = [line.split("\t") for line in text.splitlines() if not line.startswith("#")]
+        self.assertTrue(all(len(f) == (4 if f[0] == "row" else 3) for f in lines), lines)
+        rows = {f[1]: f[3] for f in lines if f[0] == "row"}
+        self.assertEqual(rows["NATIV64_VKX_MOTION_FG"], "anr")
+        self.assertEqual(rows["LARP_UPSCALER_SCALE"], "0.7")
+        self.assertEqual(rows["NATIV64_VKX_HDR"], table.by_var("NATIV64_VKX_HDR").default)
+        self.assertEqual(len(rows), sum(len(p.switches) for p in table.ingame_pages))
+        choices = sum(len(sw.choices) for p in table.ingame_pages for sw in p.switches)
+        self.assertEqual(sum(1 for f in lines if f[0] == "choice"), choices)
+
+    def test_every_page_round_trips_through_ingame_conf(self):
+        import os
+        from nativ64_launcher.settings import OwnSettings, read_own, write_own
+        table = load_table()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "settings.json"
+            write_own(path, OwnSettings(values={}))
+            picked = {}
+            for page in table.ingame_pages:
+                for sw in page.switches:
+                    other = next((c.value for c in sw.choices if not c.means(sw.default)), sw.default)
+                    picked[sw.var] = other
+            text = "# menu\n" + "".join(f"{k}={v}\n" for k, v in picked.items())
+            text += "NATIV64_VKX_HDR=sideways\nLARP_SHARPENING=0.5\n"  # not a choice; not the menu's
+            (Path(d) / "ingame.conf").write_text(text, encoding="utf-8")
+            st = path.stat()
+            os.utime(Path(d) / "ingame.conf", (st.st_atime + 5, st.st_mtime + 5))
+            values = read_own(path).values
+            for var, value in picked.items():
+                if var != "NATIV64_VKX_HDR":
+                    self.assertEqual(values.get(var), value, var)
+            self.assertNotEqual(values.get("NATIV64_VKX_HDR"), "sideways")
+            self.assertNotIn("LARP_SHARPENING", values)
+
+
+class InGameMenuFolder(TempHome):
+    def test_vkx_runs_name_the_config_folder_for_the_menu(self):
+        from nativ64_launcher import compose
+        vkx = compose.compose(self.paths, load_table(), {}, "", engine="vkx").set
+        self.assertEqual(vkx["NATIV64_INGAME_CONFIG"], str(self.paths.config))
+        larp = compose.compose(self.paths, load_table(), {}, "", engine="larp").set
+        self.assertNotIn("NATIV64_INGAME_CONFIG", larp)

@@ -57,13 +57,26 @@ pub fn package_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// `$XDG_DATA_HOME/nativ64/<exe stem>` (default `~/.local/share`), where the title may write.
-pub fn write_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
+/// The variable that moves the save folder (the launcher's Maintenance > Folders > Saves).
+pub const SAVE_DIR_ENV: &str = "NATIV64_SAVE_DIR";
+
+/// The folder that holds the title's write directory, game saves and photos: `NATIV64_SAVE_DIR`
+/// when it is an absolute path, else `$XDG_DATA_HOME/nativ64` (default `~/.local/share/nativ64`).
+pub fn save_base_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    if let Some(dir) = get(SAVE_DIR_ENV).map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return dir;
+    }
+    get("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-        .unwrap_or_else(|| PathBuf::from("."));
+        .or_else(|| get("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("nativ64")
+}
+
+/// `<save base>/<exe stem>` (see [`save_base_from`]), where the title may write.
+pub fn write_dir() -> PathBuf {
+    let base = save_base_from(|k| std::env::var_os(k));
     let stem = crate::process::main_module()
         .and_then(|m| {
             Path::new(&m.path)
@@ -71,7 +84,7 @@ pub fn write_dir() -> PathBuf {
                 .map(|s| s.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "title".to_string());
-    base.join("nativ64").join(stem)
+    base.join(stem)
 }
 
 /// `$XDG_DATA_HOME/nativ64/<exe stem>.gamesave`: the title's game saves (`XGameSave`). It sits
@@ -80,6 +93,15 @@ pub fn game_save_dir() -> PathBuf {
     let w = write_dir();
     let mut name = w.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".gamesave");
+    w.with_file_name(name)
+}
+
+/// `$XDG_DATA_HOME/nativ64/<exe stem>.photos`: the title's photo mode pictures
+/// (`XAppCaptureTakeScreenshot`), beside [`write_dir`] like [`game_save_dir`].
+pub fn photo_dir() -> PathBuf {
+    let w = write_dir();
+    let mut name = w.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".photos");
     w.with_file_name(name)
 }
 
@@ -217,6 +239,25 @@ mod tests {
         // No directory at all falls back to the package root.
         assert_eq!(map_read_path_in(&[], "x.bin"), package_root().join("x.bin"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_save_folder_variable_moves_the_save_base() {
+        use std::ffi::OsString;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(v))
+        };
+        let d = env(&[("HOME", "/home/somebody")]);
+        assert_eq!(save_base_from(d), PathBuf::from("/home/somebody/.local/share/nativ64"));
+        let x = env(&[("HOME", "/home/somebody"), ("XDG_DATA_HOME", "/data")]);
+        assert_eq!(save_base_from(x), PathBuf::from("/data/nativ64"));
+        let s = env(&[("HOME", "/home/somebody"), ("XDG_DATA_HOME", "/data"), (SAVE_DIR_ENV, "/games/saves")]);
+        assert_eq!(save_base_from(s), PathBuf::from("/games/saves"));
+        // A relative or empty value is ignored.
+        let r = env(&[("HOME", "/home/somebody"), (SAVE_DIR_ENV, "saves")]);
+        assert_eq!(save_base_from(r), PathBuf::from("/home/somebody/.local/share/nativ64"));
+        let e = env(&[("HOME", "/home/somebody"), (SAVE_DIR_ENV, "")]);
+        assert_eq!(save_base_from(e), PathBuf::from("/home/somebody/.local/share/nativ64"));
     }
 
     #[test]

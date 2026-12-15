@@ -856,6 +856,21 @@ RtManager::Stats rt_manager_stats_lockfree(const RtManager& rt) noexcept {
     return rt.stats_lockfree();
 }
 
+std::string format_rt_diag() {
+    const RtDiagCounters& d = rt_diag();
+    const auto v = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "rtdiag: pref_mode=%d blas_ops=%llu upd_req=%llu upd_done=%llu upd_fell_back=%llu rebuild_existing=%llu "
+                  "updatable(ops=%llu game_fast_trace=%llu game_fast_build=%llu) "
+                  "static(ops=%llu game_fast_trace=%llu game_fast_build=%llu compact=%llu) "
+                  "geoms=%llu opaque=%llu aabb=%llu",
+                  rt_updatable_pref_mode(), v(d.blas_ops), v(d.upd_req), v(d.upd_done), v(d.upd_fell_back),
+                  v(d.rebuild_existing), v(d.au_ops), v(d.au_fast_trace), v(d.au_fast_build), v(d.st_ops),
+                  v(d.st_fast_trace), v(d.st_fast_build), v(d.st_compact), v(d.geoms), v(d.geoms_opaque), v(d.geoms_aabb));
+    return buf;
+}
+
 std::string format_rt_manager_stats_lockfree(const RtManager& rt) {
     return rt.format_stats_lockfree();
 }

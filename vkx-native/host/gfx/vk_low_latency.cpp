@@ -1,6 +1,8 @@
 #include "gfx/vk_low_latency.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "diag/diag.h"
@@ -237,7 +239,39 @@ void LowLatencyNv::init_with_ops(LowLatencyOps ops, LowLatencyMode mode, bool ex
         DIAG(gpu_reflex_unavailable, "reason=%s mode=%s", !ext_enabled ? "ext_not_enabled" : "missing_ops",
              low_latency_mode_name(mode));
     }
+    capable_.store(enable, std::memory_order_release);
+    deferred_.store(false, std::memory_order_release);
+    if (enable) {
+        if (const char* d = std::getenv("GFX_LOW_LATENCY_DEFER_S")) {
+            defer_s_ = std::strtod(d, nullptr);
+            if (defer_s_ > 0.0) {
+                deferred_.store(true, std::memory_order_release);
+                enable = false;
+                std::fprintf(stderr, "[gfx] reflex: deferred, dormant until %.1f s\n", defer_s_);
+            }
+        }
+    }
     enabled_.store(enable, std::memory_order_release);
+}
+
+void LowLatencyNv::poll_deferred_enable(uint64_t now_us) {
+    if (!deferred_.load(std::memory_order_acquire) || double(now_us) * 1e-6 < defer_s_)
+        return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!deferred_.load(std::memory_order_relaxed))
+        return;
+    deferred_.store(false, std::memory_order_release);
+    // Start from a clean marker state, as a swapchain attach does.
+    pending_sim_id_ = 0;
+    sim_ended_ = false;
+    sim_open_id_ = 0;
+    render_open_id_ = 0;
+    closed_game_ids_.clear();
+    enabled_.store(true, std::memory_order_release);
+    const bool ok = swapchain_ != VK_NULL_HANDLE && apply_sleep_mode_locked(min_interval_us_);
+    active_.store(ok, std::memory_order_release);
+    std::fprintf(stderr, "[gfx] reflex: enabled at %.2f s (sleep mode %s, min interval %u us)\n", double(now_us) * 1e-6,
+                 ok ? "applied" : "FAILED", min_interval_us_);
 }
 
 void LowLatencyNv::shutdown() {
@@ -274,7 +308,7 @@ void LowLatencyNv::shutdown() {
 
 const void* LowLatencyNv::chain_swapchain_create(VkSwapchainLatencyCreateInfoNV& storage,
                                                  const void* next) const noexcept {
-    if (!enabled_.load(std::memory_order_acquire))
+    if (!capable_.load(std::memory_order_acquire)) // DIAGNOSTIC (perf-frametime): was enabled_
         return next;
     storage = {VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV};
     storage.pNext = next;

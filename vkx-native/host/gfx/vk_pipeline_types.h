@@ -227,6 +227,10 @@ struct VkBackendConfig {
     // Optional main-thread hotkey callbacks (F12 screenshot, F9 performance HUD step). Null: pass keys through.
     void (*on_screenshot_hotkey)() = nullptr;
     void (*on_hud_toggle_hotkey)() = nullptr;
+    // the in-game settings menu (F10). Called first with every keyboard / mouse event of a visible
+    // window: kind 0 a key (SDL scancode), 1 a mouse event. 0: not the menu's, 1: consumed (the game never sees it),
+    // 2: consumed and the menu just opened (the window lets go of the keys the game holds).
+    int (*on_menu_input)(int kind, uint32_t scancode, bool down, bool repeat) = nullptr;
     // Optional hook invoked when PresentX changes the game content size or normalized [0, 1] letterbox/pillarbox
     // viewport rectangle inside the swapchain/window. Null: none.
     void (*on_present_viewport)(uint32_t src_w, uint32_t src_h, float vp_x0, float vp_y0, float vp_w,
@@ -238,6 +242,11 @@ struct VkBackendConfig {
 // reads the environment (vk_config_env.cpp). Applies nothing when cfg.read_standalone_env is false.
 // Clears read_standalone_env once applied.
 void apply_standalone_env(VkBackendConfig& cfg);
+// Mesa's own MESA_VK_WSI_DEBUG (read whatever read_standalone_env says): set by the player, vkx never changes it.
+bool mesa_wsi_debug_set() noexcept;
+// MESA_VK_WSI_DEBUG=buffer for every Vulkan instance created from here on (Mesa reads it when an instance enumerates
+// its devices): the driver's copy path for a swapchain its direct path refuses (wsi_probe.h).
+void use_mesa_wsi_copy_path() noexcept;
 // Of those, only the variables a host that builds its own config delegates to this layer: the device's choice and
 // window (GFX_VK_DEVICE, GFX_VK_VALIDATION, GFX_VK_SYNCVAL, GFX_HEADLESS, GFX_WINDOW_HIDDEN), checks (GFX_CHECK_*,
 // GFX_MAP_SYNC, GFX_FAULT_*, GFX_STOP_ON_MIP_UNDERFILL, GFX_DEVICE_LOSS_GRACE_S), logs (GFX_LOG_*, GFX_DEBUG_LABELS),

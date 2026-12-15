@@ -11,7 +11,7 @@ extern "C" {
 
 /* The ABI version this library implements; nativ64 refuses a library whose major differs. */
 #define VKX_ABI_MAJOR 0
-#define VKX_ABI_MINOR 43
+#define VKX_ABI_MINOR 47
 
 /* (major << 16) | minor. */
 uint32_t vkx_abi_version(void);
@@ -589,6 +589,13 @@ typedef struct VkxHookSwitches {
     /* 0.28. Request a separate 4K interface plane and its UI pool at other sizes or during frame generation
      * (default and absent: 1). Zero keeps the interface in the display buffer. */
     int32_t interface_plane;
+    /* 0.44. The HUD at the screen edges on an ultrawide display (with ultrawide and the interface plane): the plane
+     * takes the display's shape at 4K height (3440x1440: 5160x2160) instead of 3840x2160, so the title anchors the
+     * HUD to the picture's edges (default and absent: 0, the HUD in a centred 16:9 area). */
+    int32_t hud_edges;
+    /* 0.44. The HUD's size with hud_edges, in percent of the 4K layout, 80..150 (0: 100). A smaller canvas draws it
+     * larger. Read only with a struct_size covering it (an 0.43 struct's tail padding is where hud_edges lies). */
+    uint32_t hud_scale_pct;
 } VkxHookSwitches;
 void vkx_hooks_default_switches(VkxHookSwitches* out);
 
@@ -638,6 +645,27 @@ typedef struct VkxDisplayHdr {
     float min_nits, max_nits, max_full_frame_nits, paper_white_nits;
 } VkxDisplayHdr;
 int32_t vkx_display_hdr(VkxDisplayHdr* out);
+
+/* 0.45: the title's photo mode (XAppCaptureTakeScreenshot). Writes the next presented frame (with the game's interface,
+ * without vkx's own overlays) as a PNG at png_path, an absolute path whose folder exists, and waits up to timeout_ms
+ * for it. An HDR10 picture is tone mapped to 8-bit sRGB with the display's paper white. 0 written (the file exists),
+ * 1 no frame came in time (nothing is written later), -2 the frame could not be read back or written, -1 before
+ * vkx_start or without a path. Blocks the calling thread; never call it from the window or present threads. */
+int32_t vkx_screenshot_take(const char* png_path, uint32_t timeout_ms);
+
+/* 0.46: the shader translator this build carries, "xlat-<version>-<digest of its sources>": the base of the
+ * translation provider's identity, without the tags its settings add. The pipeline store's aliases change with it,
+ * so a prebuild made by a build with another fingerprint leaves this build cold. Static; works before vkx_init. */
+const char* vkx_translator_fingerprint(void);
+
+/* 0.47: a page of the F10 settings menu that the host draws and drives (the single-player cheats). The menu calls
+ * open(1) when the page is shown and open(0) when it is left or the menu closes; while it is shown, key(usage, down)
+ * gets every key (HID usages) but the menu's own (F10, F9, Tab, Page Up/Down) and F11, and returns 0 once the host's
+ * page has closed itself (the menu then closes too). The page's text is vkx_set_menu_text's. Once per run; 0, -1 for
+ * a missing argument, -2 when a page is set already. Callbacks come on the window thread. */
+typedef void (*VkxMenuPageOpen)(int32_t open);
+typedef int32_t (*VkxMenuPageKey)(uint32_t usage, int32_t down);
+int32_t vkx_menu_host_page(const char* title, VkxMenuPageOpen open, VkxMenuPageKey key);
 
 #ifdef __cplusplus
 }

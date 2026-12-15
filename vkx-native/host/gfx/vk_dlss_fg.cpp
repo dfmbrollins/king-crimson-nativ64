@@ -598,6 +598,8 @@ bool VkDeviceContext::create_fg_image_detached(FgImage& out, uint32_t w, uint32_
 
 bool VkDeviceContext::capture_fg_inputs_submit_locked(VkCommandBuffer cmd, const DlssEvaluateDesc& op,
                                                       uint64_t enqueue_frame, Retire& entry) {
+    const VkImage p3_depth_src = // gate 79: P3's snapshot of the depth input when set
+        dlss_detail::tl_p3_depth_src != VK_NULL_HANDLE ? dlss_detail::tl_p3_depth_src : (op.depth ? op.depth->image : VK_NULL_HANDLE);
     if ((!dlss_fg_active_ && !dlss_nr_active_) || !op.depth || !op.motion_vectors)
         return false;
     if (!(op.depth->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
@@ -634,7 +636,7 @@ bool VkDeviceContext::capture_fg_inputs_submit_locked(VkCommandBuffer cmd, const
     // intact (before post-processing or RT-pool aliasing overwrites them prior to DLSS-NR / PresentX).
     using dlss_detail::fill_dlss_image_barrier;
     VkImageMemoryBarrier2 pre[4]{};
-    fill_dlss_image_barrier(pre[0], op.depth->image, op.depth->aspects, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    fill_dlss_image_barrier(pre[0], p3_depth_src, op.depth->aspects, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                             VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     fill_dlss_image_barrier(pre[1], op.motion_vectors->image, op.motion_vectors->aspects,
                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -654,7 +656,7 @@ bool VkDeviceContext::capture_fg_inputs_submit_locked(VkCommandBuffer cmd, const
     d_copy.srcSubresource = {op.depth->aspects, 0, 0, 1};
     d_copy.dstSubresource = {depth_dst.barrier_aspect, 0, 0, 1};
     d_copy.extent = {op.depth->width, op.depth->height, 1};
-    vkCmdCopyImage(cmd, op.depth->image, VK_IMAGE_LAYOUT_GENERAL, depth_dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &d_copy);
+    vkCmdCopyImage(cmd, p3_depth_src, VK_IMAGE_LAYOUT_GENERAL, depth_dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &d_copy);
 
     VkImageCopy mv_copy_r{};
     mv_copy_r.srcSubresource = {op.motion_vectors->aspects, 0, 0, 1};

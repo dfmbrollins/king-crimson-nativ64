@@ -432,6 +432,12 @@ struct ParkedItem {
     VkSemaphoreSubmitInfo extra_wait{};
     bool has_gate_wait = false;
     VkSemaphoreSubmitInfo gate_wait{};
+    // gate 79 (GFX_P3_HOLE): admitted into the DLSS hole (or hoisted) past frame N's held tail; buffers from the P3 ring
+    // run ahead of the item's first batch and after its last
+    bool p3_bypass = false;
+    bool p3_dlss_rest = false; // the rest of a deferred-join DLSS item: held behind the join
+    VkCommandBuffer p3_pre_cb = VK_NULL_HANDLE;
+    VkCommandBuffer p3_post_cb = VK_NULL_HANDLE;
     // Signal:
     std::shared_ptr<FenceState> fence;
     uint64_t fence_value = 0;
@@ -699,6 +705,7 @@ struct DumpJob {
     bool from_health_ring = false;
     VkFormat health_format = VK_FORMAT_UNDEFINED;
     std::string png_path; // non-empty: save RGBA PNG screenshot on dump_writer_thread_ (F12 / XAppCapture)
+    float pq_paper_white_nits = 0.0f; // > 0: an HDR10 picture, tone mapped to sRGB with this paper white
 };
 
 struct CpuRead {

@@ -3,6 +3,7 @@
 // Internal GPL cache, sidecar/manifest structs, and cross-unit declarations for d3d12_pipelines.
 
 #include "diag/diag.h"
+#include "gfx/prepare_stats.h"
 #include "gfx/d3d12_xs_internal.h"
 #include "gfx/program_ids.h"
 
@@ -823,6 +824,7 @@ struct ContentBuild {
     GplCache& cache;
     StoreKey key;
     ContentBuild(GplCache& cache, StoreKey key) : cache(cache), key(key) {
+        const prepare_stats::Scope timed(prepare_stats::Bucket::content_wait);
         std::unique_lock lock(cache.content_mu);
         cache.content_cv.wait(lock, [&] { return cache.building_content.insert(key).second; });
     }
@@ -880,6 +882,8 @@ void guard_sw_bvh_fallback_under_elision(VkDeviceContext* ctx, uint8_t sw_bvh_fa
                                          uint32_t prog_id, const char* stage);
 uint64_t mix2(uint64_t h, uint64_t v) noexcept;
 inline constexpr uint64_t kStoreKindComputeBatchedLoTag = 0x4241544348435331ull;
+// `hi` keyed apart for a program a code patch record names (code_patches/code_patch_table.h); 0 names none.
+uint64_t mix_code_patches(uint64_t hi, uint64_t program) noexcept;
 StoreKey store_key_compute(uint64_t hash, uint64_t size) noexcept;
 StoreKey store_key_compute_batched(uint64_t hash, uint64_t size) noexcept;
 uint64_t mix2_buffer_meta_facts(uint64_t hi, uint64_t domain, const std::vector<BufferMetaFact>& facts) noexcept;

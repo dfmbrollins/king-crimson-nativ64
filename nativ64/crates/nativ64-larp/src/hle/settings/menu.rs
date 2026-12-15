@@ -253,12 +253,34 @@ fn keep_cursor_in_view(s: &mut State) {
 
 /// The Cheats page's weather row: after the catalog's, not one of its IDs.
 const WEATHER_ROW: usize = usize::MAX;
+/// The god mode rows, after the weather's (`cheats::script::god`).
+const GOD_ROW: usize = usize::MAX - 1;
+const VEHICLE_GOD_ROW: usize = usize::MAX - 2;
+
+const GOD_ABOUT: &str = "Keeps you from taking damage, again after a death or a character switch.";
+const VEHICLE_GOD_ABOUT: &str = "Keeps the vehicle you are using from taking damage. A vehicle you leave for another gets its damage back.";
+
+/// A god mode row: its label, its switch and its description.
+fn god_switch(id: usize) -> Option<(&'static str, &'static std::sync::atomic::AtomicBool, &'static str)> {
+    match id {
+        GOD_ROW => Some(("God mode", &cheats::script::god::GOD, GOD_ABOUT)),
+        VEHICLE_GOD_ROW => Some(("Vehicle god mode", &cheats::script::god::VEHICLE_GOD, VEHICLE_GOD_ABOUT)),
+        _ => None,
+    }
+}
+
+fn on_off(switch: &std::sync::atomic::AtomicBool) -> &'static str {
+    if switch.load(std::sync::atomic::Ordering::Acquire) { "on" } else { "off" }
+}
 
 /// Cursor positions are rows, never catalog IDs.
 fn visible_cheats() -> Vec<usize> {
     let mut rows: Vec<usize> = larp_game::cheats::ITEMS.iter().enumerate()
         .filter_map(|(id, item)| (item.action != Action::SavePosition || cheats::available(id).is_ok()).then_some(id)).collect();
     if cheats::script::weather_available() { rows.push(WEATHER_ROW); }
+    let (god, vehicle_god) = cheats::script::god_available();
+    if god { rows.push(GOD_ROW); }
+    if vehicle_god { rows.push(VEHICLE_GOD_ROW); }
     rows
 }
 
@@ -318,6 +340,12 @@ fn act_on_cheats(s: &mut State, act: u32) {
     }
     if id == WEATHER_ROW && act_on_weather(s, act) {
         return; // Left/Right choose the weather on its row; Up/Down still move.
+    }
+    if let Some((label, switch, _)) = god_switch(id) && act & CONFIRM != 0 {
+        cheats::script::god::toggle(switch);
+        println!("settings       menu: {label} {}", on_off(switch));
+        s.menu.note = Some(format!("{label} {}.", on_off(switch)));
+        return;
     }
     if s.menu.send.is_some() && act & (LEFT | RIGHT | PREV_PAGE | NEXT_PAGE) != 0 {
         return; // No larp settings tabs on vkx. Clock adjustment above still uses the arrows.
@@ -428,6 +456,8 @@ fn cheats_panel(s: &State) -> Panel {
         let selected = top + slot == at;
         let (label, value, tone) = if row_id == WEATHER_ROW {
             ("Weather", format!("< {} >", weather_draft(s).label()), Tone::Value)
+        } else if let Some((label, switch, _)) = god_switch(row_id) {
+            (label, on_off(switch).to_owned(), Tone::Value)
         } else {
             let (value, tone) = cheat_state(row_id);
             (items[row_id].label, value.to_owned(), tone)
@@ -442,7 +472,9 @@ fn cheats_panel(s: &State) -> Panel {
     }
     rows.push(rule());
     const WEATHER_ABOUT: &str = "Holds the chosen weather until you pick Live, which hands it back to the game's own forecast.";
-    let about = if id == WEATHER_ROW { WEATHER_ABOUT } else { items[id].about };
+    let about = if id == WEATHER_ROW { WEATHER_ABOUT }
+        else if let Some((_, _, about)) = god_switch(id) { about }
+        else { items[id].about };
     let mut about = wrap(about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
@@ -450,6 +482,8 @@ fn cheats_panel(s: &State) -> Panel {
     }
     let detail = if id == WEATHER_ROW {
         "Left/Right choose, Enter sets it at the game's next update. Missions can still change it.".to_owned()
+    } else if god_switch(id).is_some() {
+        "Enter switches it on or off. It stays as set until the game closes. Single player only.".to_owned()
     } else { match (cheats::available(id), s.menu.clock.as_ref().map(|d| d.phase), items[id].action) {
         (Err(why), _, _) => why.text().to_owned(),
         (_, Some(ClockPhase::Waiting), _) => "Waiting for the title clock...".into(),
@@ -471,7 +505,7 @@ fn cheats_panel(s: &State) -> Panel {
     let hints = if s.menu.clock.is_some() {
         "Left/Right hour  Up/Down minute  Enter set  Esc cancel"
     } else if s.menu.send.is_some() {
-        "Up/Down move  Enter select  Esc close  F8 hide"
+        "Up/Down move  Enter select  Esc close"
     } else {
         "Up/Down move  Left/Right tab  Enter select  Esc close  F10 hide"
     };

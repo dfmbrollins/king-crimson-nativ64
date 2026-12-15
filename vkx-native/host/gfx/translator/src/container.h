@@ -4,6 +4,8 @@
 // whole corpus by the offline tool's scan.
 #pragma once
 
+#include "../../code_patches/code_patch_table.h" // data only, outside the digest (CMakeLists.txt)
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -40,6 +42,8 @@ struct Container {
     uint32_t dxil_version = 0;                  // the DXIL part's first word; stage in bits 31:16
     std::vector<std::vector<uint8_t>> inflated; // the FSSM payloads, in directory order
     std::vector<Fssm> fssm;
+    uint32_t patch_candidates = 0; // payloads whose code matches a code patch record, named by it or not
+    uint32_t patches_applied = 0;  // of those, the ones patched (their container is the record's program)
 
     std::span<const uint8_t> part(uint32_t tag) const {
         for (const Part& p : parts)
@@ -71,6 +75,21 @@ struct FssmResources {
 // Decodes FSSM XBSC_UsedResourceInfo and CombinedDescriptorLoadInfo (type 7) from an inflated FSSM blob.
 // Safe on any blob: returns false and leaves `out` empty if the blob lacks the tables or fails bounds checks.
 bool parse_fssm_resources(std::span<const uint8_t> fssm_blob, FssmResources& out);
+
+// A fix to one program's machine code (code_patches/code_patch_table.h, data outside the digest), applied as
+// parse_container() inflates it: the record names the program by its runtime hash, and its trimmed code
+// (Fssm::code: from the code offset + 0x28, s_code_end filler trimmed) must have the record's length and FNV-1a 64,
+// and read `from` at `at`, before those words become `to`.
+using CodePatch = vkx_code_patches::Record;
+
+// The fixes parse_container() applies.
+std::span<const CodePatch> code_patches();
+
+// A container's runtime program hash (hash_shader_bytes: FNV-1a 64 of its bytes, then its length).
+uint64_t program_hash(std::span<const uint8_t> container);
+
+// Applies `p` to the code of `program` when it is the program and the code it names. Returns whether it changed.
+bool apply_code_patch(std::span<uint8_t> code, const CodePatch& p, uint64_t program);
 
 // The size a DXBC container states in its header (bytes 24..27), or 0 when the bytes are not one.
 uint32_t dxbc_size(std::span<const uint8_t> bytes);

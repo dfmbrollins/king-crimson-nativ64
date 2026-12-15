@@ -605,6 +605,9 @@ void VkDeviceContext::reset_recording(Recording* rec, bool preserve_close_meta) 
         rec->sanity_dlss_slot = UINT32_MAX;
     }
     rec->copy_backs.clear();
+    rec->p3_dsv_clears.clear(); // gate 79
+    rec->p3_rt_images.clear();
+    rec->p3_ds_written.clear();
     rec->dlss_hudless_captures.clear();
     for (auto& op : rec->retiles) {
         if (op.handoff)

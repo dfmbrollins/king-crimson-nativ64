@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "gfx/radeon_fg.h"
 #include "gfx/anr_fg.h"
 #include "gfx/rtx_compat.h"
@@ -531,6 +532,13 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
             fp.device_enable_hash = device_enable_hash_;
             binary_store_.open(dir, fp);
         }
+        // DIAGNOSTIC (perf-frametime): GFX_PROFILE_LAZY=1 keeps the store open (keys, aliases, first-draw deferral) but
+        // stops using pipeline binaries: restores fail over to compiling from SPIR-V (warm driver shader cache) and
+        // nothing is captured into the store.
+        if (const char* lazy = std::getenv("GFX_PROFILE_LAZY"); lazy && lazy[0] == '1' && caps_.pipeline_binary) {
+            caps_.pipeline_binary = false;
+            std::fprintf(stderr, "[gfx] profile-lazy: pipeline binaries off, startup restores off\n");
+        }
     }
     mark("pipeline cache");
     if (config_.fsr) {
@@ -579,7 +587,7 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
             shutdown();
             return false;
         }
-        radeon_fg_ = RadeonFgRuntime::from_anr(std::move(anr), device_, vkCmdPipelineBarrier);
+        radeon_fg_ = RadeonFgRuntime::from_anr(std::move(anr), phys_, device_, vkCmdPipelineBarrier);
         dlss_fg_active_ = true;
         dlss_fg_multi_frame_count_ = config_.anr_generated;
         dlss_fg_multi_frame_count_max_ = radeon_fg_->max_generated();

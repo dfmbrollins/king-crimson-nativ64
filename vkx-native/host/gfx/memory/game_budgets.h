@@ -287,6 +287,18 @@ CardBudgets boot_budgets_for_card(uint64_t total_vram_bytes, uint64_t boot_budge
 
 // Live VRAM telemetry sample fed into DynamicBudgetController::step() (reusing CardMemory::Ledger — zero extra Vulkan
 // queries).
+// Logging rule for the live page-pool size (memory.pool_steer): the first value, then a value at least `step` bytes
+// away from the last one logged and at least `interval_ns` after it. A long squeezed session writes dozens of lines.
+inline constexpr uint64_t kPoolLogStepBytes = 64ull << 20;
+inline constexpr uint64_t kPoolLogIntervalNs = 1'000'000'000ull;
+constexpr bool pool_log_due(uint64_t logged_bytes, uint64_t logged_ns, uint64_t current_bytes, uint64_t now_ns,
+                            uint64_t step = kPoolLogStepBytes, uint64_t interval_ns = kPoolLogIntervalNs) noexcept {
+    if (logged_bytes == 0)
+        return current_bytes != 0;
+    const uint64_t moved = current_bytes > logged_bytes ? current_bytes - logged_bytes : logged_bytes - current_bytes;
+    return moved >= step && now_ns >= logged_ns && now_ns - logged_ns >= interval_ns;
+}
+
 struct LiveVramSample {
     uint64_t heap_usage = 0;                 // VK_EXT_memory_budget heapUsage
     uint64_t heap_budget = 0;                // VK_EXT_memory_budget heapBudget

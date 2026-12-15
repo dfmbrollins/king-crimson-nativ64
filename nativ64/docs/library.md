@@ -77,7 +77,7 @@ are the left stick at full deflection, diagonals on the unit circle. Left Shift 
 stick click, C the right stick click, F the left trigger, R the right trigger. A left click in
 the window captures the mouse: the compositor locks the pointer, mouse motion becomes the right
 stick, the left button is the right trigger, the right button the left trigger and the middle
-button the right stick click. The click that captures presses nothing. F10 releases the mouse,
+button the right stick click. The click that captures presses nothing. F11 releases the mouse,
 and so does focus loss. Uncaptured, the mouse does nothing to the title. The right stick follows
 mouse speed: 1000 unaccelerated units per second is full deflection, times
 `NATIV64_MOUSE_SENSITIVITY` (default 1), and the stick falls back to zero with a 60 ms time
@@ -89,7 +89,7 @@ and keyboard/mouse, clamped to its range. Mouse capture needs the compositor's
 and only the keys work. `NATIV64_KBM=0` turns all of this off and keeps the button keys above.
 
 Wayland and X11 hide the desktop cursor over the game window, even before the first click or
-when F10 releases the mouse. Wayland keeps an arrow in clickable title menus. The map draws
+when F11 releases the mouse. Wayland keeps an arrow in clickable title menus. The map draws
 its own reticle. Set `NATIV64_CURSOR=show` to restore the previous cursor behavior.
 
 `NATIV64_PAD=off` leaves js0 unread, for a controller that reports a stick pushed while nobody
@@ -130,7 +130,7 @@ in `larp-settings.ini`. `LARP_MNK=0` overrides the file and keeps mouse-to-stick
 hook leaves the ordinary controls in place. `NATIV64_KBM=0` prevents activation.
 
 Click to capture the pointer. Motion adds to stick look in play and selects a segment
-while the weapon wheel is open. F10 releases the pointer. Neither the camera nor the
+while the weapon wheel is open. F11 releases the pointer. Neither the camera nor the
 wheel takes motion while input is gated.
 
 The same request installs the menu and map hooks (`src/hooks/menuhook.rs`,

@@ -215,6 +215,19 @@ uint32_t pipeline_root_key(const void* com_pso);
 // A pipeline's cache entry (lives as long as the device; null for none) and its description (hash, programs, name).
 const void* pipeline_entry_of(const void* com_pso);
 std::string describe_pipeline_entry(const void* entry);
+// perf-frametime gate 61: what a graphics program may write (d3d12_pipelines_graphics.cpp): 2 nothing, 1 image writes
+// only, 0 buffer stores / atomics, -1 not known yet (asked for first); stats: programs known, jobs queued, translated,
+// failed, learned from builds, dropped (queue bound).
+// The translator identity program_writes.txt is kept for (set once at start, before any fact; empty: not kept).
+void set_program_write_identity(const std::string& identity);
+int program_write_level(uint64_t hash) noexcept;
+void program_write_note(uint64_t hash, const std::vector<uint32_t>& spirv);
+void program_write_stats(uint64_t out[7]) noexcept;
+bool program_write_claim(uint64_t hash);     // not known nor queued: now queued (true)
+bool program_write_is_wanted(uint64_t hash); // a split window asked for it
+size_t program_write_take_wanted(std::vector<uint64_t>& out); // the programs split windows asked for, not known yet
+void program_write_done(uint64_t hash, const std::vector<uint32_t>* spirv, const std::vector<uint32_t>* extra);
+void program_write_queue_stats(uint64_t jobs, uint64_t dropped) noexcept;
 // The root signature a pipeline was created with, when it is of that kind (compute or graphics): its own table extents,
 // whatever signature a list binds beside it.
 const RootLayout* pipeline_root_layout(const void* com_pso, bool compute);
@@ -224,6 +237,11 @@ struct ShaderUsedTableSlots;
 const RootLayout* pipeline_own_root_layout(const void* com_pso, bool compute) noexcept;
 // Compute shader's FSSM XBSC_UsedResourceInfo static table slots (populated when GFX_CAPTURE_PACKET is enabled).
 VkPipeline pipeline_heap_trace(const void* com_pso);
+// perf-frametime gate 67: a compute pipeline's access-census variant (xlat::instrument_census), built in the background
+// from the pipeline's creation when GFX_CENSUS is set; VK_NULL_HANDLE until built (or when it cannot be).
+VkPipeline pipeline_census(const void* com_pso);
+VkPipeline pipeline_census_gfx(const void* com_pso); // gate 67c: GFX_CENSUS_GFX graphics variant, or null
+void census_request(const void* com_pso); // queue its census variant's background build (once)
 const ShaderUsedTableSlots* pipeline_used_table_slots(const void* com_pso) noexcept;
 // Graphics pipeline UAV table slots decoded from its own stages' PRIV/RTS0 signatures (known==false if any stage lacks
 // an embedded signature, in which case callers fall back to the bound/creation root signature).
@@ -296,6 +314,30 @@ struct FoDynamicState {
     VkColorComponentFlags color_write_mask[8]{};
 };
 
+// Split geometry (GFX_SPLIT_GEOMETRY=<mesh hash>[,..], perf-frametime): a mesh pipeline's two twins, built in the
+// background: phase 1 (the mesh program as batched compute writing records) and the copy-mesh pipeline (same state,
+// the copy-mesh in the mesh stage). `words`: one group's record (xlat Description::split_record_words).
+struct SplitTwin {
+    bool reads_images = false; // perf-frametime: phase 1 has an image instruction (zero-cut hazard rule)
+    uint64_t p1_key = 0;       // perf-frametime: phase 1's SPIR-V hash: twins with equal keys share zero-cut slots
+    VkPipeline phase1 = VK_NULL_HANDLE;
+    VkPipeline copy = VK_NULL_HANDLE;
+    uint32_t words = 0;
+    uint64_t ms_hash = 0;
+    bool auto_twin = false; // perf-frametime gate 63: an automatic twin (not listed in GFX_SPLIT_GEOMETRY)
+    // perf-frametime gate 67 (5B stage 1): the native-v1 pairing: the lean copy-mesh (mode 2, no fallback body) with the
+    // game's native pack pixel shader (GFX_NATIVE_PS_DIR); null when the pairing is not proven safe for this twin
+    VkPipeline native_copy = VK_NULL_HANDLE;
+    // its complement (mesh_split 5, translated, v1): the groups without a record run the program's body, so a split draw
+    // through the pairing is exact even when its index run or pool overflowed (drawn right after the native draw)
+    VkPipeline native_rest = VK_NULL_HANDLE;
+};
+// perf-frametime gate 63: the pipeline layer's hook for automatic split twins: the translator calls it when a mesh
+// pipeline without twins is bound in its 3rd frame (vk_translate_split.cpp keeps it; d3d12_pipelines_graphics.cpp sets it).
+using SplitAutoHook = void (*)(const void* com_pso);
+void set_split_auto_hook(SplitAutoHook hook) noexcept;
+SplitAutoHook split_auto_hook_fn() noexcept;
+
 // What a draw needs of its pipeline, read once per pipeline change (Translator::draw).
 struct PipelineDrawInfo {
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -316,6 +358,7 @@ struct PipelineDrawInfo {
     bool native_abi = false;          // a native-v1 stage (native_binding_abi.h)
     bool has_ps = true;               // false for depth-only graphics pipelines
     bool batched_ms_eligible = false; // native-v1 mesh PSO (depth-only or MS+PS) eligible for multi-draw folding
+    const SplitTwin* split = nullptr; // its split-geometry twins once built (null: draw it whole)
 };
 PipelineDrawInfo pipeline_draw_info(const void* com_pso);
 struct GraphicsPacketPipeline;

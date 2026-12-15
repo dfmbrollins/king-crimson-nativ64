@@ -79,6 +79,7 @@ pub mod xasync;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
+pub mod xappcapture;
 pub mod xdisplay;
 pub mod xpls;
 pub mod xstore;

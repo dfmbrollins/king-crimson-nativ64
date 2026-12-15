@@ -13,6 +13,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "gfx/vk_backend.h"
@@ -45,6 +47,10 @@ struct VkDeviceContext::FrameDumpState {
     std::condition_variable dump_cv;
     std::mutex screenshot_mutex;
     std::string pending_screenshot_path;
+    // take_screenshot (the title's photo mode): the paths callers wait for, and how each ended (0 written, -2 not).
+    std::condition_variable screenshot_cv;
+    std::unordered_set<std::string> screenshot_waiting;
+    std::unordered_map<std::string, int32_t> screenshot_results;
     std::condition_variable dump_idle_cv;
     std::deque<vk_detail::DumpJob> dump_queue;
     uint32_t dump_writing = 0;
@@ -76,8 +82,10 @@ inline void cmd_copy_to_host_barrier(VkCommandBuffer cmd) noexcept {
 PresentedImageReadback unpack_readback(const uint8_t* px, uint32_t w, uint32_t h, VkFormat fmt);
 void write_ppm_rgb_from_pixels(const std::string& path, uint32_t tw, uint32_t th, const uint8_t* px, bool bgra,
                                VkFormat fmt = VK_FORMAT_UNDEFINED);
-void write_png_rgba_from_pixels(const std::string& path, uint32_t tw, uint32_t th, const uint8_t* px, bool bgra,
-                                VkFormat fmt = VK_FORMAT_UNDEFINED);
+// True when the PNG was written. pq_paper_white_nits > 0: the pixels are HDR10 (PQ, Rec.2020) and are tone mapped to
+// sRGB with that paper white (screenshot_tonemap.h).
+bool write_png_rgba_from_pixels(const std::string& path, uint32_t tw, uint32_t th, const uint8_t* px, bool bgra,
+                                VkFormat fmt = VK_FORMAT_UNDEFINED, float pq_paper_white_nits = 0.0f);
 
 // Attaches `fn` to the first in-flight q0 Retire entry with `vk_serial >= target_serial` so `fn` runs on
 // `gfx_completion` strictly after q0 completes `target_serial` without blocking the caller.

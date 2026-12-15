@@ -6,6 +6,8 @@
 #pragma once
 
 #include "diag/diag.h"
+#include "gfx/memory/compile_activity.h"
+#include "gfx/prepare_stats.h"
 #include "os/checkout.h"
 #include "os/file.h"
 #include "os/lock.h"
@@ -205,10 +207,7 @@ struct ScopedCompileTicket {
     ScopedCompileTicket& operator=(const ScopedCompileTicket&) = delete;
 };
 
-// Driver compiles under way in this process and finished so far (every HeavyCompileLock, large or not): nativ64 feeds
-// the title's hang detector while compiles run, as the title's own thread is blocked in one (vkx.h 0.16).
-inline std::atomic<uint32_t> compiles_in_flight{0};
-inline std::atomic<uint64_t> compiles_finished{0};
+// compiles_in_flight / compiles_finished (compile_activity.h): every HeavyCompileLock counts as one, large or not.
 
 class HeavyCompileLock {
   public:
@@ -403,6 +402,7 @@ class HeavyCompileLock {
     }
 
     void acquire(std::string_view name, size_t largest) {
+        const prepare_stats::Scope timed(prepare_stats::Bucket::heavy_wait);
         const HeavyCompileLockConfig config = heavy_compile_lock_config();
         const char* bound =
             !config.lock_path.empty() ? config.lock_path.c_str() : std::getenv("GFX_HEAVY_COMPILE_LOCK");

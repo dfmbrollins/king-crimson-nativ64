@@ -52,6 +52,11 @@ fn source() -> Option<HdrSource> {
     *SOURCE.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the engine's window shows HDR10 now (false without an engine that says).
+pub fn hdr_now() -> bool {
+    source().and_then(|f| f()).is_some()
+}
+
 static USED: FirstUse = FirstUse::new();
 
 const ENABLED: u32 = 1;

@@ -284,7 +284,10 @@ fn input_sites_are_independent_and_reject_stale_mapped_values() {
 #[test]
 fn vkx_mouse_requires_an_explicit_request_and_reviewed_source() {
     for (mode, reason) in [("0", ""), ("1", "SHA-256")] {
-        let out = common::in_child(CHILD_TEST, "vkx mouse fixture", &[("LARP_MNK", mode)]);
+        // The grown atMemoryPool and the HDR calibration hold, on by default, are off here: they
+        // ask for the vkx provider on their own.
+        let out = common::in_child(CHILD_TEST, "vkx mouse fixture",
+            &[("LARP_MNK", mode), ("NATIV64_AT_POOL", "off"), ("NATIV64_HDR_HOLD", "off")]);
         assert!(out.status.success(), "{}", said(&out));
         let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
         if mode == "0" {

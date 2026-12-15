@@ -1,6 +1,7 @@
 #include "gfx/memory/card_memory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 
@@ -662,6 +663,23 @@ CardMemory::HeapSample CardMemory::refresh_driver_heap_unlocked(uint64_t seq_bef
     const uint64_t now = now_ns();
     const HeapSample sample{bud.heapUsage[device_heap_], bud.heapBudget[device_heap_],
                             bud.heapBudget[device_heap_] > 0};
+    // the card's memory every 30 s (the driver's view of every user of the heap beside our own count),
+    // so a long session that ends with the card full shows what grew.
+    {
+        static std::atomic<uint64_t> last_log_ns{0};
+        uint64_t prev = last_log_ns.load(std::memory_order_relaxed);
+        if (now - prev >= 30'000'000'000ull && last_log_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+            uint64_t ours = 0;
+            {
+                host::os::CheckedLockGuard lk(mu_);
+                ours = card_bytes_;
+            }
+            std::fprintf(stderr,
+                         "[gfx] card memory: driver usage %.0f MiB of budget %.0f MiB (heap %.0f MiB); vkx's own %.0f MiB\n",
+                         double(sample.usage) / 1048576.0, double(sample.budget) / 1048576.0,
+                         double(device_heap_size_) / 1048576.0, double(ours) / 1048576.0);
+        }
+    }
     host::os::CheckedLockGuard lk(mu_);
     if (!probe_) {
         cached_ = sample;
@@ -758,10 +776,14 @@ void CardMemory::report_alloc_failed(MemClass cls, const VkMemoryAllocateInfo& i
         host::os::CheckedLockGuard lk(mu_);
         card_bytes = card_bytes_;
     }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT bud{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &bud};
+    vkGetPhysicalDeviceMemoryProperties2(phys_, &mp2);
     DIAG(gfx_vk_alloc_failed,
-         "class=%s type=%u bytes=%" PRIu64 " vk_result=%d why=%s card_bytes=%" PRIu64 " heap_bytes=%" PRIu64,
+         "class=%s type=%u bytes=%" PRIu64 " vk_result=%d why=%s card_bytes=%" PRIu64 " heap_bytes=%" PRIu64
+         " driver_usage=%" PRIu64 " driver_budget=%" PRIu64,
          mem_class_name(cls), info.memoryTypeIndex, uint64_t(info.allocationSize), int(r), why, card_bytes,
-         device_heap_size_);
+         device_heap_size_, uint64_t(bud.heapUsage[device_heap_]), uint64_t(bud.heapBudget[device_heap_]));
 }
 
 void CardMemory::assert_same_process(const char* op, MemClass cls, uint64_t bytes) const {

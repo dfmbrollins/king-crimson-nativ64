@@ -68,8 +68,7 @@ void set_pipeline_scheduler_test_budget(PipelineSchedulerTestBudget budget) noex
 }
 
 size_t PipelineScheduler::default_boot_workers() noexcept {
-    const unsigned hw = std::thread::hardware_concurrency();
-    return hw == 0 ? 4 : size_t(std::clamp(hw / 2u, 4u, 14u));
+    return boot_workers_for(std::thread::hardware_concurrency());
 }
 
 size_t PipelineScheduler::default_play_workers(BackgroundCcdAffinityFn affinity_fn) noexcept {
@@ -79,11 +78,10 @@ size_t PipelineScheduler::default_play_workers(BackgroundCcdAffinityFn affinity_
         if (fn(bg)) {
             const int cpus = os::cpu_count(bg);
             if (cpus > 0)
-                return size_t(std::clamp(cpus / 4, 2, 4));
+                return play_workers_for_ccd(cpus);
         }
     }
-    const unsigned hw = std::thread::hardware_concurrency();
-    return hw == 0 ? 2 : size_t(std::clamp(hw / 8u, 2u, 4u));
+    return play_workers_for(std::thread::hardware_concurrency());
 }
 
 PipelineScheduler::PipelineScheduler(PipelineSchedulerConfig cfg) : cfg_(std::move(cfg)) {
@@ -95,6 +93,8 @@ PipelineScheduler::PipelineScheduler(PipelineSchedulerConfig cfg) : cfg_(std::mo
             cfg_.critical_workers = g_test_budget.critical_workers;
         }
     }
+    boot_auto_ = cfg_.boot_workers == 0;
+    play_auto_ = cfg_.play_workers == 0;
     boot_budget_ = cfg_.boot_workers > 0 ? cfg_.boot_workers : default_boot_workers();
     play_budget_ = cfg_.play_workers > 0 ? cfg_.play_workers : default_play_workers(cfg_.background_affinity);
     active_budget_ = cfg_.start_paused ? 0 : boot_budget_;
@@ -526,7 +526,7 @@ bool PipelineScheduler::step_one_inline() {
 
 PipelineSchedulerStats PipelineScheduler::stats() const noexcept {
     os::CheckedLockGuard lk(mu_);
-    return {boot_budget_, play_budget_, active_budget_, phase_};
+    return {boot_budget_, play_budget_, active_budget_, phase_, boot_auto_, play_auto_};
 }
 
 void PipelineScheduler::stop() {

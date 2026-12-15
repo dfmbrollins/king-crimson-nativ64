@@ -1,5 +1,6 @@
 #include "gfx/d3d12_pipelines_internal.h"
 #include "gfx/rtx_compat.h"
+#include "gfx/code_patches/code_patch_table.h"
 
 #include <algorithm>
 #include <array>
@@ -178,10 +179,20 @@ uint64_t mix2(uint64_t h, uint64_t v) noexcept {
     return h;
 }
 
+// A program a code patch record names (code_patches/code_patch_table.h) keys apart by its records, like rtx_compat's
+// cache_kind: its translation takes them, while every other program's translation is the same with or without the
+// table. So editing the table re-keys only the programs it names and a prepared store stays warm for the rest; a
+// program whose records went away keys as it did before it had any. Only `hi` moves: `lo` keeps naming the program.
+uint64_t mix_code_patches(uint64_t hi, uint64_t program) noexcept {
+    const uint64_t id = program ? vkx_code_patches::identity(program) : 0;
+    return id ? mix2(hi ^ 0x434f444550415443ull, id) : hi;
+}
+
 StoreKey store_key_compute(uint64_t hash, uint64_t size) noexcept {
     // Change only the affected stage identities, including derived batched and
     // specialized keys. Preserve the rest of the user's prepared pipeline store.
-    return {hash, mix2(rtx_compat::cache_kind(hash, kStoreKindCompute, runtime_config().vk.rtx_compat), size)};
+    return {hash, mix_code_patches(
+                      mix2(rtx_compat::cache_kind(hash, kStoreKindCompute, runtime_config().vk.rtx_compat), size), hash)};
 }
 
 StoreKey store_key_compute_batched(uint64_t hash, uint64_t size) noexcept {
@@ -376,6 +387,8 @@ StoreKey store_key_pr(const GplCache::PrKey& k) noexcept {
     hi = mix2(hi, k.ds_size);
     hi = mix2(hi, k.gs_hash);
     hi = mix2(hi, k.gs_size);
+    for (const uint64_t program : {k.main_hash, k.hs_hash, k.ds_hash, k.gs_hash})
+        hi = mix_code_patches(hi, program);
     hi = mix2(hi, uint64_t(k.polygon_mode) | (uint64_t(k.depth_clamp) << 8) | (uint64_t(k.conservative_raster) << 16) |
                       (uint64_t(k.patch_control_points) << 32));
     if (!k.root_image_classes.empty()) {
@@ -406,6 +419,8 @@ StoreKey store_key_fs(const GplCache::FsKey& k) noexcept {
     uint64_t lo = k.ps_hash;
     uint64_t hi = kStoreKindGplFs;
     hi = mix2(hi, k.ps_size);
+    if (k.has_ps)
+        hi = mix_code_patches(hi, k.ps_hash);
     hi = mix2(hi, uint64_t(k.samples) | (uint64_t(k.sample_shading) << 16) | (uint64_t(k.dual_src_blend) << 17) |
                       (uint64_t(k.full_precision_rt_mask) << 18) | (uint64_t(k.min_sample_shading_bits) << 32));
     if (!k.root_image_classes.empty()) {
@@ -451,7 +466,7 @@ StoreKey store_key_mono_gfx(const GraphicsPipelineDesc& desc, uint64_t desc_hash
     for (const ShaderProgramRef* r : refs) {
         if (r->present()) {
             lo = GplCache::mix(lo, r->hash_fnv1a);
-            hi = mix2(mix2(hi, r->hash_fnv1a), r->size_bytes);
+            hi = mix_code_patches(mix2(mix2(hi, r->hash_fnv1a), r->size_bytes), r->hash_fnv1a);
         }
     }
     return {lo, hi};

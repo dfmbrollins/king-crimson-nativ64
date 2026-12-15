@@ -1,4 +1,5 @@
-"""The stylesheet's drawn arrows: a styled ::drop-down hides Qt's own, so these must be there."""
+"""The stylesheet's drawn arrows (a styled ::drop-down hides Qt's own, so these must be there), and its
+pill buttons, which must stay round whatever height the font gives them."""
 
 import os
 import tempfile
@@ -7,7 +8,7 @@ from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6 import QtGui, QtWidgets  # noqa: E402
+from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 from nativ64_launcher import theme  # noqa: E402
 
@@ -33,6 +34,59 @@ class Arrows(unittest.TestCase):
         self.assertIn("QComboBox::down-arrow", APP.styleSheet())
         path = APP.styleSheet().split('QComboBox::down-arrow { image: url("')[1].split('")')[0]
         self.assertTrue(Path(path).is_file())
+
+
+def button_radius(b: QtWidgets.QAbstractButton) -> int:
+    """The border-radius the stylesheet gives this button."""
+    return {"primary": theme.PRIMARY_RADIUS, "stop": theme.PRIMARY_RADIUS,
+            "dangerButton": theme.DANGER_RADIUS}.get(b.objectName(), theme.BUTTON_RADIUS)
+
+
+class Pills(unittest.TestCase):
+    """Qt drops all rounding when a radius is more than half the height: a font that renders a
+    pixel shorter made Play, Stop and Zip logs square. Every button style must stay round."""
+
+    def setUp(self):
+        theme.apply(APP)
+        self.addCleanup(theme.apply, APP)
+
+    def test_every_button_style_is_round_with_a_small_font(self):
+        APP.setStyleSheet(APP.styleSheet() + " QWidget { font-size: 6pt; }")
+        host = QtWidgets.QWidget()
+        host.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+        host.setStyleSheet("background: #00ff00;")
+        lay = QtWidgets.QHBoxLayout(host)
+        buttons = []
+        for name in ("primary", "stop", "dangerButton", ""):
+            b = QtWidgets.QPushButton(name or "plain")
+            b.setObjectName(name)
+            buttons.append(b)
+        disabled_stop = QtWidgets.QPushButton("Stop")
+        disabled_stop.setObjectName("stop")
+        disabled_stop.setEnabled(False)
+        checked = QtWidgets.QPushButton("checked")
+        checked.setCheckable(True)
+        checked.setChecked(True)
+        tool = QtWidgets.QToolButton()
+        tool.setText("tool")
+        buttons += [disabled_stop, checked, tool]
+        for b in buttons:
+            lay.addWidget(b)
+        host.resize(1000, 90)
+        host.show()
+        APP.processEvents()
+        img = host.grab().toImage()
+        for b in buttons:
+            label = b.objectName() or b.text()
+            self.assertGreaterEqual(b.height(), 2 * button_radius(b), label)
+            corner = b.mapTo(host, b.rect().topLeft()) + QtCore.QPoint(1, 1)
+            self.assertEqual(img.pixelColor(corner).name(), "#00ff00", f"{label}: square corner")
+        host.close()
+
+    def test_pill_min_height_covers_padding_and_border(self):
+        self.assertEqual(theme.pill_min_height(16, 7, 1), 16)
+        self.assertEqual(theme.pill_min_height(22, 11, 0), 22)
+        self.assertEqual(theme.pill_min_height(5, 7, 1), 0)
 
 
 if __name__ == "__main__":

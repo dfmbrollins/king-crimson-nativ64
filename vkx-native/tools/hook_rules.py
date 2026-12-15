@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Writes the observation rules vkx places (host/app/hooks/rules.inc) from the shared port's patch rule files.
 
-  hook_rules.py PATCH_DIR LOCATED_DIR OUT.inc GROUP... [--located NAME...]
+  hook_rules.py PATCH_DIR LOCATED_DIR OUT.inc GROUP... [--own DIR] [--located NAME...]
+
+--own DIR adds vkx's own rules (rules/ in this repo, the same format), every DIR/*.toml after the shared port's, so
+the shared rules keep their table indices; each goes under its name's prefix as group.
 
 A GROUP is a file prefix (`graphics` keeps every graphics.*.toml), or LABEL=NAME+NAME... for rules whose files carry
 no group prefix: NAME.toml each, kept under the group LABEL (`timing=timer-dt-ms-carry+rope-step-follows-time`).
@@ -77,11 +80,23 @@ def main() -> int:
     # GROUP... then, after --located, the located names the host binds itself (the addresses no rule names).
     rest = sys.argv[4:]
     extra = rest[rest.index("--located") + 1:] if "--located" in rest else []
-    groups = rest[:rest.index("--located")] if "--located" in rest else rest
+    rest = rest[:rest.index("--located")] if "--located" in rest else rest
+    own_dir = None
+    if "--own" in rest:
+        k = rest.index("--own")
+        own_dir = Path(rest[k + 1])
+        rest = rest[:k] + rest[k + 2:]
+    groups = rest
     rules, skipped, used_located = [], [], set(extra)
+    batches = []
     for spec in groups:
         g, _, names = spec.partition("=")
         files = [patch_dir / f"{n}.toml" for n in names.split("+")] if names else sorted(patch_dir.glob(f"{g}.*.toml"))
+        batches.append((g, files))
+    if own_dir is not None:
+        for f in sorted(own_dir.glob("*.toml")):
+            batches.append((f.stem.partition(".")[0], [f]))
+    for g, files in batches:
         for f in files:
             t = tomllib.loads(f.read_text())
             name = t.get("name", f.stem)
@@ -134,6 +149,9 @@ def main() -> int:
         "// code bytes). Groups: " + ", ".join(g.partition("=")[0] for g in groups)
         + f". {len(rules)} rules, {len(located)} located names.",
     ]
+    if own_dir is not None:
+        own = [f.stem for f in sorted(own_dir.glob("*.toml"))]
+        lines.append(f"// vkx's own rules (after the shared port's): {', '.join(own) if own else 'none'}.")
     for s in skipped:
         lines.append(f"// skipped: {s}")
     for i, r in enumerate(rules):

@@ -732,6 +732,22 @@ struct RawDlssStatus {
 unsafe extern "C" {
     fn vkx_dlss_probe(width: u32, height: u32, out: *mut RawDlssStatus) -> i32;
     fn vkx_display_hdr(out: *mut RawDisplayHdr) -> i32;
+    fn vkx_screenshot_take(png_path: *const c_char, timeout_ms: u32) -> i32;
+}
+
+/// The title's photo mode (`XAppCaptureTakeScreenshot`, vkx.h 0.45): the next shown frame as a
+/// PNG at `path`, waiting up to `timeout_ms`. 0 written, 1 no frame in time, -2 not read back or
+/// written, -1 before [`start`], an older library, or a path with a NUL.
+pub fn take_photo(path: &std::path::Path, timeout_ms: u32) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    if crate::abi_version().1 < 45 {
+        return -1;
+    }
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return -1;
+    };
+    // SAFETY: a NUL-terminated path; the call only reads it.
+    unsafe { vkx_screenshot_take(c.as_ptr(), timeout_ms) }
 }
 
 /// `VkxDisplayHdr` of `vkx.h` (0.24).

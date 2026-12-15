@@ -385,7 +385,7 @@ pub(crate) const CLEAR_WEATHER_TYPE_PERSIST: Native = Native {
 ///
 /// # Safety
 /// On the title's script thread (the script tick), `n` matched in this image.
-unsafe fn call(base: usize, n: &Native, input: &[u64]) {
+pub(super) unsafe fn call(base: usize, n: &Native, input: &[u64]) {
     assert_eq!(input.len(), n.argc);
     let mut args = Cells([0; 9]);
     args.0[..input.len()].copy_from_slice(input);

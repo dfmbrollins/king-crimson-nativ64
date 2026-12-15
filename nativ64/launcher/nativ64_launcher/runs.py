@@ -129,7 +129,10 @@ class Runner:
         if probe.errors:
             raise RunError("; ".join(probe.errors))
 
-        d = new_run_dir(self.paths.state)
+        if self.paths.folders.get("runs") and not self.paths.runs.is_dir():
+            raise RunError(f"The run logs folder {self.paths.runs} is missing. Connect its drive, "
+                           "or choose another folder in Maintenance > Folders.")
+        d = new_run_dir(self.paths.runs)
         (d / "frames").mkdir()
         base = os.environ if base_env is None else base_env
         composed = make(str(d)).for_base(base)

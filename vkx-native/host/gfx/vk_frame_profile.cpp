@@ -154,6 +154,16 @@ bool VkDeviceContext::start_gpu_op(const char* spec, const char* rows, const cha
         return false;
     };
     profile_.lists_only = asks("lists") || frame_profile_shader_runs();
+    profile_.detail_frames = 0;
+    profile_.detail_base.store(UINT64_MAX, std::memory_order_relaxed);
+    if (const char* d = std::getenv("GFX_GPU_OP_DETAIL")) { // DIAGNOSTIC (perf-frametime)
+        char* end = nullptr;
+        const double at = std::strtod(d, &end);
+        if (end && *end == ':' && at >= 0.0) {
+            profile_.detail_at_s = at;
+            profile_.detail_frames = uint32_t(std::strtoul(end + 1, nullptr, 10));
+        }
+    }
     profile_.drain_compute = !profile_.lists_only && asks("compute-drain");
     profile_.barriers = asks("barriers") || asks("breakdown");
     profile_.indirect_args = !asks("no-indirect-args");
@@ -274,6 +284,23 @@ void VkDeviceContext::write_profile_ops(const Recording& rec, uint32_t vk_queue,
         seg_of[i] = uint32_t(seg);
     }
     const uint32_t frame = uint32_t(rec.profile_frame);
+    // DIAGNOSTIC (perf-frametime): GFX_GPU_OP_TRIGGER=<pass>:<ms>:<hold_s> arms the GFX_GPU_OP_DETAIL frames once the
+    // pass's list time per frame has stayed above <ms> for <hold_s> seconds (graphics queue, list-level runs).
+    static const struct Trigger {
+        int pass = -1;
+        double ms = 0, hold_s = 0;
+    } trig = [] {
+        Trigger t;
+        if (const char* v = std::getenv("GFX_GPU_OP_TRIGGER"))
+            if (std::sscanf(v, "%d:%lf:%lf", &t.pass, &t.ms, &t.hold_s) != 3)
+                t.pass = -1;
+        return t;
+    }();
+    static uint64_t trig_frame = 0;
+    static double trig_sum_ms = 0;
+    static std::chrono::steady_clock::time_point trig_since{};
+    static bool trig_in_spike = false, trig_fired = false;
+    const double tick_ns = double(phys_props_.limits.timestampPeriod);
     for (size_t i = 0; i < rec.profile_ops.size(); ++i) {
         const Recording::ProfileOp& op = rec.profile_ops[i];
         if (op.ts_end >= total_q || !ts_ok[op.ts_begin] || !ts_ok[op.ts_end])
@@ -302,6 +329,38 @@ void VkDeviceContext::write_profile_ops(const Recording& rec, uint32_t vk_queue,
         m.vk_serial = seg_serial ? seg_serial : vk_serial;
         tl::gpu_op(op_site(op.kind), vk_queue, ts_val[op.ts_begin] & gpu_ts_mask(), ts_val[op.ts_end] & gpu_ts_mask(),
                    frame, ticket, m);
+        if (trig.pass >= 0 && !trig_fired && vk_queue == 0 && op.kind == Recording::kProfileList &&
+            op.pass_id == uint32_t(trig.pass)) {
+            if (frame != trig_frame) {
+                if (trig_frame != 0) { // evaluate the frame just completed
+                    const auto now = std::chrono::steady_clock::now();
+                    if (trig_sum_ms > trig.ms) {
+                        if (!trig_in_spike)
+                            trig_since = now, trig_in_spike = true;
+                        const double held = std::chrono::duration<double>(now - trig_since).count();
+                        if (held >= trig.hold_s && profile_.detail_frames != 0) {
+                            uint64_t expected = UINT64_MAX;
+                            const uint64_t base = frame_number() + 2;
+                            if (profile_.detail_base.compare_exchange_strong(expected, base)) {
+                                std::fprintf(stderr,
+                                             "[gfx] gpu_op trigger: pass %d at %.2f ms held %.2f s (frame %llu): "
+                                             "per-operation frames %llu..%llu\n",
+                                             trig.pass, trig_sum_ms, held, static_cast<unsigned long long>(trig_frame),
+                                             static_cast<unsigned long long>(base),
+                                             static_cast<unsigned long long>(base + profile_.detail_frames - 1));
+                            }
+                            trig_fired = true;
+                        }
+                    } else {
+                        trig_in_spike = false;
+                    }
+                }
+                trig_frame = frame;
+                trig_sum_ms = 0;
+            }
+            const uint64_t mask = gpu_ts_mask();
+            trig_sum_ms += double(((ts_val[op.ts_end] & mask) - (ts_val[op.ts_begin] & mask)) & mask) * tick_ns * 1e-6;
+        }
     }
 }
 

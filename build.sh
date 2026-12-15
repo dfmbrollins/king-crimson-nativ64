@@ -570,6 +570,9 @@ stage_rest() {
     install -m 755 "$ROOT/packaging/run.sh" "$STAGE/run.sh"
     rm -f "${STAGE:?}/owned-addons.txt"
     install -m 755 "$ROOT/scripts/run-title.sh" "$STAGE/scripts/run-title.sh"
+    # DualSense effects and touchpad access (docs/launcher.md, PlayStation pads).
+    mkdir -p "$STAGE/udev"
+    install -m 644 "$ROOT/nativ64/udev/70-nativ64-dualsense.rules" "$STAGE/udev/70-nativ64-dualsense.rules"
     cp "$ROOT/packaging/README.md" "$STAGE/README.md"
     cp "$ROOT/README.md" "$STAGE/GUIDE.md"
     cp "$ROOT/LICENSE" "$STAGE/LICENSE"

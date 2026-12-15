@@ -89,7 +89,8 @@ list(SORT XLAT_IR_SOURCES)
 add_library(vkx_translator OBJECT
     ${G}/translator/src/cfg.cpp ${G}/translator/src/container.cpp ${G}/translator/src/decode.cpp
     ${G}/translator/src/parts.cpp ${G}/translator/src/print.cpp ${G}/translator/src/program.cpp
-    ${G}/translator/src/translate.cpp ${XLAT_EMIT_SOURCES} ${XLAT_IR_SOURCES})
+    ${G}/translator/src/translate.cpp ${XLAT_EMIT_SOURCES} ${XLAT_IR_SOURCES}
+    ${G}/census/spv_census.cpp) # outside the digest's inputs: diagnostic only
 add_dependencies(vkx_translator vkx_isa)
 target_include_directories(vkx_translator PRIVATE ${G}/translator/include ${G}/translator/src
                                                   ${CMAKE_CURRENT_BINARY_DIR}/gen)
@@ -107,8 +108,11 @@ target_include_directories(vkx_xlat_offline PRIVATE ${G}/translator/include ${G}
 file(GLOB_RECURSE VKX_XLAT_DIGEST_INPUTS CONFIGURE_DEPENDS ${G}/translator/src/*.cpp ${G}/translator/src/*.h
      ${G}/translator/include/*.h ${G}/translator/isa/*.tsv ${G}/translator/isa/lower/*.tsv)
 list(APPEND VKX_XLAT_DIGEST_INPUTS ${H}/app/translation.cpp ${H}/app/translation_cache.cpp
-     ${H}/app/rt_local_shadows_spirv.cpp)
+     ${H}/app/rt_local_shadows_spirv.cpp ${H}/app/translation_kill_fences.h)
 list(SORT VKX_XLAT_DIGEST_INPUTS)
+# The digest is computed at configure time, so an edit to any input must re-run the configure: without this, a
+# changed translator kept the old digest and the pipeline store served translations made by the previous one.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${VKX_XLAT_DIGEST_INPUTS})
 set(vkx_digest_text "")
 foreach(f ${VKX_XLAT_DIGEST_INPUTS})
     file(SHA256 ${f} h)
@@ -156,6 +160,7 @@ set(VKX_GLSL
     "dlss_rr_unpack.comp|dlss_rr_unpack_comp.inc|"
     "dlss_rr_reactive.comp|dlss_rr_reactive_comp.inc|"
     "motion_fg.comp|motion_fg_comp.inc|"
+    "fg_cut_hold.comp|fg_cut_hold_comp.inc|"
     "dlss_color_sanitize.comp|dlss_color_sanitize_comp.inc|"
     "dlss_hdr_hudless.comp|dlss_hdr_hudless_comp.inc|"
     "dlss_nr_hdr_encode.comp|dlss_nr_hdr_encode_comp.inc|"
@@ -282,6 +287,9 @@ set_source_files_properties(tests/fidelityfx/motion.cpp PROPERTIES COMPILE_DEFIN
 target_sources(vkx_gfx PRIVATE tests/fidelityfx/motion.cpp)
 target_sources(vkx_gfx PRIVATE tests/xess_dispatch.cpp)
 target_include_directories(vkx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/abi/include)
+# vkx_abi.cpp's vkx_translator_fingerprint: the translator's version and build_stamp.h's digest.
+add_dependencies(vkx vkx_isa)
+target_include_directories(vkx PRIVATE ${G}/translator/include ${CMAKE_CURRENT_BINARY_DIR}/gen)
 target_compile_definitions(vkx PRIVATE VKX_SOURCE_REVISION="${VKX_SOURCE_REVISION}" VKX_NGX_NOTE="${VKX_NGX_NOTE}")
 target_link_libraries(vkx PUBLIC Vulkan::Vulkan PkgConfig::SDL3 PkgConfig::LIBZSTD PkgConfig::LIBURING ZLIB::ZLIB
                                  Threads::Threads ${CMAKE_DL_LIBS})
@@ -299,6 +307,7 @@ file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vkx_link.txt CONTENT "${VKX_LI
 # A smoke test of the ABI, linked like nativ64 links the archive.
 add_executable(vkx_abi_smoke ${CMAKE_CURRENT_SOURCE_DIR}/abi/smoke.c)
 target_link_libraries(vkx_abi_smoke PRIVATE vkx)
+target_include_directories(vkx_abi_smoke PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen) # build_stamp.h
 set_target_properties(vkx_abi_smoke PROPERTIES LINKER_LANGUAGE CXX)
 
 # A driver check, not part of the library: whether vkGetPipelineKeyKHR with a null create info keeps the callee-saved
@@ -328,6 +337,9 @@ target_link_libraries(vkx_dispatch_guard_test PRIVATE vkx)
 add_executable(vkx_motion_fg_test tests/motion_fg_test.cpp)
 target_include_directories(vkx_motion_fg_test PRIVATE ${H})
 target_link_libraries(vkx_motion_fg_test PRIVATE vkx)
+add_executable(vkx_fg_cut_hold_test tests/fg_cut_hold_test.cpp)
+target_include_directories(vkx_fg_cut_hold_test PRIVATE ${H})
+target_link_libraries(vkx_fg_cut_hold_test PRIVATE vkx)
 add_executable(vkx_sdk_vulkan_test tests/sdk_vulkan_test.cpp)
 target_include_directories(vkx_sdk_vulkan_test PRIVATE ${H})
 target_link_libraries(vkx_sdk_vulkan_test PRIVATE vkx)
@@ -338,9 +350,72 @@ add_executable(vkx_present_capture_test tests/present_capture_test.cpp)
 target_include_directories(vkx_present_capture_test PRIVATE ${H})
 target_link_libraries(vkx_present_capture_test PRIVATE vkx)
 
+add_executable(vkx_screenshot_test tests/screenshot_test.cpp)
+target_include_directories(vkx_screenshot_test PRIVATE ${H})
+target_link_libraries(vkx_screenshot_test PRIVATE vkx)
+
 add_executable(vkx_rtx_compat_test tests/rtx_compat_test.cpp)
 target_include_directories(vkx_rtx_compat_test PRIVATE ${H})
 target_link_libraries(vkx_rtx_compat_test PRIVATE vkx)
+
+add_executable(vkx_push_span_test tests/push_span_test.cpp)
+target_include_directories(vkx_push_span_test PRIVATE ${H})
+
+add_executable(vkx_prepare_stats_test tests/prepare_stats_test.cpp ${G}/prepare_stats.cpp)
+target_include_directories(vkx_prepare_stats_test PRIVATE ${H})
+add_executable(vkx_program_write_header_test tests/program_write_header_test.cpp)
+target_include_directories(vkx_program_write_header_test PRIVATE ${H})
+
+add_executable(vkx_code_patch_test tests/code_patch_test.cpp ${G}/translator/src/container.cpp)
+target_include_directories(vkx_code_patch_test PRIVATE ${G}/translator/src)
+target_link_libraries(vkx_code_patch_test PRIVATE ZLIB::ZLIB)
+
+add_executable(vkx_qsm_pair_test tests/qsm_pair_test.cpp $<TARGET_OBJECTS:vkx_translator>
+                                 $<TARGET_OBJECTS:vkx_xlat_offline>)
+target_include_directories(vkx_qsm_pair_test PRIVATE ${H} ${G}/translator/include)
+target_link_libraries(vkx_qsm_pair_test PRIVATE ZLIB::ZLIB Vulkan::Headers Threads::Threads)
+
+add_executable(vkx_wsi_probe_test tests/wsi_probe_test.cpp)
+target_include_directories(vkx_wsi_probe_test PRIVATE ${H})
+target_link_libraries(vkx_wsi_probe_test PRIVATE Vulkan::Headers)
+
+add_executable(vkx_texture_lod_bias_test tests/texture_lod_bias_test.cpp ${G}/texture_lod_bias.cpp)
+target_include_directories(vkx_texture_lod_bias_test PRIVATE ${H})
+target_link_libraries(vkx_texture_lod_bias_test PRIVATE Vulkan::Headers)
+
+add_executable(vkx_dlss_input_dump_test tests/dlss_input_dump_test.cpp ${G}/dlss_input_dump.cpp)
+target_include_directories(vkx_dlss_input_dump_test PRIVATE ${H})
+target_link_libraries(vkx_dlss_input_dump_test PRIVATE ZLIB::ZLIB Vulkan::Headers)
+
+add_executable(vkx_mv_reproject_test tests/mv_reproject_test.cpp ${G}/mv_reproject.cpp)
+target_include_directories(vkx_mv_reproject_test PRIVATE ${H})
+
+# Offline: checks an F7 pair's motion vectors by reprojection (host/gfx/mv_reproject.h). No GPU.
+add_executable(vkx_mv_reproject tools/vkx_mv_reproject.cpp ${G}/mv_reproject.cpp ${G}/dlss_input_dump.cpp)
+target_include_directories(vkx_mv_reproject PRIVATE ${H})
+target_link_libraries(vkx_mv_reproject PRIVATE ZLIB::ZLIB Vulkan::Headers)
+
+add_executable(vkx_ampere_fixes_test tests/ampere_fixes_test.cpp)
+target_include_directories(vkx_ampere_fixes_test PRIVATE ${H})
+
+add_executable(vkx_barrier_rules_test tests/barrier_rules_test.cpp)
+target_include_directories(vkx_barrier_rules_test PRIVATE ${H})
+target_link_libraries(vkx_barrier_rules_test PRIVATE Vulkan::Headers)
+
+add_executable(vkx_alias_shadow_test tests/alias_shadow_test.cpp)
+target_include_directories(vkx_alias_shadow_test PRIVATE ${H})
+target_link_libraries(vkx_alias_shadow_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_alias_shadow_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
+
+add_executable(vkx_pool_log_test tests/pool_log_test.cpp)
+target_include_directories(vkx_pool_log_test PRIVATE ${H})
+target_link_libraries(vkx_pool_log_test PRIVATE vkx)
+
+add_executable(vkx_cpu_workers_test tests/cpu_workers_test.cpp)
+target_include_directories(vkx_cpu_workers_test PRIVATE ${H})
+target_link_libraries(vkx_cpu_workers_test PRIVATE vkx)
 
 add_executable(vkx_boot_pool_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/boot_pool_test.cpp)
 target_include_directories(vkx_boot_pool_test PRIVATE ${H})
@@ -365,6 +440,14 @@ endif()
 add_executable(vkx_interface_plane_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/interface_plane_test.cpp)
 target_include_directories(vkx_interface_plane_test PRIVATE ${G}/translator/include ${CMAKE_CURRENT_SOURCE_DIR}/shim/app ${H}/app)
 target_link_libraries(vkx_interface_plane_test PRIVATE vkx)
+
+# Keys held when vkx's window gets the keyboard (abi/held_at_focus.h). No window.
+add_executable(vkx_window_keys_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/window_keys_test.cpp)
+target_include_directories(vkx_window_keys_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/abi)
+
+# The F10 settings menu's model (abi/settings_menu.h): pages, scrolling, the live generator row, saves. No window.
+add_executable(vkx_settings_menu_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/settings_menu_test.cpp)
+target_include_directories(vkx_settings_menu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/abi)
 
 # The custom shaders vkx skips stay out of a loaded folder.
 add_executable(vkx_custom_shader_skip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/custom_shader_skip_test.cpp)

@@ -3,6 +3,7 @@
  * a thread whose %gs base is a fake TEB, as nativ64's title threads have. Prints one PASS or FAIL line per check;
  * exits 0 when every check passed. No device, no title code. */
 #include "vkx.h"
+#include "build_stamp.h"
 
 #include <asm/prctl.h>
 #include <stdio.h>
@@ -47,7 +48,15 @@ int main(void) {
     check("abi_major", vkx_abi_version() >> 16 == VKX_ABI_MAJOR);
     check("abi_minor_13", (vkx_abi_version() & 0xffff) >= 13);
     check("no_translator_line_before_start", vkx_translator_line() == 0);
+    {
+        const char* fp = vkx_translator_fingerprint();
+        const char* dash = fp ? strrchr(fp, '-') : 0;
+        check("translator_fingerprint_before_init",
+              fp && strncmp(fp, "xlat-", 5) == 0 && dash && strcmp(dash + 1, HOST_TRANSLATOR_DIGEST_STR) == 0);
+    }
     check("no_prebuild_before_start", vkx_prebuild_compute("x", 1, 0, 0) == -1);
+    check("no_photo_before_start", vkx_screenshot_take("/tmp/vkx-smoke-photo.png", 10) == -1);
+    check("no_photo_without_path", vkx_screenshot_take(0, 10) == -1 && vkx_screenshot_take("", 10) == -1);
     check("start_refused_before_init", vkx_mem_start(&(VkxMemConfig){sizeof(VkxMemConfig), "stock", 0}) == -2);
 
     /* A 0.1 caller: three fields. */

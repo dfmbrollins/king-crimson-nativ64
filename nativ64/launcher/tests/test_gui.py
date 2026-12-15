@@ -45,6 +45,26 @@ class Window(TempHome):
         close_window(self.w)
         super().tearDown()
 
+    def test_every_visible_button_on_every_page_stays_round_with_a_small_font(self):
+        # Qt draws a button square when its radius is more than half its height (theme.pill_min_height).
+        from nativ64_launcher import theme
+        from test_theme import button_radius
+        app = QtWidgets.QApplication.instance()
+        self.addCleanup(theme.apply, app)
+        app.setStyleSheet(app.styleSheet() + " QWidget { font-size: 6pt; }")
+        self.w.resize(1400, 900)
+        self.w.show()
+        seen = 0
+        for i in range(self.w.tabs.count()):
+            self.w.tabs.setCurrentIndex(i)
+            APP.processEvents()
+            for b in self.w.tabs.widget(i).findChildren(QtWidgets.QAbstractButton):
+                if isinstance(b, (QtWidgets.QPushButton, QtWidgets.QToolButton)) and b.isVisible():
+                    seen += 1
+                    self.assertGreaterEqual(b.height(), 2 * button_radius(b),
+                                            f"{self.w.tabs.tabText(i)}: {b.text()!r} would be square")
+        self.assertGreater(seen, 20)
+
     def test_import_scans_both_phases_live_preview_keeps_selection_cancel_and_rescan(self):
         from nativ64_launcher.larp_saves import Hit
         older = Hit('Bottles', self.home / 'older', 3, 10)
@@ -319,7 +339,7 @@ class Window(TempHome):
                     self.assertGreaterEqual(b.width(), b.sizeHint().width(), (nav.tabText(i), b.text()))
 
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.6.1")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.7.0")
 
     def test_choose_game_folder_writes_config_and_rechecks(self):
         game = self.root / "picked"
@@ -337,7 +357,7 @@ class Window(TempHome):
         self.assertIsNone(self.w.menuWidget())  # menuBar() would create one.
         tabs = self.w.tabs
         self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Saves", "Help"])
+                         ["Play", "Settings", "Prepare", "History", "Saves", "Folders", "Help"])
         tabs.setCurrentIndex(tabs.count() - 1)
         labels = tabs.currentWidget().findChildren(QtWidgets.QLabel)
         text = "\n".join(label.text() for label in labels)

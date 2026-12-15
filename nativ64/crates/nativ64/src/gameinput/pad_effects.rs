@@ -348,6 +348,10 @@ impl Hook {
     }
 
     unsafe fn forward(&self, pad: usize, list: *const EffectList) -> u8 {
+        if pad != 0 && super::vehicle_notch::placed() {
+            // SAFETY: the title's pad object; +0x4c is its right trigger after the dead zone.
+            super::vehicle_notch::sample_throttle(unsafe { ((pad + 0x4c) as *const f32).read_unaligned() });
+        }
         // SAFETY: the original handler receives its own unmodified arguments.
         let result = unsafe { (self.original)(pad, list) };
         unsafe { self.capture(list) };
@@ -398,6 +402,11 @@ pub fn place(p: &mut Patcher) -> Result<&'static str, String> {
         .is_ok());
     if options.triggers {
         playstation::start_triggers(playstation::TriggerSource::Title);
+        match super::vehicle_notch::place(p) {
+            Ok(()) => eprintln!("nativ64: DualSense R2 throttle notch placed"),
+            Err(why) if super::vehicle_notch::requested() => eprintln!("nativ64: DualSense R2 throttle notch not placed: {why}"),
+            Err(_) => {}
+        }
     }
     Ok(match (options.triggers, options.lightbar) {
         (true, true) => "DualSense triggers and light bar",

@@ -2,7 +2,7 @@
 //!
 //! Its keyboard, mouse, focus and close come in as [`Event`]s and go through the same input state
 //! as the Wayland and X11 windows ([`super::input::Input`]): the same key map and bindings
-//! (`NATIV64_KBM`, `NATIV64_CONTROLS`), the same capture (a left click takes the mouse, F10 and a
+//! (`NATIV64_KBM`, `NATIV64_CONTROLS`), the same capture (a left click takes the mouse, F11 and a
 //! focus loss let it go, Darner's mode follows the title's menus), the same calls into gameinput,
 //! and the same key observer. Close and focus become the title window's `WM_CLOSE` and
 //! `WM_ACTIVATE`, as the other backends post them. The window system's side is the owner's
@@ -244,7 +244,7 @@ impl State {
                     self.pending = false;
                     self.reset_pointer();
                     self.input.set_captured(true);
-                    gameinput::set_mouse_captured(true, "relative mouse mode; F10 releases");
+                    gameinput::set_mouse_captured(true, "relative mouse mode; F11 releases");
                 } else if !on && self.pending {
                     // Refused (as a lock the compositor denies): no retry until another click.
                     self.pending = false;
@@ -510,8 +510,8 @@ mod tests {
         assert!(vx > 0. && vy < 0., "{vx} {vy}");
         event(Event::Button { button: 3, down: true, at: [0.; 2] }, W);
         assert_eq!(gameinput::keyboard_mouse().axes.left_trigger, 1.0);
-        // F10 lets the mouse go (and the buttons held with it).
-        event(Event::Key { usage: 0x43, down: true, repeat: false }, W);
+        // F11 lets the mouse go (and the buttons held with it).
+        event(Event::Key { usage: 0x44, down: true, repeat: false }, W);
         assert_eq!(RELATIVE.load(Ordering::SeqCst), 0, "relative mouse mode ended");
         let st = gameinput::keyboard_mouse();
         assert!(!st.mouse_captured);

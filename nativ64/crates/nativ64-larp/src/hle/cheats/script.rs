@@ -1,6 +1,7 @@
 //! Runs synchronously inside a title VM handler, before forwarding. Nothing
 //! here installs title TLS or retains a script pointer across calls.
 mod moves;
+pub(crate) mod god;
 pub(crate) mod weather;
 use super::*;
 use larp_game::cheats::script::{DISPLACED, HANDLERS, Native};
@@ -113,6 +114,7 @@ pub(crate) unsafe fn install(base: usize) {
     let bindings = Bindings { base, mask };
     if ![Native::Ped, Native::Frame, Native::Thread].into_iter().all(|n| bindings.has(n)) { return; }
     bind_weather(base);
+    god::bind(base, |r, bytes| unsafe { holds(base, r, bytes) });
     let addr = base + HANDLERS[Native::Ped as usize].entry;
     match unsafe { crate::loader::detour(addr, DISPLACED, &[], hook as *const () as usize, &ORIGINAL) } {
         Ok(()) => { let _ = BINDINGS.set(bindings); }
@@ -142,6 +144,12 @@ fn bind_weather(base: usize) {
 
 /// Whether a weather can be picked in this process.
 pub(crate) fn weather_available() -> bool { WEATHER.get().is_some() && BINDINGS.get().is_some() }
+
+/// Whether god mode can be switched on in this process, and vehicle god mode.
+pub(crate) fn god_available() -> (bool, bool) {
+    let god = god::bound() && BINDINGS.get().is_some();
+    (god, god && BINDINGS.get().is_some_and(|b| b.has(Native::Vehicle)))
+}
 
 /// A weather picked on the Cheats page, set at the script tick of the same world.
 pub(crate) fn request_weather(pick: weather::Weather) -> Result<(), Refusal> {
@@ -218,7 +226,7 @@ type Queue = VecDeque<(u64, Pick)>;
 pub(super) const fn queue() -> Queue { VecDeque::new() }
 
 #[derive(Default)]
-struct Script { generation: Option<u64>, election: Election, moves: moves::Moves }
+struct Script { generation: Option<u64>, election: Election, moves: moves::Moves, god: god::Keeper }
 
 /// The start weather's progress in one session (a load), not one player: a new player of the
 /// same session (a death, a switch) keeps whatever weather the game or the player set.
@@ -263,7 +271,16 @@ impl Script {
             return (dropped || cancelled).then(|| Publication::Done(generation, note("Pick cancelled: script context changed.")));
         }
         if !self.election.admits(frame, id) { return None; }
+        if h.player() == Some(expected) {
+            let read = [Native::Inventory, Native::Guid, Native::Item].into_iter().all(|n| bindings.has(n));
+            super::edit::script_tick(generation, super::edit_money_usable(),
+                                     || if read { bindings.cash() } else { None });
+        }
         if let Some(&base) = WEATHER.get() && let Some(done) = self.weather(base, generation) { return Some(done); }
+        if let Some(base) = god::base() && h.player() == Some(expected) {
+            let (on, car) = (god::GOD.load(Ordering::Acquire), god::VEHICLE_GOD.load(Ordering::Acquire));
+            self.god.tick(&god::Title { base, bindings }, on, car);
+        }
         let pick = if self.moves.active() { None } else {
             let (epoch, pick) = world().script.pop_front()?;
             if epoch != generation { return None; }

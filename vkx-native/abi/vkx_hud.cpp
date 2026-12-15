@@ -1,9 +1,11 @@
 // The C ABI's performance HUD (0.19): the shared port's HUD feed (app/src/perf_hud_feed.cpp) without its mod overlay.
 // The level and corner come from vkx_start, F9 on vkx's window steps the level (off, fps, frame, full, off), and the HUD
 // is drawn on the presented picture only, never in a frame the game reads back. With it, at any level, a one-line
-// notice while the driver compiles pipelines (the full level names them in its panel instead).
+// notice while the driver compiles pipelines (the full level names them in its panel instead). F10 opens the settings
+// menu over it (settings_menu.h); its overlay rows are the same level and corner.
 #include "vkx.h"
 #include "vkx_hud.h"
+#include "settings_menu.h"
 
 #include "diag/timeline.h"
 #include "gfx/d3d12_xs.h"
@@ -17,6 +19,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <vector>
 #include <memory>
 #include <string>
@@ -118,6 +123,188 @@ uint64_t now_ns() {
             .count());
 }
 
+// ================================================================== F10 settings menu
+// One menu of pages (settings_menu.h): the window thread changes it, the presenting thread draws it over the F9
+// overlay. Its rows come from the launcher's description of the run (NATIV64_INGAME_MENU); the cheats, when the host
+// registers them (vkx_menu_host_page), are a page the host draws and drives. (Ported from King Crimson's menu.)
+namespace settings_ui {
+
+namespace sm = vkx::settings_menu;
+
+std::atomic<bool> g_menu_open{false};
+sm::Menu g_menu_state; // the window thread changes it, the presenting thread reads it: guarded by g_menu_mu
+bool g_ready = false;  // g_menu_state built (guarded by g_menu_mu)
+std::mutex g_menu_mu;
+host::gfx::VkDeviceContext* g_dev = nullptr;
+const char* g_generator = nullptr; // the row that runs the generator the run started with, if any
+
+// The host's page (the cheats): set once by vkx_menu_host_page.
+std::atomic<VkxMenuPageOpen> g_host_open{nullptr};
+std::atomic<VkxMenuPageKey> g_host_key{nullptr};
+std::string g_host_title; // written before g_host_key is stored
+
+constexpr const char* kLevels[] = {"off", "fps", "frame", "full"};                              // VKX_HUD_* order
+constexpr const char* kCorners[] = {"top-left", "top-right", "bottom-left", "bottom-right"}; // VKX_HUD_* order
+
+int index_of(const char* const* names, size_t n, std::string_view v) {
+    for (size_t i = 0; i < n; ++i)
+        if (v == names[i])
+            return int(i);
+    return -1;
+}
+
+// The overlay rows follow the HUD's state, whoever set it (F9, vkx_hud, this menu).
+void follow_overlay_locked() {
+    if (sm::Row* r = g_menu_state.row("NATIV64_VKX_HUD")) {
+        const int i = sm::find(*r, kLevels[std::min<uint8_t>(g_level.load(std::memory_order_acquire), 3)]);
+        if (i >= 0)
+            r->at = i;
+    }
+}
+
+// Rows without the launcher's description: the overlay's, which vkx owns.
+std::vector<sm::Page> fallback_pages() {
+    sm::Page p;
+    p.id = "display";
+    p.label = "Display";
+    sm::Row level{"NATIV64_VKX_HUD", "Performance overlay", {{"off", "Off"}, {"fps", "FPS"}, {"frame", "Frame timing"},
+                                                              {"full", "Full"}}};
+    sm::Row corner{"NATIV64_VKX_HUD_CORNER", "Overlay corner", {{"top-left", "Top left"}, {"top-right", "Top right"},
+                                                                 {"bottom-left", "Bottom left"},
+                                                                 {"bottom-right", "Bottom right"}}};
+    p.rows = {level, corner};
+    return {p};
+}
+
+void menu_init_locked() {
+    if (g_ready)
+        return;
+    g_ready = true;
+    sm::Menu& m = g_menu_state;
+    std::string why;
+    bool from_launcher = false;
+    if (const char* path = std::getenv("NATIV64_INGAME_MENU"); path && *path) {
+        if (FILE* f = std::fopen(path, "rb")) {
+            std::string text;
+            char buf[4096];
+            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;)
+                text.append(buf, n);
+            std::fclose(f);
+            from_launcher = sm::parse(text, m.pages, why);
+        } else {
+            why = "the menu description could not be read";
+        }
+    } else {
+        why = "start the game from the launcher for every setting";
+    }
+    if (!from_launcher) {
+        m.pages = fallback_pages();
+        m.status = why;
+        host::app::runlog_line(false, "vkx: settings menu: overlay rows only (%s)", why.c_str());
+    }
+    // The values the run started with: its environment where a variable sets them (the launcher's extra line wins
+    // over its switches), the HUD's state for the overlay rows.
+    for (sm::Page& p : m.pages)
+        for (sm::Row& r : p.rows)
+            if (const char* v = std::getenv(r.key.c_str()); v && r.key.rfind("NATIV64_VKX_HUD", 0) != 0)
+                sm::start_at(r, v);
+    if (sm::Row* r = m.row("NATIV64_VKX_HUD")) {
+        sm::start_at(*r, kLevels[std::min<uint8_t>(g_level.load(std::memory_order_acquire), 3)]);
+        r->when = sm::When::Now;
+    }
+    if (sm::Row* r = m.row("NATIV64_VKX_HUD_CORNER")) {
+        sm::start_at(*r, kCorners[std::min<uint8_t>(g_corner.load(std::memory_order_acquire), 3)]);
+        r->when = sm::When::Now;
+    }
+    if (sm::Row* r = m.row("NATIV64_VKX_HUD_TRANSPARENCY")) {
+        sm::start_at(*r, std::to_string(g_transparency.load(std::memory_order_acquire)));
+        r->when = sm::When::Now;
+    }
+    // Generation pauses and resumes live, on the row of the generator that runs; every other frame generation row
+    // waits for the next launch.
+    g_generator = sm::generator_row(std::getenv("NATIV64_VKX_MOTION_FG"), std::getenv("NATIV64_VKX_DLSS_FG"));
+    if (g_generator && g_dev && g_dev->dlss_fg_running())
+        if (sm::Row* r = m.row(g_generator))
+            r->when = sm::When::Now;
+    if (g_host_key.load(std::memory_order_acquire))
+        m.add_host_page(g_host_title);
+}
+
+// ingame.conf beside the launcher's settings (NATIV64_INGAME_CONFIG: its folder): the rows changed in this session
+// put into what the file had.
+bool save_locked(std::string& why) {
+    const char* dir = std::getenv("NATIV64_INGAME_CONFIG");
+    if (!dir || !*dir) {
+        why = "no config folder (start the game from the launcher)";
+        return false;
+    }
+    const std::string path = std::string(dir) + "/ingame.conf", tmp = path + ".tmp";
+    std::string existing;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;)
+            existing.append(buf, n);
+        std::fclose(f);
+    }
+    const std::string text = g_menu_state.merged(existing);
+    FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f) {
+        why = "cannot write " + path;
+        return false;
+    }
+    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size() && std::fflush(f) == 0;
+    std::fclose(f);
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        why = "cannot write " + path;
+        return false;
+    }
+    g_menu_state.saved();
+    return true;
+}
+
+void apply_live_locked(const sm::Row& r) {
+    const std::string& v = r.value();
+    if (r.key == "NATIV64_VKX_HUD") {
+        if (const int i = index_of(kLevels, 4, v); i >= 0) {
+            g_level.store(uint8_t(i), std::memory_order_release);
+            host::app::runlog_line(false, "vkx: performance overlay %s (F10)",
+                                   host::gfx::perf_hud_level_name(PerfHudLevel(i)));
+        }
+    } else if (r.key == "NATIV64_VKX_HUD_CORNER") {
+        if (const int i = index_of(kCorners, 4, v); i >= 0)
+            g_corner.store(uint8_t(i), std::memory_order_release);
+    } else if (r.key == "NATIV64_VKX_HUD_TRANSPARENCY") {
+        const long t = std::strtol(v.c_str(), nullptr, 10);
+        if (t >= 0 && t <= 100)
+            g_transparency.store(uint32_t(t), std::memory_order_release);
+    } else if (g_generator && r.key == g_generator && g_dev) {
+        const bool paused = sm::generator_paused(r);
+        g_dev->set_fg_user_paused(paused);
+        host::app::runlog_line(false, "vkx: frame generation %s (F10)", paused ? "paused" : "resumed");
+    }
+}
+
+void host_open(bool open) {
+    if (VkxMenuPageOpen f = g_host_open.load(std::memory_order_acquire))
+        f(open ? 1 : 0);
+}
+
+// `tell_host`: false when the host's page has closed itself already.
+void close_menu_locked(bool tell_host = true) {
+    sm::Menu& m = g_menu_state;
+    if (tell_host && m.on_host_page())
+        host_open(false);
+    // Changes not applied are dropped; live ones are undone.
+    const bool had = m.any_touched();
+    for (const auto& [pi, ri] : m.discard())
+        apply_live_locked(m.pages[size_t(pi)].rows[size_t(ri)]);
+    if (had)
+        m.status = "Changes not applied were discarded";
+    g_menu_open.store(false, std::memory_order_release);
+    host::app::runlog_line(false, "vkx: settings menu closed (%s)", m.status.c_str());
+}
+
+} // namespace settings_ui
 } // namespace
 
 extern "C" void vkx_set_menu_text(const char* text, uint32_t bytes) {
@@ -128,6 +315,20 @@ extern "C" void vkx_set_menu_text(const char* text, uint32_t bytes) {
         g_menu_visible.store(false, std::memory_order_release);
         g_menu.store(nullptr, std::memory_order_release);
     }
+}
+
+extern "C" int32_t vkx_menu_host_page(const char* title, VkxMenuPageOpen open, VkxMenuPageKey key) {
+    if (!title || !*title || !open || !key)
+        return -1;
+    std::lock_guard<std::mutex> lk(settings_ui::g_menu_mu);
+    if (settings_ui::g_host_key.load(std::memory_order_acquire))
+        return -2;
+    settings_ui::g_host_title = title;
+    settings_ui::g_host_open.store(open, std::memory_order_release);
+    settings_ui::g_host_key.store(key, std::memory_order_release);
+    if (settings_ui::g_ready) // the menu was built already: the page goes last
+        settings_ui::g_menu_state.add_host_page(settings_ui::g_host_title);
+    return 0;
 }
 
 namespace vkx {
@@ -149,10 +350,41 @@ void hud_next_level() {
                            host::gfx::perf_hud_level_name(PerfHudLevel(g_level.load(std::memory_order_acquire))));
 }
 
+namespace {
+
+// The F10 settings menu's panel, centred, or empty while the menu is closed.
+std::span<const host::gfx::PerfHudQuad> settings_panel(const host::gfx::VkDeviceContext::PresentHudPicture& picture,
+                                                       host::gfx::PerfHudCorner corner, PerfHud*& menu_hud) {
+    if (!settings_ui::g_menu_open.load(std::memory_order_acquire)) {
+        delete menu_hud;
+        menu_hud = nullptr;
+        return {};
+    }
+    if (!menu_hud)
+        menu_hud = new PerfHud;
+    static std::vector<host::gfx::HudRow> rows;
+    rows.clear();
+    {
+        const auto host_text = g_menu.load(std::memory_order_acquire);
+        const bool host_shown = g_menu_visible.load(std::memory_order_acquire) && host_text;
+        std::lock_guard<std::mutex> lk(settings_ui::g_menu_mu);
+        settings_ui::menu_init_locked();
+        settings_ui::follow_overlay_locked();
+        for (auto& l : vkx::settings_menu::view(settings_ui::g_menu_state,
+                                                host_shown ? std::string_view(*host_text) : std::string_view{}))
+            rows.push_back({std::move(l.label), std::move(l.value), l.style});
+    }
+    return menu_hud->panel("SETTINGS", rows, picture.width, picture.height, corner, /*centred=*/true);
+}
+
+} // namespace
+
 void hud_attach(host::gfx::VkDeviceContext& dev) {
+    settings_ui::g_dev = &dev;
     dev.set_present_hud([&dev](const host::gfx::VkDeviceContext::PresentHudPicture& picture) {
         static Feed* feed = nullptr; // the presenting thread's only; a HUD switched off keeps nothing
         static PerfHud* notice_hud = nullptr; // the compile notice's own, so the HUD's layout is kept
+        static PerfHud* menu_hud = nullptr;   // the F10 settings menu's own
         static Compiles compiles;
         static std::vector<host::gfx::PerfHudQuad> combined;
         const PerfHudLevel level = PerfHudLevel(g_level.load(std::memory_order_acquire));
@@ -177,22 +409,34 @@ void hud_attach(host::gfx::VkDeviceContext& dev) {
                 g_notice_presents.fetch_add(1, std::memory_order_relaxed);
             return q;
         };
-        // A host menu is independent of the F9 level. It temporarily takes
-        // the overlay layer, without changing any saved HUD setting.
-        if (g_menu_visible.load(std::memory_order_acquire)) {
+        // The F9 overlay and notice as `base` (with its atlas), with the F10 menu's panel over them while it is open.
+        // Every PerfHud takes the atlas for the picture's height, so one atlas serves all of their quads.
+        auto with_menu = [&](std::span<const host::gfx::PerfHudQuad> base, const host::gfx::HudAtlas* atlas) {
+            const auto menu = settings_panel(picture, corner, menu_hud);
+            if (menu.empty())
+                return base.empty() ? host::gfx::VkDeviceContext::PresentHud{}
+                                    : host::gfx::VkDeviceContext::PresentHud{base, atlas};
+            if (base.data() != combined.data())
+                combined.assign(base.begin(), base.end());
+            combined.insert(combined.end(), menu.begin(), menu.end());
+            return host::gfx::VkDeviceContext::PresentHud{combined, &menu_hud->atlas()};
+        };
+        // A host menu shown outside the settings menu is independent of the F9 level. It temporarily takes the
+        // overlay layer, without changing any saved HUD setting. (The cheats are the settings menu's page: the
+        // panel above draws their text.)
+        if (g_menu_visible.load(std::memory_order_acquire) &&
+            !settings_ui::g_menu_open.load(std::memory_order_acquire)) {
             if (auto menu = g_menu.load(std::memory_order_acquire)) {
-                static PerfHud menu_hud;
-                auto q = menu_hud.menu(*menu, picture.width, picture.height);
-                return host::gfx::VkDeviceContext::PresentHud{q, &menu_hud.atlas()};
+                static PerfHud host_menu_hud;
+                auto q = host_menu_hud.menu(*menu, picture.width, picture.height);
+                return host::gfx::VkDeviceContext::PresentHud{q, &host_menu_hud.atlas()};
             }
         }
         if (level == PerfHudLevel::Off) {
             delete feed;
             feed = nullptr;
             const auto q = notice(0);
-            if (q.empty())
-                return host::gfx::VkDeviceContext::PresentHud{};
-            return host::gfx::VkDeviceContext::PresentHud{q, &notice_hud->atlas()};
+            return with_menu(q, q.empty() ? nullptr : &notice_hud->atlas());
         }
         if (!feed)
             feed = new Feed;
@@ -237,16 +481,78 @@ void hud_attach(host::gfx::VkDeviceContext& dev) {
         if (!quads.empty())
             g_drawn.fetch_add(1, std::memory_order_relaxed);
         if (level == PerfHudLevel::Full) // its panel names the compiles
-            return host::gfx::VkDeviceContext::PresentHud{quads, &f.hud.atlas()};
+            return with_menu(quads, &f.hud.atlas());
         // The notice beside a smaller panel: past the panel (its first quad) and a gap.
         const int gap = int(std::max<uint32_t>(4, picture.height / 135));
         const auto q = notice(quads.empty() ? 0 : int(quads[0].h) + gap);
         if (q.empty())
-            return host::gfx::VkDeviceContext::PresentHud{quads, &f.hud.atlas()};
+            return with_menu(quads, &f.hud.atlas());
         combined.assign(quads.begin(), quads.end());
         combined.insert(combined.end(), q.begin(), q.end());
-        return host::gfx::VkDeviceContext::PresentHud{combined, &f.hud.atlas()};
+        return with_menu(combined, &f.hud.atlas());
     });
+}
+
+int settings_menu_input(int kind, uint32_t sc, bool down, bool repeat) {
+    namespace sm = vkx::settings_menu;
+    using namespace settings_ui;
+    if (kind == 0 && sc == sm::kF10) {
+        if (!down || repeat)
+            return 1;
+        std::lock_guard<std::mutex> lk(g_menu_mu);
+        menu_init_locked();
+        if (!g_menu_open.load(std::memory_order_acquire)) {
+            follow_overlay_locked();
+            g_menu_state.opened();
+            g_menu_open.store(true, std::memory_order_release);
+            host::app::runlog_line(false, "vkx: settings menu opened (F10)");
+            if (g_menu_state.on_host_page())
+                host_open(true);
+            return 2;
+        }
+        if (g_menu_state.request_close())
+            close_menu_locked();
+        return 1;
+    }
+    if (!g_menu_open.load(std::memory_order_acquire))
+        return 0;
+    if (kind != 0)
+        return 1; // the menu holds the mouse while it is open
+    if (sc == sm::kF11)
+        return 0; // the mouse release is the host's
+    if (sc == sm::kF9) {
+        if (down && !repeat)
+            hud_next_level();
+        return 1;
+    }
+    std::lock_guard<std::mutex> lk(g_menu_mu);
+    follow_overlay_locked();
+    sm::Menu& m = g_menu_state;
+    const sm::Effect e = m.key(sc, down, repeat);
+    if (e.left >= 0 && m.pages[size_t(e.left)].host)
+        host_open(false);
+    if (e.entered >= 0 && m.pages[size_t(e.entered)].host)
+        host_open(true);
+    if (e.host_key) {
+        VkxMenuPageKey key = g_host_key.load(std::memory_order_acquire);
+        // The host's page closed itself (Escape on its first level): so does the menu.
+        if (key && key(sc, down ? 1 : 0) == 0 && down) {
+            if (m.request_close())
+                close_menu_locked(/*tell_host=*/false);
+            else
+                host_open(true); // the warning first: the host's page stays
+        }
+        return 1;
+    }
+    if (e.apply_page >= 0)
+        apply_live_locked(m.pages[size_t(e.apply_page)].rows[size_t(e.apply_row)]);
+    if (e.save) {
+        std::string why;
+        m.status = save_locked(why) ? "Applied" : why;
+    }
+    if (e.close)
+        close_menu_locked();
+    return e.consumed ? 1 : 0;
 }
 
 } // namespace vkx

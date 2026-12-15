@@ -114,6 +114,7 @@ struct FixupPlan {
     // queue can race with the null write, and each entry retains a `slot_ref` on its `NativeBufferView*` owner.
     std::vector<DescriptorHeapStore::PendingGpuBufferNull> buffer_nulls;
     bool has_buffer_nulls = false;
+    bool nulls_matured = false; // M3: every null in this fix-up was held until all async readers completed (no wait)
     bool has_aliased_init = false;
     bool has_aliased_stale = false;
     bool has_aliased_buffer_init = false;
@@ -166,14 +167,14 @@ struct FixupPlan {
     bool needs_async_reader_wait() const noexcept {
         return has_aliased_init || has_aliased_stale || has_published_init || has_visible_redetile ||
                prepared.has_card_written_source || !rebinds.empty() || has_arena_writes || !arena_writes.empty() ||
-               has_buffer_nulls || !buffer_nulls.empty();
+               ((has_buffer_nulls || !buffer_nulls.empty()) && !nulls_matured);
     }
     // True when the fixup touches non-image shared state (aliased memory that may overlap buffers, GPU-authored tiled
     // sources, live ArenaHeap buffers, or live buffer descriptor heap slots) and must therefore wait on every peer
     // queue's latest submitted serial rather than only image-reading peer serials.
     bool needs_global_peer_wait() const noexcept {
         return has_aliased_buffer_init || has_aliased_buffer_stale || prepared.has_card_written_source ||
-               has_arena_writes || !arena_writes.empty() || has_buffer_nulls || !buffer_nulls.empty();
+               has_arena_writes || !arena_writes.empty() || ((has_buffer_nulls || !buffer_nulls.empty()) && !nulls_matured);
     }
 };
 
@@ -191,6 +192,7 @@ struct AdmittedBatch {
     bool is_split_cont = false;
     bool blocked_mid = false;
     bool split_after_signal = false;
+    bool p3_split = false; // gate 79: ends right after a deferred-join-eligible DLSS segment
     bool host_writes = false;
     // Marker segments admitted past, and waits a marker/sync cell in this batch satisfied.
     uint32_t merged_unwaited_markers = 0;

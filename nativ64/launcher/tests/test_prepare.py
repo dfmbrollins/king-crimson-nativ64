@@ -170,6 +170,52 @@ class Stamp(TempHome):
         self.assertEqual(prep.shader_state(binary, dict(stamp, host="AMD"), "NVIDIA"), "other-card")
         self.assertEqual(prep.shader_state(binary, stamp, "NVIDIA", "AMD"), "other-card")
 
+    def test_the_translator_decides_when_both_name_one(self):
+        binary = self.root / "runner"
+        binary.touch()
+        stamp = dict(binary=str(binary), binary_size="0", binary_mtime=str(int(binary.stat().st_mtime)),
+                     translator="xlat-86-cb6658f947461038")
+        rebuilt = dict(stamp, binary_size="1")
+        self.assertEqual(prep.shader_state(binary, stamp, translator="xlat-86-cb6658f947461038"), "ready")
+        self.assertEqual(prep.shader_state(binary, rebuilt, translator="xlat-86-cb6658f947461038"), "ready",
+                         "a rebuild with the same translator keeps the store warm")
+        self.assertEqual(prep.shader_state(binary, stamp, translator="xlat-86-ee226a9f69cd7aae"), "other-translator")
+        self.assertTrue(prep.unprepared(binary, stamp, translator="xlat-86-ee226a9f69cd7aae"))
+        self.assertEqual(prep.shader_state(binary, dict(stamp, host="AMD"), "NVIDIA",
+                                           translator="xlat-86-cb6658f947461038"), "other-card", "the card first")
+        no_field = {k: v for k, v in rebuilt.items() if k != "translator"}
+        self.assertEqual(prep.shader_state(binary, no_field, translator="xlat-86-cb6658f947461038"), "earlier-build",
+                         "a stamp from before the field: the build decides")
+        self.assertEqual(prep.shader_state(binary, rebuilt, translator=None), "earlier-build",
+                         "a runner that cannot say: the build decides")
+        self.assertEqual(prep.shader_state(binary, stamp, translator=None), "ready")
+
+    def test_the_runner_is_asked_once_per_build(self):
+        calls = self.root / "calls"
+        binary = self.root / "nativ64-run"
+
+        def runner(body: str) -> None:
+            binary.write_text(f"#!/bin/sh\necho \"$@\" >> '{calls}'\n{body}\n")
+            binary.chmod(0o755)
+            st = binary.stat()
+            os.utime(binary, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))  # a new build
+
+        runner('echo xlat-86-cb6658f947461038')
+        self.assertEqual(prep.runner_translator(binary), "xlat-86-cb6658f947461038")
+        self.assertEqual(prep.runner_translator(binary), "xlat-86-cb6658f947461038")
+        self.assertEqual(calls.read_text().splitlines(), ["--check --translator-fingerprint"], "asked once")
+        runner('echo "usage: nativ64-run" >&2; exit 64')
+        self.assertIsNone(prep.runner_translator(binary), "an older runner does not know the question")
+        runner('echo "engines: larp"')
+        self.assertIsNone(prep.runner_translator(binary), "an answer that is no fingerprint")
+        runner('sleep 5')
+        self.assertIsNone(prep.runner_translator(binary, timeout=0.2), "no answer in time")
+        self.assertIsNone(prep.runner_translator(self.root / "missing"))
+        self.assertEqual(len(calls.read_text().splitlines()), 4)
+        # With code patch records the digest has their table's 16 hex digits after it.
+        runner('echo xlat-86-cb6658f947461038a1b2c3d4e5f60718')
+        self.assertEqual(prep.runner_translator(binary), "xlat-86-cb6658f947461038a1b2c3d4e5f60718")
+
     def test_an_appimage_runner_is_the_same_in_every_mount(self):
         """The AppImage mounts at a new /tmp/.mount_* folder each start; a stamp of the same
         runner in an earlier mount still counts, a runner elsewhere does not."""

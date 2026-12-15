@@ -1,3 +1,4 @@
+#include "gfx/vk_census.h"
 #include "gfx/d3d12_pipelines_internal.h"
 
 namespace host::gfx::pipeline_detail {
@@ -34,6 +35,7 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
     // Phase B (areas/design/pipeline-miss.md): build/deduplicate 4-part (VS) or 3-part (Mesh) GPL libraries
     // per stage and fast-link the final pipeline in sub-microseconds.
     GplCache& gpl = *dev->gpl_cache;
+    const census::GfxScope census_scope(desc.ms.hash_fnv1a, desc.vs.hash_fnv1a, desc.ps.hash_fnv1a); // gate 69
     const bool async_cold = false;
     const std::string_view cname = compile_name.empty() ? std::string_view(entry->identity) : compile_name;
 

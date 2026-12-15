@@ -125,6 +125,7 @@ struct EmitOptions {
     bool loop_guard_faults = false;
     bool unwritten_sampler_faults = false; // Input::unwritten_sampler_faults
     bool mesh_capture = false;
+    uint8_t mesh_split = 0; // Input::mesh_split (1 phase-1 compute, 2 copy-mesh)
     bool reuse_ray_query = false;
     bool auto_cbv_ubo = false;
     std::span<const CbvUboFact> cbv_ubo_slots;
@@ -550,6 +551,7 @@ void emit_outlined_shared_body(SpvEmitCtx& ctx, StageShell& shell, const std::ve
 struct SpvOptConfig {
     bool shorten_live_ranges = true; // Step 8d: pressure-gated post-loop sinking & rematerialization
     bool pack_uniform_bools = true;  // Step 8e: uniform-predicate (UP) bit-test remat & bool packing
+    bool state_kill_fences = true;   // Step 7a2 (spv_gvn_kill_fences.cpp); off with TargetCaps::no_state_kill_fences
 };
 void gvn_spirv_module(spv::Module& m, const SpvOptConfig& cfg = {});
 

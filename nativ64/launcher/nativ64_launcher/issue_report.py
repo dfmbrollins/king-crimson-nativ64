@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import WINDOW_TITLE, theme, ziplogs
+from . import WINDOW_TITLE, bus, theme, ziplogs
 from .paths import Paths, mask_user
 from .updates import PROJECT
 
@@ -38,10 +38,13 @@ def diagnostics(paths: Paths, engine: str) -> str:
     for device in paths.detected.devices:
         memory = f", {device.vram // (1 << 20)} MiB" if device.vram else ""
         lines.append(f"GPU: {device.vendor} {device.model or device.pci_name} ({device.address}{memory})")
+        found = bus.read(device.sysfs) if device.sysfs else None
+        if found:
+            lines.append(f"  {found.describe()}")
     if not paths.detected.devices:
         lines.append("No supported GPU detected.")
     try:
-        run = ziplogs.pick_run(paths.state)
+        run = ziplogs.pick_run(paths.runs)
         files = ziplogs.members(run, paths)
         lines.append(f"\nLatest run: {run}\nFiles available for a separate log archive:")
         lines.extend(f"- {name}" for name, _ in files)

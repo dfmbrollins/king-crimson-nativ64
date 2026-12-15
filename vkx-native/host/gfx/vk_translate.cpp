@@ -1,4 +1,5 @@
 #include "diag/diag.h"
+#include "gfx/vk_census.h"
 #include "gfx/vk_translate_internal.h"
 
 namespace host::gfx {
@@ -488,6 +489,29 @@ void Translator::reset_for_begin() {
     cur_sig_[0] = cur_sig_[1] = nullptr;
     table_chunks_.clear();
     table_used_ = RootTableArena::kChunkBytes;
+    split_open_ = false; // perf-frametime: split geometry state is per recording
+    split_seg_ = UINT32_MAX;
+    split_stretches_ = 0;
+    split_last_disp_key_ = 0;
+    split_cut_pending_ = false;
+    split_cull_seg_ = UINT32_MAX;
+    split_cull_dirty_ = false;
+    split_uav_pso_ = nullptr;
+    split_gfx_root_uav_ = false;
+    zc_retire();
+    zc_ = {};
+    // positions are this list's own (the recorder lives as long as its command list, which the game reuses): seeding
+    // the dispatch-history signature with it keeps another list with the same dispatches from arming a prologue
+    zc_sig_ = (uint64_t(reinterpret_cast<uintptr_t>(this)) * 0x9e3779b97f4a7c15ull) | 1u;
+    zc_last_disp_sig_ = zc_run_key_ = zc_pending_sig_ = 0;
+    zc_pending_ = zc_img_written_ = false;
+    zc_first_op_ = true;
+    zc_fd_key_ = 0;
+    zc_fd_fire_ = false;
+    zc_keys_.clear();
+    zc_sf_pso_ = nullptr;
+    split_pre_ = VK_NULL_HANDLE;
+    split_groups_.clear();
     binder_ = nullptr;
     last_pushed_zero_span_addr_ = 0;
     last_pushed_heap_words_valid_ = false;
@@ -509,6 +533,7 @@ void Translator::reset_for_begin() {
     shader_run_dispatches_ = 0;
     profile_list_q_ = UINT32_MAX;
     cur_pass_id_ = 0xFFFF;
+    mb_off_ = false; // gate 73
     profile_frame_ = UINT64_MAX;
     capturing_ = false;
     capture_frame_ = UINT64_MAX;
@@ -529,6 +554,11 @@ void Translator::begin_recording(Recording* rec, bool compute_list, uint32_t ini
         abort_recording();
     reset_for_begin();
     rec_ = rec;
+    if (rec) { // gate 79: this recording's P3 tracking starts here
+        rec->p3_dsv_clears.clear();
+        rec->p3_rt_images.clear();
+        rec->p3_ds_written.clear();
+    }
     compute_list_ = compute_list;
     force_compute_family_ = force_compute_family;
     compute_family_ = force_compute_family ? true : (compute_list && ctx_.dedicated_compute());
@@ -647,7 +677,7 @@ void Translator::ensure_recording_started() {
 
     const bool full_armed = ctx_.frame_profile_armed(profile_frame_);
     profile_lists_ = full_armed || ctx_.frame_profile_list_close_armed(profile_frame_);
-    profiling_ = full_armed && !ctx_.frame_profile_lists_only();
+    profiling_ = full_armed && (!ctx_.frame_profile_lists_only() || ctx_.frame_profile_detail(profile_frame_));
     profile_barriers_ = full_armed && ctx_.frame_profile_barriers();
     profile_shader_runs_ = full_armed && ctx_.frame_profile_shader_runs();
     profile_list_only_ = profile_lists_ && !profiling_ && !profile_barriers_ && !profile_shader_runs_;
@@ -703,7 +733,9 @@ void Translator::ensure_cb_open() {
     rec_->segments[seg_idx_].cmd = cmd_;
     cb_open_ = true;
     forget_push_shadow(); // push data is undefined in a new command buffer
-    ctx_.open_segment_marks(cmd_, rec_->diag_rec_id, seg_idx_, !nvperf_ranges_);
+    ctx_.open_segment_marks(cmd_, rec_->diag_rec_id, seg_idx_, !nvperf_ranges_, cur_pass_id_, rec_->closed_frame);
+    pass_label_open_ = false; // DIAGNOSTIC (perf-frametime)
+    label_pass_ = 0xFFFF;
     if (__builtin_expect(nvperf_ranges_, 0)) {
         auto& meta = ensure_nvperf_seg_meta_cold();
         meta.range_name = ctx_.nvperf().range_names.next(rec_->closed_frame, cur_pass_id_);
@@ -811,6 +843,25 @@ Recording* Translator::finish_recording(TranslateStats& out_stats) {
         return nullptr;
     }
     flush_cs_run_if_active();
+    if (__builtin_expect(rec_ && rec_->census != nullptr && rec_->census->frame != rec_->closed_frame, 0))
+        rec_->census.reset(); // gate 67b: a recycled recording's earlier census (already written)
+    if (__builtin_expect(rec_ && rec_->census != nullptr, 0)) { // perf-frametime gate 67: census progress
+        uint32_t d = 0, dr = 0, tr = 0, un = 0, passes_lo = UINT32_MAX, passes_hi = 0;
+        for (const census::Granule& g : rec_->census->granules) {
+            d += g.dispatches;
+            dr += g.draws;
+            tr += g.traced;
+            un += g.untraced;
+            passes_lo = std::min(passes_lo, g.pass);
+            passes_hi = std::max(passes_hi, g.pass);
+        }
+        const double t = census::wall_ms();
+        std::fprintf(stderr, "[gfx] census: record_end rec %u frame %llu passes %u-%u granules %zu dispatches %u (traced %u, "
+                             "untraced %u: census variant not built yet, no synchronous compile) draws %u translate %.1f ms t %.1f ms\n",
+                     rec_->diag_rec_id, static_cast<unsigned long long>(rec_->closed_frame), passes_lo, passes_hi,
+                     rec_->census->granules.size(), d, tr, un, dr, t - rec_->census->begin_ms, t);
+        std::fflush(stderr);
+    }
     tl_last_sample_mask = st_.sample_mask;
     tl_last_sample_mask_overridden = st_.sample_mask_overridden;
     if (!any_commands_ && !rec_) {

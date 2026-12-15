@@ -1,8 +1,10 @@
 #include "gfx/radeon_fg.h"
 #include "gfx/anr_fg.h"
+#include "gfx/fg_cut_hold.h"
 #include "../../sdk/radeon_fg/parameters.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -283,6 +285,7 @@ struct RadeonFgRuntime::State {
     std::mutex mutex;
     Library nvml, library;
     std::unique_ptr<AnrFg> anr;
+    VkPhysicalDevice physical = VK_NULL_HANDLE; // ANR: the scene-cut hold's buffer memory
     ProviderDispatch dispatch{};
     uint32_t max_generated = 1;
     Params init;
@@ -366,9 +369,10 @@ std::shared_ptr<RadeonFgRuntime> RadeonFgRuntime::open(const fs::path& root, con
     return std::shared_ptr<RadeonFgRuntime>(new RadeonFgRuntime(std::move(state)));
 }
 
-std::shared_ptr<RadeonFgRuntime> RadeonFgRuntime::from_anr(std::unique_ptr<AnrFg> anr, VkDevice dev,
-                                                           PFN_vkCmdPipelineBarrier barrier) {
+std::shared_ptr<RadeonFgRuntime> RadeonFgRuntime::from_anr(std::unique_ptr<AnrFg> anr, VkPhysicalDevice physical,
+                                                           VkDevice dev, PFN_vkCmdPipelineBarrier barrier) {
     auto state = std::make_shared<State>();
+    state->physical = physical;
     state->dispatch.device = dev;
     state->dispatch.barrier = barrier;
     state->max_generated = anr->maximum;
@@ -388,6 +392,8 @@ struct RadeonFg::Feature {
     // NGX keeps the parameter map across evaluations. Keep its pointer targets alive, too.
     DlssFgEvalParams frame{};
     Resource back{}, depth{}, motion{}, hudless{}, output{};
+    // ANR's scene cuts (fg_cut_hold.h): its DLSSG.OutputDisableInterpolation word and the pass that reads it.
+    std::unique_ptr<FgCutHold> cut;
     bool failed = false;
 };
 
@@ -438,6 +444,20 @@ std::shared_ptr<RadeonFg> RadeonFgRuntime::create(VkCommandBuffer cmd, const Dls
     {
         ProviderCall call(state_->dispatch, cmd);
         code = state_->anr ? state_->anr->create(cmd, p, &f->handle) : state_->create(state_->dispatch.device, cmd, 11, &p, &f->handle);
+        // The scene-cut word joins the map after creation, cleared on the same command buffer before any evaluation.
+        if (state_->anr && FgCutHold::wanted()) {
+            f->cut = FgCutHold::create(state_->dispatch.device, state_->physical);
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "vkx: ANR scene cuts %s\n",
+                             f->cut ? "show the rendered frame in place of generated ones"
+                                    : "not held back (the hold's buffer or pipeline could not be made)");
+            if (f->cut) {
+                f->cut->clear(cmd);
+                p.Set("DLSSG.OutputDisableInterpolation",
+                      static_cast<void*>(const_cast<NgxBufferResource*>(f->cut->resource())));
+            }
+        }
     }
     if (!ngx_ok(code, "CreateFeature1", why, bool(state_->anr))) return {};
     if (!f->handle) {
@@ -588,6 +608,11 @@ bool RadeonFg::record(VkCommandBuffer cmd, const DlssFgEvalParams& input, std::s
     const auto code = f.runtime->anr ? f.runtime->anr->evaluate(cmd, f.handle, p) : f.runtime->evaluate(cmd, f.handle, &p, nullptr);
     barrier(false);
     f.failed = !ngx_ok(code, "EvaluateFeature", why, bool(f.runtime->anr));
+    // After the evaluation's all-commands barrier: the rendered frame over the generated one when ANR flagged a cut.
+    if (!f.failed && f.cut)
+        f.cut->record(cmd, b.view, o.view,
+                      {int32_t(back.x), int32_t(back.y), int32_t(out.x), int32_t(out.y), int32_t(back.w),
+                       int32_t(back.h)});
     return !f.failed;
 }
 

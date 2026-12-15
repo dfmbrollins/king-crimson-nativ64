@@ -89,6 +89,7 @@ uint64_t mix_caps(uint64_t key, std::span<const uint8_t> bytes, const TargetCaps
 
         {c.minmax_orders_zero, 0x4d4d5a45524f3332ull},
         {c.no_flat_break_scopes, 0x4e4f464c41544231ull},
+        {c.no_state_kill_fences, 0x4e4f534b494c4c31ull}, // "NOSKILL1"
     };
     for (const auto& [is_on, salt] : on)
         if (is_on)
@@ -406,6 +407,7 @@ struct Translator::Impl {
             pf.eo.loop_guard_faults = parts->loop_guard_faults;
             pf.eo.unwritten_sampler_faults = parts->unwritten_sampler_faults;
             pf.eo.mesh_capture = parts->mesh_capture;
+            pf.eo.mesh_split = parts->mesh_split;
             pf.eo.reuse_ray_query = parts->reuse_ray_query;
             pf.eo.auto_cbv_ubo = parts->auto_cbv_ubo;
             pf.eo.cbv_ubo_slots = parts->cbv_ubo_slots;
@@ -512,6 +514,46 @@ struct Translator::Impl {
         return true;
     }
 
+    // translate_qsm_pair: the plain translation and its quad-sample-mask sibling from one front end. The sibling's
+    // input differs only in quad_sample_mask, which reaches nothing before emission (prepare copies it into the emit
+    // options alone), so each output is what run() makes of its own input; only `qout.key` comes from the caller.
+    bool run_qsm_pair(std::span<const uint8_t> code, Stage stage, int wave, Output& out, Output& qout, bool& qok,
+                      const EmitInput* parts, std::span<const RootImageClassFact> root_image_classes = {},
+                      std::span<const RootBufferMetaFact> root_buffer_meta = {},
+                      std::span<const RootImageMetaFact> root_image_meta = {}) const {
+        for (Output* o : {&out, &qout}) {
+            o->spirv.clear();
+            o->refusal = {};
+            o->desc = {};
+            o->desc.stage = stage;
+            o->instructions = 0;
+        }
+        const bool compute_shell = !parts || parts->shell == Shell::compute;
+        const ScopedFoldBufMeta fold_buf_meta_guard(compute_shell ? std::span<const RootBufferMetaFact>{}
+                                                                  : root_buffer_meta);
+        qok = false;
+        PreparedFrontend pf;
+        if (!prepare(code, stage, wave, out, parts, pf)) {
+            qout.spirv.clear();
+            qout.refusal = out.refusal;
+            qout.instructions = out.instructions;
+            return false;
+        }
+        qout.instructions = out.instructions;
+        const bool ok = ir::emit_ir_to_spirv_with_descriptor_meta(pf.mod, pf.cfg, pf.structured, pf.eo,
+                                                                  root_image_classes, root_buffer_meta,
+                                                                  root_image_meta, out);
+        if (ok)
+            finalize_output_desc(pf.mod, pf.pst.cbv_word_slots, out);
+        ir::EmitOptions qeo = pf.eo;
+        qeo.quad_sample_mask = true;
+        qok = ir::emit_ir_to_spirv_with_descriptor_meta(pf.mod, pf.cfg, pf.structured, qeo, root_image_classes,
+                                                        root_buffer_meta, root_image_meta, qout);
+        if (qok)
+            finalize_output_desc(pf.mod, pf.pst.cbv_word_slots, qout);
+        return ok;
+    }
+
     bool run_dual(std::span<const uint8_t> code, Stage stage, int wave, Output& generic_out, Output& direct_out,
                   bool& direct_same_as_generic, const EmitInput* parts, bool direct_auto_cbv_ubo,
                   bool direct_auto_buf_ssbo, std::span<const RootImageClassFact> root_image_classes = {},
@@ -545,8 +587,12 @@ struct Translator::Impl {
             finalize_output_desc(pf.mod, pf.pst.cbv_word_slots, direct_out);
         return true;
     }
+    // qsm_out (with direct_out null): also the quad-sample-mask sibling of `in`, from the same front end; its key must
+    // already be set (a keys_only call on the sibling's input). keys_only: stop where the translation would start, with
+    // the keys set (true) or a refusal made before it (false).
     bool translate_container(const Input& in, Output& out, Output* direct_out, bool* direct_same_as_generic,
-                             bool dual_auto_cbv_ubo, bool dual_auto_buf_ssbo) const {
+                             bool dual_auto_cbv_ubo, bool dual_auto_buf_ssbo, Output* qsm_out = nullptr,
+                             bool* qsm_ok = nullptr, bool keys_only = false) const {
         if (direct_same_as_generic)
             *direct_same_as_generic = false;
         if (direct_out) {
@@ -558,7 +604,8 @@ struct Translator::Impl {
         out.key[0] = hash64(in.container, facts_seed(0x7861746c, {in.payload,
                                                                   in.table_blocks,
                                                                   in.device_flushes_denormals,
-                                                                  in.mesh_capture,
+                                                                  // mesh_split 0 keeps every existing key
+                                                                  uint32_t(in.mesh_capture) | uint32_t(in.mesh_split) << 1,
                                                                   in.loop_guard,
                                                                   in.loop_guard_faults,
                                                                   in.program_id,
@@ -842,8 +889,12 @@ struct Translator::Impl {
         const bool eff_dual_buf_ssbo = !in.compute_shell && !in.batched_compute_dispatch && dual_auto_buf_ssbo;
         EmitInput parts;
         parts.shell = in.compute_shell ? Shell::compute : Shell::graphics;
-        parts.table_blocks = in.table_blocks && !in.compute_shell && !in.batched_compute_dispatch;
+        // Split phase 1 is batched like batched_compute_dispatch: the table blocks (push 80..119) are one draw's, so its
+        // uniform blocks load through each draw's own root arguments (perf-frametime).
+        parts.table_blocks = in.table_blocks && !in.compute_shell && !in.batched_compute_dispatch && in.mesh_split != 1 &&
+                             in.mesh_split != 4; // gate 67 (5B): the native pairing's copy-mesh reads no tables
         parts.mesh_capture = in.mesh_capture && !in.compute_shell;
+        parts.mesh_split = in.compute_shell ? 0 : in.mesh_split;
         parts.device_flushes_denormals = in.device_flushes_denormals;
         parts.device_fma = in.device_fma;
         parts.device_float16 = in.device_float16;
@@ -943,9 +994,13 @@ struct Translator::Impl {
                 if (parts.group[0] == 0 || parts.group[1] != 1 || parts.group[2] != 1 || parts.group[0] > 1024)
                     return refuse_cs("a compute group that is not one-dimensional");
                 parts.builder = true;
+                if (keys_only)
+                    return true;
                 if (direct_out)
                     return run_dual(f.code, Stage::compute, f.wave, out, *direct_out, *direct_same_as_generic, &parts,
                                     eff_dual_cbv_ubo, eff_dual_buf_ssbo);
+                if (qsm_out)
+                    return run_qsm_pair(f.code, Stage::compute, f.wave, out, *qsm_out, *qsm_ok, &parts);
                 return run(f.code, Stage::compute, f.wave, out, &parts);
             }
         }
@@ -1147,9 +1202,14 @@ struct Translator::Impl {
                 }
             }
         }
+        if (keys_only)
+            return true;
         if (direct_out)
             return run_dual(f.code, stage_of(f.stage_byte), f.wave, out, *direct_out, *direct_same_as_generic, &parts,
                             eff_dual_cbv_ubo, eff_dual_buf_ssbo, canonical_img_facts, buf_facts_span, img_meta_span);
+        if (qsm_out)
+            return run_qsm_pair(f.code, stage_of(f.stage_byte), f.wave, out, *qsm_out, *qsm_ok, &parts, canonical_img_facts,
+                                buf_facts_span, img_meta_span);
         return run(f.code, stage_of(f.stage_byte), f.wave, out, &parts, false, canonical_img_facts, buf_facts_span,
                    img_meta_span);
     }
@@ -1160,6 +1220,32 @@ Translator::~Translator() = default;
 
 bool Translator::translate(const Input& in, Output& out) {
     return impl_->translate_container(in, out, nullptr, nullptr, false, false);
+}
+
+bool Translator::translate_qsm_pair(const Input& in, Output& out, Output& qsm_out, bool& qsm_ok) {
+    Input q = in;
+    q.quad_sample_mask = true;
+    qsm_out = {};
+    qsm_ok = false;
+    if (in.quad_sample_mask) { // not a pair: both translations as translate() makes them
+        const bool ok = impl_->translate_container(in, out, nullptr, nullptr, false, false);
+        qsm_ok = impl_->translate_container(q, qsm_out, nullptr, nullptr, false, false);
+        return ok;
+    }
+    // The sibling's keys (and any refusal made before translation, which does not depend on quad_sample_mask).
+    if (!impl_->translate_container(q, qsm_out, nullptr, nullptr, false, false, nullptr, nullptr, /*keys_only=*/true)) {
+        qsm_out = {};
+        qsm_ok = impl_->translate_container(q, qsm_out, nullptr, nullptr, false, false);
+        return impl_->translate_container(in, out, nullptr, nullptr, false, false);
+    }
+    const bool ok = impl_->translate_container(in, out, nullptr, nullptr, false, false, &qsm_out, &qsm_ok);
+    if (!ok && !qsm_ok && qsm_out.refusal.reason == Reason::none) {
+        // refused before the shared front end ran (not expected: nothing before it reads quad_sample_mask): the
+        // sibling on its own
+        qsm_out = {};
+        qsm_ok = impl_->translate_container(q, qsm_out, nullptr, nullptr, false, false);
+    }
+    return ok;
 }
 
 bool Translator::translate_dual(const Input& generic_in, bool auto_cbv_ubo, bool auto_buf_ssbo, Output& generic_out,

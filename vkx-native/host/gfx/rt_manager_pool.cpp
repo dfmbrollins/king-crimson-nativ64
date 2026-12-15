@@ -61,8 +61,19 @@ bool RtManager::alloc_buf(VkDeviceSize bytes, VkBufferUsageFlags usage, bool hos
         mai.pNext = &afi;
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = mt;
-    if (card_->allocate(memory::MemClass::Internal, mai, &out.memory) != VK_SUCCESS ||
-        vkBindBufferMemory(device_, out.buffer, out.memory, 0) != VK_SUCCESS) {
+    VkResult alloc_r = card_->allocate(memory::MemClass::Internal, mai, &out.memory);
+    if (alloc_r != VK_SUCCESS && host_visible) {
+        // Out of video memory: a host-visible buffer still works from system RAM, as ArenaHeap spills do.
+        if (const uint32_t sys = rt_detail::rt_sysmem_fallback_type(mem, req.memoryTypeBits, mt); sys != UINT32_MAX) {
+            out.memory = VK_NULL_HANDLE;
+            mai.memoryTypeIndex = sys;
+            const VkResult first_r = alloc_r;
+            alloc_r = card_->allocate(memory::MemClass::SysMem, mai, &out.memory);
+            DIAG(gfx_vram_fallback, "va=0x0 bytes=%llu reason=rt_buf_sysmem label=%s type=%u vk_result=%d ok=%d",
+                 static_cast<unsigned long long>(req.size), label, sys, int(first_r), int(alloc_r == VK_SUCCESS));
+        }
+    }
+    if (alloc_r != VK_SUCCESS || vkBindBufferMemory(device_, out.buffer, out.memory, 0) != VK_SUCCESS) {
         if (out.memory)
             card_->free(out.memory);
         vkDestroyBuffer(device_, out.buffer, nullptr);

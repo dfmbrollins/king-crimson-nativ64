@@ -1,9 +1,26 @@
 #include "gfx/vk_translate_internal.h"
 
+#include <cstdlib>
+
 // Image barrier ingestion, RT-pool / placed-image alias hand-off transitions, subresource discard tracking, and
 // attachment/copy/clear hazard ordering.
 
 namespace host::gfx::xlat_detail {
+
+namespace {
+
+// GFX_DISCARD_ZERO_FILL=0 turns the discard zero-fill (barrier_rules.h discard_needs_zero_fill) off, for testing
+// whether it clobbers a neighbouring image on a card (a fixed black block at the top left on a Radeon at 2560x1440).
+// Read once; unset or anything else keeps it on.
+bool discard_zero_fill_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("GFX_DISCARD_ZERO_FILL");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
+}
+
+} // namespace
 
 void Translator::note_image_barrier_record(const CmdImageBarrier* c) {
     const bool is_enhanced = (c->aux & 1u) != 0u;
@@ -56,12 +73,29 @@ void Translator::note_image_barrier_record(const CmdImageBarrier* c) {
                 // already permanently in GENERAL layout, so DISCARD only needs per-subresource LOAD_OP_DONT_CARE and
                 // normal memory ordering — skipping queue_alias_handoff_image avoids an ALL_COMMANDS global drain and
                 // keeps Close-barrier elision active.
-                if (!partial_ds_plane && (aliased || intralist_pool_handoff)) {
+                const bool transition = !partial_ds_plane && (aliased || intralist_pool_handoff);
+                const bool zero_fill_case =
+                    transition && discard_needs_zero_fill({c->aux, c->access_after, c->sync_before, c->sync_after,
+                                                           aliased, img->dxgi_format, img->type, img->mips,
+                                                           img->layers, img->samples, img->usage});
+                const bool zero_fill = zero_fill_case && discard_zero_fill_enabled();
+                if (zero_fill_case && !ctx_.discard_zero_fill_seen.exchange(true, std::memory_order_relaxed))
+                    DIAG_ALWAYS(gpu_device,
+                                "type=discard_zero_fill width=%u height=%u enabled=%d rt_pool=%d placed=%u guest_va=0x%llx",
+                                img->width, img->height, int(zero_fill), int(img->rt_pool_shared_memory),
+                                img->placed_owner.load(std::memory_order_relaxed),
+                                static_cast<unsigned long long>(img->guest_va));
+                if (transition) {
                     queue_alias_handoff_image(img, spec.base_mip, spec.mip_count, spec.base_layer, spec.layer_count,
+                                              spec.aspects, zero_fill);
+                }
+                if (zero_fill) {
+                    // The zeros are the contents now: a render pass must load them, not treat them as discarded.
+                    clear_discarded_attachment(img);
+                } else {
+                    note_discarded_attachment(img, spec.base_mip, spec.mip_count, spec.base_layer, spec.layer_count,
                                               spec.aspects);
                 }
-                note_discarded_attachment(img, spec.base_mip, spec.mip_count, spec.base_layer, spec.layer_count,
-                                          spec.aspects);
                 note_pool_access(img, Recording::Segment::PoolAccessEvent::Kind::Discard, "Barrier.Handoff");
             }
         }
@@ -168,6 +202,14 @@ void Translator::emit_pending_handoffs(VkPipelineStageFlags2 extra_ss, VkAccessF
                                        VkPipelineStageFlags2 extra_ds, VkAccessFlags2 extra_da) {
     if (pending_handoff_images_.empty())
         return;
+    if (__builtin_expect(rendering_, 0)) {
+        // A clear may not be recorded inside rendering (nor a layout transition): only the zero-fill case ends it here.
+        for (const PendingHandoffImage& ph : pending_handoff_images_)
+            if (ph.zero_fill) {
+                end_rendering();
+                break;
+            }
+    }
     // Drop earlier same-image transitions strictly superseded by a later covering transition on the same image
     // (when no overlapping peer intervenes between them). Reuse Translator scratch vectors to avoid per-flush
     // heap allocations on gfxSubrender.
@@ -187,9 +229,10 @@ void Translator::emit_pending_handoffs(VkPipelineStageFlags2 extra_ss, VkAccessF
     for (size_t i = 0; i < n; ++i) {
         const PendingHandoffImage& cur = pending_handoff_images_[i];
         for (size_t j = i + 1; j < n; ++j) {
-            const PendingHandoffImage& later = pending_handoff_images_[j];
+            PendingHandoffImage& later = pending_handoff_images_[j];
             if (cur.image == later.image) {
                 if (range_covers(later.barrier.subresourceRange, cur.barrier.subresourceRange)) {
+                    later.zero_fill |= cur.zero_fill; // the covering transition clears in its place
                     keep[i] = 0u;
                     break;
                 }
@@ -256,6 +299,19 @@ void Translator::emit_pending_handoffs(VkPipelineStageFlags2 extra_ss, VkAccessF
         img_dep.imageMemoryBarrierCount = uint32_t(batch_ibs.size());
         img_dep.pImageMemoryBarriers = batch_ibs.data();
         record_cmd(vkCmdPipelineBarrier2, &img_dep);
+        // Zero-fill (discard_needs_zero_fill): the transition's second scope holds the transfer stages, so the clear
+        // follows it; the dependency after it hands the zeros to every later image access.
+        bool zero_filled = false;
+        for (const PendingHandoffImage* pm : batch_meta) {
+            if (!pm->zero_fill)
+                continue;
+            const VkClearColorValue zero{};
+            record_cmd(vkCmdClearColorImage, pm->barrier.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1u,
+                       &pm->barrier.subresourceRange);
+            zero_filled = true;
+        }
+        if (zero_filled)
+            record_cmd(dependency, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, img_stages, img_rw);
         tel_alias_handoff_undef_ += batch_ibs.size();
         // An emitted UNDEFINED -> GENERAL image layout transition mutates image layout state (not a pure memory
         // barrier), so finish_segment_cb_content() must never elide this segment even when !rt_pool_shared_memory.
@@ -533,7 +589,7 @@ void Translator::queue_alias_handoff_image(Image* img) {
 }
 
 void Translator::queue_alias_handoff_image(Image* img, uint32_t base_mip, uint32_t mip_count, uint32_t base_layer,
-                                           uint32_t layer_count, uint8_t aspect_mask) {
+                                           uint32_t layer_count, uint8_t aspect_mask, bool zero_fill) {
     if (!img || !img->image || !mip_count || !layer_count || !aspect_mask)
         return;
     const uint32_t mips = std::max(1u, img->mips);
@@ -561,15 +617,17 @@ void Translator::queue_alias_handoff_image(Image* img, uint32_t base_mip, uint32
     ib.subresourceRange = sr;
     // Deduplicate ONLY against an adjacent identical trailing entry so `A -> B -> A` ordering is never lost.
     if (!pending_handoff_images_.empty()) {
-        const PendingHandoffImage& tail = pending_handoff_images_.back();
+        PendingHandoffImage& tail = pending_handoff_images_.back();
         if (tail.image == img && tail.barrier.subresourceRange.aspectMask == sr.aspectMask &&
             tail.barrier.subresourceRange.baseMipLevel == sr.baseMipLevel &&
             tail.barrier.subresourceRange.levelCount == sr.levelCount &&
             tail.barrier.subresourceRange.baseArrayLayer == sr.baseArrayLayer &&
-            tail.barrier.subresourceRange.layerCount == sr.layerCount)
+            tail.barrier.subresourceRange.layerCount == sr.layerCount) {
+            tail.zero_fill |= zero_fill;
             return;
+        }
     }
-    pending_handoff_images_.push_back({img, ib, full_image});
+    pending_handoff_images_.push_back({img, ib, full_image, zero_fill});
 }
 
 void Translator::note_discarded_attachment(const Image* img, uint16_t base_mip, uint16_t mip_count, uint16_t base_layer,

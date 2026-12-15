@@ -377,6 +377,54 @@ std::span<const PerfHudQuad> PerfHud::notice(std::string_view line, uint32_t wid
     return quads_;
 }
 
+std::span<const PerfHudQuad> PerfHud::panel(std::string_view title, std::span<const HudRow> rows, uint32_t width,
+                                            uint32_t height, PerfHudCorner corner, bool centred) {
+    atlas_ = &hud_atlas_for_rows(height);
+    built_level_ = PerfHudLevel::Off; // build() lays its panel out again after this
+    quads_.clear();
+    static_quads_ = 0;
+    graph_w_ = frame_right_ = 0;
+    const int margin = px(24), pad = px(14), hair = std::max(1, px(1)), row = px(22), gap = px(28);
+    const int caps_track = int(std::lround(11.0 * 0.09 * 64.0 * double(atlas_->scale_milli) / 1000.0));
+    int label_w = 0, value_w = 0;
+    for (const HudRow& r : rows) {
+        label_w = std::max(label_w, text_width(HudFont::Label, r.label));
+        if (r.style != 2)
+            value_w = std::max(value_w, text_width(HudFont::Value, r.value));
+    }
+    const int title_w = text_width(HudFont::Caps, title, caps_track);
+    const int inner = std::max(title_w, label_w + gap + value_w);
+    const int w = inner + 2 * pad, h = 2 * pad + px(18) + px(10) + int(rows.size()) * row;
+    const bool at_right = corner == PerfHudCorner::TopRight || corner == PerfHudCorner::BottomRight,
+               at_bottom = corner == PerfHudCorner::BottomLeft || corner == PerfHudCorner::BottomRight;
+    const int x = centred ? (int(width) - w) / 2 : at_right ? int(width) - w - margin : margin;
+    const int y = centred ? (int(height) - h) / 2 : at_bottom ? int(height) - h - margin : margin;
+    if (x < 0 || y < 0 || x + w > int(width) || y + h > int(height))
+        return {};
+    rect(x, y, w, h, kPanel);
+    rect(x, y, w, hair, kHair);
+    rect(x, y + h - hair, w, hair, kHair);
+    rect(x, y + hair, hair, h - 2 * hair, kHair);
+    rect(x + w - hair, y + hair, hair, h - 2 * hair, kHair);
+    int yy = y + pad + px(12);
+    text(x + pad, yy, HudFont::Caps, title, kAccent, Align::Left, caps_track);
+    yy += px(8);
+    rect(x + pad, yy, inner, hair, kRule);
+    yy += px(10);
+    for (const HudRow& r : rows) {
+        const int base = yy + px(15);
+        if (r.style == 1)
+            rect(x + pad - px(6), yy + px(1), inner + px(12), row - px(2), kTrack);
+        const HudColour lc = r.style == 1 ? kText : r.style == 2 ? kDim : kLabel;
+        text(x + pad, base, HudFont::Label, r.label, lc);
+        if (r.style != 2)
+            text(x + pad + inner, base, HudFont::Value, r.value, r.style == 3 ? kWarn : r.style == 1 ? kAccent : kText,
+                 Align::Right);
+        yy += row;
+    }
+    return quads_;
+}
+
 // Everything that changes only with the numbers. Lengths are in HUD units (a pixel at 1080 rows), through px().
 void PerfHud::layout(PerfHudLevel level, uint32_t width, uint32_t height) {
     const Shown& s = shown_;

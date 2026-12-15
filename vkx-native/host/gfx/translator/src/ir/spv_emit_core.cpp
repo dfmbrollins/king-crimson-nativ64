@@ -443,7 +443,9 @@ bool emit_once(const IrModule& ir, const IrModule& program, const Cfg& g, const 
     image::publish_image_meta_slot_recipes(ctx);
 
     if (!ctx.opts.spirv_as_written) {
-        gvn_spirv_module(ctx.m);
+        SpvOptConfig gvn_cfg;
+        gvn_cfg.state_kill_fences = !ctx.opts.caps.no_state_kill_fences;
+        gvn_spirv_module(ctx.m, gvn_cfg);
         if (ir.stage == Stage::compute && !ir.compute_shell && !ir.builder && ir.rpo.size() >= 4 &&
             ctx.wave_mode == WaveMode::Independent)
             fuse_image_bounds_guards(ctx.m);
@@ -517,7 +519,7 @@ bool prepare_spirv_emit(const IrModule& ir, const Cfg& g, const EmitOptions& opt
             if (!fn.blocks.empty())
                 simplify_independent_exec_cfg(prep.ir_opt, fn.cfg, fn.cfg.order, fn.blocks[0], false, quad_model);
         (void)prove_fmul_fnz(prep.ir_opt, /*full_fp_proofs=*/false);
-        if (!opts.mesh_capture && prep.ir_opt.stage == Stage::mesh)
+        if (!opts.mesh_capture && !opts.mesh_split && prep.ir_opt.stage == Stage::mesh)
             hoist_guarded_mesh_exports(prep.ir_opt, opts);
         prep.used_ir_opt = true;
     }

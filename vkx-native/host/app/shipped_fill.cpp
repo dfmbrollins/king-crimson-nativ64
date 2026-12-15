@@ -1,6 +1,7 @@
 // Filling the pipeline store from the shipped list (shipped_fill.h).
 
 #include "shipped_fill.h"
+#include "translation.h"
 
 #include "diag/diag.h"
 #include "gfx/d3d12_xs.h"
@@ -8,6 +9,7 @@
 #include "gfx/desc/root_signature.h"
 #include "gfx/gfx_abi.h"
 #include "gfx/memory/heavy_compile_lock.h"
+#include "gfx/prepare_stats.h"
 #include "gfx/vk_backend.h"
 #include "os/file.h"
 #include "os/self.h"
@@ -26,7 +28,28 @@
 #include <thread>
 
 namespace host::app {
+// translation_cache.cpp (kept out of this file's includes: it is a translator digest input)
+void translation_cache_stats_for_test(size_t& out_entries, size_t& out_bytes, uint64_t& out_hits, uint64_t& out_misses,
+                                      uint64_t& out_coalesced, uint64_t& out_evictions);
 namespace {
+namespace ps = gfx::prepare_stats;
+// Inclusive time of one kind of prebuild call (Prepare's timing summary).
+struct VariantClock {
+    const char* name;
+    std::atomic<uint64_t> builds{0}, us{0};
+    template <class F>
+    auto operator()(F&& f) {
+        if (!ps::on())
+            return f();
+        const auto t = std::chrono::steady_clock::now();
+        auto r = f();
+        builds.fetch_add(1, std::memory_order_relaxed);
+        us.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t)
+                                  .count()),
+                     std::memory_order_relaxed);
+        return r;
+    }
+};
 
 // A built row's detail when the capture did not name the program: its library is keyed by the defaults.
 constexpr const char* kGuessed = "state guessed: the game's captured descriptions do not name the program";
@@ -596,7 +619,10 @@ void run_shipped_waves(const ShippedFillWaves& waves, unsigned threads, const st
             return;
         for (;;) {
             std::unique_lock lock(mu);
-            cv.wait(lock, [&] { return !ready.empty() || !pending; });
+            {
+                const gfx::prepare_stats::Scope timed(gfx::prepare_stats::Bucket::sched_wait);
+                cv.wait(lock, [&] { return !ready.empty() || !pending; });
+            }
             if (ready.empty())
                 return;
             const size_t f = ready.top();
@@ -685,6 +711,16 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
     else
         R.outcome.resize(L.stages.size());
     const auto t0 = std::chrono::steady_clock::now();
+    ps::start();
+    size_t prov0[2] = {};
+    uint64_t prov_before[4] = {};
+    translation_cache_stats_for_test(prov0[0], prov0[1], prov_before[0], prov_before[1], prov_before[2], prov_before[3]);
+    // per stage, each written only by the worker that builds it
+    std::vector<uint32_t> stage_us(L.stages.size(), 0);
+    std::vector<double> stage_end(L.stages.size(), 0.0);
+    std::vector<uint8_t> stage_warm(L.stages.size(), 0);
+    std::atomic<int> busy{0};
+    VariantClock v_cs{"cs"}, v_pre{"pre"}, v_ps{"ps"}, v_qsm{"ps_qsm"}, v_dual{"ps_dual"}, v_dual_qsm{"ps_dual_qsm"};
     gfx::VkDeviceContext* ctx = gfx::active_device();
     R.store = ctx && ctx->binary_store();
     const bool prebuild_qsm = ctx && ctx->supports_gpl() && ctx->binary_store();
@@ -722,6 +758,7 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
         }
     } rpf_guard{rpf_fd};
     auto container = [&](uint32_t s, StageOutcome& bad) {
+        const ps::Scope timed(ps::Bucket::container);
         std::vector<uint8_t> c =
             rpf_fd != os::kNoFd ? shipped_container(rpf_fd, L.stages[s]) : shipped_container(rpf, L.stages[s]);
         if (c.empty())
@@ -731,6 +768,7 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
     auto is_stage_warm = [&](uint32_t s, std::chrono::steady_clock::time_point start, StageOutcome& out) -> bool {
         if (!offline_store)
             return false;
+        const ps::Scope timed(ps::Bucket::warm_check);
         const ShippedStage& st = L.stages[s];
         auto elapsed_us = [&]() {
             return uint32_t(
@@ -803,22 +841,24 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
         out = {FillStatus::built, elapsed_us(), states ? std::string() : std::string(kGuessed)};
         return true;
     };
-    auto build_one = [&](uint32_t s) {
+    auto build_stage = [&](uint32_t s) {
         gfx::memory::ScopedCompileTicket ticket(o.timeout_report_fd != os::kNoFd
                                                     ? gfx::memory::CompileTicket{o.timeout_report_fd, s}
                                                     : gfx::memory::CompileTicket{});
         const ShippedStage& st = L.stages[s];
         const auto start = std::chrono::steady_clock::now();
         StageOutcome warm_out;
-        if (is_stage_warm(s, start, warm_out))
+        if (is_stage_warm(s, start, warm_out)) {
+            stage_warm[s] = 1;
             return finish(s, warm_out);
+        }
         StageOutcome bad;
         const std::vector<uint8_t> c = container(s, bad);
         if (c.empty())
             return finish(s, bad);
         if (st.kind != StageKind::pixel) {
             std::string why;
-            void* root = program_root_signature(dev, c.data(), c.size(), why);
+            void* root = ps::timed(ps::Bucket::root_sig, [&] { return program_root_signature(dev, c.data(), c.size(), why); });
             if (!root) {
                 char qname[256], qwhy[256];
                 DIAG(shipped_root_signature_failed, "stage=%u kind=%s name=%s hash=0x%016llx why=%s", s,
@@ -836,7 +876,7 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
                 gfx::ComputePipelineDesc cd;
                 gfx::decode_compute_pipeline_desc(d, cd, 0);
                 cd.raw_root_signature = root;
-                return finish(s, settle(s, gfx::prebuild_compute_pipeline(dev, cd, st.name), start));
+                return finish(s, settle(s, v_cs([&] { return gfx::prebuild_compute_pipeline(dev, cd, st.name); }), start));
             }
             // the defaults, then each other raster flag set the cache or the game uses it under: built only when all
             // are
@@ -846,16 +886,18 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
                     for (uint8_t f : it->second)
                         if (std::find(raster.begin(), raster.end(), f) == raster.end())
                             raster.push_back(f);
-            StageOutcome out =
-                settle(s,
-                       gfx::prebuild_graphics_pipeline(dev, stage_desc(root, st.kind, c, st.hash, nullptr, 0), st.name,
-                                                       /*allow_prune=*/false),
-                       start);
+            StageOutcome out = settle(s, v_pre([&] {
+                                          return gfx::prebuild_graphics_pipeline(
+                                              dev, stage_desc(root, st.kind, c, st.hash, nullptr, 0), st.name,
+                                              /*allow_prune=*/false);
+                                      }),
+                                      start);
             for (size_t k = 0; k < raster.size() && out.status == FillStatus::built; ++k)
-                out = settle(s,
-                             gfx::prebuild_graphics_pipeline(
-                                 dev, stage_desc(root, st.kind, c, st.hash, nullptr, 0, raster[k]), st.name,
-                                 /*allow_prune=*/false),
+                out = settle(s, v_pre([&] {
+                                 return gfx::prebuild_graphics_pipeline(
+                                     dev, stage_desc(root, st.kind, c, st.hash, nullptr, 0, raster[k]), st.name,
+                                     /*allow_prune=*/false);
+                             }),
                              start);
             if (out.status == FillStatus::built && !(o.captured && o.captured->pre.count(st.hash)))
                 out.detail = kGuessed;
@@ -875,10 +917,14 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
         if (direct_fs_prebuild) {
             auto build_direct = [&](const gfx::GraphicsPipelineDesc* state) {
                 const gfx::GraphicsPipelineDesc d = pixel_only_stage_desc(c, st.hash, state);
-                StageOutcome r =
-                    settle(s, gfx::prebuild_graphics_pipeline(dev, d, st.name, /*allow_prune=*/false), start);
+                // the quad-sample-mask sibling from the same front end, when it is built next and not in the store
+                const QsmPairScope pair(prebuild_qsm && !gfx::quad_sample_mask_fs_stored(dev, d));
+                StageOutcome r = settle(
+                    s, v_ps([&] { return gfx::prebuild_graphics_pipeline(dev, d, st.name, /*allow_prune=*/false); }),
+                    start);
                 if (r.status == FillStatus::built && prebuild_qsm) {
-                    const StageOutcome qr = settle(s, gfx::prebuild_quad_sample_mask_fs(dev, d, st.name), start);
+                    const StageOutcome qr =
+                        settle(s, v_qsm([&] { return gfx::prebuild_quad_sample_mask_fs(dev, d, st.name); }), start);
                     if (qr.status != FillStatus::built)
                         return qr;
                 }
@@ -898,10 +944,11 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
                     if (std::find(dual_seen.begin(), dual_seen.end(), dk) != dual_seen.end())
                         return;
                     dual_seen.push_back(dk);
-                    const gfx::PrebuildResult dr =
-                        gfx::prebuild_graphics_pipeline(dev, dual_d, st.name, /*allow_prune=*/false);
+                    const QsmPairScope pair(prebuild_qsm && !gfx::quad_sample_mask_fs_stored(dev, dual_d));
+                    const gfx::PrebuildResult dr = v_dual(
+                        [&] { return gfx::prebuild_graphics_pipeline(dev, dual_d, st.name, /*allow_prune=*/false); });
                     if (dr.built && prebuild_qsm)
-                        (void)gfx::prebuild_quad_sample_mask_fs(dev, dual_d, st.name);
+                        (void)v_dual_qsm([&] { return gfx::prebuild_quad_sample_mask_fs(dev, dual_d, st.name); });
                 };
                 if (states) {
                     for (const gfx::GraphicsPipelineDesc& st_desc : *states) {
@@ -940,7 +987,9 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
             if (pc.empty())
                 continue;
             std::string pwhy;
-            void* proot = program_root_signature(dev, pc.data(), pc.size(), pwhy); // the set's first program's
+            void* proot = ps::timed(ps::Bucket::root_sig, [&] { // the set's first program's
+                return program_root_signature(dev, pc.data(), pc.size(), pwhy);
+            });
             if (!proot) {
                 char qname[256], qpartner[256], qwhy[256];
                 DIAG(shipped_root_signature_failed, "stage=%u kind=%s name=%s hash=0x%016llx partner=%s why=%s", s,
@@ -954,10 +1003,13 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
             auto build = [&](const gfx::GraphicsPipelineDesc* state) {
                 const gfx::GraphicsPipelineDesc d =
                     stage_desc(proot, L.stages[p].kind, pc, L.stages[p].hash, &c, st.hash, 0, state);
-                StageOutcome r =
-                    settle(s, gfx::prebuild_graphics_pipeline(dev, d, st.name, /*allow_prune=*/false), start);
+                const QsmPairScope pair(prebuild_qsm && !gfx::quad_sample_mask_fs_stored(dev, d));
+                StageOutcome r = settle(
+                    s, v_ps([&] { return gfx::prebuild_graphics_pipeline(dev, d, st.name, /*allow_prune=*/false); }),
+                    start);
                 if (r.status == FillStatus::built && prebuild_qsm) {
-                    const StageOutcome qr = settle(s, gfx::prebuild_quad_sample_mask_fs(dev, d, st.name), start);
+                    const StageOutcome qr =
+                        settle(s, v_qsm([&] { return gfx::prebuild_quad_sample_mask_fs(dev, d, st.name); }), start);
                     if (qr.status != FillStatus::built)
                         return qr;
                 }
@@ -980,10 +1032,10 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
                         if (std::find(dual_seen.begin(), dual_seen.end(), dk) != dual_seen.end())
                             return;
                         dual_seen.push_back(dk);
-                        const gfx::PrebuildResult dr =
-                            gfx::prebuild_graphics_pipeline(dev, dual_d, st.name, /*allow_prune=*/false);
+                        const gfx::PrebuildResult dr = v_dual(
+                            [&] { return gfx::prebuild_graphics_pipeline(dev, dual_d, st.name, /*allow_prune=*/false); });
                         if (dr.built && prebuild_qsm)
-                            (void)gfx::prebuild_quad_sample_mask_fs(dev, dual_d, st.name);
+                            (void)v_dual_qsm([&] { return gfx::prebuild_quad_sample_mask_fs(dev, dual_d, st.name); });
                     };
                     if (states) {
                         for (const gfx::GraphicsPipelineDesc& st_desc : *states) {
@@ -1011,16 +1063,39 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
         }
         finish(s, out);
     };
-    // A line every 10 s, so a stall is seen, not waited out.
+    // Each stage timed whole (stage_other is what its buckets leave), counted busy while it runs.
+    auto build_one = [&](uint32_t s) {
+        busy.fetch_add(1, std::memory_order_relaxed);
+        const auto start = std::chrono::steady_clock::now();
+        {
+            const ps::Scope timed(ps::Bucket::stage_other);
+            build_stage(s);
+        }
+        const auto end = std::chrono::steady_clock::now();
+        stage_us[s] = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
+        stage_end[s] = std::chrono::duration<double>(end - t0).count();
+        busy.fetch_sub(1, std::memory_order_relaxed);
+    };
+    // A line every 10 s, so a stall is seen, not waited out; busy workers sampled each second.
+    double busy_sum = 0, tail_from = -1;
+    uint64_t busy_samples = 0;
     std::mutex watch_mu;
     std::condition_variable watch_cv;
     bool stop = false;
     std::thread watch([&] {
         std::unique_lock lk(watch_mu);
-        while (!watch_cv.wait_for(lk, std::chrono::seconds(10), [&] { return stop; }))
-            if (o.progress)
-                o.progress(finished.load(), which.size(),
-                           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        for (unsigned tick = 1; !watch_cv.wait_for(lk, std::chrono::seconds(1), [&] { return stop; }); ++tick) {
+            const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const int b = busy.load(std::memory_order_relaxed);
+            busy_sum += b;
+            ++busy_samples;
+            if (tail_from < 0 && finished.load() > 0 && 2 * size_t(b) < std::min<size_t>(o.threads, which.size()))
+                tail_from = now_s;
+            else if (2 * size_t(b) >= std::min<size_t>(o.threads, which.size()))
+                tail_from = -1;
+            if (tick % 10 == 0 && o.progress)
+                o.progress(finished.load(), which.size(), now_s);
+        }
     });
     if (direct_fs_prebuild) {
         // Offline GPL stages don't need a partner. Only stages sharing a SPIR-V payload wait on their leader.
@@ -1058,6 +1133,46 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
     R.unhandled = after.binary_nvdict_unhandled - before.binary_nvdict_unhandled;
     R.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     R.peak_rss_mib = peak_rss_mib();
+    ps::stop();
+    ps::Summary sum;
+    sum.wall_s = R.seconds;
+    sum.workers = unsigned(std::min<size_t>(std::max(1u, o.threads), std::max<size_t>(1, which.size())));
+    sum.peak_rss_mib = R.peak_rss_mib;
+    sum.totals = ps::snapshot();
+    {
+        size_t e = 0, b = 0;
+        uint64_t after[4] = {};
+        translation_cache_stats_for_test(e, b, after[0], after[1], after[2], after[3]);
+        sum.provider_hits = after[0] - prov_before[0];
+        sum.provider_misses = after[1] - prov_before[1];
+        sum.provider_coalesced = after[2] - prov_before[2];
+        sum.provider_evictions = after[3] - prov_before[3];
+    }
+    sum.busy_avg = busy_samples ? busy_sum / double(busy_samples) : 0.0;
+    sum.busy_tail_s = tail_from < 0 ? 0.0 : std::max(0.0, R.seconds - tail_from);
+    for (StageKind k : {StageKind::compute, StageKind::vertex, StageKind::mesh, StageKind::pixel})
+        sum.kinds.push_back({stage_kind_name(k)});
+    std::vector<ps::StageTime> times;
+    times.reserve(which.size());
+    for (uint32_t s : which) {
+        ps::KindTime& k = sum.kinds[size_t(L.stages[s].kind)];
+        ++k.stages;
+        k.warm += stage_warm[s];
+        k.us += stage_us[s];
+        k.max_us = std::max<uint64_t>(k.max_us, stage_us[s]);
+        times.push_back({L.stages[s].hash, stage_kind_name(L.stages[s].kind), stage_us[s], stage_end[s]});
+    }
+    for (VariantClock* v : {&v_cs, &v_pre, &v_ps, &v_qsm, &v_dual, &v_dual_qsm})
+        sum.variants.push_back({v->name, v->builds.load(), v->us.load()});
+    const size_t n = std::min<size_t>(10, times.size());
+    std::partial_sort(times.begin(), times.begin() + n, times.end(),
+                      [](const ps::StageTime& a, const ps::StageTime& b) { return a.end_s > b.end_s; });
+    sum.last.assign(times.begin(), times.begin() + n);
+    std::reverse(sum.last.begin(), sum.last.end());
+    std::partial_sort(times.begin(), times.begin() + n, times.end(),
+                      [](const ps::StageTime& a, const ps::StageTime& b) { return a.us > b.us; });
+    sum.longest.assign(times.begin(), times.begin() + n);
+    R.timing = ps::format_summary(sum);
     return R;
 }
 

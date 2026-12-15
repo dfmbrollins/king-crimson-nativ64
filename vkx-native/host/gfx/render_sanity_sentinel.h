@@ -23,7 +23,10 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
+
+#include "dlss_input_dump.h"
 
 namespace host::gfx {
 
@@ -153,6 +156,18 @@ class RenderSanitySentinel {
     //   - `release_dlss_recording(slot_idx)` on `Recording::on_reset` (including unsubmitted resets)
     uint32_t try_record_dlss_inputs(VkCommandBuffer cmd, uint64_t present_frame, const DlssEvaluateDesc& op);
     void on_dlss_recording_retired(uint32_t slot_idx);
+
+    // F7 developer capture (NATIV64_VKX_CAPTURE, trigger_capture_burst): the next two DLSS evaluations' colour, depth
+    // and motion vector inputs (a consecutive pair, for reprojection checks: tools/vkx_mv_reproject) are copied like a
+    // checking-mode sample and written to `dir` as pictures plus raw dumps (dlss_input_dump.h) by the worker thread.
+    // One pair per press; checking mode is not needed. Costs one relaxed load per evaluation while nothing is armed.
+    void arm_dlss_input_dump(const std::string& dir) noexcept;
+    bool dlss_input_dump_armed() const noexcept {
+        return __builtin_expect(dump_remaining_.load(std::memory_order_relaxed) != 0, 0);
+    }
+    // Records the copies when armed (one of the pair); slot handling as try_record_dlss_inputs. `rr`: Ray Reconstruction.
+    uint32_t try_record_dlss_input_dump(VkCommandBuffer cmd, uint64_t present_frame, const DlssEvaluateDesc& op,
+                                        bool rr);
     void release_dlss_recording(uint32_t slot_idx) noexcept;
 
     RenderSanityStats stats() const noexcept;
@@ -205,6 +220,12 @@ class RenderSanitySentinel {
         uint32_t mv_h = 0;
         float mv_scale_x = 1.0f;
         float mv_scale_y = 1.0f;
+
+        // F7 dump (arm_dlss_input_dump): written instead of analysed
+        bool dump = false;
+        std::string dump_dir;
+        dlss_dump::Meta meta;
+        uint32_t color_bpp = 0, depth_bpp = 0, mv_bpp = 0;
     };
 
     struct Job {
@@ -212,6 +233,9 @@ class RenderSanitySentinel {
         uint32_t slot = 0;
     };
 
+    uint32_t record_dlss_copies(VkCommandBuffer cmd, uint64_t present_frame, const DlssEvaluateDesc& op,
+                                const std::string* dump_dir, bool rr, const dlss_dump::Meta* pair);
+    void write_dlss_dump(uint32_t slot_idx);
     bool ensure_staging_buffer(StagingBuffer& sb, uint64_t bytes);
     void free_staging_buffer(StagingBuffer& sb) noexcept;
     void enqueue_job_locked(Job job);
@@ -229,6 +253,11 @@ class RenderSanitySentinel {
     std::atomic<uint64_t> warmup_presents_{kDefaultWarmupPresents};
     std::atomic<uint64_t> interval_presents_{kDefaultIntervalPresents};
     std::atomic<uint64_t> dlss_eval_count_{0};
+    static constexpr uint32_t kDumpFrames = 2; // a consecutive pair per press
+    std::atomic<uint32_t> dump_remaining_{0};
+    std::string dump_dir_;           // guarded by mu_
+    uint64_t dump_pair_id_ = 0;      // guarded by mu_: presses so far
+    uint64_t dump_pair_first_ = 0;   // guarded by mu_: frame of the pair's first evaluation
 
     mutable std::mutex mu_;
     std::condition_variable cv_;

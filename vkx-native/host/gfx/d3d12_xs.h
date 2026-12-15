@@ -121,6 +121,10 @@ PrebuildResult prebuild_graphics_pipeline(void* com_device, const GraphicsPipeli
 // FsKeys recorded in gpl_used*.bin).
 PrebuildResult prebuild_quad_sample_mask_fs(void* com_device, const GraphicsPipelineDesc& desc,
                                             std::string_view name = {});
+// Whether the store already names a `quad_sample_mask = true` fragment library for `desc` (its alias is there, whatever
+// it points at): prebuild_quad_sample_mask_fs would then restore it rather than translate. Conservative for pairing
+// translations: true on any doubt (no device or store: false, the sibling is then always translated).
+bool quad_sample_mask_fs_stored(void* com_device, const GraphicsPipelineDesc& desc);
 // Fast warm-store checks for offline shipped prebuild (avoid DXBC inflation / PRIV parsing when every required
 // stage binary is already verified warm in PipelineBinaryStore; return false on any miss or uncertainty).
 bool check_compute_stage_warm(void* com_device, uint64_t program_hash, uint64_t program_size);

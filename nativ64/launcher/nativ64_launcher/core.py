@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import Callable
 
 from . import compose as comp
-from . import dependencies, paths as paths_mod, shader_cache
+from . import bus, dependencies, game_edits, paths as paths_mod, shader_cache
 from .history import Cache
 from .prepare import PrepareError, PrepareRecord, Preparer
 from .runs import RunError, RunRecord, Runner
 from .cards import LABELS as CARD_LABELS
-from .settings import ENGINE_LABELS, ENGINES, Presets, Store, Table, load_table, presets_file, separate_engine_profiles
+from .settings import (ENGINE_LABELS, ENGINES, Presets, Store, Table, ingame_menu, load_table, presets_file,
+                       separate_engine_profiles)
 
 
 LARP_BUILD = ("./build.sh")
@@ -249,6 +250,8 @@ class Core:
         self.preparer.engine = lambda: self.engine
         self.preparer.vkx_cache = self.vkx_pipeline_cache
         self.cache = Cache(self.paths.own_state / "history-cache.json")
+        # The Saves page's in-game edits (Edit in game): for the next Play only, never saved to a file.
+        self.edits = game_edits.Edits()
 
     # The engine
 
@@ -428,7 +431,7 @@ class Core:
                 c.set["NATIV64_VKX_DLSS_FG"] = "off"
         if c.engine == "larp" and c.source.get("LARP_RESOLUTION") != "extra":
             choice = self.table.by_id("LARP_RESOLUTION").choice_for(c.set.get("LARP_RESOLUTION", ""))
-            if choice and "(3:2)" in choice.label:
+            if choice and choice.label.endswith(comp.VKX_ONLY_SIZES):
                 c.set.pop("LARP_RESOLUTION", None)
                 c.unset.append("LARP_RESOLUTION")
         c.notes += c.warnings
@@ -441,6 +444,13 @@ class Core:
         if composed.errors:
             raise ValueError('; '.join(composed.errors))
         return paths_mod.play_saves(composed.environ(os.environ), self.paths.game)
+
+    def photo_dir(self, composed=None) -> Path:
+        """Where vkx writes the title's photo mode pictures: <title>.photos beside the saves
+        (nativ64 paths::photo_dir)."""
+        from .larp_saves import Title
+        from .saves import PHOTOS_SUFFIX
+        return self.save_root(composed) / (Title.read(self.paths.game).stem + PHOTOS_SUFFIX)
 
     def card(self) -> str:
         """The NATIV64_GPU a run gets: the Graphics card setting's name, or the extra line's
@@ -480,11 +490,20 @@ class Core:
             notes.append(f"{composed.card.upper()} is chosen, but only {vendor.upper()} was found.")
         elif not vendor:
             notes.append(f"Two graphics cards found. {self.paths.card_name(composed.card)} is selected.")
+        notes.extend(self.card_bus_notes(composed.card))
         for note in composed.notes:
             if note.startswith(("AMD card:", "No AMD card", "Graphics card:", "NATIV64_GPU=")):
                 notes.append("Mesa's Vulkan driver for AMD cards was not found."
                              if "no Mesa radv manifest" in note else note)
         return "\n".join(notes)
+
+    def card_bus_notes(self, vendor: str) -> list[str]:
+        """Resizable BAR and PCIe lane warnings for the card a run uses."""
+        device = self.paths.detected.chosen(vendor, self.paths.card_amd_pci if vendor == "amd" else None)
+        if device is None or device.sysfs is None:
+            return []
+        found = bus.read(device.sysfs)
+        return found.notes() if found else []
 
     def run_compose(self) -> Callable[[str], comp.Composed]:
         """Resolve the runner once and record it in each run header."""
@@ -508,6 +527,18 @@ class Core:
                         if key in c.unset:
                             c.unset.remove(key)
             use_larp(c, *found[0])
+            if c.engine == "vkx" and run_dir != comp.RUN_DIR and Path(run_dir).is_dir():
+                # The in-game menu's pages, with the values this run starts with.
+                values = {k: v for k, v in c.set.items() if k not in c.unset}
+                (Path(run_dir) / comp.INGAME_MENU).write_text(ingame_menu(self.table, values),
+                                                              encoding="utf-8")
+            for key, value in self.edits.env():
+                c.set[key] = value
+                c.source[key] = "edit"
+                if key in c.unset:
+                    c.unset.remove(key)
+            if self.edits.any():
+                c.header.append(f"save editor: {self.edits.summary()}")
             c.header += [f"warning: {w}" for w in c.warnings]
             return c
         return make
@@ -520,12 +551,29 @@ class Core:
         return comp.differences(composed.for_base(os.environ),
                                 self.default_compose(composed.run_dir).for_base(os.environ))
 
-    def play(self) -> RunRecord:
+    def play(self, once: dict[str, str] | None = None) -> RunRecord:
+        """Starts the game. `once` adds variables to this run only (the Save keys guide's
+        capture path); they are not saved anywhere."""
+        make = self.run_compose()
+        if once:
+            plain = make
+
+            def make(run_dir: str) -> comp.Composed:
+                c = plain(run_dir)
+                for key, value in once.items():
+                    c.set[key] = value
+                    c.source[key] = "engine"
+                    if key in c.unset:
+                        c.unset.remove(key)
+                return c
         try:
             with shader_cache.launch_lock(self.paths.state):
                 if self.preparer.running():
                     raise RunError("a prepare is running: play once it has ended")
-                return self.runner.start(self.run_compose(), self.differences)
+                rec = self.runner.start(make, self.differences)
+                # One Play only: the started run has the edits; a later Play never repeats them.
+                self.edits.clear()
+                return rec
         except OSError as e:
             raise RunError(str(e)) from e
 

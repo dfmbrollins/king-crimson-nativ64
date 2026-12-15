@@ -157,6 +157,26 @@ inline constexpr uint64_t kRtPoolChunkFrames = 1024ull;
 // This is a baseline. Larger render sizes raise it without backing unused chunks in VRAM.
 inline constexpr uint64_t kDefaultVirtualRtPoolFrames = 0x5400ull;
 
+// The synthetic frame array's size: graphics.rt-pool-grow raises the game's reserved count up to it (0x20000 x 64 KiB
+// = 8 GiB of page IDs, 1 MiB of host memory). The array is filled once at boot and never moves, so the commit's
+// readers (graphics.dlss-rt-pool-readers) can hold its pointer while the count grows.
+inline constexpr uint64_t kRtPoolReserveFrames = 0x20000ull;
+
+// What graphics.rt-pool-grow found for one commit: whether the group fits (after growing if it had to), and the
+// reserved count before and after.
+struct RtPoolGrowth {
+    bool fits = false;
+    bool grew = false;
+    uint64_t asked_frames = 0;
+    uint64_t held_before = 0;
+    uint64_t held_after = 0;
+    uint64_t reserve = 0; // frames the array holds (0: the array is not vkx's, so the count cannot grow)
+};
+// Called from grcRtPool_CommitGroup's capacity check with the group's peak bytes and the game's reserved-page count.
+// Within the count: fits. Above it, while the synthetic array is vkx's and holds enough: raises *held to the need
+// rounded up to a 64 MiB chunk (capped at the array) and fits. Otherwise does not fit (the game's int3 follows).
+RtPoolGrowth dlss_rt_pool_grow(uint64_t* held, uint64_t asked_bytes) noexcept;
+
 // Aligns a queried DLSS optimal render width to a multiple of 16 pixels (clamped within [16, max_dim & ~15]).
 // Half-res stochastic reflection ray-binning (`#24426 CS_RayBudgeting_Cull_RayBinning`, 8x8 workgroups) gates its
 // `tid = 0..7` (`LocalID.y == 0, LocalID.x == 0..7`) LDS-to-`u40` atomic flush on `x < half_w && y < half_h`, while

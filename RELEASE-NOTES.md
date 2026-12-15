@@ -1,5 +1,163 @@
 # Release notes
 
+## 1.7.0
+
+### DLSS and FSR 4 are still being refined
+
+DLSS and FSR 4 both run in vkx, but we are still tuning them. Fine foliage is the clearest
+case: when either one renders below your screen resolution, swaying leaves can flash even
+with the camera still. Buildings, roads and still bushes don't. The game was made for FSR 3.1,
+which blurs over this, while DLSS and FSR 4 keep the detail sharp and show it as flashing. At
+DLAA (100% render scale) the flashing is gone or close to it.
+
+- **DLSS:** when **DLSS model preset** is on **Default** and DLSS renders below 100%, vkx now
+  asks for model **E**. It was the steadiest on foliage in our tests, ahead of M and K. It is a
+  little softer. DLAA still lets the driver choose. Any preset you pick yourself overrides this,
+  including **NGX default**.
+- **FSR 4 (experimental):** has no model to choose, so foliage still flashes below 100%. If it
+  bothers you, use FSR 3.1 or a higher render scale until we improve it.
+
+Expect more changes to both in the next releases. Reports of other scenes that flash or smear
+under DLSS or FSR 4 help, with the profile and resolution you used.
+
+### Prepare
+
+- **The first start after updating runs a full Prepare once.** vkx's shader translator changed,
+  so every shader is translated again. The Play page now checks which translator a Prepare was
+  made with. If it differs, it asks you to prepare again instead of letting the first runs
+  freeze while shaders compile.
+- **A full Prepare is faster.** On our RTX 5090 test machine it went from 320 to 254 seconds.
+  vkx builds two versions of each pixel shader and now decodes the shader once for both. Prepare
+  also leaves one CPU thread free on machines with up to 16 threads, and two above that.
+- **A fix to a single shader no longer translates everything again.** Only the shaders a fix
+  names get new cache entries. In our test such a Prepare took 2 seconds.
+- The end of the Prepare log has a timing summary: where the time went and which shaders took
+  longest.
+
+### Rendering
+
+- **vkx starts again on Radeon with some newer Mesa builds.** A Mesa 26.3.2 update (seen on
+  CachyOS) refuses every direct Wayland swapchain, and the game didn't open. vkx now tries one
+  at startup and, if the driver refuses, switches to Mesa's copy path by itself. The check
+  takes a few milliseconds. Nothing needs to be set.
+- Black ground and square holes in the terrain are fixed. A shader that records mesh work wrote
+  zero groups where it needed one.
+- Coloured edges along water are gone. vkx clears an image the game discards before reusing it.
+- Texture flicker seen on an RTX 5080 is fixed. Shaders now wait for descriptor updates after
+  every dependency.
+- **Split geometry** and **Ray tracing pool overlap** are new under **Settings > Graphics > vkx**,
+  both experimental and on **Auto**. Split geometry runs six heavy geometry programs in two parts
+  so more of their work is in flight, about 1 ms per frame on an RTX 5090 at 4K. Ray tracing
+  pool overlap stops ray-tracing buffers the GPU can use at the same time from sharing memory.
+  Auto turns it on for cards with 15 GB of video memory or more.
+- Ray-tracing buffers move to system memory when video memory runs out, instead of stopping the
+  game. This was seen on a 12 GB RTX 5070.
+- A character update that names geometry on a streaming page the game has already unloaded no
+  longer stops the game. That geometry is built empty for the frame.
+- The ray-tracing page pool grows when it fills, instead of stopping the game. This was seen with
+  XeSS Native and ANR at 4K.
+- **With ANR frame generation, scene cuts show the real frame** instead of a frame generated
+  across the cut. **Hold frames at scene cuts** is on by default.
+- One of the game's internal memory pools grows from 20,000 to 80,000 entries. Busy scenes could
+  run it dry, and the game then crashed.
+- The HDR calibration you saved now applies from the start of a run. Before, it was lost until you
+  changed it in the game's menu.
+- Under vkx, photos from the game's photo mode are saved as PNG files. HDR pictures are converted
+  to SDR. **Open photos folder** on the Saves page opens them.
+- vkx lists 16:10 output sizes from 1280x800 to 3840x2400, alongside the 3:2 sizes.
+
+### Ultrawide
+
+- **The HUD sits at the screen edges at ultrawide resolutions.** **HUD placement** defaults to
+  **Automatic**, which uses the edges when the output is wider than 16:9 and Menu and HUD
+  scaling is on. **Centered** keeps the 16:9 layout.
+- Full-screen movies stay 16:9 and centred when the HUD is at the edges.
+
+### GeForce RTX 30 and 40 series
+
+**Support is still alpha.** With these fixes the game runs on an RTX 3080, but performance on
+RTX 30 series still needs work and we are working on it. They come from giaki3003's patch for
+the RTX 3080, reviewed and rewritten in our tree:
+
+- On every card, vkx binds a draw's pipeline before sending its shader parameters, and drops
+  cached shader parameters after work that can change them.
+- With **Safe Vulkan Paths** on, which is always the case on RTX 30 and 40 series:
+  - each draw's parameters go out as one block;
+  - the character skinning shaders are translated without a construct the RTX 3080's driver
+    compiled wrongly;
+  - post-processing images that keep their contents across frames no longer share memory,
+    which showed as black 8x8 tiles.
+- The indirect dispatch guard uses the card's own limits.
+- On every card, the game's hang detector keeps getting fed while vkx translates a shader on the
+  game's thread.
+
+The crash in issue 18 is also fixed: vkx sent only half of a 64-bit table address when it
+resent shader parameters, and now always sends whole 8-byte words. The checks that slow the
+game, such as the graphics state refresh and the indirect dispatch guard, now come only with the
+**vkx RTX 30/40 diagnostics** profile. Use it when you report a problem, and a normal profile
+for play.
+
+### In-game menu and keys
+
+- **F10 opens an in-game settings menu** under vkx with Upscaling, Frame generation, Display,
+  Game settings and Performance pages. With Cheats on, a last page holds the cheats. Rows start
+  at the values the game started with. Rows marked "now" apply at once, and the others at the
+  next launch. Enter applies, and Esc or F10 closes.
+- **F11** releases the mouse in both engines. **Alt+Enter** switches fullscreen. **F9** steps the
+  performance overlay through Off, FPS, Frame timing and Full. F8 no longer opens the cheats:
+  they are the last page of the F10 menu.
+- The cheats add **God mode** and **Vehicle god mode**.
+- Keys you hold when the vkx window gets the keyboard, such as the Alt of Alt+Tab, reach the game
+  only after you release them.
+
+### Saves
+
+- **One Saves page** under **Maintenance** lists your saves with the strongest check the launcher
+  can make, the editing tools and the backups.
+- **Save editor (alpha).** After a one-time **Save keys** setup, **Edit…** opens a gameplay save
+  and shows every value in it. **Compare with…** lists what differs between two saves.
+  **Save as copy…** writes an edited save to a new slot with the game's own signature. Your
+  original is never changed. Back up your saves before you use it.
+- **Edit in game** raises your cash when you load a save, through the game itself. Save in the
+  game to keep it.
+- **Folders** under **Maintenance** moves the vkx pipeline cache, the driver shader caches and the
+  run logs to another folder or drive, with a checked copy. It also sets which folder the game
+  uses for its saves, without moving them.
+
+### PlayStation pads
+
+- Pressing the touchpad presses View.
+- **DualSense haptics** (on by default) play the game's haptic effects on a DualSense over USB.
+  The pad's sound card needs its 4-channel profile.
+- **DualSense speaker** and **DualSense throttle notch** are experimental and off by default.
+- Button prompts switch to PlayStation symbols automatically when a PlayStation pad is connected
+  at startup.
+- The package includes `udev/70-nativ64-dualsense.rules` for pad access. See the launcher guide.
+
+### Launcher
+
+- The Play page warns when Resizable BAR looks off or the card's PCIe link runs on fewer lanes
+  than it can use. The issue report lists both for every card.
+- Diagnostic switches moved to the **Developer** page. The DLSS frame generation profiles show
+  only for RTX 40 and 50 series, and the 3x profile only for RTX 50.
+- The engine picker shows **larp (legacy)**. larp still works but gets no new features.
+
+### Thanks
+
+This release uses patches and pull requests from:
+
+- **giaki3003**: the RTX 30 and 40 series fixes above, from their RTX 3080 patch.
+- **somberstraw**: traced the RTX 30 and 40 crash in issue 18 to half-written table addresses
+  and sent a patch.
+- **DES**: pull request 28, the terrain, water-edge and texture flicker fixes.
+- **vodka**: pull request 1596, which the water-edge fix in pull request 28 adapts.
+- **dfmbrollins**: the performance work from their fork: split geometry, ray tracing pool
+  overlap, the F10 settings menu and scripted stick input for testing.
+- **PengVIn**: the memory pool and HDR calibration fixes, photo mode, the scene-cut hold,
+  ray-tracing pool growth, God mode, held keys at focus, 16:10 sizes and the Resizable BAR check
+  are ported from or modelled on their mod. The PlayStation pad features come from PengVIn and
+  larp.
+
 ## 1.6.1
 
 - vkx: the game no longer closes when you put on a diving suit while carrying a bag.

@@ -16,16 +16,18 @@ from PySide6.QtCore import Qt, Signal
 from . import WINDOW_TITLE, checksums, dependencies, history, saves, theme, ziplogs
 from . import core as core_mod
 from . import prepare as prep
-from .compose import ANR_MODES, VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES, VKX_NVIDIA_ONLY, dlss_fg_modes, geforce_series
+from .compose import (ANR_MODES, VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES, VKX_NVIDIA_ONLY, VKX_ONLY_SIZES, dlss_fg_modes,
+                      geforce_series)
 from .core import Core, PAD_PREFERENCE, picker_rows
 from .issue_report import ReportDialog
-from .larp_saves import Importer
+from .larp_saves import Importer, Title
 from .updates import UpdateCard
 from .save_export import Exporter
 from .save_import_dialog import ExportDialog, ImportDialog, TransferDialog
+from .save_list import SaveList
 from .paths import mask_user, write_game_dir
 from .runs import RunError, RunRecord
-from .settings import ENGINE_LABELS, ENGINES
+from .settings import ENGINE_LABELS, ENGINE_PICKER_LABELS, ENGINES
 
 README = Path(__file__).resolve().parents[3] / "README.md"
 try:
@@ -382,10 +384,10 @@ class SettingsPage(QtWidgets.QWidget):
                 choices = [c for c in choices if c.value]
                 v = v or "1"
             if s.id == "NATIV64_CHEATS":
-                self.rows[s.id][1].setText("F8 opens single-player cheats. Use arrows, Enter and Esc. Money can persist in your save."
+                self.rows[s.id][1].setText("Cheats are the last page of the F10 settings menu. Use arrows, Enter and Esc. Money can persist in your save."
                                            if vkx else s.description)
             if not vkx and s.id == "LARP_RESOLUTION":
-                choices = [c for c in choices if "(3:2)" not in c.label]
+                choices = [c for c in choices if not c.label.endswith(VKX_ONLY_SIZES)]
                 if not any(c.means(v) for c in choices):
                     v = s.default
             if vkx and s.id == "NATIV64_VKX_DLSS_FG":
@@ -752,7 +754,7 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         self.engine = QtWidgets.QComboBox()
         self.engine.setAccessibleName("Engine")
         for e in ENGINES:
-            self.engine.addItem(ENGINE_LABELS[e], e)
+            self.engine.addItem(ENGINE_PICKER_LABELS[e], e)
         self.engine.activated.connect(self._engine_picked)
         self.engine_note = Label()
         self.engine_note.setWordWrap(True)
@@ -1056,6 +1058,8 @@ class RunPage(QtWidgets.QWidget):
                 "never": ("to do", "Not prepared yet. Use Prepare before the first run."),
                 "earlier-build": ("update", "Prepared for an earlier version. Prepare again to update the cache."),
                 "other-card": ("check", prep.HINT_CARD),
+                "other-translator": ("update", "Prepared with another shader translator. Prepare again before "
+                                               "playing, or the first runs freeze while shaders compile."),
                 "missing-binary": ("missing", "The runner is missing."),
             }[state]
             if state == "ready" and stamp.get("base") == "vkx":
@@ -1158,9 +1162,12 @@ class PreparePage(QtWidgets.QWidget):
         if at is None:
             self.last.setText("never")
             return
-        if self.core.preparer.other_card():
+        readiness = self.core.preparer.readiness()
+        if readiness == "other-card":
             stale = " (for another card than the chosen one)"
-        elif self.core.preparer.unprepared():
+        elif readiness == "other-translator":
+            stale = " (with another shader translator than the current build's)"
+        elif readiness not in {"ready", "missing-binary"}:
             stale = " (for another build than the current one)"
         else:
             stale = ""
@@ -1356,7 +1363,7 @@ class HistoryPage(QtWidgets.QWidget):
 
         def work():
             try:
-                history.load_all(self.core.paths.state, self.core.cache, running,
+                history.load_all(self.core.paths.runs, self.core.cache, running,
                                  each=lambda r: self.bridge.history_row.emit(gen, r))
             finally:
                 self.bridge.history_done.emit(gen)
@@ -1397,7 +1404,7 @@ class HistoryPage(QtWidgets.QWidget):
             return
         self.loading = False
         self.table.resizeColumnsToContents()
-        self.status.setText(f"{self.table.rowCount()} runs in {self.core.paths.state}")
+        self.status.setText(f"{self.table.rowCount()} runs in {self.core.paths.runs}")
 
     def _selected(self) -> Path | None:
         rows = self.table.selectionModel().selectedRows()
@@ -1420,66 +1427,179 @@ class HistoryPage(QtWidgets.QWidget):
 
 
 class SavesPage(QtWidgets.QWidget):
+    """Maintenance > Saves, top to bottom: Your saves (the list and what to do with a save),
+    Editing (alpha: Edit in game and Save keys), Backups (restore, import, export)."""
+
     def __init__(self, core: Core, run_up):
         super().__init__()
+        from .game_edits_page import ALPHA, InGameEdits, alpha_badge
         self.core = core
         self.run_up = run_up
+        self.start_play = None  # the main window's play(once), for the Save keys guide
+        self.recovery_notice = ''
+        self.keys_wizard = None
         self.where = Label()
         self.where.setTextFormat(Qt.TextFormat.PlainText)
         self.where.setWordWrap(True)
         self.where.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.status = Label("")
+        self.status.setWordWrap(True)
+
+        # Your saves
+        self.list = SaveList(None, None, None, run_up, self)
+        self.list.scanned.connect(self._scanned)
+        self.list.tree.itemSelectionChanged.connect(self._selection)
+        self.backup_btn = QtWidgets.QPushButton("Back up now")
+        self.backup_btn.setToolTip("Copy the whole save folder to a dated backup.")
+        self.open_btn = QtWidgets.QPushButton("Open save folder")
+        self.photos_btn = QtWidgets.QPushButton("Open photos folder")
+        self.photos_btn.setToolTip("Pictures taken in the game's photo mode (vkx only)")
+        self.refresh_btn = QtWidgets.QPushButton("Refresh")
+        self.backup_btn.clicked.connect(self._backup)
+        self.open_btn.clicked.connect(self._open)
+        self.photos_btn.clicked.connect(self._open_photos)
+        self.refresh_btn.clicked.connect(self.refresh)
+        # Every file in the folder, as stored: hidden until asked for.
         self.files = QtWidgets.QTreeWidget()
         self.files.setHeaderLabels(["Name", "Size", "Modified"])
         self.files.setRootIsDecorated(False)
+        self.files.setMinimumHeight(120)
+        self.files.setVisible(False)
+        self.all_files_btn = QtWidgets.QToolButton()
+        self.all_files_btn.setText("Show every file in the save folder")
+        self.all_files_btn.setCheckable(True)
+        self.all_files_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.all_files_btn.setArrowType(Qt.ArrowType.RightArrow)
+        self.all_files_btn.setAutoRaise(True)
+        self.all_files_btn.toggled.connect(self._show_files)
+        saves_box = QtWidgets.QGroupBox("Your saves")
+        sl = QtWidgets.QGridLayout(saves_box)
+        sl.addWidget(self.list, 0, 0)
+        side = QtWidgets.QVBoxLayout()
+        self.edit_btn = QtWidgets.QPushButton("Edit…")
+        self.edit_btn.setToolTip("Open the chosen gameplay save with your save key and see its values (alpha).")
+        self.edit_btn.clicked.connect(lambda: self._edit(self.list.chosen()))
+        self.list.on_edit = self._edit
+        self.list.tree.itemSelectionChanged.connect(self._edit_controls)
+        for w in (self.list.details_btn, self.edit_btn, self.list.copy_btn, self.backup_btn, self.open_btn,
+                  self.photos_btn, self.refresh_btn):
+            side.addWidget(w)
+        side.addStretch(1)
+        sl.addLayout(side, 0, 1)
+        sl.addWidget(self.all_files_btn, 1, 0, 1, 2)
+        sl.addWidget(self.files, 2, 0, 1, 2)
+        sl.setColumnStretch(0, 1)
+
+        # Editing (alpha): one notice for Edit in game and Save keys.
+        edit_box = QtWidgets.QGroupBox("Editing")
+        el = QtWidgets.QVBoxLayout(edit_box)
+        head = QtWidgets.QHBoxLayout()
+        self.alpha_note = Label(ALPHA)
+        self.alpha_note.setWordWrap(True)
+        head.addWidget(alpha_badge(), 0, Qt.AlignmentFlag.AlignTop)
+        head.addWidget(self.alpha_note, 1)
+        el.addLayout(head)
+        edit_pointer = Label("To see a save's values, choose it in Your saves and press Edit… (needs Save keys, "
+                             "below). Until the launcher can sign a changed save, the editor only reads; the Cash "
+                             "field here changes cash in the game instead.")
+        edit_pointer.setWordWrap(True)
+        edit_pointer.setObjectName("subtitle")
+        el.addWidget(edit_pointer)
+        el.addWidget(Label("<b>Edit in game</b>"))
+        self.edits = InGameEdits(core)
+        el.addWidget(self.edits)
+        el.addSpacing(6)
+        el.addWidget(Label("<b>Save keys</b>"))
+        keys_about = Label("The key the game encrypts its saves with, captured once from a guided run. It stays "
+                           "on this PC: never in backups, exports, log zips or reports.")
+        keys_about.setWordWrap(True)
+        keys_about.setObjectName("subtitle")
+        el.addWidget(keys_about)
+        self.keys_state = Label("")
+        self.keys_state.setWordWrap(True)
+        self.keys_state.setTextFormat(Qt.TextFormat.PlainText)
+        self.keys_btn = QtWidgets.QPushButton("Set up…")
+        self.keys_btn.setToolTip("Capture the key the game encrypts its saves with (guided, alpha)")
+        self.keys_btn.clicked.connect(self._save_keys)
+        self.keys_check_btn = QtWidgets.QPushButton("Check again")
+        self.keys_check_btn.setToolTip("Open every gameplay save with the kept key again.")
+        self.keys_check_btn.clicked.connect(self.refresh)
+        kr = QtWidgets.QHBoxLayout()
+        kr.addWidget(self.keys_state, 1)
+        kr.addWidget(self.keys_btn)
+        kr.addWidget(self.keys_check_btn)
+        el.addLayout(kr)
+
+        # Backups, import and export
         self.backups = QtWidgets.QTreeWidget()
         self.backups.setHeaderLabels(["Backup", "Size", "Made"])
         self.backups.setRootIsDecorated(False)
+        self.backups.setMinimumHeight(110)
         self.backups.itemSelectionChanged.connect(self._selection)
-        self.status = Label("")
-        self.status.setWordWrap(True)
-        self.backup_btn = QtWidgets.QPushButton("Back up now")
-        self.restore_btn = QtWidgets.QPushButton("Restore chosen backup…")
+        self.restore_btn = QtWidgets.QPushButton("Restore…")
+        self.restore_btn.setToolTip("Replace the save folder with the chosen backup. The saves there now are "
+                                    "backed up first.")
         self.import_btn = QtWidgets.QPushButton("Import saves…")
         self.export_btn = QtWidgets.QPushButton("Export saves…")
+        self.restore_btn.clicked.connect(self._restore)
         self.export_btn.clicked.connect(self._export_saves)
         self.import_btn.clicked.connect(self._import_saves)
-        self.open_btn = QtWidgets.QPushButton("Open save folder")
-        self.refresh_btn = QtWidgets.QPushButton("Refresh")
-        self.backup_btn.clicked.connect(self._backup)
-        self.restore_btn.clicked.connect(self._restore)
-        self.open_btn.clicked.connect(self._open)
-        self.refresh_btn.clicked.connect(self.refresh)
-        split = QtWidgets.QSplitter(Qt.Orientation.Vertical)
-        for title, w in (("What is in the save folder", self.files), ("Backups", self.backups)):
-            box = QtWidgets.QWidget()
-            bl = QtWidgets.QVBoxLayout(box)
-            bl.setContentsMargins(0, 0, 0, 0)
-            bl.addWidget(Label(f"<b>{title}</b>"))
-            bl.addWidget(w)
-            split.addWidget(box)
-        # Two rows of buttons under the status line: one row for all five set the window's
-        # minimum width, and a window opened narrower than that (KDE at 140%) cut their text.
-        bar = QtWidgets.QGridLayout()
-        bar.setColumnStretch(0, 1)
-        bar.addWidget(self.status, 0, 0, 2, 1)
-        for row, buttons in enumerate(((self.import_btn, self.export_btn, self.open_btn),
-                                       (self.backup_btn, self.restore_btn, self.refresh_btn))):
-            line = QtWidgets.QHBoxLayout()
-            line.addStretch(1)
-            for b in buttons:
-                line.addWidget(b)
-            bar.addLayout(line, row, 1)
-        lay = QtWidgets.QVBoxLayout(self)
+        backups_box = QtWidgets.QGroupBox("Backups")
+        bl = QtWidgets.QGridLayout(backups_box)
+        bl.addWidget(self.backups, 0, 0)
+        bside = QtWidgets.QVBoxLayout()
+        for w in (self.restore_btn, self.import_btn, self.export_btn):
+            bside.addWidget(w)
+        bside.addStretch(1)
+        bl.addLayout(bside, 0, 1)
+        bl.setColumnStretch(0, 1)
+
+        panel = QtWidgets.QWidget()
+        panel.setObjectName("content")
+        lay = QtWidgets.QVBoxLayout(panel)
         lay.addWidget(self.where)
-        lay.addWidget(split, 1)
-        lay.addLayout(bar)
+        lay.addWidget(saves_box, 3)
+        lay.addWidget(edit_box)
+        lay.addWidget(backups_box, 2)
+        lay.addWidget(self.status)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setWidget(panel)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
+        self.setProperty("ownMargins", True)
         self.refresh()
+
+    def _show_files(self, shown: bool) -> None:
+        self.files.setVisible(shown)
+        self.all_files_btn.setArrowType(Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
 
     def _open(self) -> None:
         try:
             open_path(self.core.save_root())
         except ValueError as e:
             self.status.setText(str(e))
+
+    def _open_photos(self) -> None:
+        try:
+            folder = self.core.photo_dir()
+        except (ValueError, OSError) as e:
+            self.status.setText(str(e))
+            return
+        if folder.is_dir():
+            open_path(folder)
+        else:
+            self.status.setText(f"No photos yet. Photos taken in the game's photo mode under vkx go to {folder}")
+
+    def _title(self) -> tuple[str | None, str | None]:
+        """The game's executable stem and configuration id; (None, None) without a readable game folder."""
+        try:
+            title = Title.read(self.core.paths.game)
+            return title.stem, title.config_id
+        except (ValueError, OSError):
+            return None, None
 
     def refresh(self) -> None:
         self.recovery_notice = ''
@@ -1489,10 +1609,16 @@ class SavesPage(QtWidgets.QWidget):
             root = self.core.save_root()
         except ValueError as e:
             self.where.setText(f"Cannot determine save folder: {e}")
-            for b in (self.open_btn, self.backup_btn, self.restore_btn, self.import_btn, self.export_btn):
+            for b in (self.open_btn, self.photos_btn, self.backup_btn, self.restore_btn, self.import_btn,
+                      self.export_btn, self.keys_btn, self.keys_check_btn):
                 b.setEnabled(False)
+            self.list.set_target(None, None, None, None)
+            self.list.refresh()
+            self.keys_state.setText("Needs a save folder.")
+            self._edit_controls()
             return
         self.open_btn.setEnabled(True)
+        self.photos_btn.setEnabled(True)
         self.import_btn.setEnabled(True)
         self.export_btn.setEnabled(bool(saves.top_items(root)))
         self.recovery_notice = saves.recovery_notice(root)
@@ -1513,7 +1639,80 @@ class SavesPage(QtWidgets.QWidget):
             t.resizeColumnToContents(0)
             t.resizeColumnToContents(1)
         self.backup_btn.setEnabled(bool(saves.top_items(root)))
+        # Your saves, read on the list's worker; with a kept save key it also opens each save.
+        stem, config = self._title()
+        key_status = None
+        self.key_file = None
+        if stem is not None:
+            from .save_keys import find_exe, kept_status, key_path
+            exe = find_exe(self.core.paths.game, stem)
+            self.key_file = key_path(root, stem)
+            key_status = (lambda: kept_status(root, stem, config, exe)) if self.key_file.is_file() else None
+        self.keys_btn.setEnabled(stem is not None)
+        self.keys_check_btn.setEnabled(key_status is not None)
+        self.keys_state.setText("Checking…" if key_status is not None else
+                                "Not set up." if stem is not None else "Needs a readable game folder.")
+        self.keys_btn.setText("Set up again…" if key_status is not None else "Set up…")
+        self.list.set_target(root, stem, config, key_status)
+        self.list.refresh()
+        self.edits.refresh()
         self._selection()
+        self._edit_controls()
+
+    def _edit_target(self):
+        """(key file, executable, save root) when Edit… can open saves, else None."""
+        try:
+            root = self.core.save_root()
+        except ValueError:
+            return None
+        stem, _ = self._title()
+        if stem is None:
+            return None
+        from .save_keys import find_exe, key_path
+        exe = find_exe(self.core.paths.game, stem)
+        key = key_path(root, stem)
+        return (key, exe, root) if exe is not None and key.is_file() else None
+
+    def _edit_controls(self) -> None:
+        row = self.list.chosen()
+        target = self._edit_target()
+        ok = row is not None and row.source is not None and target is not None
+        self.edit_btn.setEnabled(ok)
+        self.edit_btn.setToolTip("Open the chosen gameplay save with your save key and see its values (alpha)."
+                                 if target is not None else "Set up Save keys first (Editing, below).")
+
+    def _edit(self, row) -> None:
+        target = self._edit_target()
+        if row is None or row.source is None:
+            return
+        if target is None:
+            self.status.setText("Edit… needs your save key: set it up under Editing > Save keys.")
+            return
+        from .save_editor import SaveEditor
+        key, exe, root = target
+        from .save_codec import runner_signer
+        runner = self.core.paths.larp_binary
+        dlg = SaveEditor(row.source, row.reference, key, exe, root, self.run_up, self,
+                         signer_from=lambda _keys: runner_signer(runner, exe) if runner.is_file() else None)
+        dlg.exec()
+        if dlg.copied is not None:
+            self.refresh()
+        dlg.deleteLater()
+
+    def _scanned(self) -> None:
+        """The list's scan ended: the Save keys row says what the kept key opened."""
+        if self.list.key_status is None:
+            return
+        from .save_keys import OPENS
+        total = self.list.gameplay_count()
+        opened = sum(r.status == OPENS for r in self.list.rows)
+        if total == 0:
+            self.keys_state.setText("Kept. There are no gameplay saves to check yet.")
+        elif opened == 0:
+            self.keys_state.setText("Kept, but it opens none of your saves. A game update can change the key: "
+                                    "set it up again.")
+        else:
+            self.keys_state.setText(f"Verified: opens {opened} of {total} gameplay save(s).")
 
     def _chosen(self) -> Path | None:
         items = self.backups.selectedItems()
@@ -1521,6 +1720,7 @@ class SavesPage(QtWidgets.QWidget):
 
     def _selection(self) -> None:
         self.restore_btn.setEnabled(self._chosen() is not None and not self.run_up())
+        self.list._controls()
 
     def _export_saves(self) -> None:
         try:
@@ -1539,7 +1739,7 @@ class SavesPage(QtWidgets.QWidget):
             self.status.setText(f"Cannot import saves: {e}")
         self.refresh()
 
-    def _backup(self) -> None:
+    def _backup(self) -> str:
         try:
             root = self.core.save_root()
             p = saves.backup(root, root / saves.BACKUPS)
@@ -1547,6 +1747,24 @@ class SavesPage(QtWidgets.QWidget):
         except (ValueError, OSError) as e:
             self.status.setText(f"Backup failed: {e}")
         self.refresh()
+        return self.status.text()
+
+    def _save_keys(self) -> None:
+        from .save_keys import find_exe, key_path
+        from .save_keys_wizard import SaveKeysWizard, make_verify
+        try:
+            root = self.core.save_root()
+            title = Title.read(self.core.paths.game)
+        except (ValueError, OSError) as e:
+            self.status.setText(f"Save keys need a readable game folder and save folder: {e}")
+            return
+        exe = find_exe(self.core.paths.game, title.stem)
+        self.keys_wizard = SaveKeysWizard(key_path(root, title.stem), self.run_up, self._backup,
+                                          lambda env: self.start_play(env) if self.start_play else None,
+                                          make_verify(root, title.stem, title.config_id, exe), self)
+        self.keys_wizard.setModal(False)
+        self.keys_wizard.finished.connect(lambda _r: self.refresh())
+        self.keys_wizard.show()
 
     def _restore(self) -> None:
         chosen = self._chosen()
@@ -1762,7 +1980,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings.changed.connect(self.settings_changed)
         self.settings_changed()
         self.saves = SavesPage(core, self.run_up)
+        self.saves.start_play = self.play
         self.files = FilesPage(core, self.bridge)
+        from .folders_page import FoldersPage
+        self.folders = FoldersPage(core, self.run_up)
         self.tabs = theme.SideNav()
         extras = ()
         from .owner_addons import SWITCH, products_page
@@ -1770,10 +1991,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.products = products_page(core, self.settings)
             extras = ((self.products, "Owned products", "package", theme.TEAL),)
         groups = (("Game", ((self.run_page, "Play", "play", theme.PINK),
-                            (self.settings, "Settings", "gear", theme.ORANGE), *extras)),
+                            (self.settings, "Settings", "gear", theme.ORANGE),
+                            *extras)),
                   ("Maintenance", ((self.prepare_page, "Prepare", "refresh", theme.YELLOW),
                                    (self.history, "History", "clock", theme.TEAL),
                                    (self.saves, "Saves", "save", theme.PURPLE),
+                                   (self.folders, "Folders", "folder", theme.YELLOW),
                                    (self.files, "Files", "folder", theme.TEAL))),
                   ("About", ((HelpPage(), "Help", "help", theme.SUBTEXT),)))
         for group, pages in groups:
@@ -1866,6 +2089,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.page_title.setText(self.tabs.tabText(index))
         if self.tabs.currentWidget() is self.saves:
             self.saves.refresh()
+        elif self.tabs.currentWidget() is self.folders and not self.folders.busy:
+            self.folders.refresh()
 
     def closeEvent(self, event):
         dialog = self.findChild(TransferDialog)
@@ -2038,7 +2263,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run_page.show_shaders(state, self.files_ok, progress, self.prepare_page.stamp, cache_note)
         lines = list(self.run_warnings)
         if not preparing and state not in {"ready", "missing-binary"}:
-            lines.append(prep.HINT_CARD if state == "other-card" else prep.HINT)
+            lines.append({"other-card": prep.HINT_CARD, "other-translator": prep.HINT_TRANSLATOR}.get(state, prep.HINT))
         hint = "\n".join(lines)
         self.run_page.hint.setText(hint)
         self.run_page.hint.setVisible(bool(hint))
@@ -2078,18 +2303,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.state.setText(self.message)
         QtWidgets.QMessageBox.warning(self, "Not started", mask_user(reason))
 
-    def play(self) -> None:
+    def play(self, once: dict | None = None) -> RunRecord | None:
+        """Starts the game; `once` adds variables to this run only (Save keys)."""
         if not self.folder_allows_start():
-            return
+            return None
         self.settings._extra_done()
         try:
-            self.rec = self.core.play()
+            self.rec = self.core.play(once or None)
         except RunError as e:
             self.not_started(str(e))
-            return
+            return None
         except OSError as e:
             self.not_started(f"Could not start the run: {e}")
-            return
+            return None
+        self.saves.edits.refresh()  # the started run took the in-game edits
         self.run_page.pending_log = None
         self.tail = LogTail(self.rec.log)
         self.was_running = True
@@ -2098,6 +2325,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run_page.libraries.update_error("")
         self.run_page.log.clear()
         self.tick()
+        return self.rec
 
     def rebuild_shaders(self) -> None:
         if not self.folder_allows_start():

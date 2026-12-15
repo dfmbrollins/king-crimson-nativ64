@@ -1,6 +1,9 @@
 #include "diag/diag.h"
 #include "gfx/d3d12_pipelines_pgo_internal.h"
+#include "gfx/memory/memcpy_worker_pool.h"
 #include "os/thread.h"
+
+#include <thread>
 
 namespace host::gfx {
 
@@ -12,7 +15,24 @@ static PipelineSchedulerConfig make_gpl_scheduler_config() {
     return cfg;
 }
 
-GplCache::GplCache() : scheduler(make_gpl_scheduler_config()) {}
+GplCache::GplCache() : scheduler(make_gpl_scheduler_config()) {
+    // Once per device; a few reads, nothing at frame time.
+    const PipelineSchedulerStats s = scheduler.stats();
+    const unsigned hw = std::thread::hardware_concurrency();
+    host::os::CpuSet mask{};
+    // the process mask now (capture_initial_process_affinity is never called in a run, so read it directly)
+    const int affinity = os::get_process_affinity(mask) ? os::cpu_count(mask) : 0;
+    int bg_cpus = 0;
+    if (const BackgroundCcdAffinityFn fn = background_ccd_affinity_provider()) {
+        host::os::CpuSet bg{};
+        if (fn(bg))
+            bg_cpus = os::cpu_count(bg);
+    }
+    DIAG_ALWAYS(cpu_workers,
+                "hw=%u affinity=%d boot=%zu play=%zu critical=%zu memcpy=%zu bg_ccd_cpus=%d boot_auto=%d play_auto=%d",
+                hw, affinity, s.boot_budget, s.play_budget, PipelineSchedulerConfig{}.critical_workers,
+                memory::memcpy_workers_for(hw), bg_cpus, int(s.boot_auto), int(s.play_auto));
+}
 GplCache::~GplCache() = default;
 
 namespace pipeline_detail {
@@ -249,6 +269,7 @@ StoreKey pgo_stage_marker_key(bool is_compute, uint64_t stage_hash, uint64_t tra
         const uint64_t ov = stage_override_digest(stage_hash, /*batched=*/false);
         eff_ver = ov ? mix2(translator_version ^ 0x50474f4f56443031ull, ov) : runtime_config().translator_version;
     }
+    eff_ver = mix_code_patches(eff_ver, stage_hash); // a patched program's facts are its own (as its store keys)
     const uint64_t tag = uint64_t(is_compute ? 1u : 0u) << 8;
     return {mix2(mix2(0x50474f5354473031ull, stage_hash), eff_ver ^ (tag << 48)),
             mix2(mix2(0x70676f5f7374675full, stage_hash ^ (tag * 0x517cc1b727220a95ull)), eff_ver)};

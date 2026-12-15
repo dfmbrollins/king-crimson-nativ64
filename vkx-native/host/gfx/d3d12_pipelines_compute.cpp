@@ -1,3 +1,6 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include "diag/diag.h"
 #include "diag/game_phases.h"
 #include "gfx/d3d12_pipelines_internal.h"
@@ -6,7 +9,15 @@
 #include "gfx/storage_twin.h"
 #include "os/thread.h"
 
-#include <xlat/heap_trace.h>
+#include "census/spv_census.h"
+#include "gfx/vk_census.h"
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace host::gfx {
 
@@ -39,6 +50,83 @@ VkPipeline pipeline_heap_trace(const void* com_pso) {
     return trace.pipeline;
 }
 
+// perf-frametime gate 67: census variants are built by one low-priority background thread, queued at creation.
+namespace {
+struct CensusBuildQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::pair<XsDevice*, std::shared_ptr<PipelineEntry>>> jobs;
+    bool worker = false;
+    uint64_t built = 0, failed = 0;
+};
+CensusBuildQueue& cbq() {
+    static CensusBuildQueue* q = new CensusBuildQueue();
+    return *q;
+}
+void census_build_worker() {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+    CensusBuildQueue& q = cbq();
+    for (;;) {
+        std::pair<XsDevice*, std::shared_ptr<PipelineEntry>> job;
+        {
+            std::unique_lock<std::mutex> lk(q.mu);
+            q.cv.wait(lk, [&] { return !q.jobs.empty(); });
+            job = std::move(q.jobs.front());
+            q.jobs.pop_front();
+        }
+        XsDevice* dev = job.first;
+        PipelineEntry& entry = *job.second;
+        auto& c = *entry.census;
+        ProgramTranslation t;
+        std::string why;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (dev->ctx->native_buffer_caps().max_push_data_size < xlat::CensusLayout::kPushOffset + sizeof(uint64_t))
+            why = "insufficient push data for the census";
+        else if (!find_translation(entry.program_hash, c.bytecode->data(), c.bytecode->size(),
+                                   make_translation_context(dev), t))
+            why = t.refusal.empty() ? "translation unavailable" : t.refusal;
+        else if (xlat::instrument_census(t.spirv, why))
+            pipe = dev->ctx->create_heap_compute_pipeline(t, why, VK_NULL_HANDLE, entry.identity);
+        c.bytecode.reset();
+        entry.census_pipeline.store(pipe, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(q.mu);
+        ++(pipe ? q.built : q.failed);
+        if (!pipe && q.failed <= 16)
+            std::fprintf(stderr, "[gfx] census variant for %s: %s\n", entry.identity.c_str(), why.c_str());
+        if ((q.built + q.failed) % 500 == 0)
+            std::fprintf(stderr, "[gfx] census variants: %llu built, %llu failed, %zu queued\n",
+                         static_cast<unsigned long long>(q.built), static_cast<unsigned long long>(q.failed),
+                         q.jobs.size());
+    }
+}
+} // namespace
+
+void census_request(const void* com_pso) {
+    const auto* p = static_cast<const XsPipelineState*>(com_pso);
+    if (!p || !p->dev || !p->entry || !p->entry->census || p->entry->census_requested.exchange(true))
+        return;
+    CensusBuildQueue& q = cbq();
+    std::lock_guard<std::mutex> lk(q.mu);
+    q.jobs.emplace_back(p->dev, p->entry);
+    if (!q.worker) { // three low-priority builders (gameplay is GPU-bound; loading is over by the lead-in)
+        q.worker = true;
+        for (int k = 0; k < 3; ++k)
+            std::thread(census_build_worker).detach();
+    }
+    q.cv.notify_one();
+}
+
+VkPipeline pipeline_census_gfx(const void* com_pso) {
+    const auto* p = static_cast<const XsPipelineState*>(com_pso);
+    return p && p->entry ? p->entry->census_gfx : VK_NULL_HANDLE;
+}
+VkPipeline pipeline_census(const void* com_pso) {
+    const auto* p = static_cast<const XsPipelineState*>(com_pso);
+    if (!p || !p->entry || !p->entry->census)
+        return VK_NULL_HANDLE;
+    return p->entry->census_pipeline.load(std::memory_order_acquire);
+}
+
 namespace pipeline_detail {
 
 ComputeBuildOutcome compile_or_restore_compute(XsDevice* dev, uint64_t prog_hash, const void* guest_ptr,
@@ -47,6 +135,17 @@ ComputeBuildOutcome compile_or_restore_compute(XsDevice* dev, uint64_t prog_hash
                                                std::chrono::steady_clock::duration& t_driver, bool record_pgo_sidecar,
                                                bool skip_restore) {
     ComputeBuildOutcome out{};
+    // DIAGNOSTIC (perf-frametime): GFX_PIPELINE_STATS_HASHES=<hex,...> compiles these programs fresh (no restore,
+    // no prewarm) with executable statistics captured and printed (vk_pipelines.cpp).
+    if (const char* list = std::getenv("GFX_PIPELINE_STATS_HASHES")) {
+        char want[24];
+        std::snprintf(want, sizeof want, "%016llx", static_cast<unsigned long long>(prog_hash));
+        if (std::strstr(list, want)) {
+            skip_restore = true;
+            allow_prewarm = false;
+            g_pipeline_stats_hash = prog_hash;
+        }
+    }
     if (__builtin_expect(is_program_passed_over(prog_hash), 0)) {
         out.refusal = "compute pipeline (device slot 62): no translated GPU program for " + identity + ": " +
                       kPassOverRefusalMessage;
@@ -565,6 +664,11 @@ std::shared_ptr<PipelineEntry> create_lazy_compute(XsDevice* dev, const ComputeP
                 entry->heap_trace = std::make_unique<PipelineEntry::HeapTracePipeline>();
                 entry->heap_trace->bytecode = retain_ps_bytecode(*dev->gpl_cache, desc.cs);
             }
+        }
+        if (__builtin_expect(census::enabled(), 0) && desc.cs.guest_ptr && desc.cs.size_bytes > 0 && !entry->census) {
+            // gate 67: its bytes kept; its census variant is built once it is dispatched in the census lead-in
+            entry->census = std::make_unique<PipelineEntry::HeapTracePipeline>();
+            entry->census->bytecode = retain_ps_bytecode(*dev->gpl_cache, desc.cs);
         }
         if (__builtin_expect(rt_registry().checking_enabled(), 0) && desc.cs.guest_ptr && desc.cs.size_bytes > 0) {
             const RtPoolCheckingStage st{desc.cs.guest_ptr, desc.cs.size_bytes, 0u, entry->own_root_layout.get()};

@@ -399,23 +399,38 @@ pub fn start_vkx_menu(send: fn(&str)) -> bool {
     true
 }
 
-/// F8 uses the same edge tracking as the larp menu. F10 remains mouse release.
-/// Swallow key presses while open, including the closing press, but allow
-/// releases to clear gameplay keys that were already held on entry.
+/// The cheats' keys under vkx, with the larp menu's edge tracking. vkx's F10 settings menu opens and
+/// closes the page ([`vkx_cheats_open`]); F11, the mouse release, always goes on. Swallow key presses
+/// while open, including the closing press, but allow releases to clear gameplay keys that were
+/// already held on entry.
 pub fn vkx_menu_key(event: nativ64_gpu::wsi::KeyEvent) -> bool {
     use nativ64_gpu::wsi::KeyEvent;
     use crate::hle::settings;
     static MENU: std::sync::LazyLock<std::sync::Mutex<MenuKeyboard>> = std::sync::LazyLock::new(Default::default);
     let was_open = settings::is_open();
     let menu_event = match event {
-        KeyEvent::Key { code: 68, .. } | KeyEvent::Held(68) => return false,
-        KeyEvent::Key { code: 66, down } => KeyEvent::Key { code: 68, down },
-        KeyEvent::Held(66) => KeyEvent::Held(68),
+        KeyEvent::Key { code: 87, .. } | KeyEvent::Held(87) => return false,
         other => other,
     };
     let held = MENU.lock().unwrap_or_else(|e| e.into_inner()).held(menu_event);
     if let Some(held) = held { settings::input(held, held != 0); }
     matches!(event, KeyEvent::Key { down: true, .. }) && (was_open || settings::is_open())
+}
+
+/// vkx's F10 menu showed (`true`) or left its Cheats page: the cheats open or close to match.
+pub fn vkx_cheats_open(open: bool) {
+    use crate::hle::settings;
+    if open != settings::is_open() {
+        settings::input(settings::TOGGLE, true);
+        settings::input(0, false);
+    }
+}
+
+/// A key on vkx's Cheats page ([`vkx_menu_key`]); whether the page is still open (Escape on its
+/// first level closes it, and vkx's menu with it).
+pub fn vkx_cheats_key(event: nativ64_gpu::wsi::KeyEvent) -> bool {
+    vkx_menu_key(event);
+    crate::hle::settings::is_open()
 }
 
 /// The keyboard observer sends menu keys to F10 and handles larp-gpu's panel keys.

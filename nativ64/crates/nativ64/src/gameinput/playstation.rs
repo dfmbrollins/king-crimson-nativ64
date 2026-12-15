@@ -285,12 +285,17 @@ pub fn crc32(parts: &[&[u8]]) -> u32 {
 /// The DualSense output report with the trigger effects that carry a mode and, if given, the
 /// light bar colour; the motors are not touched (their valid flags stay clear). USB: report
 /// `0x02`, 48 bytes; Bluetooth: `0x31`, 78 bytes ending in its CRC (seeded with `0xA2`, the HID
-/// output header).
+/// output header), its high nibble of byte 1 a sequence number (0 to 15) that goes up with
+/// each report, as `hid-playstation` counts its own.
 pub fn dualsense_report(bluetooth: bool, triggers: Triggers, lightbar: Option<[u8; 3]>) -> Vec<u8> {
+    dualsense_report_seq(bluetooth, 0, triggers, lightbar)
+}
+
+pub fn dualsense_report_seq(bluetooth: bool, seq: u8, triggers: Triggers, lightbar: Option<[u8; 3]>) -> Vec<u8> {
     let mut r = vec![0u8; if bluetooth { 78 } else { 48 }];
     let common = if bluetooth {
         r[0] = 0x31;
-        r[1] = 0x00; // sequence 0
+        r[1] = (seq & 0x0F) << 4;
         r[2] = 0x10; // the tag Sony's driver sends
         3
     } else {
@@ -509,51 +514,118 @@ fn same_pad(selected: &Path, hid: &Path) -> bool {
 struct OpenPad {
     file: std::fs::File,
     bt: bool,
+    /// The next Bluetooth sequence number.
+    seq: u8,
     sent: Triggers,
     serial: Option<u64>,
     /// The title's light bar colour was sent (not `NATIV64_DS_LIGHTBAR`'s): put back at shutdown.
     title_lit: bool,
+}
+impl OpenPad {
+    fn send(&mut self, triggers: Triggers, lightbar: Option<[u8; 3]>) -> std::io::Result<()> {
+        let r = dualsense_report_seq(self.bt, self.seq, triggers, lightbar);
+        self.seq = (self.seq + 1) & 0x0F;
+        self.file.write_all(&r)
+    }
 }
 impl Drop for OpenPad {
     fn drop(&mut self) {
         if self.sent != Triggers::default() || self.title_lit {
             let off = resolve_trigger_transition(self.sent, Triggers::default());
             let lightbar = self.title_lit.then_some(super::pad_effects::LIGHT_BAR_DEFAULT);
-            let _ = self.file.write_all(&dualsense_report(self.bt, off, lightbar));
+            let _ = self.send(off, lightbar);
         }
     }
 }
+
+/// Whether the selected input is Steam Input's virtual pad (`28DE:11FF`), which stands in for
+/// the real one: then the effects go to a DualSense directly.
+fn steam_virtual_input(selected: &Path) -> bool {
+    let id = |f: &str| {
+        std::fs::read_to_string(selected.join("id").join(f))
+            .ok()
+            .and_then(|s| u16::from_str_radix(s.trim(), 16).ok())
+    };
+    (id("vendor"), id("product")) == (Some(0x28de), Some(0x11ff))
+}
+
+/// Which hidraw pad takes the effects: the selected pad's own, or, under Steam Input's virtual
+/// pad, the first DualSense, wired ones first (their reports need no Bluetooth round trip).
+fn pick_target<'a>(
+    selected: &Path,
+    pads: &'a [(PathBuf, Sony, bool, PathBuf)],
+    steam: bool,
+) -> Option<&'a (PathBuf, Sony, bool, PathBuf)> {
+    let dualsenses = || pads.iter().filter(|p| p.1 == Sony::DualSense);
+    dualsenses()
+        .find(|p| same_pad(selected, &p.3))
+        .or_else(|| steam.then(|| dualsenses().min_by_key(|p| p.2)).flatten())
+}
 fn open_selected(selected: &Path) -> std::io::Result<Option<OpenPad>> {
-    for (path, kind, bt) in hidraw_pads() {
-        if kind != Sony::DualSense {
-            continue;
-        }
-        let parent = Path::new("/sys/class/hidraw")
-            .join(path.file_name().unwrap())
-            .join("device");
-        if !parent
-            .canonicalize()
-            .is_ok_and(|hid| same_pad(selected, &hid))
-        {
-            continue;
-        }
-        let file = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)?;
-        // Hotplug can recycle /dev/hidrawN between discovery and open. Check the fd
-        // before sending anything; use that same fd to release the effects at shutdown.
-        if sys_device(&file.metadata()?).is_some_and(|hid| same_pad(selected, &hid)) {
-            return Ok(Some(OpenPad {
-                file,
-                bt,
-                sent: Triggers::default(),
-                serial: None,
-                title_lit: false,
-            }));
-        }
+    let pads: Vec<_> = hidraw_pads()
+        .into_iter()
+        .filter_map(|(path, kind, bt)| {
+            let hid = Path::new("/sys/class/hidraw").join(path.file_name()?).join("device").canonicalize().ok()?;
+            Some((path, kind, bt, hid))
+        })
+        .collect();
+    let steam = steam_virtual_input(selected);
+    let Some((path, _, bt, hid)) = pick_target(selected, &pads, steam) else {
+        return Ok(None);
+    };
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    // Hotplug can recycle /dev/hidrawN between discovery and open. Check the fd
+    // before sending anything; use that same fd to release the effects at shutdown.
+    if !sys_device(&file.metadata()?).is_some_and(|h| same_pad(&h, hid)) {
+        return Ok(None);
     }
-    Ok(None)
+    if steam {
+        eprintln!("nativ64: Steam Input's virtual pad is selected: DualSense effects go to {}", path.display());
+    }
+    Ok(Some(OpenPad {
+        file,
+        bt: *bt,
+        seq: 0,
+        sent: Triggers::default(),
+        serial: None,
+        title_lit: false,
+    }))
+}
+
+/// One line per PlayStation pad for `--list-pads`: whether its effects can be written and its
+/// touchpad click read, and what to install when not.
+pub fn access_report() -> Vec<String> {
+    let writable = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
+            .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+    };
+    let readable = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
+            .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::R_OK) } == 0)
+    };
+    let mut lines = Vec::new();
+    let mut missing = false;
+    for (path, kind, bt) in hidraw_pads() {
+        let hid = Path::new("/sys/class/hidraw").join(path.file_name().unwrap_or_default()).join("device");
+        let raw_ok = writable(&path) && readable(&path);
+        let touch = super::touchpad::touchpad_node(&hid).is_some_and(|n| readable(&n)) || readable(&path);
+        missing |= !raw_ok || !touch;
+        lines.push(format!(
+            "PlayStation {} {} ({}): effects {}, touchpad click {}",
+            if kind == Sony::DualSense { "DualSense" } else { "DualShock 4" },
+            path.display(),
+            if bt { "Bluetooth" } else { "USB" },
+            if kind != Sony::DualSense { "not used" } else if raw_ok { "writable" } else { "NOT writable" },
+            if touch { "readable" } else { "NOT readable" },
+        ));
+    }
+    if missing {
+        lines.push("PlayStation pads need the udev rule 70-nativ64-dualsense.rules for effects and the touchpad: see docs/launcher.md, Controller".into());
+    }
+    lines
 }
 
 #[derive(Default)]
@@ -615,7 +687,7 @@ impl Output {
             pad.serial = Some(w.serial);
             return;
         }
-        match pad.file.write_all(&dualsense_report(pad.bt, out, lightbar)) {
+        match pad.send(out, lightbar) {
             Ok(()) => {
                 pad.sent = triggers;
                 pad.serial = Some(w.serial);
@@ -663,7 +735,7 @@ mod tests {
             let (file, mut peer) = UnixStream::pair().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
             output.write_selected(generation, path, w, |_| Ok(Some(OpenPad {
-                file: std::fs::File::from(OwnedFd::from(file)), bt,
+                file: std::fs::File::from(OwnedFd::from(file)), bt, seq: 0,
                 sent: Triggers::default(), serial: None, title_lit: false,
             })));
             assert!(output.has_title_triggers(w));
@@ -675,15 +747,42 @@ mod tests {
             assert!(!output.has_title_triggers(w));
             peer.read_exact(&mut bytes).unwrap();
             let release = Triggers { left: effect_off(), ..Default::default() };
-            assert_eq!(bytes, dualsense_report(bt, release, Some(super::super::pad_effects::LIGHT_BAR_DEFAULT)));
+            // The second report of this pad: sequence 1 on Bluetooth.
+            assert_eq!(bytes, dualsense_report_seq(bt, 1, release, Some(super::super::pad_effects::LIGHT_BAR_DEFAULT)));
         }
+    }
+
+    #[test]
+    fn bluetooth_reports_count_their_sequence() {
+        let r = dualsense_report_seq(true, 5, Triggers::default(), Some([1, 2, 3]));
+        assert_eq!(&r[..3], &[0x31, 0x50, 0x10]);
+        assert_eq!(&r[74..78], &crc32(&[&[0xA2], &r[..74]]).to_le_bytes());
+        assert_eq!(dualsense_report_seq(true, 16, Triggers::default(), None)[1], 0, "wraps at 16");
+        assert_eq!(dualsense_report_seq(false, 5, Triggers::default(), None), dualsense_report(false, Triggers::default(), None),
+                   "USB reports carry no sequence");
+    }
+
+    #[test]
+    fn steam_inputs_take_the_first_dualsense_wired_first() {
+        let pad = |n: &str, kind, bt, hid: &str| (PathBuf::from(n), kind, bt, PathBuf::from(hid));
+        let pads = [
+            pad("/dev/hidraw1", Sony::DualShock4, false, "/sys/devices/a/0003:054C:09CC.0001"),
+            pad("/dev/hidraw2", Sony::DualSense, true, "/sys/devices/b/0005:054C:0CE6.0002"),
+            pad("/dev/hidraw3", Sony::DualSense, false, "/sys/devices/c/0003:054C:0CE6.0003"),
+        ];
+        let own = Path::new("/sys/devices/b/0005:054C:0CE6.0002/input/input9");
+        assert_eq!(pick_target(own, &pads, false).unwrap().0, Path::new("/dev/hidraw2"), "the selected pad's own");
+        let steam = Path::new("/sys/devices/virtual/input/input20");
+        assert!(pick_target(steam, &pads, false).is_none(), "another pad: none");
+        assert_eq!(pick_target(steam, &pads, true).unwrap().0, Path::new("/dev/hidraw3"), "wired first");
+        assert!(pick_target(steam, &pads[..1], true).is_none(), "a DualShock 4 takes no effects");
     }
 
     #[test]
     fn teardown_puts_back_the_light_bar_after_the_titles_colour() {
         use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
         let (file, mut peer) = UnixStream::pair().unwrap();
-        drop(OpenPad { file: std::fs::File::from(OwnedFd::from(file)), bt: false,
+        drop(OpenPad { file: std::fs::File::from(OwnedFd::from(file)), bt: false, seq: 0,
             sent: Triggers::default(), serial: Some(1), title_lit: true });
         let mut bytes = [0; 48];
         peer.read_exact(&mut bytes).unwrap();
@@ -697,7 +796,7 @@ mod tests {
     fn teardown_releases_effects_on_the_open_handle() {
         use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
         let (file, mut peer) = UnixStream::pair().unwrap();
-        drop(OpenPad { file: std::fs::File::from(OwnedFd::from(file)), bt: false,
+        drop(OpenPad { file: std::fs::File::from(OwnedFd::from(file)), bt: false, seq: 0,
             sent: Triggers { left: vibration(0.5), ..Default::default() }, serial: Some(1), title_lit: false });
         let mut bytes = [0; 48];
         peer.read_exact(&mut bytes).unwrap();

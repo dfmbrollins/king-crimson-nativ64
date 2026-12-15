@@ -26,7 +26,7 @@ class ZipError(Exception):
 
 
 def pick_run(state: Path, which: str = "") -> Path:
-    """The run folder `which` names (a folder name under the state folder, or a path); the
+    """The run folder `which` names (a folder name under the run logs folder, or a path); the
     newest run with nothing named."""
     if not which:
         runs = run_dirs(state)
@@ -59,7 +59,10 @@ def members(run: Path, paths: Paths) -> list[tuple[str, Path]]:
     settings = paths.own_settings
     if settings.is_file() and not settings.is_symlink():
         found.append((f"settings/{settings.name}", settings))
-    return [(name, f) for name, f in found if not _inside(f, paths.saves)]
+    # Never a save cipher key file (Save keys), wherever one ended up.
+    return [(name, f) for name, f in found
+            if not _inside(f, paths.saves) and not _inside(f, paths.default_saves)
+            and f.suffix != ".keys" and "save-keys" not in f.resolve().parts]
 
 
 def masked(data: bytes, home: Path) -> bytes:
@@ -74,9 +77,9 @@ def masked(data: bytes, home: Path) -> bytes:
 
 def write(paths: Paths, which: str = "", dest: Path | None = None) -> tuple[Path, list[tuple[str, int]]]:
     """Zips the run `which` names (the newest by default) into `dest` (default: <run name>-logs.zip
-    in the state folder); the zip and what is in it (name, bytes)."""
-    run = pick_run(paths.state, which)
-    dest = dest or paths.state / f"{run.name}-logs.zip"
+    in the run logs folder); the zip and what is in it (name, bytes)."""
+    run = pick_run(paths.runs, which)
+    dest = dest or paths.runs / f"{run.name}-logs.zip"
     put: list[tuple[str, int]] = []
     tmp = dest.with_name(dest.name + f".{os.getpid()}.part")
     try:

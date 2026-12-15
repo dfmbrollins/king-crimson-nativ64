@@ -126,6 +126,8 @@ void Translator::init_binder() {
         owned_binder_ = std::make_unique<RootBinder>();
     owned_binder_->reset();
     owned_binder_->set_native_view_resolver(this);
+    if (__builtin_expect(ctx_.config().diag.null_table_zero_span && ctx_.native_buffer_caps().supports_zero_span(), 0))
+        owned_binder_->set_null_table_fallback(ctx_.safe_page().zero_span_address());
     binder_ = owned_binder_.get();
     if (bind_flags_ & kBindHeapsChanged) {
         set_heaps();
@@ -207,7 +209,8 @@ void Translator::push_compute_span(RootBinder::PushSpan span, bool full) {
     const auto* data = static_cast<const uint8_t*>(span.data);
     if (full)
         known_push_bytes_ = 0;
-    if (span.offset > known_push_bytes_ || span.offset >= sizeof known_push_) {
+    // Trimming keeps 8-byte table slots whole only for spans that start on a word (0, 64 and 80 do).
+    if (span.offset > known_push_bytes_ || span.offset >= sizeof known_push_ || span.offset % 8u != 0) {
         push_data(span.offset, data, span.bytes);
         return;
     }
@@ -227,6 +230,9 @@ void Translator::push_compute_span(RootBinder::PushSpan span, bool full) {
 void Translator::close_segment_command_buffers() {
     if (!cb_open_)
         return;
+    close_pass_label(); // DIAGNOSTIC (perf-frametime)
+    if (__builtin_expect(split_open_, 0))
+        split_finish(); // perf-frametime: never leave a prologue open past its segment
     ctx_.close_segment_marks(cmd_);
     if (vkEndCommandBuffer(cmd_) != VK_SUCCESS)
         stop_close("vkEndCommandBuffer failed at segment end");
@@ -240,37 +246,44 @@ void Translator::bind_descriptor_heaps() {
     heaps_bound_ = true;
 }
 
-VkPipeline Translator::bind_packet_trace(uint32_t capture_op) {
+VkPipeline Translator::bind_packet_trace(uint32_t capture_op, uint64_t* out_trace_addr) {
     auto* trace = FrameCapture::packet_trace(*rec_, capture_op);
     if (!trace)
         return VK_NULL_HANDLE;
     const VkPipeline pipeline = pipeline_heap_trace(st_.pso);
     if (pipeline) {
-        static_assert(xlat::kHeapTracePushOffset == kPushDataBytes + 2 * sizeof(uint64_t));
-        const uint64_t trace_push[] = {0, 0, trace->address};
-        push_data(kPushDataBytes, trace_push, sizeof trace_push);
+        if (out_trace_addr)
+            *out_trace_addr = trace->address;
         trace->dispatched = true;
     }
     return pipeline;
 }
 
+void Translator::push_packet_trace(uint64_t trace_addr) {
+    static_assert(xlat::kHeapTracePushOffset == kPushDataBytes + 2 * sizeof(uint64_t));
+    const uint64_t trace_push[] = {0, 0, trace_addr};
+    push_data(kPushDataBytes, trace_push, sizeof trace_push);
+}
+
 void Translator::launch_dispatch(const CmdDraw* c, const DispatchShape& shape, bool allow_spec_in) {
-    launch_dispatch_impl<false>(c, shape, allow_spec_in, VK_NULL_HANDLE);
+    launch_dispatch_impl<false>(c, shape, allow_spec_in, VK_NULL_HANDLE, 0);
 }
 
 void Translator::launch_packet_dispatch(const CmdDraw* c, const DispatchShape& shape, bool allow_spec_in,
                                         uint32_t capture_op) {
-    const VkPipeline trace_pipeline = bind_packet_trace(capture_op);
+    uint64_t trace_addr = 0;
+    const VkPipeline trace_pipeline = bind_packet_trace(capture_op, &trace_addr);
     if (trace_pipeline)
-        launch_dispatch_impl<true>(c, shape, false, trace_pipeline);
+        launch_dispatch_impl<true>(c, shape, false, trace_pipeline, trace_addr);
     else
         launch_dispatch(c, shape, allow_spec_in);
 }
 
 template <bool Tracing>
 void Translator::launch_dispatch_impl(const CmdDraw* c, const DispatchShape& shape, bool allow_spec_in,
-                                      VkPipeline trace_pipeline) {
+                                      VkPipeline trace_pipeline, uint64_t trace_addr) {
     const VkPipeline pipe = compute_info_.pipeline;
+    prepare_compute_binder();
     if (const uint64_t keys = uint64_t(compute_info_.root_key) << 32 | binder_->bound_key(true);
         __builtin_expect(keys != compute_key_checked_, 0)) {
         require_root_key(compute_info_.root_key, binder_->bound_key(true), c->slot);
@@ -282,6 +295,8 @@ void Translator::launch_dispatch_impl(const CmdDraw* c, const DispatchShape& sha
     groups[0] *= compute_info_.wave_groups; // one workgroup per console wave (translator Description::wave_groups)
     const bool has_groups = (groups[0] && groups[1] && groups[2]);
     const bool allow_pgo = allow_spec_in && has_groups;
+    if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+        reemit_compute_state();
     if (!heaps_bound_)
         bind_descriptor_heaps();
     if constexpr (Tracing) {
@@ -293,7 +308,12 @@ void Translator::launch_dispatch_impl(const CmdDraw* c, const DispatchShape& sha
             last_pipe_mode_ = CapturePipeMode::Generic;
         const VkPipeline eff_pipe = has_groups ? select_effective_pipeline(true, pipe, allow_pgo) : pipe;
         bind_guest_pipeline(true, eff_pipe);
+        if (__builtin_expect(census::enabled(), 0) && has_groups)
+            census_dispatch(); // perf-frametime gate 67
     }
+    bind_arguments(true);
+    if constexpr (Tracing)
+        push_packet_trace(trace_addr);
     if (has_groups) {
         record_pool_desc_scan(true, "Dispatch");
         if (__builtin_expect(shader_run_selected_, 0))
@@ -332,6 +352,8 @@ bool Translator::exclude_batch_shader() {
 }
 
 bool Translator::try_hold_compute_dispatch(const CmdDraw* c, const DispatchShape& shape) {
+    if (__builtin_expect(census::enabled(), 0)) // gate 67: every dispatch alone (its own census variant)
+        return false;
     if (__builtin_expect(ctx_.config().diag.no_batch_shader != 0, 0) && exclude_batch_shader())
         return false;
     auto reject = [&](VkDeviceContext::ComputeInstancingReject why) noexcept {
@@ -550,6 +572,8 @@ bool Translator::try_hold_compute_dispatch(const CmdDraw* c, const DispatchShape
 
 bool Translator::try_hold_indirect_dispatch(const CmdExecuteIndirect* c, uint32_t stride,
                                             const PreResolvedIndirectSpans* pre) {
+    if (__builtin_expect(census::enabled(), 0)) // gate 67: every dispatch alone (its own census variant)
+        return false;
     constexpr uint32_t kMaxIndirectInstancesPerRun = 256u; // matches indirect_batch_prep.comp local_size_x
     if (__builtin_expect(ctx_.config().diag.no_batch_shader != 0, 0) && exclude_batch_shader())
         return false;
@@ -1008,18 +1032,22 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
         if (__builtin_expect(nvperf_ranges_, 0))
             nvperf_note_op_cold(true, 1);
         if (is_indirect) {
-            if (!heaps_bound_)
-                bind_descriptor_heaps();
-            bind_arguments(true);
+            prepare_compute_binder();
             if (__builtin_expect((seg_entry_owed_ & (kDomCompute | kDomIndirect)) != 0 || owed_prods_[kDomIdxCompute] ||
                                      owed_prods_[kDomIdxIndirect],
                                  0))
                 settle_owed_dependency(ConsumerInfo{.domains = kDomCompute | kDomIndirect});
-            if (prepare_held_indirect(&single, 1))
-                bind_arguments(true);
+            if (!heaps_bound_)
+                bind_descriptor_heaps();
+            (void)prepare_held_indirect(&single, 1);
             const VkPipeline eff_pipe = select_effective_pipeline(true, pending_cs_generic_pipe_, true);
             record_pool_desc_scan(true, "ExecuteIndirect(Dispatch)");
+            if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+                reemit_compute_state();
+            if (!heaps_bound_)
+                bind_descriptor_heaps();
             bind_guest_pipeline(true, eff_pipe);
+            bind_arguments(true);
             const uint32_t span_q = profile_span_begin(true);
             note_push_history();
             record_cmd(vkCmdDispatchIndirect, single.ind_buf, single.ind_off);
@@ -1039,7 +1067,7 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
                 std::memcpy(dispatch_block_, block, sizeof block);
                 bind_flags_ |= kBindDispatchDirty;
             }
-            bind_arguments(true);
+            prepare_compute_binder();
             if (__builtin_expect((seg_entry_owed_ & kDomCompute) || owed_prods_[kDomIdxCompute], 0))
                 settle_owed_dependency(ConsumerInfo{.domains = kDomCompute});
             launch_dispatch(&single.cmd, single_shape);
@@ -1097,18 +1125,14 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
     if (__builtin_expect(pending_cs_uav_unknown_, 0))
         rec_->segments[seg_idx_].has_unknown_image_write = true;
 
-    // diag.compute_reemit covers batched runs too: fresh heap binds and a full push for the instanced launch.
-    if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
-        reemit_compute_state();
     if (!heaps_bound_)
         bind_descriptor_heaps();
     if (bind_flags_ & kBindNoInitial)
         last_pushed_heap_words_valid_ = false;
-    // The resource heap is constant across the run. Its index is outside the kPushDataBytes written below,
-    // so the folded pipeline and every replayed dispatch can share this push even on a fresh command buffer.
+    // Acquire the resource-heap SSBO index on CPU first; byte 176 is pushed after bind_guest_pipeline().
     uint32_t sampler_heap_words_idx = 0u;
     if (pending_cs_native_abi_) {
-        push_native_heap_words();
+        acquire_native_heap_words();
         if (batched_pipe != VK_NULL_HANDLE && native_heap_words_idx_ == 0u) {
             // Without a live Set 3 heap-words SSBO the folded shader would read descriptor index 0 (null) for
             // every table slot; decline folding so the per-dispatch replay reads Set 2 table UBOs instead.
@@ -1261,6 +1285,10 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
             const uint64_t jobs_bda =
                 place_root_table(reinterpret_cast<const uint8_t*>(&prep_job), uint32_t(sizeof(prep_job)));
             const BatchPrepPush prep_push{jobs_bda, 1u, 0u};
+            if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+                reemit_compute_state();
+            if (!heaps_bound_)
+                bind_descriptor_heaps();
             record_cmd(vkCmdBindPipeline, VK_PIPELINE_BIND_POINT_COMPUTE, ctx_.indirect_batch_prep_pipeline());
             VkPushDataInfoEXT pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
             pdi.offset = 0u;
@@ -1282,14 +1310,20 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
 
             bound_compute_ = VK_NULL_HANDLE;
             bind_flags_ |= kBindNoInitial;
+            known_push_bytes_ = 0;
+            last_pushed_zero_span_addr_ = 0;
             last_pushed_heap_words_valid_ = false;
-            if (pending_cs_native_abi_)
-                push_native_heap_words();
+            last_pushed_quad_sample_mask_ = 0;
+            last_pushed_quad_sample_mask_valid_ = false;
         } else {
             wg_map_bda = place_root_table(reinterpret_cast<const uint8_t*>(batch_cs_wg_map_.data()),
                                           uint32_t(batch_cs_wg_map_.size() * sizeof(batched_cs::WgMapEntry)));
         }
 
+        if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+            reemit_compute_state();
+        if (!heaps_bound_)
+            bind_descriptor_heaps();
         bind_guest_pipeline(true, batched_pipe);
 
         const uint64_t res_base = batch_cs_instances_[0].res_base;
@@ -1297,6 +1331,7 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
         const uint64_t batch_tables[2] = {inst_table_bda, wg_map_bda};
         const bool full = (bind_flags_ & kBindNoInitial) != 0;
         const bool zero_span_supported = ctx_.native_buffer_caps().supports_zero_span();
+        bool merged_native_push = false;
         if (full) {
             alignas(8) uint8_t push_buf[kPushDataBytes]{};
             const uint64_t range_word = ctx_.safe_page().word_address();
@@ -1315,7 +1350,12 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
             const uint32_t max_pd = ctx_.native_buffer_caps().max_push_data_size;
             const uint32_t push_len =
                 zero_span_supported ? kPushDataBytes : (max_pd ? std::min<uint32_t>(128u, max_pd) : 128u);
-            push_data(0, push_buf, push_len);
+            if (pending_cs_native_abi_ && push_len == kPushDataBytes && merge_native_push()) {
+                push_native_full(push_buf, push_len);
+                merged_native_push = true;
+            } else {
+                push_data(0, push_buf, push_len);
+            }
             const uint32_t save_len = std::min<uint32_t>(push_len, sizeof known_push_);
             std::memcpy(known_push_, push_buf, save_len);
             known_push_bytes_ = save_len;
@@ -1340,6 +1380,10 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
                 }
             }
         }
+        if (full && !merged_native_push)
+            last_pushed_heap_words_valid_ = false;
+        if (pending_cs_native_abi_ && !merged_native_push)
+            push_native_heap_words();
         binder_->invalidate_pushed();
 
         const uint32_t prof_q = profile_span_begin(true);
@@ -1373,11 +1417,15 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
                 reemit_compute_state();
                 cur_replay_pipe = VK_NULL_HANDLE;
             }
+            if (!heaps_bound_)
+                bind_descriptor_heaps();
             if (target_pipe != cur_replay_pipe) {
                 bind_guest_pipeline(true, target_pipe);
                 cur_replay_pipe = target_pipe;
             }
-            if (bind_flags_ & kBindNoInitial) {
+            const bool full = (bind_flags_ & kBindNoInitial) != 0;
+            bool merged_native_push = false;
+            if (full) {
                 alignas(8) uint8_t push_buf[kPushDataBytes]{};
                 const uint64_t range_word = ctx_.safe_page().word_address();
                 const uint64_t zero_span_addr = zero_span_supported ? ctx_.safe_page().zero_span_address() : 0;
@@ -1393,7 +1441,12 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
                 const uint32_t max_pd = ctx_.native_buffer_caps().max_push_data_size;
                 const uint32_t push_len =
                     zero_span_supported ? kPushDataBytes : (max_pd ? std::min<uint32_t>(128u, max_pd) : 128u);
-                push_data(0, push_buf, push_len);
+                if (pending_cs_native_abi_ && push_len == kPushDataBytes && merge_native_push()) {
+                    push_native_full(push_buf, push_len);
+                    merged_native_push = true;
+                } else {
+                    push_data(0, push_buf, push_len);
+                }
                 const uint32_t save_len = std::min<uint32_t>(push_len, sizeof known_push_);
                 std::memcpy(known_push_, push_buf, save_len);
                 known_push_bytes_ = save_len;
@@ -1418,6 +1471,10 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
                     }
                 }
             }
+            if (full && !merged_native_push)
+                last_pushed_heap_words_valid_ = false;
+            if (pending_cs_native_abi_ && !merged_native_push)
+                push_native_heap_words();
             if (is_indirect) {
                 if (__builtin_expect(profiling_, 0)) {
                     const uint32_t q = profile_span_begin(true);
@@ -1567,7 +1624,7 @@ void Translator::flush_deferred_family_runs() {
     uint32_t sampler_heap_words_idx = 0u;
     bool native_heaps_ok = true;
     if (any_native_abi) {
-        push_native_heap_words();
+        acquire_native_heap_words();
         if (native_heap_words_idx_ == 0u) {
             native_heaps_ok = false;
         } else {
@@ -1732,6 +1789,10 @@ void Translator::flush_deferred_family_runs() {
         // (chunked at 1024 jobs to stay strictly within RootTableArena::kChunkBytes = 64 KiB).
         constexpr size_t kMaxJobsPerChunk = RootTableArena::kChunkBytes / sizeof(BatchPrepJob);
         if (!prep_jobs.empty()) {
+            if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+                reemit_compute_state();
+            if (!heaps_bound_)
+                bind_descriptor_heaps();
             record_cmd(vkCmdBindPipeline, VK_PIPELINE_BIND_POINT_COMPUTE, ctx_.indirect_batch_prep_pipeline());
             for (size_t off = 0; off < prep_jobs.size(); off += kMaxJobsPerChunk) {
                 const uint32_t chunk_n = uint32_t(std::min(kMaxJobsPerChunk, prep_jobs.size() - off));
@@ -1742,7 +1803,7 @@ void Translator::flush_deferred_family_runs() {
                 pdi.offset = 0u;
                 pdi.data = {&prep_push, sizeof(prep_push)};
                 record_cmd(ctx_.cmd_push_data(), &pdi);
-            shadow_push(0u, &prep_push, uint32_t(sizeof prep_push));
+                shadow_push(0u, &prep_push, uint32_t(sizeof prep_push));
                 record_cmd(vkCmdDispatch, chunk_n, 1u, 1u);
             }
         }
@@ -1760,9 +1821,11 @@ void Translator::flush_deferred_family_runs() {
 
         bound_compute_ = VK_NULL_HANDLE;
         bind_flags_ |= kBindNoInitial;
+        known_push_bytes_ = 0;
+        last_pushed_zero_span_addr_ = 0;
         last_pushed_heap_words_valid_ = false;
-        if (any_native_abi)
-            push_native_heap_words();
+        last_pushed_quad_sample_mask_ = 0;
+        last_pushed_quad_sample_mask_valid_ = false;
     }
 
     // Phase 2: launch all folded uber-kernels + fallback runs + deferred non-family tail dispatches back-to-back with
@@ -1777,10 +1840,14 @@ void Translator::flush_deferred_family_runs() {
         const uint32_t run_k = uint32_t(r.dispatches.size());
         if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
             reemit_compute_state(); // each folded launch: fresh binds and a full push
+        if (!heaps_bound_)
+            bind_descriptor_heaps();
         st_.pso = r.first_pso;
         bind_guest_pipeline(true, fl.batched_pipe);
         const uint64_t batch_tables[2] = {fl.inst_table_bda, fl.wg_map_bda};
-        if (bind_flags_ & kBindNoInitial) {
+        const bool full = (bind_flags_ & kBindNoInitial) != 0;
+        bool merged_native_push = false;
+        if (full) {
             alignas(8) uint8_t push_buf[kPushDataBytes]{};
             const uint64_t range_word = ctx_.safe_page().word_address();
             const uint64_t zero_span_addr = zero_span_supported ? ctx_.safe_page().zero_span_address() : 0;
@@ -1795,7 +1862,12 @@ void Translator::flush_deferred_family_runs() {
                 std::memcpy(push_buf + kZeroSpanPushOffset, &zero_span_addr, 8);
                 std::memcpy(push_buf + kQuadSampleMaskPushOffset, &st_.sample_mask, 8);
             }
-            push_data(0, push_buf, full_push_len);
+            if (r.native_abi && full_push_len == kPushDataBytes && merge_native_push()) {
+                push_native_full(push_buf, full_push_len);
+                merged_native_push = true;
+            } else {
+                push_data(0, push_buf, full_push_len);
+            }
             const uint32_t save_len = std::min<uint32_t>(full_push_len, sizeof known_push_);
             std::memcpy(known_push_, push_buf, save_len);
             known_push_bytes_ = save_len;
@@ -1820,6 +1892,10 @@ void Translator::flush_deferred_family_runs() {
                 }
             }
         }
+        if (full && !merged_native_push)
+            last_pushed_heap_words_valid_ = false;
+        if (r.native_abi && !merged_native_push)
+            push_native_heap_words();
         const uint32_t prof_q = profile_span_begin(true);
         note_push_history();
         record_cmd(vkCmdDispatchIndirect, fl.ind_scratch_buf, fl.ind_scratch_off);
@@ -1838,11 +1914,15 @@ void Translator::flush_deferred_family_runs() {
             reemit_compute_state();
             cur_replay_pipe = VK_NULL_HANDLE;
         }
+        if (!heaps_bound_)
+            bind_descriptor_heaps();
         if (h.generic_pipe != cur_replay_pipe) {
             bind_guest_pipeline(true, h.generic_pipe);
             cur_replay_pipe = h.generic_pipe;
         }
-        if (bind_flags_ & kBindNoInitial) {
+        const bool full = (bind_flags_ & kBindNoInitial) != 0;
+        bool merged_native_push = false;
+        if (full) {
             alignas(8) uint8_t push_buf[kPushDataBytes]{};
             const uint64_t range_word = ctx_.safe_page().word_address();
             const uint64_t zero_span_addr = zero_span_supported ? ctx_.safe_page().zero_span_address() : 0;
@@ -1855,7 +1935,12 @@ void Translator::flush_deferred_family_runs() {
                 std::memcpy(push_buf + kZeroSpanPushOffset, &zero_span_addr, 8);
                 std::memcpy(push_buf + kQuadSampleMaskPushOffset, &st_.sample_mask, 8);
             }
-            push_data(0, push_buf, full_push_len);
+            if (h.native_abi && full_push_len == kPushDataBytes && merge_native_push()) {
+                push_native_full(push_buf, full_push_len);
+                merged_native_push = true;
+            } else {
+                push_data(0, push_buf, full_push_len);
+            }
             const uint32_t save_len = std::min<uint32_t>(full_push_len, sizeof known_push_);
             std::memcpy(known_push_, push_buf, save_len);
             known_push_bytes_ = save_len;
@@ -1880,6 +1965,10 @@ void Translator::flush_deferred_family_runs() {
                 }
             }
         }
+        if (full && !merged_native_push)
+            last_pushed_heap_words_valid_ = false;
+        if (h.native_abi && !merged_native_push)
+            push_native_heap_words();
         if (__builtin_expect(profiling_, 0)) {
             const uint32_t q = profile_span_begin(true);
             note_push_history();
@@ -2035,18 +2124,48 @@ void Translator::bind_arguments(bool compute) {
     }
     sync_native_views(compute);
     // bind_changed(full) also discards the push comparison cache. Do this before
-    // unchanged() so the current draw, not the next dispatch, gets the refresh.
+    // unchanged() so the current draw/dispatch gets the full refresh.
+    // Note: compute callers invoke reemit_compute_state() BEFORE bind_guest_pipeline(true, ...)
+    // so descriptor heaps and pipeline are bound before vkCmdPushDataEXT runs here.
     if (__builtin_expect(!compute && ctx_.config().diag.refresh_draw_arguments(), 0))
         bind_flags_ |= kBindNoInitial;
-    if (__builtin_expect(compute && ctx_.config().diag.compute_reemit, 0))
-        reemit_compute_state();
+    if (__builtin_expect(compute && ctx_.config().diag.compute_reemit, 0)) {
+        bind_flags_ |= kBindNoInitial;
+        known_push_bytes_ = 0;
+        last_pushed_zero_span_addr_ = 0;
+        last_pushed_heap_words_valid_ = false;
+        last_pushed_quad_sample_mask_ = 0;
+        last_pushed_quad_sample_mask_valid_ = false;
+    }
+    if (__builtin_expect(!heaps_bound_, 0))
+        bind_descriptor_heaps();
     if (__builtin_expect(bind_flags_ == 0 && binder_ && binder_->unchanged(compute), 1))
         return;
     bind_changed(compute);
 }
 
-void Translator::push_native_heap_words() {
-    // Set 3 binding 4 of a native-v1 pipeline reads the bound heap's words through the SSBO index at byte 176.
+void Translator::prepare_graphics_push_block_cpu() {
+    prepare_graphics_binder();
+    sync_native_views(false);
+    if (__builtin_expect((bind_flags_ & kBindRootBeforeSig) != 0, 0)) {
+        binder_->set_signature(false, nullptr, 0);
+        binder_->set_view(false, 0, 0);
+    }
+    const bool zero_span_supported = ctx_.native_buffer_caps().supports_zero_span();
+    const uint64_t range_word = ctx_.safe_page().word_address();
+    const uint64_t zero_span_addr = zero_span_supported ? ctx_.safe_page().zero_span_address() : 0;
+    if (__builtin_expect(ctx_.config().diag.null_table_zero_span, 0))
+        binder_->set_null_table_fallback(zero_span_addr);
+    (void)binder_->prepare_push(
+        false, [&](uint64_t a) { return cached_span(rv_span_, a, 4).device_address; },
+        [&](const uint8_t* table, uint32_t n) { return place_root_table(table, n); }, dispatch_block_, false,
+        range_word, /*force_full=*/true, zero_span_addr, st_.sample_mask);
+    if (__builtin_expect(ctx_.config().diag.null_table_zero_span, 0))
+        (void)binder_->take_null_table_hits();
+    binder_->invalidate_pushed();
+}
+
+uint32_t Translator::acquire_native_heap_words() {
     if (native_heap_words_idx_ == UINT32_MAX) {
         // The recording keeps the heap's words SSBO while it names the index (a heap released or moved before
         // this work completes must not recycle it).
@@ -2057,6 +2176,12 @@ void Translator::push_native_heap_words() {
             h->release();
         }
     }
+    return native_heap_words_idx_;
+}
+
+void Translator::push_native_heap_words() {
+    // Set 3 binding 4 of a native-v1 pipeline reads the bound heap's words through the SSBO index at byte 176.
+    (void)acquire_native_heap_words();
     if (ctx_.config().diag.heap_watch) {
         const auto& heap = binder_->resource_heap();
         const uint32_t expected = uint32_t(heap.bytes / sizeof(uint32_t));
@@ -2067,6 +2192,28 @@ void Translator::push_native_heap_words() {
         last_pushed_heap_words_idx_ = native_heap_words_idx_;
         last_pushed_heap_words_valid_ = true;
     }
+}
+
+void Translator::push_native_full(const void* block, uint32_t block_bytes) {
+    // One contiguous offset-0 vkCmdPushDataEXT over bytes 0..179 (183 with heap_watch) in place of a full 0..151 push
+    // and a separate 4-byte push of the heap-words index at 176. Under Safe Vulkan Paths only for now
+    // (merge_native_push): a player's RTX 3080 ran with it. Bytes 152..175 go out as zero, so whatever lives there
+    // (the natpix words at 152, the packet-trace pointer at 168) is pushed after bind_arguments().
+    static_assert(native_abi::kNativeAbiPushBytes == DescriptorGuard::kExpectedWordsOffset);
+    (void)acquire_native_heap_words();
+    alignas(8) uint8_t buf[DescriptorGuard::kExpectedWordsOffset + sizeof(uint32_t)]{};
+    std::memcpy(buf, block, std::min<uint32_t>(block_bytes, native_abi::kHeapWordsIdxPushOffset));
+    std::memcpy(buf + native_abi::kHeapWordsIdxPushOffset, &native_heap_words_idx_, sizeof(uint32_t));
+    uint32_t len = native_abi::kNativeAbiPushBytes;
+    if (ctx_.config().diag.heap_watch) {
+        const auto& heap = binder_->resource_heap();
+        const uint32_t expected = uint32_t(heap.bytes / sizeof(uint32_t));
+        std::memcpy(buf + DescriptorGuard::kExpectedWordsOffset, &expected, sizeof(expected));
+        len += sizeof(expected);
+    }
+    push_data(0, buf, len);
+    last_pushed_heap_words_idx_ = native_heap_words_idx_;
+    last_pushed_heap_words_valid_ = true;
 }
 
 uint32_t Translator::acquire_native_sampler_heap_words() {
@@ -2124,17 +2271,24 @@ void Translator::bind_changed(bool compute) {
         else if (span.offset + span.bytes > limit)
             span.bytes = limit - span.offset;
     }
-    if (span.bytes)
+    const bool merged_native_push = full && span.offset == 0 && span.bytes == kPushDataBytes &&
+                                    binder_->native_views(compute) && merge_native_push();
+    if (merged_native_push) {
+        push_native_full(span.data, span.bytes);
+        std::memcpy(known_push_, span.data, sizeof known_push_);
+        known_push_bytes_ = sizeof known_push_;
+    } else if (span.bytes) {
         push_compute_span(span, full);
+    }
     if (zero_span_addr) {
         const bool covered = span.bytes && span.offset <= kZeroSpanPushOffset &&
                              span.offset + span.bytes >= kZeroSpanPushOffset + sizeof(zero_span_addr);
-        if (!covered && zero_span_addr != last_pushed_zero_span_addr_)
+        if (!covered && (full || zero_span_addr != last_pushed_zero_span_addr_))
             push_data(kZeroSpanPushOffset, &zero_span_addr, sizeof(zero_span_addr));
         last_pushed_zero_span_addr_ = zero_span_addr;
     }
     if (__builtin_expect(zero_span_supported &&
-                             (!last_pushed_quad_sample_mask_valid_ || st_.sample_mask != last_pushed_quad_sample_mask_),
+                             (full || !last_pushed_quad_sample_mask_valid_ || st_.sample_mask != last_pushed_quad_sample_mask_),
                          0)) {
         const bool covered = span.bytes && span.offset <= kQuadSampleMaskPushOffset &&
                              span.offset + span.bytes >= kQuadSampleMaskPushOffset + sizeof(st_.sample_mask);
@@ -2143,9 +2297,9 @@ void Translator::bind_changed(bool compute) {
         last_pushed_quad_sample_mask_ = st_.sample_mask;
         last_pushed_quad_sample_mask_valid_ = true;
     }
-    if (full)
+    if (full && !merged_native_push)
         last_pushed_heap_words_valid_ = false;
-    if (__builtin_expect(binder_->native_views(compute), 0))
+    if (!merged_native_push && __builtin_expect(binder_->native_views(compute), 0))
         push_native_heap_words();
     bind_flags_ &= ~(kBindNoInitial | kBindDispatchDirty);
 }
@@ -2397,8 +2551,8 @@ bool Translator::try_hold_mesh_draw(const CmdDraw* draw_cmd, bool is_indirect, u
 
     if (pending_ms_run_.empty()) {
         flush_indirect_draw_run_if_active();
-        prepare_graphics_draw_pipeline();
         record_graphics_uav_writes();
+        prepare_graphics_draw_pipeline();
         record_pool_desc_scan(false, is_indirect ? "ExecuteIndirect(Mesh)" : "DispatchMesh");
         if (!rendering_ || st_.targets_changed)
             begin_rendering(draw_cmd);
@@ -2460,15 +2614,15 @@ void Translator::flush_pending_multi_mesh() {
     if (!heaps_bound_)
         bind_descriptor_heaps();
     // Mesh holdback bypasses bind_arguments(false). Refresh before the folded draw, or before
-    // each physical draw if we replay the run individually. Leave the reported late reset alone.
-    const bool refresh = ctx_.config().diag.refresh_draw_arguments();
+    // each physical draw if we replay the run individually.
+    const bool refresh = ctx_.config().diag.refresh_draw_arguments() || ctx_.config().diag.late_draw_reset;
     if (refresh)
         bind_flags_ |= kBindNoInitial;
     if (bind_flags_ & kBindNoInitial)
         last_pushed_heap_words_valid_ = false;
 
     uint32_t sampler_heap_words_idx = 0u;
-    push_native_heap_words();
+    acquire_native_heap_words();
     if (batched_pipe != VK_NULL_HANDLE) {
         if (binder_->resource_heap().game_va != 0 && native_heap_words_idx_ == 0u) {
             batched_pipe = VK_NULL_HANDLE;
@@ -2512,6 +2666,7 @@ void Translator::flush_pending_multi_mesh() {
         bind_guest_pipeline(false, batched_pipe);
 
         const bool full = (bind_flags_ & kBindNoInitial) != 0;
+        bool merged_native_push = false;
         if (full) {
             alignas(8) uint8_t push_buf[kPushDataBytes]{};
             const uint64_t range_word = ctx_.safe_page().word_address();
@@ -2527,7 +2682,12 @@ void Translator::flush_pending_multi_mesh() {
             const uint32_t max_pd = ctx_.native_buffer_caps().max_push_data_size;
             const uint32_t push_len =
                 zero_span_supported ? kPushDataBytes : (max_pd ? std::min<uint32_t>(128u, max_pd) : 128u);
-            push_data(0, push_buf, push_len);
+            if (push_len == kPushDataBytes && merge_native_push()) {
+                push_native_full(push_buf, push_len);
+                merged_native_push = true;
+            } else {
+                push_data(0, push_buf, push_len);
+            }
             const uint32_t save_len = std::min<uint32_t>(push_len, sizeof known_push_);
             std::memcpy(known_push_, push_buf, save_len);
             known_push_bytes_ = save_len;
@@ -2547,6 +2707,10 @@ void Translator::flush_pending_multi_mesh() {
                 }
             }
         }
+        if (full && !merged_native_push)
+            last_pushed_heap_words_valid_ = false;
+        if (!merged_native_push)
+            push_native_heap_words();
         binder_->invalidate_pushed();
 
         record_cmd(mesh_indirect_fn_, ind_buf, ind_off, run_k, ind_stride);
@@ -2559,6 +2723,7 @@ void Translator::flush_pending_multi_mesh() {
         for (uint32_t i = 0; i < run_k; ++i) {
             const HeldMsDraw& h = pending_ms_run_[i];
             const bool full = refresh || (bind_flags_ & kBindNoInitial) != 0;
+            bool merged_native_push = false;
             alignas(8) uint8_t push_buf[kPushDataBytes]{};
             std::memcpy(push_buf + 0, &h.rec.res_base, 8);
             std::memcpy(push_buf + 8, &h.rec.smp_base, 8);
@@ -2575,7 +2740,12 @@ void Translator::flush_pending_multi_mesh() {
                 const uint32_t max_pd = ctx_.native_buffer_caps().max_push_data_size;
                 const uint32_t push_len =
                     zero_span_supported ? kPushDataBytes : (max_pd ? std::min<uint32_t>(128u, max_pd) : 128u);
-                push_data(0, push_buf, push_len);
+                if (push_len == kPushDataBytes && merge_native_push()) {
+                    push_native_full(push_buf, push_len);
+                    merged_native_push = true;
+                } else {
+                    push_data(0, push_buf, push_len);
+                }
                 const uint32_t save_len = std::min<uint32_t>(push_len, sizeof known_push_);
                 std::memcpy(known_push_, push_buf, save_len);
                 known_push_bytes_ = save_len;
@@ -2590,7 +2760,23 @@ void Translator::flush_pending_multi_mesh() {
                 push_compute_span(
                     {push_buf + kTableBlocksPushOffset, kTableBlocksPushOffset, uint32_t(sizeof h.table_blocks)},
                     false);
+                if (zero_span_supported) {
+                    const uint64_t zero_span_addr = ctx_.safe_page().zero_span_address();
+                    if (zero_span_addr && zero_span_addr != last_pushed_zero_span_addr_) {
+                        push_data(kZeroSpanPushOffset, &zero_span_addr, sizeof zero_span_addr);
+                        last_pushed_zero_span_addr_ = zero_span_addr;
+                    }
+                    if (!last_pushed_quad_sample_mask_valid_ || st_.sample_mask != last_pushed_quad_sample_mask_) {
+                        push_data(kQuadSampleMaskPushOffset, &st_.sample_mask, sizeof st_.sample_mask);
+                        last_pushed_quad_sample_mask_ = st_.sample_mask;
+                        last_pushed_quad_sample_mask_valid_ = true;
+                    }
+                }
             }
+            if (full && !merged_native_push)
+                last_pushed_heap_words_valid_ = false;
+            if (!merged_native_push)
+                push_native_heap_words();
             if (is_indirect)
                 record_cmd(mesh_indirect_fn_, h.ind_buf, h.ind_off, 1u, h.ind_stride);
             else

@@ -110,7 +110,7 @@ def follow_prepare(core: Core, out, poll: float = 0.2) -> int:
 
 def history_table(core: Core, out) -> None:
     cur = core.current_run()
-    runs = history.load_all(core.paths.state, core.cache, cur.dir if cur else None)
+    runs = history.load_all(core.paths.runs, core.cache, cur.dir if cur else None)
     print(f"{'run':<22} {'start':<16} {'length':>8} {'exit':>5} {'front':>6} {'world':>6} {'min':>5} "
           f"{'p25':>5} {'p75':>5} save  differs", file=out)
     for r in runs:

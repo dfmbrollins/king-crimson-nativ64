@@ -412,6 +412,25 @@ class FindingTheCard(CardHome):
         self.assertNotIn("DRI_PRIME", c.set)
         self.assertTrue([n for n in c.notes if n.startswith("AMD card: 2 AMD cards named 'Radeon RX 9070' found")])
 
+    def test_play_page_warns_when_resizable_bar_is_off(self):
+        from test_bus import write_function
+        root = self.root / "sys-bar" / "devices"
+        nv = "pci0000:00/0000:00:01.1/0000:01:00.0"
+        amd = "pci0000:00/0000:00:01.2/0000:05:00.0"
+        write_function(root / "pci0000:00/0000:00:01.1", (16, 16))
+        write_function(root / "pci0000:00/0000:00:01.2", (4, 4))
+        nodes = (("renderD128", amd, 0x1002, 0x7550), ("renderD129", nv, 0x10de, 0x2b85))
+        self.fake_machine(nodes=nodes, where="sys-bar")
+        write_function(root / nv, (16, 16), bar=256 << 20, resize="ff00")
+        write_function(root / amd, (4, 16), bar=16 << 30, vram=16 << 30)
+        core = Core(self.paths)
+        nvidia = core.card_status(self.compose("nvidia"))
+        self.assertIn("Resizable BAR looks off", nvidia)
+        self.assertNotIn("PCIe lanes", nvidia)
+        radeon = core.card_status(self.compose("amd"))
+        self.assertNotIn("Resizable BAR", radeon)
+        self.assertIn("4 PCIe lanes of the 16", radeon)
+
     def test_config_toml_may_name_the_cards_address(self):
         self.config('card_amd_pci = "0000:0a:00.0"\n')
         self.assertEqual(self.compose("amd").set["DRI_PRIME"], "pci-0000_0a_00_0!")

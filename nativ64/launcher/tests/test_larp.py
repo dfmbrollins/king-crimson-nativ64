@@ -82,13 +82,16 @@ class Composition(LarpHome):
         self.assertEqual(core.table.by_id("LARP_PROMPTS").choices[0].label, "Use environment (normally stock)")
         selected = {"LARP_MNK": "1", "LARP_PROMPTS": "keys",
                     "LARP_HUD_PLACEMENT": "screen edges", "LARP_HUD_SCALE": "75%"}
-        for name, choices in {"LARP_MNK": ["", "0", "1"], "LARP_PROMPTS": ["", "xbox", "keys", "playstation"],
+        for name, choices in {"LARP_MNK": ["", "0", "1"], "LARP_PROMPTS": ["", "xbox", "keys", "playstation", "auto"],
                               "LARP_HUD_PLACEMENT": ["", "centered", "screen edges"],
                               "LARP_HUD_SCALE": ["", "50%", "75%", "100%", "125%", "150%"]}.items():
             self.assertEqual([c.value for c in core.table.by_id(name).choices], choices)
         for profile in core.presets.profiles():
             core.store.apply_snapshot(core.presets.get(profile))
-            self.assertTrue(selected.keys().isdisjoint(core.compose(RUN).set), profile)
+            chosen = core.compose(RUN).set
+            # Prompts default to auto; no profile picks a style of its own.
+            self.assertEqual(chosen.get("LARP_PROMPTS", "auto"), "auto", profile)
+            self.assertTrue((selected.keys() - {"LARP_PROMPTS"}).isdisjoint(chosen), profile)
         default = core.compose(RUN).set
         core.store.set_many(selected)
         self.assertEqual(core.compose(RUN).set, {**default, **selected})

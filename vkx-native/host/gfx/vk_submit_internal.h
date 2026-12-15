@@ -4,7 +4,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <source_location>
 #include <vector>
 
 #include "gfx/fence_wait.h"
@@ -68,9 +71,58 @@ inline VkImageMemoryBarrier2 layout_barrier(VkImage image, VkImageAspectFlags as
     return b;
 }
 
-inline void add_semaphore_wait(std::vector<VkSemaphoreSubmitInfo>& waits, const VkSemaphoreSubmitInfo& w) {
+// DIAGNOSTIC (perf-frametime): with GFX_WAIT_LOG set, every wait added on this thread is remembered with its call
+// site until the submission that carries it is logged (vk_submit_batch.cpp, submit_admitted_batch_and_retire).
+namespace waitdiag {
+struct Add {
+    const void* vec;
+    uint32_t line;
+    char file; // 'b' vk_submit_batch.cpp, 'w' vk_submit_worker.cpp, '?' other
+    VkSemaphore sem;
+    uint64_t value;
+    VkPipelineStageFlags2 stage;
+};
+inline bool enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("GFX_WAIT_LOG");
+        return v && v[0];
+    }();
+    return on;
+}
+inline thread_local std::vector<Add> t_adds;
+// Why compute_handoff_peer_wait_serial_locked asked for its serial (consumed by the next add_semaphore_wait).
+struct Reason {
+    char code = 0; // U unplanned buffer alias, R unrecorded peer serial, E ring eviction, D direct use/handoff of an
+                   // image or its alias, A unplanned image alias, I image-phase conflict, B buffer-phase conflict
+    uint64_t img_id = 0, m_serial = 0;
+    uint32_t n_imgs = 0, ov_pass = 0xffff;
+    uint64_t m_pass_lo = 0xffff, m_pass_hi = 0;
+    bool m_unknown = false, unbounded = false;
+};
+inline thread_local Reason t_reason{};
+inline thread_local std::vector<std::pair<const Add*, Reason>> t_reasons; // unused placeholder
+inline thread_local std::vector<Reason> t_add_reasons;                     // 1:1 with t_adds
+} // namespace waitdiag
+
+inline void add_semaphore_wait(std::vector<VkSemaphoreSubmitInfo>& waits, const VkSemaphoreSubmitInfo& w,
+                               const std::source_location loc = std::source_location::current()) {
     if (!w.semaphore)
         return;
+    if (__builtin_expect(waitdiag::enabled(), 0)) {
+        const char* f = loc.file_name();
+        const char* base = f;
+        for (const char* p = f; *p; ++p)
+            if (*p == '/')
+                base = p + 1;
+        const bool is_batch = std::strstr(base, "vk_submit_batch") != nullptr;
+        const bool is_worker = std::strstr(base, "vk_submit_worker") != nullptr;
+        if (waitdiag::t_adds.size() < 4096) {
+            waitdiag::t_adds.push_back(
+                {&waits, uint32_t(loc.line()), is_batch ? 'b' : is_worker ? 'w' : '?', w.semaphore, w.value, w.stageMask});
+            waitdiag::t_add_reasons.push_back(waitdiag::t_reason);
+        }
+        waitdiag::t_reason = {};
+    }
     for (VkSemaphoreSubmitInfo& existing : waits) {
         if (existing.semaphore == w.semaphore) {
             if (w.value > existing.value)

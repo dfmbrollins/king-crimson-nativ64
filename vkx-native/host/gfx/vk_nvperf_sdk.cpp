@@ -578,7 +578,9 @@ void NvPerf::Impl::range_step(uint64_t next_frame, bool want) {
         }
     }
     if (want && !collecting) {
-        if (profiler.EnqueueCounterCollection(config)) {
+        // perf-frametime: per-dispatch ranges (GFX_NVPERF_DISPATCH_PASSES) nest inside the segment ranges: two levels
+        static const uint16_t nesting = std::getenv("GFX_NVPERF_DISPATCH_PASSES") ? 2 : 1;
+        if (profiler.EnqueueCounterCollection(config, nesting)) {
             collecting = true;
             collect_frame = next_frame;
             sub_pass = 0;
@@ -738,10 +740,33 @@ void NvPerf::start(VkInstance instance, VkPhysicalDevice phys, VkDevice device, 
     }
     const nv::perf::DeviceIdentifiers ids = nv::perf::GetDeviceIdentifiers(m.dev);
     m.chip = ids.pChipName ? ids.pChipName : "";
+    // Clock guard (perf-frametime): never set clocks (no NVPW_Device_SetClockSetting anywhere in vkx); read the status
+    // (read-only) before and after the session starts and refuse to collect while the clocks report locked.
+    auto clock_status = [&](const char* when) -> int {
+        NVPW_Device_GetClockStatus_Params cs{NVPW_Device_GetClockStatus_Params_STRUCT_SIZE};
+        cs.deviceIndex = m.dev;
+        const NVPA_Status st = NVPW_Device_GetClockStatus(&cs);
+        std::fprintf(stderr, "[gfx] nvperf clock status %s: status=%d (%s) level=%d\n", when, int(st),
+                     st == NVPA_STATUS_SUCCESS ? "ok" : "query failed", int(cs.clockStatus));
+        return st == NVPA_STATUS_SUCCESS ? int(cs.clockStatus) : -1;
+    };
+    auto locked = [](int c) {
+        return c == NVPW_DEVICE_CLOCK_STATUS_LOCKED_TO_RATED_TDP || c == NVPW_DEVICE_CLOCK_STATUS_LOCKED;
+    };
+    if (locked(clock_status("before"))) {
+        DIAG(gpu_nvperf_failed, "op=clock_guard why=clocks_locked_before_session");
+        impl_.reset();
+        return;
+    }
     if (request_.mode == Mode::periodic)
         m.start_periodic();
     else
         m.start_range(instance, phys, device);
+    if (locked(clock_status("after"))) {
+        DIAG(gpu_nvperf_failed, "op=clock_guard why=clocks_locked_after_session_start");
+        impl_.reset();
+        return;
+    }
     ranges_ = m.session;
     if (!m.sampling && !m.session)
         impl_.reset();

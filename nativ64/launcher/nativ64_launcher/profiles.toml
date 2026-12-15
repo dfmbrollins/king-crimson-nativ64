@@ -455,6 +455,7 @@ NATIV64_VKX_DLSS_NR = "on"
 [[profile]]
 name = "vkx 1440p DLSS + FG 2x"
 engine = "vkx"
+rtx_series = [40, 50]
 about = "DLSS Quality with NVIDIA 2x frame generation. For RTX 40 and 50 series. Turn off generation if input feels delayed."
 base = { profile = "vkx 1440p DLSS" }
 
@@ -465,6 +466,7 @@ NATIV64_VKX_DLSS_FG = "2x"
 [[profile]]
 name = "vkx 4K DLSS + FG 2x"
 engine = "vkx"
+rtx_series = [40, 50]
 about = "DLSS Performance and NVIDIA 2x frame generation at 4K. Keeps the 4K interface separate from generated frames."
 base = { profile = "vkx 4K DLSS" }
 
@@ -475,6 +477,7 @@ NATIV64_VKX_DLSS_FG = "2x"
 [[profile]]
 name = "vkx 4K DLSS + FG 3x"
 engine = "vkx"
+rtx_series = [50]
 about = "RTX 50 series, high-refresh displays. DLSS Performance at 4K with two generated frames per rendered frame. Try 2x first."
 base = { profile = "vkx 4K DLSS" }
 
@@ -712,7 +715,8 @@ name = "vkx RTX 30/40 diagnostics"
 engine = "vkx"
 about = "Use first for crashes, freezes, black screens or missing graphics. Reproduce once at 1080p SDR, then zip the logs on Play. Full breadcrumbs and checkpoints use extra memory."
 base = { profile = "vkx 1080p native" }
-extra = ["NATIV64_VKX_PROBES=on"]
+# Lazy pipeline store: what RTX 30/40 runs got automatically before 2026-12-15; diagnostics only now.
+extra = ["NATIV64_VKX_PROBES=on", "NATIV64_VKX_PROFILE_LAZY=on"]
 
 [profile.values]
 # Keep the known-good menu timing and avoid upscaling, generation and HDR variables.

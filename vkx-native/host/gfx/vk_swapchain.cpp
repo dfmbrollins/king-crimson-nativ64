@@ -883,7 +883,12 @@ bool VkDeviceContext::create_swapchain(uint32_t w, uint32_t h) {
     if (created == VK_ERROR_DEVICE_LOST)
         stop_device_lost("vkCreateSwapchainKHR");
     if (created != VK_SUCCESS) {
-        DIAG(gpu_vk_error, "operation=vkCreateSwapchainKHR code=%d", int(created));
+        DIAG(gpu_vk_error,
+             "operation=vkCreateSwapchainKHR code=%d format=%d colour_space=%d present_mode=%d images=%u extent=%ux%u "
+             "usage=0x%x flags=0x%x present_modes=%u low_latency=%d old=%d",
+             int(created), int(sci.imageFormat), int(sci.imageColorSpace), int(sci.presentMode), sci.minImageCount,
+             sci.imageExtent.width, sci.imageExtent.height, unsigned(sci.imageUsage), unsigned(sci.flags),
+             pmci.presentModeCount, int(low_latency_.enabled()), int(sci.oldSwapchain != VK_NULL_HANDLE));
         return false;
     }
     VkSwapchainKHR old_sc = present_->swapchain;
@@ -1035,16 +1040,43 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                 config_.on_window_close();
             return;
         }
+        // the settings menu (F10) takes the keyboard and mouse while it is open.
+        if (config_.on_menu_input && (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_HIDDEN) == 0) {
+            int menu = 0;
+            if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP)
+                menu = config_.on_menu_input(0, uint32_t(ev.key.scancode), ev.type == SDL_EVENT_KEY_DOWN, ev.key.repeat);
+            else if (ev.type == SDL_EVENT_MOUSE_MOTION || ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                     ev.type == SDL_EVENT_MOUSE_BUTTON_UP || ev.type == SDL_EVENT_MOUSE_WHEEL)
+                menu = config_.on_menu_input(1, 0, false, false);
+            if (menu == 2 && config_.on_window_event) {
+                // the game lets go of every key it holds, so nothing stays pressed behind the menu
+                int n = 0;
+                const bool* keys = SDL_GetKeyboardState(&n);
+                for (int sc = 0; keys && sc < n; ++sc) {
+                    if (!keys[sc] || sc == SDL_SCANCODE_F10)
+                        continue;
+                    SDL_Event up{};
+                    up.type = SDL_EVENT_KEY_UP;
+                    up.key.scancode = SDL_Scancode(sc);
+                    up.key.key = SDL_GetKeyFromScancode(SDL_Scancode(sc), SDL_KMOD_NONE, false);
+                    up.key.windowID = SDL_GetWindowID(window_state_.window);
+                    up.key.down = false;
+                    config_.on_window_event(&up);
+                }
+            }
+            if (menu != 0)
+                return;
+        }
         // Host hotkeys on a visible window (never leaked to guest input):
-        //   - F11 / Alt+Enter: borderless fullscreen toggle (direct scanout + VRR)
+        //   - Alt+Enter: borderless fullscreen toggle (direct scanout + VRR); F11 goes on to the host, whose
+        //     input releases the mouse with it
         //   - F12: native PNG screenshot capture
         //   - F9 (when not typing in text entry): step the performance HUD (off, fps, frame, full) when the host
         //     gave on_hud_toggle_hotkey; otherwise, with diag_hotkeys, the capture burst
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
             (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_HIDDEN) == 0) {
-            if (ev.key.scancode == SDL_SCANCODE_F11 ||
-                ((ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) &&
-                 (ev.key.mod & SDL_KMOD_ALT) != 0)) {
+            if ((ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) &&
+                (ev.key.mod & SDL_KMOD_ALT) != 0) {
                 const bool is_fs = (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_FULLSCREEN) != 0;
                 if (SDL_SetWindowFullscreen(window_state_.window, !is_fs)) {
                     refresh_window_pixels();

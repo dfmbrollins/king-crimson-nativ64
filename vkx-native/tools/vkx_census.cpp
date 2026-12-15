@@ -16,6 +16,10 @@
 // --dump writes each container --only names as <renderer hash>.dxbc into DIR (the title's own bytes: a folder
 // outside every repository), for device tests that build its pipeline.
 //
+// --qsm-pair check|separate|pair OUT2.tsv: for every pixel program (translated, or refused once its stage is known), Translator::translate_qsm_pair against
+// two translate() calls (plain and quad-sample-mask; check also the dual-source-blend input): check compares every
+// output field and times both, separate and pair time one path only. One line per pixel program in OUT2.tsv.
+//
 // The game files are read only (mapped read-only).
 #include <algorithm>
 #include <cctype>
@@ -37,6 +41,7 @@
 #include <blake3.h>
 #include <fcntl.h>
 #include <spirv-tools/libspirv.h>
+#include <unordered_map>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -192,10 +197,88 @@ struct Row {
     bool overridden = false;
     std::string key, label, stage, result, reason, detail, needs, valid;
     uint32_t payloads = 0, payload = 0, instructions = 0, words = 0;
+    uint32_t utof[3] = {}; // perf-frametime: utof_scan
+    uint32_t memw[3] = {}; // perf-frametime: mem_scan (stores, image writes, atomics to memory)
     double ms = 0;
 };
 
 } // namespace
+
+// perf-frametime: NVIDIA 620.85.02 folds OpConvertUToF(OpBitFieldSExtract(..)) into a signed conversion. Counts OpConvertUToF whose operand is, through OpBitcast / OpCopyObject, an OpBitFieldSExtract result
+// [0], an OpShiftRightArithmetic result [1] or an OpSConvert result [2].
+static void utof_scan(const std::vector<uint32_t>& w, uint32_t out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    if (w.size() < 5)
+        return;
+    std::unordered_map<uint32_t, uint8_t> kind; // result id -> 1 sext-extract, 2 sra, 3 sconvert
+    std::unordered_map<uint32_t, uint32_t> alias; // bitcast / copy result -> source
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            break;
+        if ((op == 202 || op == 195 || op == 114) && n >= 4)
+            kind[w[i + 2]] = op == 202 ? 1 : op == 195 ? 2 : 3;
+        if ((op == 124 || op == 83) && n >= 4)
+            alias[w[i + 2]] = w[i + 3];
+        if (op == 112 && n >= 4) {
+            uint32_t src = w[i + 3];
+            for (int hop = 0; hop < 4 && !kind.count(src) && alias.count(src); ++hop)
+                src = alias[src];
+            if (const auto it = kind.find(src); it != kind.end())
+                ++out[it->second - 1];
+        }
+        i += n;
+    }
+}
+
+// perf-frametime: writes to memory a program can make: [0] OpStore through a StorageBuffer, PhysicalStorageBuffer,
+// Uniform (BufferBlock-style) or Image pointer, [1] OpImageWrite, [2] atomics on any pointer but Workgroup / Function /
+// Private (image atomics through OpImageTexelPointer included). Pointer classes come from OpTypePointer /
+// OpTypeUntypedPointerKHR / OpTypeForwardPointer through each id's result type.
+static void mem_scan(const std::vector<uint32_t>& w, uint32_t out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    if (w.size() < 5)
+        return;
+    std::unordered_map<uint32_t, uint32_t> sc, type_of;
+    auto is_type_decl = [](uint32_t op) { return (op >= 19 && op <= 39) || op == 322 || op == 4417 || op == 5341; };
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            break;
+        if ((op == 32 || op == 4417) && n >= 3)
+            sc[w[i + 1]] = w[i + 2];
+        else if (op == 39 && n >= 3)
+            sc[w[i + 1]] = w[i + 2];
+        else if (!is_type_decl(op) && n >= 3)
+            type_of[w[i + 2]] = w[i + 1];
+        i += n;
+    }
+    auto cls = [&](uint32_t ptr) -> int64_t {
+        const auto t = type_of.find(ptr);
+        if (t == type_of.end())
+            return -1;
+        const auto c = sc.find(t->second);
+        return c == sc.end() ? -1 : int64_t(c->second);
+    };
+    auto memory = [](int64_t c) { return c == 12 || c == 5349 || c == 2 || c == 11; };
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            break;
+        if (op == 62 && n >= 3 && memory(cls(w[i + 1])))
+            ++out[0];
+        else if (op == 99)
+            ++out[1];
+        else if (op == 228 && n >= 2) { // OpAtomicStore: pointer first
+            const int64_t c = cls(w[i + 1]);
+            if (c != 4 && c != 7 && c != 6) ++out[2];
+        } else if (((op >= 229 && op <= 242) || op == 6035 || op == 5614 || op == 5615) && n >= 4) {
+            const int64_t c = cls(w[i + 3]);
+            if (c != 4 && c != 7 && c != 6) ++out[2];
+        }
+        i += n;
+    }
+}
 
 // Consume a single device's measured values, not assumptions about a GPU family.
 static bool read_probe(const std::string& path, xo::DeviceProfile& profile) {
@@ -246,7 +329,8 @@ int main(int argc, char** argv) {
     bool translate = true;
     std::unordered_set<uint64_t> overrides, only;
     bool have_overrides = false, have_only = false;
-    std::string desc_dir, dump_dir;
+    std::string desc_dir, dump_dir, qsm_out_path;
+    int qsm_mode = -1;
     auto read_hashes = [](const char* path, std::unordered_set<uint64_t>& into) {
         if (FILE* f = std::fopen(path, "r")) {
             char line[512];
@@ -276,6 +360,13 @@ int main(int argc, char** argv) {
             desc_dir = argv[++i];
         else if (a == "--dump" && i + 1 < argc)
             dump_dir = argv[++i];
+        else if (a == "--qsm-pair" && i + 2 < argc) {
+            const std::string m = argv[++i];
+            qsm_mode = m == "check" ? 0 : m == "separate" ? 1 : m == "pair" ? 2 : -1;
+            qsm_out_path = argv[++i];
+            if (qsm_mode < 0)
+                return 2;
+        }
         else if (a == "--override-list" && i + 1 < argc) {
             have_overrides = true;
             if (FILE* f = std::fopen(argv[++i], "r")) {
@@ -342,6 +433,11 @@ int main(int argc, char** argv) {
                  profile->name, jobs);
 
     std::vector<Row> rows(unique.size());
+    struct QsmRow {
+        bool pixel = false;
+        xo::QsmPairCheck c;
+    };
+    std::vector<QsmRow> qsm_rows(qsm_mode >= 0 ? unique.size() : 0);
     std::atomic<size_t> next{0}, done{0};
     auto work = [&] {
         spv_context ctx = spvContextCreate(SPV_ENV_VULKAN_1_4);
@@ -355,6 +451,14 @@ int main(int argc, char** argv) {
             const std::span<const uint8_t> c(item->bytes);
             r.payloads = xo::payload_count(c);
             r.fnv = fnv1a(c);
+            {
+                uint32_t candidates = 0, applied = 0;
+                xo::code_patch_counts(c, candidates, applied);
+                if (candidates)
+                    std::fprintf(stderr, "census: code patch candidate %016llx %s: %u of %u payloads patched%s\n",
+                                 static_cast<unsigned long long>(r.fnv), r.label.c_str(), applied, candidates,
+                                 applied < candidates ? " (NOT NAMED by a record: add one if it needs the fix)" : "");
+            }
             r.overridden = overrides.contains(r.fnv);
             if (!dump_dir.empty() && have_only && only.contains(r.fnv)) {
                 char name[32];
@@ -386,6 +490,8 @@ int main(int argc, char** argv) {
             } else {
                 r.result = "translated";
                 r.words = uint32_t(t.spirv.size());
+                utof_scan(t.spirv, r.utof);
+                mem_scan(t.spirv, r.memw);
                 if (!desc_dir.empty()) {
                     char name[32];
                     std::snprintf(name, sizeof name, "%016llx.desc", static_cast<unsigned long long>(r.fnv));
@@ -404,6 +510,10 @@ int main(int argc, char** argv) {
                     r.detail = clean(diag && diag->error ? diag->error : "validator failed");
                 }
                 spvDiagnosticDestroy(diag);
+            }
+            if (qsm_mode >= 0 && (!t.translated || std::strcmp(xo::stage_name(t.stage), "pixel") == 0)) {
+                qsm_rows[i].c = xo::qsm_pair_check(c, h, 0, *profile, qsm_mode, qsm_mode == 0, unsigned(i));
+                qsm_rows[i].pixel = qsm_rows[i].c.pixel;
             }
             // Payload 1 of a two-payload container (the plain vertex form), when asked: counted in its own fields.
             if (all_payloads && r.payloads > 1) {
@@ -428,14 +538,14 @@ int main(int argc, char** argv) {
     FILE* out = std::fopen(out_path.c_str(), "w");
     if (!out)
         return 1;
-    std::fprintf(out, "key\tfnv\toverride\tlabel\tpayloads\tpayload\tstage\tresult\treason\tvalid\tinstructions\twords\tms\tneeds\tdetail\n");
+    std::fprintf(out, "key\tfnv\toverride\tlabel\tpayloads\tpayload\tstage\tresult\treason\tvalid\tinstructions\twords\tms\tneeds\tdetail\tutof_bfe\tutof_sra\tutof_sconv\tmem_stores\tmem_image_writes\tmem_atomics\n");
     std::map<std::string, size_t> by_result, by_stage, by_reason;
     size_t valid = 0, invalid = 0;
     for (const Row& r : rows) {
-        std::fprintf(out, "%s\t%016llx\t%s\t%s\t%u\t%u\t%s\t%s\t%s\t%s\t%u\t%u\t%.2f\t%s\t%s\n", r.key.c_str(),
+        std::fprintf(out, "%s\t%016llx\t%s\t%s\t%u\t%u\t%s\t%s\t%s\t%s\t%u\t%u\t%.2f\t%s\t%s\t%u\t%u\t%u\t%u\t%u\t%u\n", r.key.c_str(),
                      (unsigned long long)r.fnv, r.overridden ? "yes" : "no", clean(r.label).c_str(), r.payloads, r.payload, r.stage.c_str(), r.result.c_str(),
                      r.reason.c_str(), r.valid.c_str(), r.instructions, r.words, r.ms, r.needs.c_str(),
-                     r.detail.c_str());
+                     r.detail.c_str(), r.utof[0], r.utof[1], r.utof[2], r.memw[0], r.memw[1], r.memw[2]);
         ++by_result[r.result];
         if (r.result == "translated")
             ++by_stage[r.stage];
@@ -468,6 +578,31 @@ int main(int argc, char** argv) {
                     "covering_refused=%zu covering_translated=%zu\n",
                     overrides.size(), overrides.size() - unmatched, unmatched, covered, covered_refused,
                     covered_translated);
+    }
+    if (qsm_mode >= 0) {
+        FILE* q = std::fopen(qsm_out_path.c_str(), "w");
+        size_t programs = 0, compared = 0, identical = 0;
+        double sep = 0, pair = 0;
+        if (q)
+            std::fprintf(q, "fnv\tcompared\tidentical\tseparate_us\tpair_us\tfirst_diff\n");
+        for (size_t i = 0; i < qsm_rows.size(); ++i) {
+            const QsmRow& qr = qsm_rows[i];
+            if (!qr.pixel)
+                continue;
+            ++programs;
+            compared += qr.c.compared;
+            identical += qr.c.identical;
+            sep += qr.c.separate_us;
+            pair += qr.c.pair_us;
+            if (q)
+                std::fprintf(q, "%016llx\t%u\t%u\t%.1f\t%.1f\t%s\n", (unsigned long long)rows[i].fnv, qr.c.compared,
+                             qr.c.identical, qr.c.separate_us, qr.c.pair_us, qr.c.first_diff.c_str());
+        }
+        if (q)
+            std::fclose(q);
+        std::printf("census: qsm-pair mode=%d pixel_programs=%zu compared=%zu identical=%zu different=%zu "
+                    "separate_s=%.1f pair_s=%.1f\n",
+                    qsm_mode, programs, compared, identical, compared - identical, sep / 1e6, pair / 1e6);
     }
     for (const auto& [s, n] : by_stage)
         std::printf("census: translated stage %s %zu\n", s.c_str(), n);

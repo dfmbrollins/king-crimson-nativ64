@@ -92,6 +92,43 @@ pub fn menu_text(text: &str) {
     unsafe { vkx_set_menu_text(text.as_ptr(), text.len() as u32) };
 }
 
+type PageOpen = fn(bool);
+type PageKey = fn(nativ64_gpu::wsi::KeyEvent) -> bool;
+static PAGE: std::sync::OnceLock<(PageOpen, PageKey)> = std::sync::OnceLock::new();
+
+unsafe extern "C" {
+    fn vkx_menu_host_page(
+        title: *const std::ffi::c_char,
+        open: extern "C" fn(i32),
+        key: extern "C" fn(u32, i32) -> i32,
+    ) -> i32;
+}
+
+extern "C" fn page_open(open: i32) {
+    if let Some((f, _)) = PAGE.get() {
+        f(open != 0);
+    }
+}
+
+extern "C" fn page_key(usage: u32, down: i32) -> i32 {
+    let Some((_, f)) = PAGE.get() else { return 0 };
+    let code = external::evdev_of_usage(usage);
+    i32::from(f(nativ64_gpu::wsi::KeyEvent::Key { code, down: down != 0 }))
+}
+
+/// A page of vkx's F10 settings menu that the host draws ([`menu_text`]) and drives
+/// (`vkx_menu_host_page`, vkx 0.47): `open` when the page is shown or left, `key` with each of
+/// its keys as nativ64's, returning whether the page is still open. False with an older vkx, a
+/// page set already, or a refusal.
+pub fn set_menu_page(title: &str, open: PageOpen, key: PageKey) -> bool {
+    if crate::abi_version().1 < 47 || PAGE.set((open, key)).is_err() {
+        return false;
+    }
+    let Ok(title) = std::ffi::CString::new(title) else { return false };
+    // SAFETY: vkx copies the title during the call; the callbacks are plain functions.
+    unsafe { vkx_menu_host_page(title.as_ptr(), page_open, page_key) == 0 }
+}
+
 /// vkx's `on_window_event`.
 pub(crate) unsafe extern "C" fn on_event(e: *const RawEvent) {
     // SAFETY: vkx passes a valid event for the call.
@@ -277,13 +314,13 @@ mod window_tests {
                 gameinput::keyboard_mouse().mouse_speed.0 > 0.0,
                 "relative motion turns the stick"
             );
-            push(K_KEY, true, 67, [0.; 2], [0.; 2]); // F10
+            push(K_KEY, true, 68, [0.; 2], [0.; 2]); // F11
             msgs(&mut b);
             assert!(
                 !gameinput::keyboard_mouse().mouse_captured,
-                "F10 lets the mouse go"
+                "F11 lets the mouse go"
             );
-            push(K_KEY, false, 67, [0.; 2], [0.; 2]);
+            push(K_KEY, false, 68, [0.; 2], [0.; 2]);
         }
         // nativ64's cursor rule (NATIV64_CURSOR unset: hidden over the game), outside the relative mode.
         msgs(&mut b);

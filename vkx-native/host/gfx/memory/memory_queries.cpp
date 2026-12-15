@@ -150,6 +150,9 @@ void GpuMemory::configure_live_budgets(uint64_t boot_pool_bytes, bool enable) {
         impl_->live_budget_controller.configure(boot_pool_bytes, enable);
         impl_->reported_squeezed_ns = 0;
         impl_->publish_live_budget_stats_locked();
+        impl_->logged_pool = 0;
+        if (boot_pool_bytes > 0)
+            impl_->log_pool_steer_locked("boot", 0, 0);
         if (enable && boot_pool_bytes > 0 && !impl_->unified_memory && impl_->device_local_heap != UINT32_MAX) {
             for (uint32_t t = 0; t < impl_->mem_props.memoryTypeCount; ++t) {
                 if (impl_->mem_props.memoryTypes[t].heapIndex == impl_->device_local_heap &&

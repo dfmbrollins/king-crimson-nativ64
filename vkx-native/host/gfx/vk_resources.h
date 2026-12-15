@@ -378,6 +378,11 @@ class Image final : public HostObject {
     uint64_t rt_pool_handoff_frame = UINT64_MAX;
     uint64_t rt_pool_peer_img_phases[4]{};
     uint64_t rt_pool_peer_buf_phases[4]{};
+    // perf-frametime gate 56 (GFX_RT_POOL_NO_SHARE + GFX_WAIT_AB): the alias metadata the sharing plan would have given
+    // this image, read by the hand-off rule in A/B phase A only (memory is bound from the no-share plan in both phases)
+    bool rt_legacy_valid = false, rt_legacy_overlaps_buffer = false, rt_legacy_img_bounded = true, rt_legacy_buf_bounded = true;
+    uint64_t rt_legacy_img_phases[4]{};
+    uint64_t rt_legacy_buf_phases[4]{};
     static constexpr uint32_t kWriterMaxQueues = 5;
     uint64_t last_handoff_q_serial[kWriterMaxQueues]{};
     uint64_t last_direct_use_q_serial[kWriterMaxQueues]{};

@@ -21,6 +21,7 @@
 
 mod speed;
 pub(crate) mod script;
+pub mod edit;
 
 use larp_gpu::overlay::perf::{VehicleSpeed, set_vehicle_speed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -416,7 +417,30 @@ pub fn tick() {
     if let (Some(req), Some(expected)) = (req, player) {
         run_pick(h, expected, req, clock);
     }
+    if let Some(expected) = player && let Some(dollars) = edit::take(generation) {
+        let result = match h.table.money.as_ref().filter(|_| money_usable(h)) {
+            None => edit::Taken::Unavailable,
+            Some(m) => {
+                let _guard = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: on the title thread, the image compared at `hooked`, its player.
+                match unsafe { give_money(h, m, generation, expected, dollars) } {
+                    Some(true) => edit::Taken::Given,
+                    Some(false) => edit::Taken::NoInventory,
+                    None => edit::Taken::WorldChanged,
+                }
+            }
+        };
+        edit::taken(result);
+    }
 }
+
+/// The money items passed the check at [`hooked`]: the money path is this build's.
+fn money_usable(h: &Hooked) -> bool {
+    ITEMS.iter().zip(&h.usable).any(|(item, ok)| matches!(item.action, Action::Money(_)) && ok.is_ok())
+}
+
+/// Whether the launcher's cash edit can raise the balance in this process.
+pub(crate) fn edit_money_usable() -> bool { HOOKED.get().is_some_and(money_usable) }
 
 fn run_pick(h: &Hooked, expected: Player, req: Request, clock: impl FnOnce() -> (i32, i32, i32)) {
     let i = req.item;

@@ -16,6 +16,9 @@ mod gicadence;
 mod water;
 mod framerate;
 mod titlefixes;
+mod at_pool;
+mod hdr_hold;
+mod save_keys;
 pub(crate) mod ultrawide;
 mod mousehook;
 mod menuhook;
@@ -61,6 +64,7 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
         skipped("map_input", &why);
         skipped("prompts", &why);
         if nativ64::gameinput::pad_effects::requested() { skipped("pad-effects", &why); }
+        if nativ64::gameinput::haptics::requested() { skipped("pad-haptics", &why); }
         return;
     }
     let series_s = matches!(nativ64::console::current(), nativ64::console::Model::SeriesS);
@@ -193,12 +197,15 @@ fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Opti
         hle::cheats::switch_on();
         cheats(hash, base, cheat_digest);
         done("cheats", Ok("cheats on (NATIV64_CHEATS=1): the Cheats page is in the F10 menu"), QUIET);
-    } else if weather_requested() {
-        // The script tick a start weather needs, without the Cheats page.
+    } else if weather_requested() || edit_requested() {
+        // The script tick a start weather or a save edit needs, without the Cheats page.
         cheats(hash, base, cheat_digest);
-        let result = if hle::cheats::script::weather_available() { Ok("start weather armed (NATIV64_WEATHER)") }
-                     else { Err("script tick or weather handlers unavailable".into()) };
-        done("weather", result, QUIET);
+        if weather_requested() {
+            let result = if hle::cheats::script::weather_available() { Ok("start weather armed (NATIV64_WEATHER)") }
+                         else { Err("script tick or weather handlers unavailable".into()) };
+            done("weather", result, QUIET);
+        }
+        if edit_requested() { done("save-edit", edit_armed(), QUIET); }
     } else {
         skipped("cheats", "cheats off (NATIV64_CHEATS is not 1): no Cheats page, the title's code unchanged");
     }
@@ -246,6 +253,20 @@ fn prompt_style() -> Option<larp_game::prompts::Style> {
     match std::env::var("LARP_PROMPTS").as_deref() {
         Ok("keys") => Some(Style::KeyCaps),
         Ok("playstation") => Some(Style::PlayStation),
+        // PlayStation prompts when a PlayStation pad is connected at start, stock otherwise.
+        // Read once: the prompts do not follow a pad plugged in later.
+        Ok("auto") => {
+            static AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let sony = *AUTO.get_or_init(|| {
+                let sony = nativ64::gameinput::playstation::present();
+                eprintln!(
+                    "nativ64-larp: button prompts auto: {}",
+                    if sony { "a PlayStation pad is connected, PlayStation prompts" } else { "no PlayStation pad, stock prompts" }
+                );
+                sony
+            });
+            sony.then_some(Style::PlayStation)
+        }
         _ => None,
     }
 }
@@ -264,13 +285,27 @@ fn vkx_mouse_requested() -> bool {
 }
 
 pub(crate) fn input_requested() -> bool {
-    vkx_mouse_requested() || prompt_style().is_some() || nativ64::gameinput::pad_effects::requested() || cheats_on()
+    vkx_mouse_requested() || prompt_style().is_some() || nativ64::gameinput::pad_effects::requested()
+        || nativ64::gameinput::haptics::requested() || cheats_on()
 }
 
-/// Whether the vkx provider has any of the shared sets to place: input, the game bug fixes or
-/// a start weather.
+/// Whether the vkx provider has any of the shared sets to place: input, the game bug fixes,
+/// a start weather, the grown atMemoryPool or the HDR calibration hold (both on by default), or
+/// the launcher's one-run save key capture.
 pub(crate) fn vkx_sets_requested() -> bool {
-    input_requested() || titlefixes::requested() || weather_requested()
+    input_requested() || titlefixes::requested() || weather_requested() || edit_requested() || at_pool::requested()
+        || hdr_hold::requested() || save_keys::requested()
+}
+
+/// `NATIV64_EDIT_CASH` asks for a one-shot cash edit (the launcher's Saves page, Edit in game).
+pub fn edit_requested() -> bool {
+    hle::cheats::edit::requested()
+}
+
+/// Whether the hooks a save edit needs are in place.
+fn edit_armed() -> Result<&'static str, String> {
+    if hle::cheats::edit_money_usable() { Ok("cash edit armed (NATIV64_EDIT_CASH), once after a save has loaded") }
+    else { Err("the money path or the script tick is unavailable".into()) }
 }
 
 /// `NATIV64_WEATHER` names a weather to start each world with (empty or `live`: none). A value
@@ -295,10 +330,19 @@ pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, revie
             for name in ["mousehook", "menu_focus", "map_input"] { skipped(name, &why); }
         }
         if nativ64::gameinput::pad_effects::requested() { skipped("pad-effects", &why); }
+        if nativ64::gameinput::haptics::requested() { skipped("pad-haptics", &why); }
         if titlefixes::requested() { eprintln!("nativ64-larp: title fixes not placed ({why})"); }
         if weather_requested() { skipped("weather", &why); }
+        if edit_requested() { skipped("save-edit", &why); }
+        if at_pool::requested() { skipped("at-pool", &why); }
+        if hdr_hold::requested() { skipped("hdr-hold", &why); }
+        if save_keys::requested() { skipped("save-keys", &why); eprintln!("nativ64-larp: save keys: not captured: {why}"); }
         skipped("prompts", &why);
         return;
+    }
+    match at_pool::install(p, reviewed) {
+        Ok(n) => eprintln!("nativ64-larp: at-pool: the game's memory pool has {n} entries (the game's own: 20000)"),
+        Err(why) => eprintln!("nativ64-larp: at-pool: kept at the game's size ({why})"),
     }
     pad_effects(p, reviewed);
     match titlefixes::install(p, reviewed) {
@@ -310,15 +354,30 @@ pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, revie
     // Gate on the bytes actually mapped, not a path or just the PE headers.
     let cheats = cheats_on();
     let weather = weather_requested();
-    let digest = if (cheats || weather) && reviewed { p.source().and_then(source_sha256) } else { None };
+    let edit = edit_requested();
+    let digest = if (cheats || weather || edit) && reviewed { p.source().and_then(source_sha256) } else { None };
     loader::with_patcher(p, || {
+        if hdr_hold::requested() {
+            if reviewed { done("hdr-hold", hdr_hold::install(base), QUIET); }
+            else { skipped("hdr-hold", "source PE SHA-256 does not match 1.0.2.1"); }
+        }
+        if save_keys::requested() {
+            if reviewed {
+                let outcome = save_keys::install(base);
+                if let Err(why) = &outcome { eprintln!("nativ64-larp: save keys: not captured: {why}"); }
+                done("save-keys", outcome, QUIET);
+            } else {
+                skipped("save-keys", "source PE SHA-256 does not match 1.0.2.1");
+                eprintln!("nativ64-larp: save keys: not captured: this is not the reviewed game build");
+            }
+        }
         if mouse { install_mouse(base, reviewed, mouse); }
         install_prompts(base, reviewed);
-        if cheats || weather {
+        if cheats || weather || edit {
             if let Some(hash) = digest.filter(|d| *d == REVIEWED_SHA256) {
                 hooks::vkx_cheats(table_key(), base, hash, cheats);
                 if cheats {
-                    let result = if hle::cheats::active() { Ok("single-player cheats on (F8)") }
+                    let result = if hle::cheats::active() { Ok("single-player cheats on (the settings menu's Cheats page)") }
                                  else { Err("session or reader hook unavailable".into()) };
                     done("cheats", result, QUIET);
                 }
@@ -329,24 +388,37 @@ pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, revie
                 } else if weather && !hle::cheats::script::weather_available() {
                     eprintln!("nativ64-larp: start weather not armed: script tick or weather handlers unavailable");
                 }
+                if edit { done("save-edit", edit_armed(), QUIET); }
             } else {
                 if cheats { skipped("cheats", "source SHA-256 mismatch"); }
                 if weather { skipped("weather", "source SHA-256 mismatch"); }
+                if edit { skipped("save-edit", "source SHA-256 mismatch"); }
             }
         }
     });
 }
 
 /// The title's trigger effects and light bar to a DualSense ([`nativ64::gameinput::pad_effects`]).
+/// And a wired DualSense's haptics and speaker ([`nativ64::gameinput::haptics`]).
 fn pad_effects(p: &mut Patcher, range_source_matches: bool) {
-    if !nativ64::gameinput::pad_effects::requested() { return; }
+    let effects = nativ64::gameinput::pad_effects::requested();
+    let haptics = nativ64::gameinput::haptics::requested();
     if !range_source_matches {
-        skipped("pad-effects", "source PE SHA-256 does not match 1.0.2.1");
+        if effects { skipped("pad-effects", "source PE SHA-256 does not match 1.0.2.1"); }
+        if haptics { skipped("pad-haptics", "source PE SHA-256 does not match 1.0.2.1"); }
         return;
     }
-    match nativ64::gameinput::pad_effects::place(p) {
-        Ok(what) => eprintln!("nativ64-larp: hook set pad-effects: {what}"),
-        Err(why) => skipped("pad-effects", &why),
+    if effects {
+        match nativ64::gameinput::pad_effects::place(p) {
+            Ok(what) => eprintln!("nativ64-larp: hook set pad-effects: {what}"),
+            Err(why) => skipped("pad-effects", &why),
+        }
+    }
+    if haptics {
+        match nativ64::gameinput::haptics::place(p) {
+            Ok(what) => eprintln!("nativ64-larp: hook set pad-haptics: {what}"),
+            Err(why) => skipped("pad-haptics", &why),
+        }
     }
 }
 

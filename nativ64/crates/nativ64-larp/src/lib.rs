@@ -160,7 +160,7 @@ pub fn provider(source_pe: &[u8], check_only: bool) -> Provider {
             None => eprintln!("nativ64-larp: title TLS template byte 8: no TLS directory in the image"),
         }
         let check = glue::check_build(patcher);
-        let cheat_digest = if check.is_ok() && (hooks::cheats_on() || hooks::weather_requested()) {
+        let cheat_digest = if check.is_ok() && (hooks::cheats_on() || hooks::weather_requested() || hooks::edit_requested()) {
             patcher.source().and_then(hooks::source_sha256)
         } else { None };
         hooks::install(patcher, check, range_source_matches, cheat_digest, check_only);

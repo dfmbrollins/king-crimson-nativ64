@@ -66,7 +66,7 @@ struct DisplayConfig {
     HdrMode hdr_mode = HdrMode::Auto;
     float hdr_max_nits = 0.0f;         // 0: auto from display/Wayland color management (fallback 1000 nits)
     float hdr_paper_white_nits = 0.0f; // 0: auto from display SDR white level (fallback 203 nits)
-    bool fullscreen = false;           // Start directly in borderless fullscreen (F11 / Alt+Enter still toggles)
+    bool fullscreen = false;           // Start directly in borderless fullscreen (Alt+Enter still toggles)
     // NVIDIA Reflex (VK_NV_low_latency2): default ON (inactive when headless or when VK_NV_low_latency2 is absent).
     LowLatencyMode low_latency = LowLatencyMode::On;
     // Blackwell hardware Flip Metering (VK_NV_present_metering) for DLSS 4 Multi-Frame Generation bursts; opt-in until

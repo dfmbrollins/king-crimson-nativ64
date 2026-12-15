@@ -1,5 +1,6 @@
 #include "diag/diag.h"
 #include "diag/game_phases.h"
+#include "gfx/vk_census.h"
 #include "gfx/program_ids.h"
 #include <cinttypes>
 #include <fcntl.h>
@@ -1377,6 +1378,8 @@ void VkDeviceContext::retire_queue_batch(uint32_t q, uint64_t vk_serial) {
                 write_profile_ops(*rec, q, r.vk_serial, r.exec_ticket);
             if (__builtin_expect(rec->capture != nullptr, 0))
                 frame_capture_.finish_recording(*rec, q, r.vk_serial);
+            if (__builtin_expect(rec->census != nullptr, 0)) // perf-frametime gate 67
+                census::finish(rec->census, q, r.vk_serial, r.exec_ticket);
             if (__builtin_expect(rec->readback_inflight.load(std::memory_order_relaxed) != 0, 0)) {
                 rec->readback_inflight.fetch_sub(1, std::memory_order_release);
                 readback_retired = true;

@@ -651,6 +651,22 @@ uint64_t GpuMemory::Impl::filled_run_locked_timed(uint64_t va, uint64_t max_byte
 
 // ---------------------------------------------------------------- GpuMemory::Impl budget, reader, & reclaim helpers
 
+void GpuMemory::Impl::log_pool_steer_locked(const char* cause, uint64_t driver_usage, uint64_t driver_budget) {
+    const DynamicBudgetStats st = live_budget_controller.stats();
+    const uint64_t now = card.clock_now_ns();
+    if (!pool_log_due(logged_pool, logged_pool_ns, st.current_pool_bytes, now))
+        return;
+    logged_pool = st.current_pool_bytes;
+    logged_pool_ns = now;
+    auto mib = [](uint64_t b) { return static_cast<unsigned long long>(b >> 20); };
+    // Rate-limited above (pool_log_due), so every due line is written.
+    DIAG_ALWAYS(memory_pool_steer,
+                "cause=%s pool_mib=%llu boot_mib=%llu min_mib=%llu driver_usage_mib=%llu driver_budget_mib=%llu "
+                "card_mib=%llu",
+                cause, mib(st.current_pool_bytes), mib(st.boot_pool_bytes), mib(st.min_pool_bytes), mib(driver_usage),
+                mib(driver_budget), mib(card.card_bytes()));
+}
+
 void GpuMemory::Impl::publish_live_budget_stats_locked() {
     host::os::CheckedLockGuard lk(live_budget_mu);
     live_budget_snapshot = live_budget_controller.stats();

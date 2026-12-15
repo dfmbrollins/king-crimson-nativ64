@@ -59,7 +59,9 @@ def inspect(paths, env, protected, confirmed=None):
     state = (xdg if xdg.is_absolute() else Path(env.get('HOME', '/tmp')) / '.local/state') / 'nativ64-launcher'
     if state.resolve() != paths.state.resolve():
         raise PrepareError('The extra variables redirect the runner outside the launcher state folder.')
-    dirs = ['shaders', 'pipelines', *(Path(driver_cache(paths.state, card)[0][1]).name for card in ('amd', 'nvidia'))]
+    drivers = [Path(driver_cache(paths.state, card)[0][1]).name for card in ('amd', 'nvidia')]
+    custom = paths.folders.get('drivers')  # Maintenance > Folders: the drivers' caches elsewhere
+    dirs = ['shaders', 'pipelines', *([] if custom else drivers)]
     files = ['prepare-files.txt', 'prepare-failed.txt', 'prepare-card.txt', 'prepare-stamp.txt']
     pipeline = cache / 'vkd3d'
     vkd3d = Path(env.get('VKD3D_SHADER_CACHE_PATH', str(pipeline))) == pipeline
@@ -92,6 +94,12 @@ def inspect(paths, env, protected, confirmed=None):
             except BlockingIOError as e:
                 raise PrepareError('Another prepare holds prepare.lock; wait until it finishes.') from e
         targets = [(fd, n, n, True) for n in dirs] + [(fd, n, n, False) for n in files]
+        if custom is not None and os.path.lexists(custom):
+            cf = stack.enter_context(fs.directory(custom))
+            listing = os.listdir(cf)
+            for name in drivers:
+                if name in listing:
+                    targets.append((cf, name, 'driver-caches/' + name, True))
         if vkd3d and 'vkd3d' in os.listdir(fd):
             vp = stack.enter_context(fs.opened('vkd3d', fs.DIR, fd))
             if fs.mount_id(vp) != mount:
@@ -102,11 +110,11 @@ def inspect(paths, env, protected, confirmed=None):
         found = []
         present = []
         for parent, name, relative, directory in targets:
-            path = cache.resolve() / relative
+            path = (custom.resolve() / name) if relative.startswith('driver-caches/') else cache.resolve() / relative
             if any(path.is_relative_to(p) or p.is_relative_to(path) for p in reserved):
                 raise PrepareError(f'{relative} overlaps a protected folder; cache not cleared.')
             if name in os.listdir(parent):
-                size = _walk(parent, name, mount, False, directory=directory)
+                size = _walk(parent, name, fs.mount_id(parent), False, directory=directory)
                 found.append((relative, size))
                 present.append((parent, name, directory))
         inventory = Inventory(tuple(found))
@@ -114,7 +122,7 @@ def inspect(paths, env, protected, confirmed=None):
             if confirmed != inventory:
                 raise PrepareError('The shader cache changed. Check its size and try again.')
             for parent, name, directory in present:
-                _walk(parent, name, mount, True, directory=directory)
+                _walk(parent, name, fs.mount_id(parent), True, directory=directory)
         return inventory
 
 
@@ -153,7 +161,9 @@ def inspect_vkx(paths, store, protected, confirmed=None):
             raise PrepareError('The pipeline cache overlaps a protected folder; cache not cleared.')
         groups.append((store, 'vkx-pipelines', 'pipelines.bin.lock', None))
     drivers = [Path(driver_cache(paths.state, card)[0][1]).name for card in ('amd', 'nvidia')]
-    groups.append((paths.state / 'larp-cache', 'larp-cache', 'prepare.lock', drivers))
+    custom = paths.folders.get('drivers')  # Maintenance > Folders: the drivers' caches elsewhere
+    groups.append((custom or paths.state / 'larp-cache', 'driver-caches' if custom else 'larp-cache',
+                   'prepare.lock', drivers))
     with ExitStack() as stack:
         found, present = [], []
         for folder, label, lock, names in groups:

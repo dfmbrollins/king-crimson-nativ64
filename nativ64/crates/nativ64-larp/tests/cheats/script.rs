@@ -403,3 +403,42 @@ const EDITED: &str = "next=10\n9=1,2,-45.50\n";
 fn save_preserves_a_valid_external_edit() { bookmark_conflict(false, EDITED); }
 #[test]
 fn delete_preserves_a_valid_external_edit() { bookmark_conflict(true, EDITED); }
+
+#[test]
+fn the_launchers_cash_edit_raises_once_through_the_money_path_and_checks_each_step() {
+    use nativ64_larp::hle::cheats::edit;
+    let _l = lock(); elect();
+    CASH_STAGE.store(0, SeqCst); QUANTITY.store(1_000, SeqCst);
+    let adds = || unsafe { cell::<u32>(ADDS).read_volatile() };
+    let (before, mut seen) = (adds(), adds());
+    let mut counts = Vec::new();
+    edit::arm(Some(12_000_500));
+    for _ in 0..edit::SETTLE + 4 * (edit::RECHECK + 4) {
+        next_frame(); frame();
+        if adds() != seen {
+            // The fake inventory keeps what the money path gave.
+            let [_, count] = unsafe { cell::<[u32; 2]>(ITEM_SEEN).read_volatile() };
+            counts.push(f32::from_bits(count) as u32);
+            QUANTITY.fetch_add(f32::from_bits(count) as u32, SeqCst);
+            seen = adds();
+        }
+    }
+    assert!(edit::finished());
+    assert_eq!(counts, [edit::CHUNK, 1_999_500]);
+    assert_eq!(adds(), before + 2);
+    assert_eq!(QUANTITY.load(SeqCst), 12_000_500);
+    // A balance the money path did not produce stops the edit before the next step.
+    edit::arm(Some(30_000_000));
+    QUANTITY.store(0, SeqCst);
+    let before = adds();
+    for _ in 0..edit::SETTLE + 4 * (edit::RECHECK + 4) { next_frame(); frame(); }
+    assert!(edit::finished());
+    assert_eq!(adds(), before + 1, "one step, then the reading did not match");
+    // Lower than the balance: nothing given.
+    edit::arm(Some(5)); QUANTITY.store(10, SeqCst);
+    let before = adds();
+    for _ in 0..edit::SETTLE + 10 { next_frame(); frame(); }
+    assert!(edit::finished());
+    assert_eq!(adds(), before);
+    edit::arm(None);
+}

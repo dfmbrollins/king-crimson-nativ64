@@ -22,6 +22,8 @@ KEY = re.compile(r"^[A-Z0-9_]+$")
 # The engines a run can use: larp (Direct3D 12 over vkd3d-proton) and vkx.
 ENGINES = ("larp", "vkx")
 ENGINE_LABELS = {"larp": "larp", "vkx": "vkx"}
+# The Play page picker: larp is kept but no longer developed.
+ENGINE_PICKER_LABELS = {"larp": "larp (legacy)", "vkx": "vkx"}
 
 
 @dataclass
@@ -67,10 +69,19 @@ class Switch:
 
 
 @dataclass
+class IngamePage:
+    """A page of vkx's in-game settings menu (F10): switches.toml's `ingame_page`."""
+    id: str
+    label: str
+    switches: list[Switch]
+
+
+@dataclass
 class Table:
     groups: list[tuple[str, str]]
     switches: list[Switch]
     pages: list[tuple[str, str]] = field(default_factory=list)
+    ingame_pages: list[IngamePage] = field(default_factory=list)
 
     def by_id(self, sid: str) -> Switch:
         for s in self.switches:
@@ -117,7 +128,48 @@ def load_table(path: Path = TABLE) -> Table:
     ids = [s.id for s in switches]
     if len(ids) != len(set(ids)):
         raise ValueError("two switches share an id")
-    return Table(groups, switches, pages)
+    table = Table(groups, switches, pages)
+    table.ingame_pages = _ingame_pages(table, data.get("ingame_page", []))
+    return table
+
+
+def _ingame_pages(table: Table, entries: list[dict]) -> list[IngamePage]:
+    """The in-game menu's pages: each `rows` switch by its variable, then every vkx switch of its `sections`
+    in the table's order. A row is a vkx switch the environment sets; none is on two pages."""
+    pages, seen = [], set()
+    for e in entries:
+        picked = []
+        for var in e.get("rows", []):
+            sw = table.by_var(var)
+            if sw is None:
+                raise ValueError(f"in-game page {e['id']}: no switch {var}")
+            picked.append(sw)
+        sections = set(e.get("sections", []))
+        picked += [sw for sw in table.switches if sw.section in sections and sw.applies("vkx") and sw not in picked]
+        for sw in picked:
+            if not sw.applies("vkx") or sw.apply != "env" or not sw.var:
+                raise ValueError(f"in-game page {e['id']}: {sw.id} is not a vkx variable")
+            if sw.var in seen:
+                raise ValueError(f"in-game page {e['id']}: {sw.var} is on two pages")
+            seen.add(sw.var)
+        pages.append(IngamePage(e["id"], e["label"], picked))
+    return pages
+
+
+def _cell(text: str) -> str:
+    return " ".join(str(text).replace("\t", " ").splitlines())
+
+
+def ingame_menu(table: Table, values: dict[str, str]) -> str:
+    """The run's in-game menu description (NATIV64_INGAME_MENU, vkx's settings_menu.h): tab-separated `page`,
+    `row` (with the value the run starts with: `values`', else the switch's default) and `choice` lines."""
+    lines = ["# The in-game settings menu of this run (F10), written by the launcher from its switches"]
+    for page in table.ingame_pages:
+        lines.append(f"page\t{_cell(page.id)}\t{_cell(page.label)}")
+        for sw in page.switches:
+            lines.append(f"row\t{sw.var}\t{_cell(sw.label)}\t{_cell(values.get(sw.var, sw.default))}")
+            lines += [f"choice\t{_cell(c.value)}\t{_cell(c.label)}" for c in sw.choices]
+    return "\n".join(lines) + "\n"
 
 
 # Only these retired spellings had a reader in the larp runner. Never
@@ -203,12 +255,54 @@ class OwnSettings:
             self.loaded_profiles.pop(self.engine, None)
 
 
+# The settings vkx's in-game menu (F10) can change: the switches of switches.toml's in-game pages. It writes them to
+# ingame.conf beside settings.json, and the launcher writes them there too, so whichever changed last wins at the
+# launcher's next start.
+_INGAME = {sw.var: sw for page in load_table().ingame_pages for sw in page.switches}
+INGAME_KEYS = tuple(_INGAME)
+
+
+def _ingame_value(key: str, value: str) -> bool:
+    """Whether `value`, from ingame.conf, is a value the switch of `key` accepts."""
+    sw = _INGAME.get(key)
+    return sw is not None and "\n" not in value and (sw.free or sw.choice_for(value) is not None)
+
+
+def _ingame(path: Path) -> Path:
+    return path.parent / "ingame.conf"
+
+
+def _read_ingame(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        for line in _ingame(path).read_text(encoding="utf-8").splitlines():
+            if line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if _ingame_value(k.strip(), v.strip()):
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def _write_ingame(path: Path, values: dict[str, str]) -> None:
+    lines = ["# The in-game menu's settings (F10); the launcher keeps them in step"]
+    lines += [f"{k}={values.get(k, '')}" for k in INGAME_KEYS if k in values]
+    _atomic_write(_ingame(path), "\n".join(lines) + "\n")
+
+
 def read_own(path: Path) -> OwnSettings:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         return OwnSettings()
     values = {str(k): str(v) for k, v in dict(data.get("values", {})).items()}
+    try:  # the in-game menu's choices, when it wrote them after the launcher last saved
+        if _ingame(path).stat().st_mtime > path.stat().st_mtime:
+            values.update(_read_ingame(path))
+    except OSError:
+        pass
     ui = data.get("ui", {})
     loaded = {str(k): str(v) for k, v in dict(data.get("loaded_profiles", {})).items() if k in ENGINES and v}
     # Before the engines (one list): the loaded profile was larp's.
@@ -234,6 +328,7 @@ def write_own(path: Path, own: OwnSettings) -> None:
     if own.ui:
         data["ui"] = own.ui
     _atomic_write(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+    _write_ingame(path, own.values)
 
 
 class Store:

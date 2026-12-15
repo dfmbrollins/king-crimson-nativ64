@@ -1,6 +1,6 @@
 # nativ64 for Linux
 
-**Version 1.6.1** runs an Xbox Series title directly on Linux. You supply the unpacked
+**Version 1.7.0** runs an Xbox Series title directly on Linux. You supply the unpacked
 game files. You don't need Wine, Proton, a VM or a source build.
 
 **vkx is the default renderer on AMD Radeon and NVIDIA GeForce**. The launcher
@@ -20,7 +20,7 @@ We recommend 16 GB of VRAM and 32 GB of system RAM.
   line works without PySide6.
 
 If the window won't open, run `./run.sh --self-check` from the unpacked folder. With the
-AppImage, use `./nativ64-linux-1.6.1-x86_64.AppImage --self-check` instead. This checks
+AppImage, use `./nativ64-linux-1.7.0-x86_64.AppImage --self-check` instead. This checks
 dependencies and lists detected graphics cards without reading game files.
 
 ## Quick start

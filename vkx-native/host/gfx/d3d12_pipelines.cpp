@@ -781,9 +781,13 @@ PipelineDrawInfo pipeline_draw_info(const void* com_pso) {
             !e.has_ps || !diag.shader_is_overridden(ps_hash) || diag.shader_has_batched_override(ps_hash);
         batched_ms_eligible = ms_ok && ps_ok;
     }
-    return {e.pipeline,    e.topology_type, e.root_key,      e.vertex_bindings,    e.mesh,       e.blend_mask,
-            e.depth_reads, e.depth_writes,  e.alias_rw_mask, e.static_sample_mask, &e.dyn_state, &e.fo_dyn_state,
-            uses_rt,       is_native,       e.has_ps,        batched_ms_eligible};
+    PipelineDrawInfo info{e.pipeline,      e.topology_type, e.root_key,      e.vertex_bindings,
+                          e.mesh,          e.blend_mask,    e.depth_reads,   e.depth_writes,
+                          e.alias_rw_mask, e.static_sample_mask, &e.dyn_state, &e.fo_dyn_state,
+                          uses_rt,         is_native,       e.has_ps,        batched_ms_eligible};
+    if (__builtin_expect(e.split_ready.load(std::memory_order_acquire), 0))
+        info.split = e.split_twin.get();
+    return info;
 }
 uint32_t pipeline_vertex_bindings(const void* com_pso) {
     const auto* p = static_cast<const XsPipelineState*>(com_pso);

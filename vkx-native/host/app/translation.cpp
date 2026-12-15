@@ -5,6 +5,7 @@
 
 #include "translation.h"
 #include "translation_internal.h"
+#include "translation_kill_fences.h"
 
 #include "build_stamp.h"
 #include "rt_local_shadows_resolve.h"
@@ -45,6 +46,24 @@ std::set<uint64_t> g_pass_over;
 TranslatorConfig g_cfg; // register_translation_provider's; what provide() translates with
 
 gfx::ShaderOverrides g_overrides = gfx::load_builtin_shader_overrides();
+// perf-frametime gate 67 (5B): the native pack pixel shaders (GFX_NATIVE_PS_DIR), for translations with native_ps
+const gfx::ShaderOverrides& native_ps_overrides() {
+    static const gfx::ShaderOverrides set = [] {
+        const char* d = std::getenv("GFX_NATIVE_PS_DIR");
+        return d && *d ? gfx::load_shader_overrides(d, true) : gfx::ShaderOverrides{};
+    }();
+    return set;
+}
+// The override for `hash` under these facts: a native_ps translation looks in the native pixel set first.
+const gfx::ShaderOverride* override_for(uint64_t hash, const gfx::TranslationFacts& f) {
+    if (f.native_ps) {
+        const auto& n = native_ps_overrides();
+        if (const auto it = n.stages.find(hash); it != n.stages.end())
+            return &it->second;
+    }
+    const auto it = g_overrides.stages.find(hash);
+    return it == g_overrides.stages.end() ? nullptr : &it->second;
+}
 uint64_t provider_version(uint64_t external_ov);
 uint64_t g_base_provider_version = provider_version(0);
 uint64_t g_provider_version = g_base_provider_version;
@@ -182,6 +201,8 @@ void build_xlat_input(uint64_t hash, const void* bytes, uint64_t size, const gfx
     // Keep the legacy BDA layout for stock translations. Native heap bindings come from the override ABI.
     in.native_buffer_caps.max_push_data_size = ctx.native_buffer_caps.max_push_data_size;
     in.caps.no_flat_break_scopes = ctx.no_flat_break_scopes;
+    // Safe Vulkan Paths (RTX 30/40): the ped skinning programs without the GVN kill fences (translation_kill_fences.h).
+    in.caps.no_state_kill_fences = ctx.no_flat_break_scopes && kill_fences_exempt(hash);
     in.quad_sample_mask = ctx.quad_sample_mask;
     in.prune_outputs = ctx.prune_outputs;
     in.live_outputs.bits[0] = ctx.live_outputs.bits[0];
@@ -192,6 +213,7 @@ void build_xlat_input(uint64_t hash, const void* bytes, uint64_t size, const gfx
     in.caps.vulkan_memory_model = ctx.vulkan_memory_model;
     in.caps.compute_shader_derivatives = ctx.compute_shader_derivatives;
     in.batched_compute_dispatch = ctx.batched_compute_dispatch;
+    in.mesh_split = ctx.mesh_split;
     if (!ctx.root_image_classes.empty()) {
         s.image_classes.reserve(ctx.root_image_classes.size());
         for (const gfx::ImageClassFact& f : ctx.root_image_classes)
@@ -326,6 +348,7 @@ bool finish_program_translation(uint64_t hash, const gfx::TranslationContext& ct
         out.workgroup[i] = d.workgroup[i];
     }
     out.full_subgroups = d.full_subgroups;
+    out.split_record_words = d.split_record_words;
     out.required_subgroup_size = d.required_subgroup_size;
     out.needs_uniform_control_flow = (d.extensions & xlat::ext_subgroup_uniform_control_flow) != 0;
     out.needs_image_int64_atomics = (d.extensions & xlat::ext_image_int64_atomics) != 0;
@@ -420,8 +443,8 @@ bool populate_program_translation(uint64_t hash, const gfx::TranslationContext& 
     out.spirv = std::move(o.spirv);
     AppliedOverride ov;
     if (allow_overrides) {
-        if (const auto it = g_overrides.stages.find(hash); it != g_overrides.stages.end()) {
-            const gfx::ShaderOverride& entry = it->second;
+        if (const gfx::ShaderOverride* ovp = override_for(hash, ctx)) { // gate 67 (5B): native_ps first
+            const gfx::ShaderOverride& entry = *ovp;
             const bool batched = ctx.batched_compute_dispatch;
             const std::string& ov_path = batched ? entry.batched_path : entry.path;
             const std::string& ov_err = batched ? entry.batched_error : entry.error;
@@ -493,10 +516,10 @@ bool translate_lifted_override(uint64_t hash, const void* bytes, uint64_t size, 
                                gfx::ProgramTranslation& out, std::vector<xlat::LiteralSampler>& out_samplers, bool& ok,
                                bool& allow_fallback_override) {
     allow_fallback_override = true;
-    const auto it = g_overrides.stages.find(hash);
-    if (it == g_overrides.stages.end())
+    const gfx::ShaderOverride* ovp = override_for(hash, ctx); // gate 67 (5B): native_ps first
+    if (!ovp)
         return false;
-    const gfx::ShaderOverride& entry = it->second;
+    const gfx::ShaderOverride& entry = *ovp;
     const bool batched = ctx.batched_compute_dispatch;
     if (!(batched ? entry.batched_digest : entry.digest))
         return false;
@@ -602,17 +625,15 @@ ProvideCacheKey make_provide_cache_key(uint64_t hash, uint64_t size, const gfx::
         key_facts.xlat_fast_math = g_cfg.xlat_fast_math;
     uint64_t digest = 0;
     if (!ctx.ignore_overrides) {
-        const auto ov = g_overrides.stages.find(hash);
-        if (ov != g_overrides.stages.end()) {
+        if (const gfx::ShaderOverride* ov = override_for(hash, ctx)) { // gate 67 (5B): native_ps first
             if (ctx.batched_compute_dispatch) {
                 // Distinguish an overridden stage missing `.batched.spv` from an un-overridden stage (digest=0) so the
                 // cache never serves a stale stock batched translation across provider reloads.
-                digest =
-                    ov->second.batched_digest ? ov->second.batched_digest : (ov->second.digest ^ 0x4e4f424154434831ull);
+                digest = ov->batched_digest ? ov->batched_digest : (ov->digest ^ 0x4e4f424154434831ull);
                 if (!digest)
                     digest = 1;
             } else {
-                digest = ov->second.digest;
+                digest = ov->digest;
             }
         }
     }
@@ -636,6 +657,69 @@ bool bind_cached_samplers(uint64_t hash, const std::vector<xlat::LiteralSampler>
 }
 
 // One translator per thread (the library's rule: no shared state, no lock); several threads create pipelines at once.
+xlat::Translator& thread_translator() {
+    thread_local xlat::Translator tr;
+    return tr;
+}
+
+namespace {
+bool same_xlat_output(bool ok_a, const xlat::Output& a, bool ok_b, const xlat::Output& b) {
+    return ok_a == ok_b && a.spirv == b.spirv && a.key[0] == b.key[0] && a.key[1] == b.key[1] &&
+           a.instructions == b.instructions && a.refusal.reason == b.refusal.reason &&
+           a.refusal.offset == b.refusal.offset && a.refusal.text == b.refusal.text &&
+           a.refusal.detail == b.refusal.detail && a.desc == b.desc;
+}
+bool qsm_pair_verify() {
+    static const bool on = [] {
+        const char* e = std::getenv("VKX_QSM_PAIR_VERIFY");
+        return e && *e == '1';
+    }();
+    return on;
+}
+} // namespace
+
+bool translate_program_qsm_pair(uint64_t hash, const void* bytes, uint64_t size, const gfx::TranslationContext& ctx,
+                                const gfx::TranslationContext& qctx, gfx::ProgramTranslation& out,
+                                std::vector<xlat::LiteralSampler>& out_samplers, gfx::ProgramTranslation& qout,
+                                std::vector<xlat::LiteralSampler>& q_samplers, bool& qok, bool& paired) {
+    paired = false;
+    qok = false;
+    // translate_program's own paths decide these programs (pass-over, batched, overrides): one at a time.
+    if (g_pass_over.count(hash) || ctx.batched_compute_dispatch || override_for(hash, ctx) || override_for(hash, qctx))
+        return translate_program(hash, bytes, size, ctx, out, out_samplers);
+    // Without an override, translate_program's allow_fallback_override is !ignore_overrides.
+    const bool allow_fallback_override = !ctx.ignore_overrides;
+    xlat::Translator& tr = thread_translator();
+    XlatInputStorage storage, qstorage;
+    build_xlat_input(hash, bytes, size, ctx, storage);
+    build_xlat_input(hash, bytes, size, qctx, qstorage);
+    xlat::Output o, qo;
+    bool q_translated = false;
+    const bool translated = tr.translate_qsm_pair(storage.in, o, qo, q_translated);
+    if (!translated && storage.in.payload != 0 && o.refusal.reason == xlat::Reason::bad_container &&
+        o.refusal.detail.rfind("no FSSM payload ", 0) == 0)
+        return translate_program(hash, bytes, size, ctx, out, out_samplers); // the payload fallback: one at a time
+    paired = true;
+    count_qsm_pair(0);
+    if (qsm_pair_verify()) {
+        xlat::Output vo, vq;
+        const bool v_ok = tr.translate(storage.in, vo);
+        const bool vq_ok = tr.translate(qstorage.in, vq);
+        const bool same = same_xlat_output(translated, o, v_ok, vo) && same_xlat_output(q_translated, qo, vq_ok, vq);
+        count_qsm_pair(same ? 2 : 3);
+        if (!same)
+            runlog_line(true, "[translator] quad-sample-mask pair differs from its own translations: hash=0x%016llx",
+                        static_cast<unsigned long long>(hash));
+    }
+    qok = q_translated ? populate_program_translation(hash, qctx, qstorage.in.program_id, qo, qout, q_samplers,
+                                                      allow_fallback_override)
+                       : refuse_from_xlat_output(hash, qstorage.in, qo, qout);
+    if (!translated)
+        return refuse_from_xlat_output(hash, storage.in, o, out);
+    return populate_program_translation(hash, ctx, storage.in.program_id, o, out, out_samplers,
+                                        allow_fallback_override);
+}
+
 bool translate_program(uint64_t hash, const void* bytes, uint64_t size, const gfx::TranslationContext& ctx,
                        gfx::ProgramTranslation& out, std::vector<xlat::LiteralSampler>& out_samplers) {
     if (g_pass_over.count(hash))
@@ -671,7 +755,7 @@ bool translate_program(uint64_t hash, const void* bytes, uint64_t size, const gf
             translate_lifted_override(hash, bytes, size, ctx, out, out_samplers, ok, allow_fallback_override))
             return ok;
     }
-    thread_local xlat::Translator tr;
+    xlat::Translator& tr = thread_translator();
     XlatInputStorage storage;
     build_xlat_input(hash, bytes, size, ctx, storage);
     xlat::Output o;

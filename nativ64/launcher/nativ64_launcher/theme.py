@@ -38,9 +38,21 @@ DANGER_TEXT = "#ff7d98"
 DANGER_BUTTON = "#4a1830"
 
 # Buttons and fields are pills: half their height, which the padding and the 10.5 pt font set
-# at about 34 px for buttons and 32 px for fields. A larger radius than half the height draws badly.
+# at about 34 px for buttons and 32 px for fields. Qt drops every corner's rounding when the radius
+# is more than half the height, so a font that renders a pixel shorter turned a pill square. Each
+# button rule therefore sets a min-height (the contents' height, inside padding and border) that
+# keeps the whole button at least twice its radius tall: pill_min_height.
 BUTTON_RADIUS = 16
 FIELD_RADIUS = 15
+PRIMARY_RADIUS = 22  # Play and the run page's Stop
+DANGER_RADIUS = 18   # the warning card's buttons (Zip logs)
+
+
+def pill_min_height(radius: int, pad_v: int, border: int) -> int:
+    """The QSS min-height (contents) that makes a button with this vertical padding and border
+    width at least 2 * radius tall, so its rounding is never dropped."""
+    return max(0, 2 * radius - 2 * pad_v - 2 * border)
+
 
 STYLE = f"""
 QWidget {{
@@ -199,6 +211,7 @@ QPushButton, QToolButton {{
     border: 1px solid {LINE};
     border-radius: {BUTTON_RADIUS}px;
     padding: 7px 16px;
+    min-height: {pill_min_height(BUTTON_RADIUS, 7, 1)}px;
     font-weight: 700;
 }}
 QPushButton:hover, QToolButton:hover {{
@@ -230,8 +243,9 @@ QPushButton#primary {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {PINK}, stop:1 {ORANGE});
     color: #1a0a14;
     border: none;
-    border-radius: 22px;
+    border-radius: {PRIMARY_RADIUS}px;
     padding: 11px 34px;
+    min-height: {pill_min_height(PRIMARY_RADIUS, 11, 0)}px;
     font-size: 12pt;
     font-weight: 800;
 }}
@@ -243,8 +257,9 @@ QPushButton#primary:disabled {{
     color: {MUTED};
 }}
 QPushButton#stop {{
-    border-radius: 22px;
+    border-radius: {PRIMARY_RADIUS}px;
     padding: 11px 24px;
+    min-height: {pill_min_height(PRIMARY_RADIUS, 11, 1)}px;
 }}
 QPushButton#stop:disabled {{
     border: 1px solid {LINE};
@@ -258,8 +273,9 @@ QPushButton#dangerButton {{
     background: {DANGER_BUTTON};
     color: {DANGER_TEXT};
     border: none;
-    border-radius: 18px;
+    border-radius: {DANGER_RADIUS}px;
     padding: 9px 22px;
+    min-height: {pill_min_height(DANGER_RADIUS, 9, 0)}px;
 }}
 QPushButton#dangerButton:hover {{
     background: #5c1e3b;

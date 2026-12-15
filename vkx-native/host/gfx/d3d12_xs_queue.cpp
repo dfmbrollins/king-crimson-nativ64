@@ -1,5 +1,6 @@
 #include "diag/diag.h"
 #include "diag/game_phases.h"
+#include "gfx/ab_toggle.h"
 #include "gfx/d3d12_xs_internal.h"
 #include "gfx/hitch_report.h"
 #include "gfx/pipeline_capture.h"
@@ -256,6 +257,7 @@ GFX_MS_ABI int32_t queue_present_x(XsCommandQueue* self, uint32_t count, const D
             return VkDeviceContext::PresentSchedule{paced.seq, paced.target.not_before_ns};
         },
         [pacing, &ctx, token, authorized_ns](int32_t done_hr, bool shown, uint64_t present_q0_serial) {
+            ctx.low_latency().poll_deferred_enable(diag::now_us()); // DIAGNOSTIC (perf-frametime)
             const bool present_ok = (done_hr == kS_OK && shown);
             const bool coalesced_drop = (done_hr == kS_OK && !shown);
             const uint64_t auth_ns = authorized_ns->load(std::memory_order_acquire);
@@ -275,6 +277,30 @@ GFX_MS_ABI int32_t queue_present_x(XsCommandQueue* self, uint32_t count, const D
                     }
                 } else {
                     logf("[frames] %s\n", describe(window).c_str());
+                }
+                // DIAGNOSTIC (perf-frametime): GFX_DIAG_PERIODIC=1 prints cumulative wait and RT counters every window.
+                static const bool diag_periodic = [] {
+                    const char* v = std::getenv("GFX_DIAG_PERIODIC");
+                    return v && v[0] == '1';
+                }();
+                if (diag_periodic) {
+                    const SubmitStats st = ctx.stats();
+                    const auto u = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+                    logf("[gfx] waitdiag: frame=%llu slot74_waits=%llu slot74_xq=%llu sync_cell_waits=%llu "
+                         "in_batch_sync_cell=%llu frame_flag_waits=%llu sync_cell_signals=%llu marker_splits=%llu "
+                         "fixup_xq=%llu fixup_xq_elided=%llu fixup_async_reader=%llu fixup_async_elided=%llu "
+                         "rt_reader=%llu rt_consumer_elided=%llu tlas_pub_elided=%llu mem_waits=%llu mem_elided=%llu "
+                         "calls(fixup=%llu main=%llu merged=%llu present=%llu) handoff_splits=%llu\n",
+                         u(ctx.frame_number()), u(st.slot74_waits), u(st.slot74_cross_queue_waits),
+                         u(st.sync_cell_waits), u(st.in_batch_sync_cell_waits), u(st.frame_flag_waits),
+                         u(st.sync_cell_signals), u(st.marker_splits), u(st.fixup_cross_queue_waits),
+                         u(st.fixup_cross_queue_waits_elided), u(st.fixup_async_reader_waits),
+                         u(st.fixup_async_waits_elided), u(st.rt_reader_waits), u(st.rt_consumer_waits_elided),
+                         u(st.tlas_pub_waits_elided), u(st.mem_waits_total), u(st.mem_waits_elided), u(st.fixup_calls),
+                         u(st.main_calls), u(st.merged_calls), u(st.present_calls), u(diag_handoff_splits()));
+                    logf("[gfx] %s\n", format_rt_diag().c_str());
+                    if (const std::string rts = ctx.format_rt_stats_lockfree(); !rts.empty())
+                        logf("[gfx] rtstats: %s\n", rts.c_str());
                 }
                 static std::atomic<uint64_t> last_logged_enh_buf{0};
                 const uint64_t cur_enh_buf = ctx.barrier_census().enhanced_buffer;
@@ -365,6 +391,38 @@ GFX_MS_ABI void queue_execute_lists(XsCommandQueue* self, uint32_t count, XsComm
 #endif
     ctx.sync_barrier_census_into_submit_stats();
     VkResult failure = VK_SUCCESS;
+    if (__builtin_expect(self->lane == 0 && n > 1 && p3_hole_enabled(), 0) && mb_p3_on(ctx.frame_number())) {
+        // gate 79 (GFX_P3_HOLE): frame N's hoistable tail lists (GFX_P3_HOIST) go first, in their own execution, so
+        // they can run ahead of the DLSS evaluate while the rest of the tail is held
+        const uint64_t* hm = p3_hoist_mask();
+        Recording* hoist[256];
+        Recording* rest[256];
+        uint32_t nh = 0, nr = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            bool any = false, within = true;
+            for (const auto& seg : recs[i]->segments) {
+                if (seg.has_unknown_pass) {
+                    within = false;
+                    break;
+                }
+                for (int w = 0; w < 4; ++w) {
+                    within &= (seg.pass_mask[w] & ~hm[w]) == 0;
+                    any |= seg.pass_mask[w] != 0;
+                }
+            }
+            if (i > 0 && any && within)
+                hoist[nh++] = recs[i];
+            else
+                rest[nr++] = recs[i];
+        }
+        if (nh && nr) {
+            if (!ctx.execute(hoist, nh, &failure, VK_NULL_HANDLE, nullptr, self->lane, nullptr))
+                stopf(CALLER, "ExecuteCommandLists: vkQueueSubmit2 failed (%d); the queue call cannot report it",
+                      int(failure));
+            std::memcpy(recs, rest, nr * sizeof(Recording*));
+            n = nr;
+        }
+    }
     if (!ctx.execute(recs, n, &failure, VK_NULL_HANDLE, nullptr, self->lane, track ? &ticket : nullptr))
         stopf(CALLER, "ExecuteCommandLists: vkQueueSubmit2 failed (%d); the queue call cannot report it", int(failure));
     const uint64_t t_enq1 = track ? xs_mono_ns() : 0;

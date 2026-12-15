@@ -18,6 +18,8 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-changed={}", archive.display());
+    // The translator digest the archive was built with, for the fingerprint test.
+    println!("cargo:rustc-env=VKX_BUILD_STAMP_H={}", dir.join("gen/build_stamp.h").display());
     println!("cargo:rustc-link-search=native={}", dir.display());
     println!("cargo:rustc-link-lib=static=vkx");
     // What vkx-native's configuration adds (vkx_link.txt beside the archive: the NGX SDK's

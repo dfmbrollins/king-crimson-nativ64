@@ -6,7 +6,7 @@ import json
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .cards import DetectedCards, detect_cards
@@ -42,8 +42,15 @@ def _xdg(env: dict, name: str, home: Path, fallback: str) -> Path:
     return Path(value) if value and os.path.isabs(value) else home / fallback
 
 
+SAVE_DIR_VAR = "NATIV64_SAVE_DIR"  # Maintenance > Folders > Saves (nativ64 paths::save_base_from)
+
+
 def play_saves(env: dict, cwd: Path) -> Path:
-    """Match the runtime's write_dir, including relative paths in the child's cwd."""
+    """Match the runtime's save base (paths::save_base_from): NATIV64_SAVE_DIR when absolute,
+    else $XDG_DATA_HOME/nativ64, including relative paths in the child's cwd."""
+    chosen = env.get(SAVE_DIR_VAR) or ""
+    if os.path.isabs(chosen):
+        return Path(chosen)
     data = env.get("XDG_DATA_HOME") or (Path(env["HOME"]) / ".local/share" if "HOME" in env else Path("."))
     return cwd / data / "nativ64"
 
@@ -63,10 +70,22 @@ class Paths:
     # The AMD card's PCI address for DRI_PRIME (config.toml: card_amd_pci); None: found in sysfs.
     card_amd_pci: str | None = None
     icd_dir: Path = Path("/usr/share/vulkan/icd.d")
+    # Maintenance > Folders choices (folders.json); a missing key keeps the default.
+    folders: dict[str, Path] = field(default_factory=dict)
 
     def card_name(self, card: str) -> str:
         """NATIV64_GPU for the Graphics card setting's value (an unknown value: NVIDIA's)."""
         return self.cards.get(card) or self.cards["nvidia"]
+
+    @property
+    def runs(self) -> Path:
+        """Where run folders (nativ64-run-*) and log zips go: the state folder by default."""
+        return self.folders.get("runs") or self.state
+
+    @property
+    def driver_caches(self) -> Path:
+        """The folder holding the drivers' shader caches (nvidia-glcache, mesa-cache)."""
+        return self.folders.get("drivers") or self.state / "larp-cache"
 
     @property
     def own_state(self) -> Path:
@@ -113,6 +132,11 @@ class Paths:
 
     @property
     def saves(self) -> Path:
+        """The save folder: Maintenance > Folders > Saves, else the default."""
+        return self.folders.get("saves") or self.default_saves
+
+    @property
+    def default_saves(self) -> Path:
         return self.data / "nativ64"
 
     @property
@@ -168,6 +192,8 @@ def load(env: dict | None = None, game: str | None = None, *,
             paths.card_amd_pci = str(cfg["card_amd_pci"]).strip()
     if game:
         paths.game = Path(os.path.expanduser(game))
+    from .folders import custom_folders
+    paths.folders = custom_folders(config)
     return paths
 
 

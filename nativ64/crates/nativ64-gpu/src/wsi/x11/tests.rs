@@ -416,8 +416,8 @@ fn capture_focus_and_keys() -> Result<()> {
         .status)
     };
     assert_eq!(grab()?, GrabStatus::SUCCESS);
-    // Model a WM consuming the focus click. Held F10 is a level, not a release-capture action.
-    fake(KEY_PRESS_EVENT, 76)?;
+    // Model a WM consuming the focus click. Held F11 is a level, not a release-capture action.
+    fake(KEY_PRESS_EVENT, 95)?;
     fake(BUTTON_PRESS_EVENT, 1)?;
     playing();
     c.set_input_focus(InputFocus::PARENT, parent, 0u32)?
@@ -433,7 +433,7 @@ fn capture_focus_and_keys() -> Result<()> {
         *KEYS.lock().unwrap(),
         [
             Focus(true),
-            Held(68),
+            Held(87),
             Key {
                 code: 17,
                 down: true
@@ -445,7 +445,7 @@ fn capture_focus_and_keys() -> Result<()> {
     c.ungrab_pointer(0u32)?.check()?;
     b.poll_events(); // denial is sticky, even after the competitor lets go
     assert!(!b.call(|s| Ok(s.input.captured))?);
-    fake(KEY_RELEASE_EVENT, 76)?;
+    fake(KEY_RELEASE_EVENT, 95)?;
     fake(BUTTON_PRESS_EVENT, 1)?;
     until(|| b.call(|s| Ok(s.input.captured)).unwrap());
     assert!(
@@ -469,7 +469,7 @@ fn capture_focus_and_keys() -> Result<()> {
     until(|| b.call(|s| Ok(!s.input.mouse.is_empty())).unwrap());
     c.set_input_focus(InputFocus::PARENT, child, 0u32)?
         .check()?;
-    fake(KEY_PRESS_EVENT, 76)?;
+    fake(KEY_PRESS_EVENT, 95)?;
     until(|| {
         b.call(|s| Ok(!s.input.captured && !s.input.resume))
             .unwrap()
@@ -490,8 +490,8 @@ fn capture_focus_and_keys() -> Result<()> {
         .check()?;
         Ok(())
     };
-    repeat(76)?;
-    fake(KEY_RELEASE_EVENT, 76)?;
+    repeat(95)?;
+    fake(KEY_RELEASE_EVENT, 95)?;
     fake(BUTTON_RELEASE_EVENT, 3)?;
     assert_eq!(grab()?, GrabStatus::SUCCESS);
     c.ungrab_pointer(0u32)?.check()?;
@@ -517,7 +517,7 @@ fn capture_focus_and_keys() -> Result<()> {
             .iter()
             .filter(|e| **e
                 == Key {
-                    code: 68,
+                    code: 87,
                     down: true
                 })
             .count(),

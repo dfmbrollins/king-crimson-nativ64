@@ -42,6 +42,9 @@ switch	NATIV64_CHEATS	crates/nativ64-larp/src/hooks/mod.rs:150
 switch	NATIV64_SPEEDOMETER	crates/nativ64-larp/src/hle/cheats.rs:253
 switch	NATIV64_RUMBLE	crates/nativ64/src/gameinput/rumble.rs:164
 switch	NATIV64_DS_LIGHTBAR	crates/nativ64/src/gameinput/playstation.rs:444
+switch	NATIV64_DS_HAPTICS	crates/nativ64/src/gameinput/haptics.rs
+switch	NATIV64_DS_SPEAKER	crates/nativ64/src/gameinput/pad_speaker.rs
+switch	NATIV64_DS_NOTCH	crates/nativ64/src/gameinput/vehicle_notch.rs
 switch	NATIV64_DSP	crates/nativ64/src/chad.rs:81
 switch	LARP_DSP_CONVOLVE	crates/nativ64-larp/src/dsp.rs:30
 switch	LARP_DSP_GAIN	crates/nativ64-larp/src/dsp.rs:42

@@ -540,6 +540,19 @@ PrebuildResult prebuild_graphics_pipeline(void* com_device, const GraphicsPipeli
     }
     return r;
 }
+bool quad_sample_mask_fs_stored(void* com_device, const GraphicsPipelineDesc& desc) {
+    auto* dev = static_cast<XsDevice*>(com_device);
+    if (!dev || !dev->ctx)
+        return false;
+    PipelineBinaryStore* store = dev->ctx->binary_store();
+    if (!store)
+        return false;
+    GplCache::FsKey fsk = make_fs_key(desc);
+    fsk.quad_sample_mask = true;
+    const PipelineAliases keys = fs_aliases(fsk, dev->ctx->vrs());
+    return store->contains_alias(keys.active) || store->contains_alias(keys.reusable);
+}
+
 PrebuildResult prebuild_quad_sample_mask_fs(void* com_device, const GraphicsPipelineDesc& desc, std::string_view name) {
     PrebuildResult r{};
     auto* dev = static_cast<XsDevice*>(com_device);

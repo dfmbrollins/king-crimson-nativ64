@@ -180,7 +180,10 @@ class Composition(TempHome):
         self.assertEqual(switch.choices[0].label, "No launcher override")
         wide = ["2560x1080", "3440x1440", "5120x1440"]
         tall = ["1920x1280", "2160x1440", "2496x1664", "2880x1920", "3000x2000", "3240x2160", "3840x2560"]
-        self.assertEqual([c.value for c in switch.choices], ["", "1920x1080", "2560x1440", "3840x2160", *tall, *wide])
+        sixteen_ten = ["1280x800", "1440x900", "1680x1050", "1920x1200", "2240x1400", "2560x1600", "2880x1800",
+                       "3072x1920", "3200x2000", "3840x2400"]
+        self.assertEqual([c.value for c in switch.choices],
+                         ["", "1920x1080", "2560x1440", "3840x2160", *tall, *sixteen_ten, *wide])
         self.assertNotIn(key, core.compose(RUN).environ({}))
         default = core.compose(RUN).set
         for size in ["2560x1440", *wide]:
@@ -220,7 +223,7 @@ class Composition(TempHome):
 
     def test_window_title_unless_the_extra_line_sets_it(self):
         core = Core(self.paths)
-        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.6.1")
+        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.7.0")
         core.store.set_many({}, extra='NATIV64_WINDOW_TITLE="My window"')
         self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "My window")
 

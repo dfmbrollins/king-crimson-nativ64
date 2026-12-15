@@ -209,7 +209,6 @@ uint32_t Translator::twin_views_of_dispatch(Translator::TwinUse* out, const Disp
     if (__builtin_expect(n && compute_family_, 0)) {
         split_segment(true);
         ensure_cb_open();
-        bind_arguments(true);
     }
     // Attach `has_unknown_image_write` and `uav_reads` AFTER any compute-family segment split so they belong to the
     // segment that actually records the dispatch.
@@ -395,19 +394,14 @@ void Translator::note_image_barrier_for_pending_twins(const CmdImageBarrier* c) 
 void Translator::prepare_dispatch_twins(const TwinUse* twins, uint32_t ntwins, bool& out_defer_writeback) {
     out_defer_writeback = false;
     if (!ntwins) {
-        if (pending_twin_count_) {
+        if (pending_twin_count_)
             flush_pending_twins(TwinFlush::kDispatch);
-            bind_arguments(true);
-        }
         return;
     }
 
-    bool need_rebind = false;
     if (capturing_) {
-        if (pending_twin_count_) {
+        if (pending_twin_count_)
             flush_pending_twins(TwinFlush::kCapture);
-            need_rebind = true;
-        }
     } else if (pending_twin_count_) {
         // Keep pending twins on the same tiled-lighting target (#24560 -> #24561); flush any unrelated target.
         uint32_t flush_mask = 0;
@@ -419,10 +413,8 @@ void Translator::prepare_dispatch_twins(const TwinUse* twins, uint32_t ntwins, b
             if (!same_target)
                 flush_mask |= (1u << i);
         }
-        if (flush_mask) {
+        if (flush_mask)
             flush_pending_twins_mask(flush_mask, TwinFlush::kDispatch);
-            need_rebind = true;
-        }
     }
 
     count_twin_dispatch();
@@ -469,8 +461,6 @@ void Translator::prepare_dispatch_twins(const TwinUse* twins, uint32_t ntwins, b
             ++tel_narrow_;
         }
     }
-    if (need_rebind)
-        bind_arguments(true);
     out_defer_writeback = !capturing_;
 }
 

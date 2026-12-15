@@ -334,10 +334,11 @@ bool VkDeviceContext::init_ngx_dlss() {
                     char quoted_dir[512];
                     DIAG(gpu_dlss_status,
                          "what=sr_active mode=%s quality=%s present=%ux%u optimal_render=%ux%u sharpness=%.3f "
-                         "feature_dir=%s",
+                         "feature_dir=%s preset=%u rr_preset=%u",
                          dlss_sr_mode_name(config_.dlss_sr_mode), dlss_quality_mode_name(qm), init_target_w,
                          init_target_h, caps.optimal_render_w, caps.optimal_render_h, caps.sharpness,
-                         diag::quote(quoted_dir, sizeof quoted_dir, feature_dir.c_str()));
+                         diag::quote(quoted_dir, sizeof quoted_dir, feature_dir.c_str()),
+                         unsigned(config_.dlss_render_preset), unsigned(config_.dlss_rr_render_preset));
                     if (config_.dlss_rr) {
                         const DlssRrCapabilities rr = dlss_->ngx_dlss.query_rr_capabilities();
                         dlss_rr_available_ = rr.rr_available;
@@ -1174,6 +1175,14 @@ bool VkDeviceContext::dlss_sr_submit_record_evaluate(VkCommandBuffer cmd, const 
         ein.camera_fov = op.camera_fov_y;
         ein.allow_zero_fov = true;
         dlss_hook_checker_.check_eval(use_rr ? "rr_eval" : "sr_eval", cur_frame, ein);
+    }
+
+    // F7 developer capture (NATIV64_VKX_CAPTURE): this evaluation's inputs, as DLSS SR or RR is given them.
+    if (__builtin_expect(eval_op.rec != nullptr && eval_op.rec->sanity_dlss_slot == UINT32_MAX &&
+                             render_sanity_sentinel_.dlss_input_dump_armed(),
+                         0)) {
+        eval_op.rec->sanity_dlss_slot =
+            render_sanity_sentinel_.try_record_dlss_input_dump(cmd, enqueue_frame + 1, op, use_rr);
     }
 
     if (use_rr) {

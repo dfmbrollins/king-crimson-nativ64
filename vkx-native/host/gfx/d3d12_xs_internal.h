@@ -62,6 +62,7 @@ struct RootEntry {
 
 struct DeferredGplLink;
 struct GplCache;
+struct SavedGraphicsDesc;
 
 struct PipelineEntry {
     uint64_t hash = 0;
@@ -73,6 +74,12 @@ struct PipelineEntry {
     std::once_flag
         gfx_link_once; // graphics: restores deferred PR/FS libraries and fast-links once for workers and draws
     std::atomic<bool> ready{false};
+    // Split geometry (perf-frametime): the twins (SplitTwin), published by split_ready once both pipelines exist.
+    std::shared_ptr<SplitTwin> split_twin;
+    std::atomic<bool> split_ready{false};
+    std::atomic<bool> split_started{false};
+    // gate 63 (M4B): an automatic split candidate's description, kept until it is bound in 3 frames (atomic access)
+    std::shared_ptr<SavedGraphicsDesc> split_saved;
     std::atomic<bool> store_compiled{false};  // compute: compiled & persisted to store (restore may stay lazy)
     std::atomic<bool> urgent_dispatch{false}; // compute: promoted/needed by Close; keep VkPipeline resident
     std::atomic<bool> link_queued{false};     // graphics: submitted to PipelineScheduler (session or critical)
@@ -125,6 +132,10 @@ struct PipelineEntry {
         VkPipeline pipeline = VK_NULL_HANDLE;
     };
     std::unique_ptr<HeapTracePipeline> heap_trace;
+    std::unique_ptr<HeapTracePipeline> census;      // perf-frametime gate 67: the access-census variant
+    std::atomic<VkPipeline> census_pipeline{VK_NULL_HANDLE};
+    VkPipeline census_gfx = VK_NULL_HANDLE; // gate 67c: graphics census variant (GFX_CENSUS_GFX), built at creation
+    std::atomic<bool> census_requested{false};
     // GDK-GFX-01: lazy opt-in `quad_sample_mask = true` graphics pipeline variants (compiled on demand only when a
     // draw executes under OMSetSampleMaskX with a quad mask differing from the PSO's static replicated sample_mask).
     uint32_t static_sample_mask = 0xFFFFFFFFu;

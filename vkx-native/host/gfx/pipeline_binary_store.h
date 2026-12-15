@@ -241,6 +241,20 @@ class PipelineBinaryStore {
     // Test hook: make put()/put_alias() fail without mutating files on disk.
     void set_fail_writes_for_test(bool fail) noexcept { fail_writes_for_test_ = fail; }
 
+    // Alias shadow check (VKX_ALIAS_SHADOW=1 when the store opens; a developer check on a copy of a store, never a
+    // player setting). The aliases on disk are held aside instead of served, so every alias lookup misses and every
+    // pipeline is translated afresh (its binary still restores by content key, no driver compile). Each alias the fresh
+    // build puts is compared with the one held aside: `differ` counts aliases that would have served something other
+    // than what this translator makes now, which must be 0 for alias reuse to be exact. `fresh`: aliases the store did
+    // not have; `unchecked`: held-aside aliases nothing put again (pipelines this run did not build).
+    struct ShadowStats {
+        bool on = false;
+        uint64_t held = 0, checked = 0, same = 0, differ = 0, fresh = 0, unchecked = 0;
+        std::vector<StoreKey> first_differ; // up to 8 alias keys
+    };
+    void set_shadow_for_test(bool on) noexcept { shadow_requested_ = on; }
+    ShadowStats shadow_stats() const;
+
   private:
     bool ensure_disk_epoch_locked(uint64_t epoch);
     void record_epoch_order_locked(uint64_t epoch);
@@ -284,6 +298,14 @@ class PipelineBinaryStore {
     std::unordered_map<StoreKey, uint64_t, StoreKeyHash> alias_epochs_;
     std::vector<uint64_t> epoch_order_;
     std::unordered_map<SharedBlobKey, SharedBlobLoc, SharedBlobKeyHash> shared_blobs_;
+    void shadow_note_put(const StoreKey& alias_key, const StoreKey& content_key);
+    bool shadow_requested_ = false;
+    bool shadow_ = false;
+    mutable std::mutex shadow_mu_;
+    std::unordered_map<StoreKey, StoreKey, StoreKeyHash> shadow_aliases_; // held aside, never served
+    std::unordered_map<StoreKey, bool, StoreKeyHash> shadow_seen_;        // put this run: same target as held aside
+    uint64_t shadow_differ_ = 0, shadow_fresh_ = 0;
+    std::vector<StoreKey> shadow_first_differ_;
 };
 
 } // namespace host::gfx

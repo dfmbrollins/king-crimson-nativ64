@@ -7,6 +7,7 @@
 #include "mem/xmem.h"
 #include "vkx.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -121,6 +122,24 @@ int main() {
         check(blas_vk_build_flags(2, fetch, true) == blas_vk_build_flags(2, fetch), "static BLAS unchanged");
     }
     {
+        // Issue 20: a host-visible RT buffer whose device-local allocation fails moves to system RAM.
+        using host::gfx::rt_detail::rt_sysmem_fallback_type;
+        VkPhysicalDeviceMemoryProperties mem{};
+        const VkMemoryPropertyFlags dl = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                    hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        mem.memoryTypeCount = 5; // NVIDIA-like: 0 device, 1 host, 2 host coherent, 3 host cached, 4 ReBAR
+        mem.memoryTypes[0].propertyFlags = dl;
+        mem.memoryTypes[1].propertyFlags = 0;
+        mem.memoryTypes[2].propertyFlags = hv;
+        mem.memoryTypes[3].propertyFlags = hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        mem.memoryTypes[4].propertyFlags = dl | hv;
+        check(rt_sysmem_fallback_type(mem, 0x1f, 4) == 2, "ReBAR failure falls back to host coherent RAM");
+        check(rt_sysmem_fallback_type(mem, 0x18, 4) == 3, "fallback respects the buffer's allowed types");
+        check(rt_sysmem_fallback_type(mem, 0x1f, 2) == UINT32_MAX, "no fallback from a system RAM type");
+        check(rt_sysmem_fallback_type(mem, 0x11, 4) == UINT32_MAX, "no fallback when no host type is allowed");
+        check(rt_sysmem_fallback_type(mem, 0x1f, 9) == UINT32_MAX, "out-of-range type has no fallback");
+    }
+    {
         // Issue 23: a refit named a meshlet IB whose 12-byte header the game had already cleared. Only an all-zero
         // header becomes an empty geometry; a partly zero header stays an error.
         using host::gfx::rage_meshlet_header_is_zero;
@@ -128,6 +147,17 @@ int main() {
         check(!rage_meshlet_header_is_zero(0x20000, 0, 0) && !rage_meshlet_header_is_zero(0, 1, 0) &&
               !rage_meshlet_header_is_zero(0, 0, 1) && !rage_meshlet_header_is_zero(5, 1802, 900),
               "partly zero or valid meshlet IB header is not zero");
+        // Issue 17: an unbound streaming page is tolerated only on a refit.
+        using host::gfx::RageMeshletIbInfo;
+        using host::gfx::rage_meshlet_ib_build_empty;
+        RageMeshletIbInfo zero{}, unbound{}, other{};
+        zero.zero_header = true;
+        unbound.unbound_alias = true;
+        check(rage_meshlet_ib_build_empty(zero, false) && rage_meshlet_ib_build_empty(zero, true),
+              "zeroed header builds empty on any build");
+        check(rage_meshlet_ib_build_empty(unbound, true) && !rage_meshlet_ib_build_empty(unbound, false),
+              "unbound page builds empty only on a refit");
+        check(!rage_meshlet_ib_build_empty(other, true), "other probe failures still stop");
     }
     {
         using namespace host::gfx;
@@ -146,6 +176,59 @@ int main() {
         check(verify_rt_pool_plan(alone, c, 1) && c.dedicated_count == 2 && c.total_shared_pairs == 0 &&
                   !c.placements[0].shares_memory && !c.placements[1].shares_memory,
               "no sharing when the pool switch is on");
+        // Backward windows take sharing away from the base plan and move nothing else.
+        auto d = rt_plan_remove_sharing(items, a, {}, extended);
+        check(verify_rt_pool_plan(items, d, 1, nullptr, {}, extended) && verify_rt_pool_plan(items, d, 1, nullptr, {}, base) &&
+                  rt_plan_sharing_subset(a, d) && d.total_shared_pairs == 0 && d.dedicated_count == 1,
+              "backward windows only remove sharing");
+    }
+    {
+        // A re-plan under extra windows packs the pool again and can share pairs the base plan kept apart (run
+        // HTNiQE: 428 -> 458 aliased images). rt_plan_remove_sharing never does, and its plan verifies under both.
+        using namespace host::gfx;
+        const RtPlanAsyncOverlapWindow base[] = {{8, 9, 14}, {20, 21, 26}};
+        const RtPlanAsyncOverlapWindow extended[] = {{8, 9, 14, 2}, {20, 21, 26, 15}};
+        uint64_t rng = 0x9e3779b97f4a7c15ull;
+        auto next = [&](uint32_t mod) {
+            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+            return uint32_t((rng >> 33) % mod);
+        };
+        auto new_pairs = [](const RtPlanResult& from, const RtPlanResult& to) {
+            size_t extra = 0;
+            for (size_t i = 0; i < to.placements.size(); ++i)
+                for (size_t j : to.placements[i].alias_input_indices) {
+                    const auto& f = from.placements[i].alias_input_indices;
+                    extra += std::find(f.begin(), f.end(), j) == f.end();
+                }
+            return extra;
+        };
+        size_t naive_new = 0, moved_total = 0;
+        for (int round = 0; round < 400; ++round) {
+            std::vector<RtPlanInput> in;
+            const uint32_t count = 4 + next(12);
+            for (uint32_t k = 0; k < count; ++k) {
+                const uint32_t first = next(30);
+                const uint32_t len = next(6);
+                in.push_back({k + 1, next(4) == 0, true, first, first + len, uint64_t(1 + next(8)) * 4096, 256, 1});
+            }
+            const auto plan = plan_rt_pool(in, 1, 1, {}, base);
+            check(verify_rt_pool_plan(in, plan, 1, nullptr, {}, base), "random base plan verifies");
+            naive_new += new_pairs(plan, plan_rt_pool(in, 1, 1, {}, extended));
+            size_t moved = 0;
+            const auto sub = rt_plan_remove_sharing(in, plan, {}, extended, &moved);
+            moved_total += moved;
+            const char* why = nullptr;
+            check(verify_rt_pool_plan(in, sub, 1, &why, {}, extended), why ? why : "subset plan verifies (extended)");
+            check(verify_rt_pool_plan(in, sub, 1, &why, {}, base), why ? why : "subset plan verifies (base)");
+            check(rt_plan_sharing_subset(plan, sub) && new_pairs(plan, sub) == 0, "subset plan shares nothing new");
+            check(sub.total_shared_pairs <= plan.total_shared_pairs &&
+                      sub.aliased_image_count <= plan.aliased_image_count,
+                  "subset plan aliases no more");
+        }
+        std::fprintf(stderr, "boot_pool_test: backward windows: naive re-plan new pairs %zu, inputs moved %zu\n",
+                     naive_new, moved_total);
+        check(naive_new > 0, "a naive re-plan adds pairs (the case this guards)");
+        check(moved_total > 0, "the extended windows forbid some base sharing");
     }
     {
         // Run WZuvcR, the Radeon bottom-centre tile: the 3840x2160 RGBA8 interface target [133..191] shared its first
@@ -233,8 +316,73 @@ int main() {
         moved[204].first_phase = 67;
         check(rt_plan_keep_apart(moved, kTitleViKeepApart, &why) == 0 && moved[180].has_lifetime && why,
               "a different registration order leaves the plan alone");
+        // Two targets registered before the run: every anchor two places later. The run moves with them.
+        std::vector<RtPlanInput> shifted(pool.size() + 2);
+        for (size_t i = 0; i < shifted.size(); ++i)
+            shifted[i] = {i, false, true, uint32_t(i % 2 ? 1 : 3), uint32_t(i % 2 ? 2 : 4), 4096, 1, 1};
+        for (const RtPlanAnchor& a : kTitleViTileAnchors) {
+            shifted[a.index + 2].first_phase = a.first_phase;
+            shifted[a.index + 2].last_phase = a.last_phase;
+        }
+        check(rt_plan_find_anchor(shifted, kTitleViTileAnchors[0]) == 168, "an anchor is found where it moved");
+        auto split = shifted;
+        int shift = 0;
+        check(rt_plan_keep_apart(shifted, kTitleViKeepApart, &why, &shift) == 42 && shift == 2 &&
+                  !shifted[168].has_lifetime && !shifted[209].has_lifetime && shifted[167].has_lifetime &&
+                  shifted[210].has_lifetime,
+              "the run is found two places later and taken there");
+        // Anchors moved by different amounts: no single shift, the plan is left alone.
+        std::swap(split[206 + 2], split[206 + 3]);
+        split[206 + 3].first_phase = 70;
+        split[206 + 3].last_phase = 70;
+        split[206 + 2].first_phase = 1;
+        split[206 + 2].last_phase = 2;
+        check(rt_plan_keep_apart(split, kTitleViKeepApart, &why) == 0 && split[180].has_lifetime,
+              "anchors moved by different amounts leave the plan alone");
         std::vector<RtPlanInput> short_pool(pool.begin(), pool.begin() + 100);
         check(rt_plan_keep_apart(short_pool, kTitleViKeepApart, &why) == 0, "a smaller pool is left alone");
+    }
+    {
+        // Pool 0's PostFX images starting at phase 0x94 keep dedicated memory; a buffer with the same first phase and
+        // images starting at other phases still share (from a player's RTX 3080 patch).
+        using namespace host::gfx;
+        RtPlanInput run[] = {
+            {1544, false, true, 0x94, 0xA4, 4915200, 65536, 1}, // PostFX image alive [0x94..0xA4]
+            {1543, false, true, 0x94, 0x95, 737280, 65536, 1},  // PostFX image alive [0x94..0x95]
+            {1545, true, true, 0x94, 0xA4, 65536, 4096, 1},     // a buffer: not marked
+            {1535, false, true, 0x10, 0x20, 4915200, 65536, 1}, // an early image, disjoint
+            {1536, false, true, 0x9C, 0xA4, 4915200, 65536, 1}, // another PostFX first phase
+        };
+        auto before = plan_rt_pool(run, 1, 1);
+        check(before.placements[0].shares_memory, "the [0x94..0xA4] image shares in the ordinary plan");
+        uint64_t bytes = 0;
+        check(rt_plan_no_share_first_phase(run, kTitleViCrossFramePostFxFirstPhase, &bytes) == 2 &&
+                  bytes == 4915200 + 737280,
+              "exactly the two phase-0x94 images are marked, with their bytes");
+        auto after = plan_rt_pool(run, 1, 1);
+        const char* why = nullptr;
+        check(verify_rt_pool_plan(run, after, 1, &why), why ? why : "the no_share plan verifies");
+        check(after.placements[0].dedicated && !after.placements[0].shares_memory && after.placements[1].dedicated &&
+                  !after.placements[1].shares_memory,
+              "the phase-0x94 images are dedicated and share nothing");
+        check(after.placements[3].shares_memory && after.placements[4].shares_memory, "the others still share");
+        check(!verify_rt_pool_plan(run, before, 1), "the verifier refuses a plan that shares a no_share item");
+    }
+    {
+        // Ray tracing pool overlap: explicit values win; Auto is on with a 16 GB card, off with 12 GB.
+        using host::gfx::rt_pool_overlap_enabled;
+        constexpr uint64_t MiB = 1ull << 20;
+        check(rt_pool_overlap_enabled("1", 8192 * MiB) && !rt_pool_overlap_enabled("0", 32768 * MiB),
+              "pool overlap: on and off win over the card");
+        check(!rt_pool_overlap_enabled(nullptr, 32768 * MiB) && !rt_pool_overlap_enabled("", 32768 * MiB),
+              "pool overlap: unset stays off");
+        check(rt_pool_overlap_enabled("auto", 32607 * MiB) && rt_pool_overlap_enabled("auto", 16376 * MiB) &&
+                  rt_pool_overlap_enabled("auto", 15800 * MiB),
+              "pool overlap: auto on 32 GB and 16 GB heaps");
+        check(!rt_pool_overlap_enabled("auto", 12282 * MiB) && !rt_pool_overlap_enabled("auto", 12288 * MiB) &&
+                  !rt_pool_overlap_enabled("auto", 8192 * MiB),
+              "pool overlap: auto off on 12 GB and 8 GB heaps");
+        check(!rt_pool_overlap_enabled("autox", 32768 * MiB), "pool overlap: only the exact word auto");
     }
     reported_allocation();
     tiers();

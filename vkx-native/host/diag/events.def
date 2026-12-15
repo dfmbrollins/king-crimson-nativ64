@@ -169,7 +169,11 @@ EV(input_sdl_failed,     "input.sdl_failed",    W, "-",     "An SDL input operat
                                                             "op= and text= carry the SDL call and SDL_GetError().")
 EV(metrics_host_rss,   "metrics.host_rss",   I, "-",        "The host process's resident memory (/proc/self/statm), VMA count (/proc/self/maps vs max_map_count), and open FD/handle/async/thread counts, sampled every 5 s.", "-")
 EV(metrics_pipelines,  "metrics.pipelines",  I, "-",        "Pipeline binary store and shader translation counts at run end (compiled=0 and translated=0 for a fully warm run).", "-")
+EV(cpu_workers,        "cpu.workers",        I, "-",        "The host threads vkx sizes from the CPU, once when the pipeline cache starts.",
+                                                            "hw= hardware threads (std::thread), affinity= processors this process may use; boot= and play= pipeline compile workers during loading and play, critical= the reserved compile workers for blocking pipelines; memcpy= copy workers; bg_ccd_cpus= processors of a background CCD for play workers (0 = none). *_auto=1 means sized from hw, 0 from a config or test budget.")
 EV(memory_budgets,     "memory.budgets",     I, "-",        "The game's memory budgets for this run: the card's budget at boot and the streaming page pool.", "-")
+EV(memory_pool_steer,  "memory.pool_steer",  I, "-",        "The game's streaming page pool as vkx sizes it to the card's free video memory: at boot, then when it moves by 64 MiB or more (at most once a second).",
+                                                            "cause= boot, step (regular steering) or oom (an allocation failed); pool_mib= is the new size, boot_mib= and min_mib= the boot and lowest sizes; driver_usage_mib= and driver_budget_mib= are the driver's figures for this process (0 = not sampled), card_mib= what vkx tracks itself. A pool far under boot_mib means fewer sharp textures fit.")
 EV(memory_budget_bind_failed, "memory.budget_bind_failed", W, "-", "Could not bind mem_page_pool_used or all four memory.budgets* patches; live budget steering disabled (static fallback).", "Inspect host_located pattern for mem_page_pool_used and memory.budgets* patch bindings.")
 EV(memory_budgets_zero_pool, "memory.budgets_zero_pool", F, "stop", "The boot VRAM budget left zero bytes for the streaming page pool; stopped before installing an empty pool.", "Check --memory-budgets and the card's reported VRAM budget.")
 EV(config_file_bad,    "config.file_bad",    W, "-",        "<run>/config.json, the configuration the host resolved, could not be read (written by the recorder).",
@@ -523,6 +527,9 @@ EV(gpu_rt_registry_mismatch, "gpu.rt_registry_mismatch", E, "-",
    "kind= (untracked_rt_pool_image|untracked_placed_alias_image|alias_asymmetric|alias_live_overlap|lifetime_violation|unattributed_raw_va) and detail= name the first offender.")
 EV(gpu_rt_registry_info, "gpu.rt_registry_info", I, "-",
    "RT-pool registry notable observation (e.g. a raw-VA reference attributed to a pooled texture).", "-")
+EV(gpu_rt_pool_grow,  "gpu.rt_pool_grow",  W, "-",
+   "A render-target group needed more of the RT pool than the game reserved at boot; the reserved page count grew (refused= when it could not, and the game's int3 followed).",
+   "asked_mib= is the group; a refusal beyond_reserve means the 8 GiB reserve itself was too small, game_array that the RT pool expand rules were not placed.")
 EV(gpu_rt_pool_alias_hazard, "gpu.rt_pool_alias_hazard", F, "stop",
    "Checking-mode pooled-target verifier detected a read of a pooled target whose planned memory was overwritten by a peer.",
    "reader=, writer=, reader_interval=, writer_interval=, pass=, queue=, op=, declared_alias= name the conflicting targets and pass.")

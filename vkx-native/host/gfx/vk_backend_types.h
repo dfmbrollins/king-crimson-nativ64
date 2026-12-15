@@ -38,6 +38,8 @@ struct DeviceScratchSlab {
     uint64_t cursor = 0;
     uint32_t in_flight = 0;
     VkMemoryPropertyFlags memory_props = 0;
+    uint64_t generation = 0; // perf-frametime: persistent slabs: bumped on every return (a stale return is ignored)
+    uint32_t lent_refs = 0;  // gate 47b: recordings still holding a return callback for it (no trim while > 0)
 };
 
 struct DepthCopyPipeEntry {
@@ -162,6 +164,11 @@ struct FrameProfileState {
     uint64_t busy_base = UINT64_MAX;
     uint64_t draws_at_present = 0;
     bool lists_only = false;
+    // DIAGNOSTIC (perf-frametime): GFX_GPU_OP_DETAIL=<seconds>:<frames> records per-operation stamps for <frames>
+    // frames starting <seconds> after the profiler started, inside an otherwise list-level run.
+    double detail_at_s = -1.0;
+    uint32_t detail_frames = 0;
+    mutable std::atomic<uint64_t> detail_base{UINT64_MAX};
     bool drain_compute = false;
     bool barriers = false;
     bool indirect_args = true;
@@ -248,6 +255,7 @@ struct DeviceCaps {
     bool gpl = false;                          // VK_EXT_graphics_pipeline_library
     bool gpl_fast_linking = false;             // graphicsPipelineLibraryFastLinking
     bool pipeline_binary = false;              // VK_KHR_pipeline_binary
+    bool pipeline_exec_stats = false;          // DIAGNOSTIC (perf-frametime): VK_KHR_pipeline_executable_properties
     bool copies_depth_and_colour = false;      // VK_KHR_maintenance8
     bool raw_access_chains_ok = false;         // VK_NV_raw_access_chains
     bool subgroup_partitioned_ok = false;      // VK_NV/EXT_shader_subgroup_partitioned

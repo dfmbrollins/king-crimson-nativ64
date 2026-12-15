@@ -27,6 +27,9 @@
 #include <fstream>
 #include <mutex>
 
+namespace host::gfx::xs_detail {
+void diag_maybe_inject_stall(); // DIAGNOSTIC (perf-frametime), d3d12_xs.cpp
+}
 namespace host::app {
 namespace {
 
@@ -1129,6 +1132,7 @@ void player_hooks_on_frame_trace_mark(uint64_t game_frame_id, uint32_t phase) no
     }
     const bool reflex_active = dev && dev->low_latency().active();
     if (phase == 0x0bu) { // gfxFrameTrace_PaceWait (0x1409ef0f0): simulation-origin pacing slot (+0x80..+0x88)
+        host::gfx::xs_detail::diag_maybe_inject_stall(); // DIAGNOSTIC (perf-frametime)
         if (reflex_active) {
             const bool fg_active = pacing && pacing->fg_multi_frame_count() > 0u;
             uint32_t min_interval_us = (!fg_active && pacing) ? pacing->sim_origin_interval_us() : 0u;

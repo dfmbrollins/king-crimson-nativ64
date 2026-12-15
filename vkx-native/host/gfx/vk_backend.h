@@ -106,6 +106,32 @@ class VkDeviceContext {
     // Pooled GPU-only scratch buffer usable for indirect dispatch arguments (STORAGE | INDIRECT | BDA), kept until
     // `rec` is reset: the dense argument copy `indirect_args_prep_pipeline` writes (vk_translate_draws.cpp).
     VkBuffer recording_indirect_scratch(Recording& rec, uint64_t bytes, uint64_t& offset, uint64_t& device_address);
+    // perf-frametime: a whole persistent slab lent to `rec` until it resets (split geometry's record pools). Slabs come
+    // in size classes (persistent_class_bytes: 4, 8, 16, 32, 44, 64 MiB); a request takes a free slab of its
+    // class (up to two classes larger) or a new one of its class under the cap. `capacity` (optional): the slab's size.
+    VkBuffer recording_persistent_scratch(Recording& rec, uint64_t bytes, uint64_t& offset, uint64_t& device_address,
+                                          uint64_t* capacity = nullptr);
+    void persistent_scratch_stats(uint64_t& allocs, uint64_t& bytes, uint32_t& in_use, uint64_t& refusals,
+                                  uint64_t& early) const;
+    // Slabs by size class (4, 8, 16, 32, 44, 64 MiB): count and in use; `trims`: idle smaller slabs freed under cap pressure.
+    void persistent_scratch_classes(uint32_t count[6], uint32_t in_use[6], uint64_t* trims = nullptr) const;
+    // A slab whose prologue took no draw (so never writes it) goes back before the recording resets.
+    void persistent_scratch_return_early(VkBuffer buffer);
+    // gate 61 (M4A): the split-geometry record arena, shared by every zero-cut prologue (vk_device_aux.cpp)
+    VkBuffer split_record_arena(Recording& rec, uint64_t min_bytes, uint64_t& device_address, uint64_t& capacity,
+                                bool* grew = nullptr);
+    void split_arena_stats(uint64_t& bytes, uint64_t& growths, uint32_t& retired_alive) const;
+    vk_detail::DeviceScratchSlab* create_device_slab(uint64_t cap, const char* what);
+    void destroy_device_slab(vk_detail::DeviceScratchSlab* s);
+    bool census_arena(uint64_t bytes, uint64_t& device_address, uint8_t*& map); // gate 67 (vk_census.h)
+    static constexpr uint64_t kPersistentSlabBytes = 64ull << 20;   // split pools: the largest size class
+    static constexpr uint64_t kPersistentMinSlabBytes = 4ull << 20; // the smallest
+    // gate 48: 44 MiB between 32 and 64 (g47c: every steady position peaked under 40 MiB; +1/16 headroom fits 44)
+    static constexpr uint32_t kPersistentClasses = 6;
+    static constexpr uint64_t persistent_class_bytes(uint32_t c) noexcept {
+        constexpr uint64_t kMiB[kPersistentClasses] = {4, 8, 16, 32, 44, 64};
+        return kMiB[c < kPersistentClasses ? c : kPersistentClasses - 1] << 20;
+    }
     VkPipeline indirect_args_prep_pipeline();
     VkPipeline indirect_batch_prep_pipeline();
     using DeviceScratchStats = vk_detail::DeviceScratchStats;
@@ -146,9 +172,12 @@ class VkDeviceContext {
     NvPerf& nvperf() noexcept { return nvperf_; }
     // A recorded segment's command buffer, right after vkBeginCommandBuffer and right before vkEndCommandBuffer:
     // its debug label (list r<rec_id> s<seg>) and Nsight Perf range. One predictable branch while both are off.
-    void open_segment_marks(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg, bool begin_range = true) const {
+    // pass/frame (perf-frametime): with GFX_NVPERF range mode the range is named p<pass>#<n> (n: the pass's segments
+    // recorded so far in that frame) so a multi-pass collection over consecutive frames merges the same names.
+    void open_segment_marks(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg, bool begin_range = true,
+                            uint32_t pass = 0xFFFFu, uint64_t frame = 0) const {
         if (__builtin_expect(segment_marks_, 0))
-            open_segment_marks_cold(cb, rec_id, seg, begin_range);
+            open_segment_marks_cold(cb, rec_id, seg, begin_range, pass, frame);
     }
     void close_segment_marks(VkCommandBuffer cb, bool end_range = true) const {
         if (__builtin_expect(segment_marks_, 0))
@@ -159,6 +188,7 @@ class VkDeviceContext {
     uint32_t queue_family() const noexcept { return family_; }
     VkQueue queue() const noexcept { return queue_; }
     VkQueue mem_queue() const noexcept { return mem_queue_; }
+    VkQueue mb_queue() const noexcept { return mb_queue_; } // gate 73: M-b offload queue (compute family), or null
     VkQueue vk_queue(uint32_t q) const noexcept { return q < vk_queue_count_ ? queues_[q] : queue_; }
     memory::Submitter& submitter() noexcept { return submitter_; }
     ImageReaper& image_reaper() noexcept { return image_reaper_; }
@@ -266,6 +296,10 @@ class VkDeviceContext {
     CameraMatricesSnapshot camera_matrices() const noexcept;
     DlssFgMode dlss_fg_mode() const noexcept { return config_.dlss_fg_mode; }
     uint32_t dlss_fg_multi_frame_count() const noexcept { return dlss_fg_multi_frame_count_; }
+    // the menu's frame-generation switch, live (presents at 1x while paused; FG history resets).
+    bool dlss_fg_running() const noexcept { return dlss_fg_active_ && dlss_fg_multi_frame_count_ > 0; }
+    void set_fg_user_paused(bool paused) noexcept { fg_user_paused_.store(paused, std::memory_order_release); }
+    bool fg_user_paused() const noexcept { return fg_user_paused_.load(std::memory_order_acquire); }
     uint32_t dlss_fg_multi_frame_count_max() const noexcept { return dlss_fg_multi_frame_count_max_; }
     bool dlss_sr_query_optimal(uint32_t output_w, uint32_t output_h, uint32_t& out_render_w, uint32_t& out_render_h,
                                float& out_sharpness) const;
@@ -331,6 +365,7 @@ class VkDeviceContext {
     IndirectSentinel& indirect_sentinel() noexcept { return indirect_sentinel_; }
     std::atomic<bool> batch_exclusion_seen{false};
     std::atomic<bool> held_indirect_scaled_seen{false};
+    std::atomic<bool> discard_zero_fill_seen{false};
     RenderSanitySentinel& render_sanity_sentinel() noexcept { return render_sanity_sentinel_; }
     const RenderSanitySentinel& render_sanity_sentinel() const noexcept { return render_sanity_sentinel_; }
     // Checking-mode per-frame DLSS hook freshness & parameter sanity invariants (zero overhead when `--no-checking`).
@@ -413,6 +448,20 @@ class VkDeviceContext {
         return true;
     }
     bool frame_profile_lists_only() const noexcept { return profile_.lists_only; }
+    bool frame_profile_detail(uint64_t frame) const noexcept {
+        if (profile_.detail_frames == 0)
+            return false;
+        uint64_t base = profile_.detail_base.load(std::memory_order_relaxed);
+        if (base == UINT64_MAX) {
+            const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - profile_.start).count();
+            if (t < profile_.detail_at_s)
+                return false;
+            uint64_t expected = UINT64_MAX;
+            profile_.detail_base.compare_exchange_strong(expected, frame);
+            base = profile_.detail_base.load(std::memory_order_relaxed);
+        }
+        return frame >= base && frame < base + profile_.detail_frames;
+    }
     bool frame_profile_shader_runs() const noexcept { return !profile_.shader_set.empty(); }
     bool frame_profile_matches_shader(uint64_t hash) const noexcept;
     bool frame_profile_drain_compute() const noexcept { return profile_.drain_compute; }
@@ -449,6 +498,9 @@ class VkDeviceContext {
             dump_burst_remaining_.store(backbuffer_frames, std::memory_order_release);
         if (pass_frames > 0 && frame_capture_.enabled())
             frame_capture_.arm_next_frames(pass_frames, backbuffer_frames, conservative_barriers());
+        // and the next DLSS evaluation's inputs (motion vectors, colour, depth) into the capture folder
+        if (pass_frames > 0 && !config_.capture.dir.empty())
+            render_sanity_sentinel_.arm_dlss_input_dump(config_.capture.dir);
     }
     FaultHistory& fault_history() noexcept { return fault_history_; }
     const FaultHistory& fault_history() const noexcept { return fault_history_; }
@@ -491,7 +543,12 @@ class VkDeviceContext {
     Image* create_image_rt_pool_deferred(const D3D12ResourceDesc& desc, std::string& why);
     Image* create_image_placed_alias_nonsparse(const D3D12ResourceDesc& desc, uint64_t va, uint64_t backing_bytes,
                                                std::string& why);
-    void bind_rt_pool_plan(const RtPlanResult& plan, std::vector<RtPoolBindItem>& items, RtActivePoolState& out_state);
+    void bind_rt_pool_plan(const RtPlanResult& plan, std::vector<RtPoolBindItem>& items, RtActivePoolState& out_state,
+                           const RtPlanResult* legacy = nullptr); // legacy: gate 56 phase-A alias metadata
+    // M3: every pass an async-queue batch has run so far (the RT-pool planner's async exclusion)
+    void async_pass_mask(uint64_t (&out)[4]) const noexcept;
+    void persist_async_pass_mask() const; // M3: the conflict-pass mask, written beside the pipeline store when it grows
+    mutable std::atomic<uint64_t> conflict_pass_mask_[4]{}; // M3: async passes that made a pool hand-off wait
     void unregister_rt_pool_buffers(std::span<const uint64_t> vas,
                                     std::span<const std::pair<uint64_t, uint64_t>> ranges = {});
     void retire_pooled_buffer(RtPooledBuffer* buf);
@@ -505,6 +562,7 @@ class VkDeviceContext {
     void query_planned_buffer_memory_requirements(uint64_t bytes, RtPlannedMemoryReqs& out) const;
     const char* vk_device_name() const noexcept { return phys_props_.deviceName; }
     uint32_t vk_vendor_id() const noexcept { return phys_props_.vendorID; }
+    float max_sampler_lod_bias() const noexcept { return phys_props_.limits.maxSamplerLodBias; }
     uint32_t display_width() const noexcept;
     uint32_t display_height() const noexcept;
     PlacedVramCensus& placed_census() noexcept { return placed_census_; }
@@ -583,6 +641,7 @@ class VkDeviceContext {
                                              VkPipelineCache cache = VK_NULL_HANDLE, bool* in_cache = nullptr,
                                              std::string_view name = "graphics pipeline",
                                              std::vector<PipelineBinaryBlob>* capture_out = nullptr);
+    void census_gfx_twin(const HeapGraphicsPipeline& p, VkPipeline pipe, std::string_view name); // gate 67c
     VkPipeline restore_heap_graphics_pipeline(const HeapGraphicsPipeline& p,
                                               const std::vector<PipelineBinaryBlob>& blobs, std::string& why);
     // VK_EXT_graphics_pipeline_library parts and sub-microsecond fast link (areas/design/pipeline-miss.md).
@@ -601,6 +660,20 @@ class VkDeviceContext {
                                            std::string& why);
     VkPipeline create_gpl_fragment_output(const GplFragmentOutputDesc& d, std::string& why);
     VkPipeline link_gpl_pipeline(const VkPipeline* libs, uint32_t lib_count, std::string& why);
+    // gate 69: the census twins of GPL libraries / links (GFX_CENSUS_GFX), around the *_impl builders
+    VkPipeline create_gpl_pre_raster_impl(const GplPreRasterDesc& d, std::string& why, VkPipelineCache cache,
+                                          bool* in_cache, std::string_view name,
+                                          std::vector<PipelineBinaryBlob>* capture_out);
+    VkPipeline restore_gpl_pre_raster_impl(const GplPreRasterDesc& d, const std::vector<PipelineBinaryBlob>& blobs,
+                                           std::string& why);
+    VkPipeline create_gpl_fragment_shader_impl(const GplFragmentShaderDesc& d, std::string& why, VkPipelineCache cache,
+                                               bool* in_cache, std::string_view name,
+                                               std::vector<PipelineBinaryBlob>* capture_out);
+    VkPipeline restore_gpl_fragment_shader_impl(const GplFragmentShaderDesc& d,
+                                                const std::vector<PipelineBinaryBlob>& blobs, std::string& why);
+    VkPipeline link_gpl_pipeline_impl(const VkPipeline* libs, uint32_t lib_count, std::string& why);
+    void census_pr_twin(const GplPreRasterDesc& d, VkPipeline lib);
+    void census_fs_twin(const GplFragmentShaderDesc& d, VkPipeline lib);
     // GDK-GFX-01: lightweight cached helper fragment shader (generated once per device) for depth-only draws under
     // OMSetSampleMaskX — reads FragCoord + push offset 144 and demotes masked-out pixels before late depth/stencil.
     const std::vector<uint32_t>& quad_sample_mask_helper_spirv();
@@ -673,6 +746,11 @@ class VkDeviceContext {
     void set_native_display_extent(uint32_t w, uint32_t h) noexcept;
     VkExtent2D native_display_extent() const noexcept;
     void request_screenshot(std::string png_path);
+    // The title's photo mode (vkx_screenshot_take): the next presented frame as a PNG at png_path, waiting up to
+    // timeout_ms. 0 written, 1 no frame in time, -2 the frame could not be read back or written, -1 no path.
+    int32_t take_screenshot(std::string png_path, uint32_t timeout_ms);
+    // Ends a take_screenshot wait for png_path (nothing for F12 or a wait that ended).
+    void finish_screenshot(const std::string& png_path, bool written);
     bool zrop_cbv_backing_live(uint64_t address, uint64_t bytes);
     bool supports_copy_memory_indirect() const noexcept {
         return procs_.cmd_copy_memory_indirect_khr != nullptr || procs_.cmd_copy_memory_indirect_nv != nullptr;
@@ -692,6 +770,10 @@ class VkDeviceContext {
     }
     uint32_t max_compute_work_group_count_x() const noexcept {
         return std::max<uint32_t>(1u, phys_props_.limits.maxComputeWorkGroupCount[0]);
+    }
+    // maxComputeWorkGroupCount for each axis (at least 1).
+    uint32_t max_compute_work_group_count(int axis) const noexcept {
+        return std::max<uint32_t>(1u, phys_props_.limits.maxComputeWorkGroupCount[axis]);
     }
     NativeBufferHeapStats native_buffer_stats() const noexcept;
     std::string format_native_buffer_stats() const;
@@ -1193,6 +1275,10 @@ class VkDeviceContext {
     using MarkerHistory = vk_detail::MarkerHistory;
 
     bool create_instance_and_device();
+    // RADV on a window, MESA_VK_WSI_DEBUG not set by the player: whether its direct swapchain is refused (a probe on a
+    // throwaway device, wsi_probe.h), so the instance has to be made again with the driver's copy path. Logs the
+    // decision.
+    bool wsi_needs_copy_path();
     void configure_bindless_checks() noexcept;
     bool create_boundary_command_buffer(VkCommandPool pool, VkCommandBuffer& cmd);
     bool create_fault_host_command_buffer(VkCommandPool pool, VkCommandBuffer& cmd);
@@ -1224,7 +1310,8 @@ class VkDeviceContext {
     void destroy_image(Image* img);
     // A one-time command buffer, retired by `serial` on `vk_q`, from the command pool of `vk_q`'s queue family
     // (or the universal family when `force_universal` is true, e.g. submit-time NGX DLSS evaluations).
-    VkCommandBuffer take_fixup_buffer_locked(uint64_t serial, uint32_t vk_q = 0, bool force_universal = false);
+    VkCommandBuffer take_fixup_buffer_locked(uint64_t serial, uint32_t vk_q = 0, bool force_universal = false,
+                                             bool force_compute = false);
     VkCommandBuffer
     record_fixup_cb_locked(uint64_t q0_serial, const std::vector<VkImageMemoryBarrier2>& init_barriers,
                            const std::vector<Image*>& stale, PreparedFixup& prepared,
@@ -1306,6 +1393,35 @@ class VkDeviceContext {
     VkCommandBuffer record_profile_resets_locked(const AdmittedBatch& batch, uint32_t vk_q, uint64_t vk_serial);
     void flush_and_prepare_fixups(AdmittedBatch& batch, Retire& entry);
     void append_fixup_async_reader_waits_locked(FixupPlan& fixup, std::vector<VkSemaphoreSubmitInfo>& out_waits);
+    void fixup_wait_diag(const FixupPlan& fixup, bool need_global, uint64_t waits_before); // gate 55 diagnostic
+    // perf-frametime gate 56: async-wait narrowing (GFX_FIXUP_NULL_DEFER, GFX_FIXUP_ARENA_EPOCH; A/B with GFX_WAIT_AB)
+    bool wait_narrow_now() const noexcept;
+    std::string fixup_diag_label(const FixupPlan& fixup) const; // gate 56 wait-log label
+    static bool handoff_log_on() noexcept; // gate 57 diagnostic
+    void handoff_log_conflict(const Image* const* imgs, size_t count, const uint64_t (&pass_mask)[4], bool may_read_images,
+                              bool may_access_buffers, bool unknown_pass) const;     // narrowing applies to the batch being admitted (always without the A/B)
+    bool fixup_nulls_may_drain() noexcept;     // null-defer: drain pending buffer nulls only with every peer idle
+    void wait_epoch_on_present() noexcept;     // arena-epoch: peer serials submitted before this frame began
+    std::atomic<uint64_t> wait_epoch_serial_[kMaxQueues]{};
+    // M3: every pass a batch on an async queue (q1..) has run (from the peer-batch pass masks the hand-off rule uses)
+    std::atomic<uint64_t> async_pass_mask_[4]{};
+    // M3 timeline null deferral: buffer nulls held until every async queue completed what it had submitted at hold time
+    struct NullHold {
+        DescriptorHeapStore::PendingGpuBufferNull n;
+        uint64_t stamp[kMaxQueues];
+        uint64_t frame;
+    };
+    std::mutex null_hold_mu_;
+    std::vector<NullHold> null_hold_;
+    std::atomic<uint64_t> null_ctr_[4]{}; // 0 released matured, 1 fallback, 2 peak held, 3 waited (phase A/legacy)
+    void fixup_take_buffer_nulls(FixupPlan& fixup);
+    uint64_t null_defer_first_frame_ = 0;
+    std::atomic<uint64_t> wait_ctr_[8]{}; // 0 nulls deferred, 1 nulls drained idle, 2 nulls forced, 3 arena narrowed, 4 arena kept
+    // DIAGNOSTIC (perf-frametime): GFX_WAIT_LOG writer (vk_submit_batch.cpp).
+    void waitdiag_write_line(uint64_t vk_serial, uint32_t vk_q, size_t segs, const char* flags,
+                             const std::vector<VkSemaphoreSubmitInfo>& waits, const VkSemaphore* mem_sem,
+                             const std::string& sigs, const uint64_t* peer_serial);
+    void waitdiag_flush();
     uint64_t compute_handoff_peer_wait_serial_locked(uint32_t vk_q, uint32_t qi, uint64_t covered,
                                                      const Image* const* imgs, size_t count) const noexcept;
     void record_peer_batch_meta_locked(uint32_t vk_q, uint64_t vk_serial, const uint64_t (&pass_mask)[4],
@@ -1576,6 +1692,7 @@ class VkDeviceContext {
     bool dlss_nr_active_ = false;
     bool dlss_fg_active_ = false;
     uint32_t dlss_fg_multi_frame_count_ = 0;
+    std::atomic<bool> fg_user_paused_{false}; // From King Crimson
     uint32_t dlss_fg_multi_frame_count_max_ = 0;
     std::atomic<uint32_t> dlss_sr_render_w_{0};
     std::atomic<uint32_t> dlss_sr_render_h_{0};
@@ -1749,6 +1866,58 @@ class VkDeviceContext {
     VkQueue queues_[kMaxQueues]{};
     VkQueue queue_ = VK_NULL_HANDLE;     // alias for queues_[0]
     VkQueue mem_queue_ = VK_NULL_HANDLE; // dedicated queue in family_ for GpuMemory copies/binds (or null -> queue_)
+    VkQueue mb_queue_ = VK_NULL_HANDLE;  // gate 73 (GFX_MB=1): one extra compute-family queue outside the lane table
+    VkQueue flag_queue_ = VK_NULL_HANDLE; // gate 77 (GFX_MB_P3=1): an idle compute queue for the frame flag's signal
+    uint64_t mb_forks_submitted_ = 0, mb_forks_refused_ = 0; // gate 73 (submit worker thread)
+    uint64_t p3_dlss_forks_ = 0;                             // gate 77
+    // gate 79 (GFX_P3_HOLE): Full Phase 3, all on gfx_submit. Frame N's DLSS evaluate forks onto the M-b queue reading
+    // a depth snapshot, with no join in its batch: the batch's retire (and its DLSS buffer's reuse) waits for an empty
+    // queue-0 join submission posted when frame N's tail, held on lane 0, is released. Before then frame N's hoistable
+    // tail lists (GFX_P3_HOIST) and, after its Present, frame N+1's lane-0 lists up to the one carrying pass
+    // GFX_P3_STOP run in the hole. Depth: the tail's ClearDepthStencilView on it is applied ahead of the hole; at
+    // release the tail gets frame N's depth back (snapshot) and frame N+1's comes back after the tail's last list.
+    struct P3Hole {
+        VkSemaphore sem = VK_NULL_HANDLE; // the DLSS fork timeline (values assigned here)
+        uint64_t value = 0;
+        uint64_t join_value = 0;
+        bool has_stash = false;
+        Retire stash;                           // the DLSS batch's retire
+        std::vector<VkCommandBuffer> stash_cbs; // its compute-pool DLSS buffers
+        bool hold = false, seen_present = false, hole_started = false;
+        uint64_t hold_t0 = 0;
+        uint32_t hole_items = 0, hoisted = 0;
+        VkImage depth = VK_NULL_HANDLE;
+        VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        VkImageAspectFlags depth_aspects = 0;
+        uint32_t depth_w = 0, depth_h = 0;
+        std::shared_ptr<vk_detail::FgImage> snap, n1;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        struct RingCb {
+            VkCommandBuffer cb = VK_NULL_HANDLE;
+            uint64_t tag = 0; // queue-0 serial after which it is free (UINT64_MAX: taken, not yet submitted)
+            uint8_t kind = 0; // what it last timed (1 snapshot, 2 stencil pre-clear, 3 restore, 4 copy-back)
+        };
+        VkQueryPool qpool = VK_NULL_HANDLE; // two timestamps per ring buffer
+        uint64_t copy_ns[5]{}, copy_n[5]{};
+        char last_passes[64]{};
+        uint32_t verify_why = 0;
+        std::vector<RingCb> ring;
+        VkCommandBuffer cb_restore = VK_NULL_HANDLE, cb_post = VK_NULL_HANDLE; // reserved when the hole begins
+        uint64_t hole_us_sum = 0;
+        uint64_t n_holds = 0, n_holes = 0, n_items = 0, n_hoisted = 0, n_restores = 0, n_snap_refused = 0;
+        uint64_t n_rel[8]{}; // release reasons (p3_release)
+        uint64_t n_refuse[8]{}, n_refuse_total = 0; // why a P3 DLSS fork kept its in-batch join (prerecord)
+    } p3_;
+    VkCommandBuffer p3_take_cb();
+    void p3_tag_cb(VkCommandBuffer cb, uint64_t serial);
+    void p3_ts(VkCommandBuffer cb, uint8_t kind, bool end);
+    static void p3_full_barrier(VkCommandBuffer cb);
+    bool p3_prepare_snapshot_locked(const Image* depth, VkCommandBuffer& copy_in);
+    void p3_join_now(VkCommandBuffer restore_cb);
+    void p3_release(uint32_t reason);
+    int p3_try_bypass(ParkedItem& item);
+    bool p3_hole_begin(ParkedItem& first);
+    void p3_tick();
     VkQueue present_vk_queue_ = VK_NULL_HANDLE; // dedicated present+copy queue owned exclusively by gfx_present
     uint32_t mem_queue_timeline_idx_ = 0;
     memory::Submitter submitter_;
@@ -1919,11 +2088,14 @@ class VkDeviceContext {
     DebugLabels debug_labels_;
     NvPerf nvperf_;
     bool segment_marks_ = false; // debug labels or Nsight Perf ranges in recorded segments
-    void open_segment_marks_cold(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg, bool begin_range) const;
+    void open_segment_marks_cold(VkCommandBuffer cb, uint32_t rec_id, uint32_t seg, bool begin_range, uint32_t pass,
+                                 uint64_t frame) const;
     void close_segment_marks_cold(VkCommandBuffer cb, bool end_range) const;
     void name_debug_objects() const;
     void check_batch_waits(uint32_t queue, const VkSubmitInfo2& info, bool posting = false) const;
     VkResult submit_family_batch(uint32_t home, VkSubmitInfo2 batch, const std::vector<BufferRun>& away);
+    VkResult submit_split_forks(uint32_t home, VkSubmitInfo2 batch, const std::vector<BufferRun>& away,
+                                const std::vector<vk_detail::SubmitBuffersState::SplitFork>& forks);
 
     // Asynchronous readback / frame-dump / screenshot writer & present staging buffer (opaque in vk_present.cpp).
     struct FrameDumpState;

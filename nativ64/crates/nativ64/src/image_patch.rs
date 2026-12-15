@@ -519,6 +519,24 @@ impl<'a> Patcher<'a> {
         Some(Patch::new(name, rva, &call, &new))
     }
 
+    /// The `call` at `rva`, expected to be `call` of image offset `target`, calls `function`
+    /// instead (an `extern "win64"` function of the caller's with the target's signature, which
+    /// calls the target itself if it should run), through a jump in a code room. The patch to
+    /// apply (its expected bytes are that call), or `None` (logged).
+    pub fn replace_call(&mut self, name: &str, rva: u32, target: u32, function: u64) -> Option<Patch> {
+        let (site, to) = (self.base as u64 + u64::from(rva), self.base as u64 + u64::from(target));
+        let mut call = vec![0xe8];
+        call.extend(rel32(site + 5, to)?);
+        // movabs rax, function; jmp rax (rax carries no argument in the Windows convention)
+        let mut jump = vec![0x48, 0xb8];
+        jump.extend(function.to_le_bytes());
+        jump.extend([0xff, 0xe0]);
+        let thunk = self.place_code(name, &jump)?;
+        let mut new = vec![0xe8];
+        new.extend(rel32(site + 5, thunk)?);
+        Some(Patch::new(name, rva, &call, &new))
+    }
+
     /// The address of a stub that a hooked function can be made to return to (a [`Before`]
     /// routine puts it in [`Regs::ret`]): it calls `after` with the function's `rax` and the
     /// slot the routine must write the real return address into, then returns there with

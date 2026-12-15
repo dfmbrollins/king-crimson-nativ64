@@ -59,7 +59,7 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
-const MOUSE_HELP: &str = "Startup only. The mouse turns the camera directly. F10 releases it; click to capture again. With the default bindings, hold Shift while moving to sprint.";
+const MOUSE_HELP: &str = "Startup only. The mouse turns the camera directly. F11 releases it; click to capture again. With the default bindings, hold Shift while moving to sprint.";
 const MOUSE_WHEN: When = When::Start("the mouse camera hook is installed at startup");
 
 impl Opt {

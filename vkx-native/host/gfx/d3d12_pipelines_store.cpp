@@ -1,6 +1,7 @@
 #include "diag/diag.h"
 #include "gfx/d3d12_pipelines_internal.h"
 #include "gfx/fssm_used_resources.h"
+#include "gfx/texture_lod_bias.h"
 #include "loader/import_registry.h"
 #include "os/file.h"
 
@@ -770,6 +771,10 @@ uint32_t install_sampler(XsDevice* dev, const HwSamplerDescriptor& unindexed, co
     return heaps.sampler_for(hw_sampler_full_dedup_key(unindexed, st), [&] {
         VkSamplerHeapData data;
         decoded_sampler_to_vk_heap(st, data, rip, dev->ctx->non_seamless_cube_map_enabled());
+        // GFX_TEXTURE_LOD_BIAS (developer): the title's bias plus the resolved addition, for samplers with
+        // mips. The dedup key is the title's state, so the addition is fixed for the process (texture_lod_bias.h).
+        if (const float add = texture_lod_bias_add(); add != 0.0f && texture_lod_bias_applies(st))
+            data.info.mipLodBias = biased_lod(data.info.mipLodBias, add, dev->ctx->max_sampler_lod_bias());
         const uint32_t index = heaps.add_sampler(data);
         std::lock_guard lk(dev->sampler_file_mu);
         if (dev->sampler_fd != os::kNoFd && !dev->sampler_installing) {

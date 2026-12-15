@@ -104,6 +104,20 @@ fn start_window_backend() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // vkx's performance profile (from King Crimson): its GFX_* variables, read by vkx at start,
+    // set before any thread starts; a variable the environment already has is kept.
+    #[cfg(feature = "vkx")]
+    if nativ64_loader::vkx::requested() {
+        let (vars, notes) = nativ64_vkx::settings::gfx_profile(&|k: &str| std::env::var(k).ok());
+        for (k, v) in vars {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
+        for n in notes {
+            eprintln!("nativ64: {n}");
+        }
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The engines this runner can start (the launcher asks before offering vkx): one line.
     if args == ["--check", "--engines"] || args == ["--engines"] {
@@ -140,6 +154,24 @@ fn main() -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
+    }
+    // The shader translator this runner carries (one line, "xlat-<version>-<digest>", the digest
+    // followed by the code patch table's when there is one): the launcher
+    // compares it with the one the last Prepare recorded. No device, no title.
+    if args == ["--check", "--translator-fingerprint"] {
+        #[cfg(feature = "vkx")]
+        if let Some(fp) = nativ64_vkx::translator_fingerprint() {
+            println!("{fp}");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("nativ64-run: this runner has no vkx translator fingerprint");
+        return ExitCode::FAILURE;
+    }
+    // The save file's tag from the title's own signer: no title start (nativ64_loader::save_tag).
+    if args.len() >= 2 && args[0] == "--check" && (args[1] == "--save-tag" || args[1] == "--save-tag-self-test") {
+        // Nothing of vkx is started for it; the loader would refuse to map without its memory.
+        std::env::remove_var("NATIV64_D3D12");
+        return ExitCode::from(nativ64_loader::save_tag::cli(&args[1], &args[2..]));
     }
     if args == ["--check", "--build-features"] {
         #[cfg(feature = "owner-durables")]
@@ -314,6 +346,7 @@ fn main() -> ExitCode {
         let full = std::fs::canonicalize(path)
             .map_or_else(|_| path.clone(), |p| p.to_string_lossy().into_owned());
         nativ64::process::set_main_module(img.base() as usize, &full);
+        nativ64::api_ms_win_core_sysinfo::log_cpu_topology();
         nativ64_loader::fault::install(img.base(), img.size());
         for d in img.dlls() {
             nativ64_loader::fault::register_dll(d.name(), d.base(), d.size());
@@ -494,6 +527,7 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     #[cfg(feature = "owner-durables")]
     nativ64::xstore::init_durables();
     nativ64::process::set_main_module(img.base() as usize, &full);
+    nativ64::api_ms_win_core_sysinfo::log_cpu_topology();
     nativ64_loader::fault::install(img.base(), img.size());
     for d in img.dlls() {
         nativ64_loader::fault::register_dll(d.name(), d.base(), d.size());
@@ -609,6 +643,9 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     // The title asks the runtime whether the screen can show HDR (XDisplayTryEnableHdrMode):
     // vkx's window answers.
     nativ64::xdisplay::set_hdr_source(Some(nativ64_vkx::device::display_hdr));
+    // Its photo mode asks the runtime for a screenshot (XAppCaptureTakeScreenshot): vkx writes
+    // the next shown frame under <data>/nativ64/<title>.photos.
+    nativ64::xappcapture::set_capture_source(Some(nativ64_vkx::device::take_photo));
     // The DLSS features asked for, started and created once at the window's size before the
     // title runs (vkx.h 0.18): one line says which work on this card, and NGX's error if not.
     let d = &vkx_settings().dlss;
@@ -660,15 +697,21 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         );
     }
     // vkx's window is the title's: its messages, pumped at every peek of the title's queue.
+    // The single-player cheats: the last page of vkx's F10 settings menu.
     if nativ64_larp::hle::cheats::active() {
         if !nativ64_larp::glue::start_vkx_menu(nativ64_vkx::window::menu_text)
             || !nativ64_vkx::window::set_menu_key(nativ64_larp::glue::vkx_menu_key)
+            || !nativ64_vkx::window::set_menu_page(
+                "Cheats",
+                nativ64_larp::glue::vkx_cheats_open,
+                nativ64_larp::glue::vkx_cheats_key,
+            )
         {
             eprintln!("vkx: single-player menu input already claimed");
             nativ64_vkx::device::stop();
             return ExitCode::from(2);
         }
-        eprintln!("vkx: F8 single-player cheats; arrows, Enter, Escape");
+        eprintln!("vkx: single-player cheats on the F10 settings menu's Cheats page");
     }
     nativ64::windowing::set_backend(nativ64_vkx::window::backend());
     match img.run_main() {

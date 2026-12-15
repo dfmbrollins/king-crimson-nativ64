@@ -222,6 +222,7 @@ struct ImageArray {
     uint8_t sampled_class = 0; // 0 float, 1 signed integer, 2 unsigned integer
     bool storage = false;
     uint32_t set = 0, binding = 0;
+    bool operator==(const ImageArray&) const = default;
 };
 
 // A sampler the program builds from literal words (section 5.3): the layer finds or creates it and supplies its
@@ -229,6 +230,7 @@ struct ImageArray {
 struct LiteralSampler {
     uint32_t words[4] = {};
     uint32_t spec_id = 0;
+    bool operator==(const LiteralSampler&) const = default;
 };
 
 // A signature element (ISG1 / OSG1): semantic, index, the console register it lives in, and the Vulkan location the
@@ -240,6 +242,7 @@ struct Element {
     uint32_t mask = 0;          // components present (bit per x, y, z, w)
     uint8_t component_type = 0; // 1 uint32, 2 sint32, 3 float32 (as the signature encodes it)
     uint32_t location = 0;
+    bool operator==(const Element&) const = default;
 };
 
 // A set of stage-interface words: user location L (0..31, the fixed table of emit/locations.cpp) component C (0..3)
@@ -271,6 +274,7 @@ struct Atomic64Slot {
     uint32_t root_param = 0;
     uint32_t byte_offset = 0;
     bool dynamic = false;
+    bool operator==(const Atomic64Slot&) const = default;
 };
 
 // Direct-root T# word-1 numeric format class specialization ABI (Stage 6C).
@@ -593,6 +597,10 @@ struct Description {
     uint32_t extensions = 0;             // Extension bits
     uint32_t features = 0;               // Feature bits
     uint32_t vgprs = 0;                  // vector registers the program touches (highest + 1); for test shells
+    // Input::mesh_split: the words of one group's record (both phases; 0 otherwise): 1 allocation word, 128 primitive
+    // words, then 128 words per recorded output channel (struct-of-arrays by thread)
+    uint32_t split_record_words = 0;
+    std::vector<uint16_t> split_slots; // the recorded channels in record order: output target << 2 | channel
     // derivatives that may take a neighbour's launch leftover, at zero (lane_defined.cpp), and of them the exports
     // such a leftover reaches: where the rule can show on the screen
     uint32_t derivative_leftovers = 0, derivative_leftover_exports = 0;
@@ -634,6 +642,7 @@ struct Description {
     // An override's `.desc` says `abi native-v1`: it reads the native binding ABI (host gfx/native_binding_abi.h, set
     // 3). Never set by translation, so it changes no emitted SPIR-V or translation description.
     bool native_abi = false;
+    bool operator==(const Description&) const = default; // every field: translate_qsm_pair's identity checks
 };
 
 // What the target Vulkan device has enabled for shaders: facts the host probes once per device (it enables an
@@ -645,6 +654,10 @@ struct TargetCaps {
     // blocks as nested selections only, never as single-iteration OpLoopMerge break scopes (spv_emit_cfg.cpp pre-pass
     // B). That is the shape dxil-spirv emits; the break scopes were added for Blackwell (SM120) barrier pressure.
     bool no_flat_break_scopes = false;
+    // No GVN Step 7a2 live-range kill fences (gvn_insert_state_kill_fences: OpPhi(..., OpUndef) before a value's
+    // register is reused). The host sets it per program: a driver was reported to miscompile them in a few programs,
+    // clobbering registers still live.
+    bool no_state_kill_fences = false;
     // VK_NV_raw_access_chains: one vector OpRawAccessChainNV + OpLoad/OpStore for an aligned multi-dword buf_ssbo
     // access in place of a dword loop.
     bool raw_access_chains = false;
@@ -753,6 +766,14 @@ struct Input {
     bool table_blocks = true;  // 5.12: scalar loads at constant offsets through the first three table arguments and
                                // the sampler-heap dword read the uniform blocks; false emits plain loads (the
                                // differential check). The compute shell always loads.
+    // Split geometry (GFX_SPLIT_GEOMETRY, perf-frametime): 1 = phase 1, the mesh program's body as a batched compute
+    // shader (the batched-compute ABI: per-draw root arguments from inst_table, groups from wg_map) that stores each
+    // group's allocation word, primitive words and the live output channels to a record at push byte 32; 2 = phase 2,
+    // a copy-mesh with the mesh shell's own output epilogue fed from that record (push bytes 64: this draw's
+    // InstanceRecord address; the records' base at its +104). 0 = off (the default).
+    // 4 (gate 67, 5B): as 2, its push words at 152/160 (a native-v1 pipeline's direct bases), no table blocks;
+    // 5: the complement of 2/4: a group with a record outputs nothing, one without runs the program's body (as 3)
+    uint8_t mesh_split = 0;
     bool mesh_capture = false; // tests: the mesh shell also stores what it outputs (stage_mesh.cpp, kMeshCapture*) at
                                // the address in specialization constants 1000 (low) and 1001 (high)
     bool device_flushes_denormals = false;   // section 6: true when the target Vulkan device was measured to flush f32
@@ -1603,6 +1624,12 @@ class Translator {
 
     // Translates one program. Returns false when it is refused (out.refusal says why; out.spirv is empty).
     bool translate(const Input& in, Output& out);
+
+    // Translates `in` and its quad-sample-mask sibling (`in` with quad_sample_mask set) from one front end (decode,
+    // control flow, lifting, IR passes, structuring); only emission runs twice. `out` and `qsm_out` are what translate()
+    // makes of each input, byte for byte (Prepare builds both for every pixel program). Returns translate(in)'s result;
+    // qsm_ok is translate()'s result for the sibling. With in.quad_sample_mask already set, two plain translations.
+    bool translate_qsm_pair(const Input& in, Output& out, Output& qsm_out, bool& qsm_ok);
 
     // Translates the generic variant (auto_cbv_ubo=false, auto_buf_ssbo=false) and the direct-buffer variant
     // (auto_cbv_ubo, auto_buf_ssbo) from a single front-end, IR pass pipeline, structurization, and wave-mode pass.

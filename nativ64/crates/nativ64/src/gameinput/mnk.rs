@@ -20,10 +20,10 @@
 //! What differs from larp: the window's side is Wayland's (`nativ64-gpu`'s `wsi/wayland.rs`):
 //! key codes are evdev codes, which are places on the keyboard, so letters are read by place as
 //! Darner does without asking the layout; the mouse's counts are the relative pointer's
-//! unaccelerated motion; capture is the window's pointer lock. There is no F6: F10 lets the
+//! unaccelerated motion; capture is the window's pointer lock. There is no F6: F11 lets the
 //! mouse go (as without this mode) and a click takes it back. While the title shows a menu,
 //! pause or map ([`in_menu`]), or the host's own menu has the keyboard, the window lets the
-//! mouse go and takes it back when it closes, unless F10 let it go. Keys held when the host's
+//! mouse go and takes it back when it closes, unless F11 let it go. Keys held when the host's
 //! menu closes stay released until let go. Seat, menus and the wheel come from the title's
 //! patch through [`Title`].
 
@@ -128,7 +128,7 @@ pub fn enable(mut config: Config) -> bool {
     };
     SENS_BITS.store(config.sensitivity.clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS).to_bits(), Ordering::Relaxed);
     eprintln!(
-        "nativ64: mouse and keyboard (Darner's): bindings from {} ({} buttons{}), mouse camera {}, {:.5} rad per count; F10 lets the mouse go, a click takes it back, [ and ] sensitivity",
+        "nativ64: mouse and keyboard (Darner's): bindings from {} ({} buttons{}), mouse camera {}, {:.5} rad per count; F11 lets the mouse go, a click takes it back, [ and ] sensitivity",
         config.bindings_from,
         bindings.buttons.len(),
         if config.bindings_only { ", the file's keys only" } else { "" },
@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn darner_filters_host_keys_even_as_virtual_key_numbers() {
-        let b = parse("X=F1,F3,F9,F10,0x70,0x72,0x78,0x79,Space\nMoveUp=F10,W").unwrap();
+        let b = parse("X=F1,F3,F9,F10,F11,0x70,0x72,0x78,0x79,0x7A,Space\nMoveUp=F11,W").unwrap();
         assert_eq!(b.buttons, [(KEY_SPACE, X)]);
         assert_eq!(b.axes[5], [KEY_W]);
     }

@@ -241,8 +241,42 @@ def same_binary(recorded: str | None, binary: Path, appdir: str | None = None) -
     return 0 < n < len(rec) and rec[-n:] == inner and rec[-n - 1].startswith(".mount_")
 
 
+# The runner's translator fingerprint by (path, size, mtime): one question per build.
+_FINGERPRINTS: dict[tuple[str, int, int], str | None] = {}
+
+
+def runner_translator(binary: Path, timeout: float = 5.0) -> str | None:
+    """`nativ64-run --check --translator-fingerprint`: the shader translator the runner carries
+    ("xlat-<version>-<digest>", the digest followed by the code patch table's when the translator
+    has one), or None when it cannot say (no runner, an older one, no vkx).
+    Asked once per build."""
+    try:
+        st = binary.stat()
+    except OSError:
+        return None
+    key = (str(binary), st.st_size, st.st_mtime_ns)
+    if key in _FINGERPRINTS:
+        return _FINGERPRINTS[key]
+    env = {k: v for k, v in os.environ.items() if k != "NATIV64_D3D12"}  # no engine starts
+    answer = None
+    try:
+        r = subprocess.run([binary, "--check", "--translator-fingerprint"], env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+                           timeout=timeout)
+        line = r.stdout.strip()
+        if r.returncode == 0 and re.fullmatch(r"xlat-\d+-[0-9a-f]+", line):
+            answer = line
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    _FINGERPRINTS[key] = answer
+    return answer
+
+
 def shader_state(binary: Path, stamp: dict[str, str], card: str | None = None,
-                 prepared_for: str | None = None) -> str:
+                 prepared_for: str | None = None, translator: str | None = None) -> str:
+    """`translator`: the runner's fingerprint (runner_translator). With it and a stamp that
+    records one, the translator decides: the same keeps the store warm across rebuilds, another
+    empties it ("other-translator"). Without either, a rebuilt runner is an "earlier-build"."""
     try:
         st = binary.stat()
     except OSError:
@@ -251,6 +285,8 @@ def shader_state(binary: Path, stamp: dict[str, str], card: str | None = None,
         return "never"
     if other_card(stamp, card) or (card and prepared_for is not None and prepared_for != card):
         return "other-card"
+    if translator and stamp.get("translator"):
+        return "ready" if stamp["translator"] == translator else "other-translator"
     if (not same_binary(stamp.get("binary"), binary) or stamp.get("binary_size") != str(st.st_size)
             or stamp.get("binary_mtime") != str(int(st.st_mtime))):
         return "earlier-build"
@@ -258,11 +294,13 @@ def shader_state(binary: Path, stamp: dict[str, str], card: str | None = None,
 
 
 def unprepared(binary: Path, stamp: dict[str, str], card: str | None = None,
-               prepared_for: str | None = None) -> bool:
-    return shader_state(binary, stamp, card, prepared_for) not in {"ready", "missing-binary"}
+               prepared_for: str | None = None, translator: str | None = None) -> bool:
+    return shader_state(binary, stamp, card, prepared_for, translator) not in {"ready", "missing-binary"}
 
 
 HINT = "This build has not prepared its shaders: the first run will stutter more. The Prepare page does it."
+HINT_TRANSLATOR = ("This build translates shaders differently from the last Prepare, so the first runs will "
+                   "freeze while shaders compile. Press Prepare before playing.")
 HINT_CARD = ("The shader cache was prepared for another card. Check Settings > Graphics card, "
              "then press Prepare for the selected card.")
 
@@ -395,8 +433,10 @@ class Preparer:
         larp = self.engine() != "vkx"  # larp-cache's card record is larp's
         path = self.stamp
         stamp = read_stamp(path)
-        state = shader_state(binary or self.paths.larp_binary, stamp, card,
-                             self.prepared_for() if card and larp else None)
+        binary = binary or self.paths.larp_binary
+        # Only a vkx stamp names a translator; only then is the runner asked.
+        translator = runner_translator(binary) if not larp and stamp.get("translator") else None
+        state = shader_state(binary, stamp, card, self.prepared_for() if card and larp else None, translator)
         if not larp and state == "ready" and not vkx_store_present(path.parent, stamp):
             return "never"
         return state

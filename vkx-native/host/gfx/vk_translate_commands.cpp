@@ -1,5 +1,6 @@
 #include "diag/diag.h"
 #include "gfx/vk_translate_internal.h"
+#include "gfx/ab_toggle.h"
 
 namespace host::gfx {
 
@@ -73,6 +74,8 @@ uint32_t Translator::prepare_work_op(CmdOp op, bool needs_gfx, const ConsumerInf
     any_commands_ = true;
     if (__builtin_expect(!rec_started_, 0))
         ensure_recording_started();
+    if (__builtin_expect(mb_enabled(), 0)) // gate 73: M-b Phase 2a segment offload
+        mb_pre_op(op);
     // After a mid-list Slot 72 flag 0 write, DlssEvaluate, or a native RtOp, split before any following GPU
     // work so cross-queue waiters see the signal immediately and RtOps run in their own admitted RT command
     // buffer cleanly ordered between preceding and following segment work (WaitMemory handles its own split;
@@ -399,7 +402,7 @@ void Translator::cmd_dispatch(uint32_t slot, uint32_t x, uint32_t y, uint32_t z,
         }
         has_lowering_fallback = true;
     }
-    bind_arguments(true);
+    prepare_compute_binder();
     uint32_t disp_groups[3]{};
     shape.groups(compute_info_.console_group, disp_groups);
     const bool has_groups = (disp_groups[0] && disp_groups[1] && disp_groups[2] && compute_info_.wave_groups != 0u);
@@ -433,7 +436,6 @@ void Translator::cmd_dispatch(uint32_t slot, uint32_t x, uint32_t y, uint32_t z,
         if (cap_pre_idx != UINT32_MAX && ctx_.frame_capture().captures_refs_at(this_op)) {
             bound_compute_ = VK_NULL_HANDLE;
             bind_flags_ |= kBindNoInitial;
-            bind_arguments(true);
         }
         launch_packet_dispatch(&c, shape, ntwins == 0 && pending_twin_count_ == 0, cap_pre_idx);
     } else {
@@ -504,6 +506,15 @@ void Translator::cmd_execute_indirect(const CmdExecuteIndirect& c) {
         return;
     }
     flush_cs_run_if_active();
+    // perf-frametime: split geometry: a stretch's first draw cuts the segment before prepare_work_op, so the new
+    // segment's entry dependency is settled here, outside the render pass, and not by the stretch's next draw.
+    if (__builtin_expect(split_geometry_on(), 0) && !split_zerocut_mode() && cur_ind_buf_.valid_single_arg &&
+        cur_ind_buf_.arg_type == 10u &&
+        c.max_count == 1u && !c.count_address && !(split_open_ && split_seg_ == seg_idx_)) {
+        refresh_graphics_draw_info();
+        if (info_.split && split_eligible(&c, cur_ind_buf_.stride))
+            split_open_stretch();
+    }
     const bool gfx = needs_graphics(CmdOp::ExecuteIndirect, &cur_ind_buf_);
     const uint32_t this_op = prepare_work_op(CmdOp::ExecuteIndirect, gfx,
                                              classify_consumer(CmdOp::ExecuteIndirect, &cur_ind_buf_), &cur_ind_buf_);
@@ -583,6 +594,8 @@ void Translator::cmd_dispatch_mesh(uint32_t x, uint32_t y, uint32_t z) {
 }
 
 void Translator::cmd_clear_rtv(const CmdClearRtv& c) {
+    if (__builtin_expect(census::enabled(), 0))
+        census_clear(c.rtv, DescriptorKind::Rtv); // gate 67
     flush_cs_run_if_active();
     flush_indirect_draw_run_if_active();
     const uint32_t this_op =
@@ -596,6 +609,16 @@ void Translator::cmd_clear_rtv(const CmdClearRtv& c) {
 }
 
 void Translator::cmd_clear_dsv(const CmdClearDsv& c) {
+    if (__builtin_expect(cur_pass_id_ == 178 && mb_p3_enabled(), 0)) { // gate 78: Phase 3 step 5 (clear replay)
+        static std::atomic<uint32_t> n{0};
+        const uint32_t k = n.fetch_add(1, std::memory_order_relaxed);
+        if (k < 24 || k % 500 == 0)
+            std::fprintf(stderr, "[gfx] P3: pass 178 depth clear #%u frame %llu flags %u depth %.9g stencil %u rects %u\n", k,
+                         static_cast<unsigned long long>(rec_ ? rec_->closed_frame : 0), c.clear_flags, double(c.depth),
+                         c.stencil, c.num_rects);
+    }
+    if (__builtin_expect(census::enabled(), 0))
+        census_clear(c.dsv, DescriptorKind::Dsv); // gate 67
     flush_cs_run_if_active();
     flush_indirect_draw_run_if_active();
     const uint32_t this_op =
@@ -607,6 +630,8 @@ void Translator::cmd_clear_dsv(const CmdClearDsv& c) {
 }
 
 void Translator::cmd_copy_buffer_region(uint64_t dst_va, uint64_t src_va, uint64_t bytes) {
+    if (__builtin_expect(census::enabled(), 0))
+        census_copy(nullptr, nullptr, dst_va, src_va, bytes); // gate 67
     flush_cs_run_if_active();
     const uint32_t this_op =
         prepare_work_op(CmdOp::CopyBufferRegion, false, classify_consumer(CmdOp::CopyBufferRegion));
@@ -627,6 +652,8 @@ void Translator::cmd_copy_buffer_region(uint64_t dst_va, uint64_t src_va, uint64
 }
 
 void Translator::cmd_copy_buffer_image(bool to_image, const CmdCopyBufferImage& c) {
+    if (__builtin_expect(census::enabled(), 0))
+        census_copy(to_image ? c.image : nullptr, to_image ? nullptr : c.image, to_image ? 0 : c.buffer_address, to_image ? c.buffer_address : 0, uint64_t(c.buffer_row_pitch) * std::max(1u, c.h)); // gate 67
     flush_cs_run_if_active();
     const CmdOp op = to_image ? CmdOp::CopyBufferToImage : CmdOp::CopyImageToBuffer;
     const uint32_t this_op = prepare_work_op(op, needs_graphics(op), classify_consumer(op), nullptr, nullptr, &c);
@@ -641,6 +668,8 @@ void Translator::cmd_copy_buffer_image(bool to_image, const CmdCopyBufferImage& 
 }
 
 void Translator::cmd_copy_image(const CmdCopyImage& c) {
+    if (__builtin_expect(census::enabled(), 0))
+        census_copy(c.dst, c.src, 0, 0, 0); // gate 67
     flush_cs_run_if_active();
     const uint32_t this_op = prepare_work_op(CmdOp::CopyImage, needs_graphics(CmdOp::CopyImage),
                                              classify_consumer(CmdOp::CopyImage), nullptr, &c);
@@ -655,6 +684,8 @@ void Translator::cmd_copy_image(const CmdCopyImage& c) {
 void Translator::cmd_copy_memory(uint64_t dst_va, uint64_t src_va, uint64_t bytes, uint32_t flags,
                                  uint64_t /*caller*/) {
     flush_cs_run_if_active();
+    if (__builtin_expect(census::enabled(), 0))
+        census_copy(nullptr, nullptr, dst_va, src_va, bytes); // gate 67
     const uint32_t this_op = prepare_work_op(CmdOp::CopyMemory, false, classify_consumer(CmdOp::CopyMemory));
     flush_pending_clears();
     sync_before_copy_if_needed();
@@ -1047,70 +1078,138 @@ using namespace xlat_detail;
 // ============================================================================
 
 void DirectRecorder::cmd_draw_instanced(uint32_t v, uint32_t i, uint32_t sv, uint32_t si) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(0, "cmd_draw_instanced");
+    if (__builtin_expect(census::enabled(), 0))
+        impl_->census_draw();
     impl_->cmd_draw_instanced(v, i, sv, si);
 }
 void DirectRecorder::cmd_draw_indexed(uint32_t n, uint32_t i, uint32_t si, int32_t bv, uint32_t st) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(0, "cmd_draw_indexed");
+    if (__builtin_expect(census::enabled(), 0))
+        impl_->census_draw();
     impl_->cmd_draw_indexed(n, i, si, bv, st);
 }
 void DirectRecorder::cmd_dispatch(uint32_t slot, uint32_t x, uint32_t y, uint32_t z, uint32_t word) {
+    const bool split = Translator::split_geometry_on_hook();
+    if (__builtin_expect(split, 0))
+        impl_->split_before_op(1, "cmd_dispatch");
+    const bool nvp = Translator::nvp_dispatch_on();
+    if (__builtin_expect(nvp, 0))
+        impl_->nvp_dispatch_begin();
     impl_->cmd_dispatch(slot, x, y, z, word);
+    if (__builtin_expect(nvp, 0))
+        impl_->nvp_dispatch_end();
+    if (__builtin_expect(split, 0))
+        impl_->split_after_dispatch();
 }
 void DirectRecorder::cmd_execute_indirect(const CmdExecuteIndirect& c) {
+    // split geometry: an indirect dispatch counts as a dispatch (it may be the culling that writes the arguments)
+    const bool split = Translator::split_geometry_on_hook();
+    const bool dispatch = split && impl_->split_ei_is_dispatch(c);
+    if (__builtin_expect(split, 0))
+        impl_->split_before_op(dispatch ? 1 : 0, "cmd_execute_indirect");
+    const bool nvp = Translator::nvp_dispatch_on() && impl_->split_ei_is_dispatch(c);
+    if (__builtin_expect(nvp, 0))
+        impl_->nvp_dispatch_begin();
+    if (__builtin_expect(census::enabled(), 0) && !impl_->split_ei_is_dispatch(c))
+        impl_->census_draw(); // gate 67 (an indirect dispatch is censused where its pipeline is bound)
     impl_->cmd_execute_indirect(c);
+    if (__builtin_expect(nvp, 0))
+        impl_->nvp_dispatch_end();
+    if (__builtin_expect(dispatch, 0))
+        impl_->split_after_dispatch();
 }
 void DirectRecorder::cmd_dispatch_mesh(uint32_t x, uint32_t y, uint32_t z) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(0, "cmd_dispatch_mesh");
+    if (__builtin_expect(census::enabled(), 0))
+        impl_->census_draw();
     impl_->cmd_dispatch_mesh(x, y, z);
 }
 void DirectRecorder::cmd_clear_rtv(const CmdClearRtv& c) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_clear_rtv");
     impl_->cmd_clear_rtv(c);
 }
 void DirectRecorder::cmd_clear_dsv(const CmdClearDsv& c) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_clear_dsv");
     impl_->cmd_clear_dsv(c);
 }
 void DirectRecorder::cmd_copy_buffer_region(uint64_t dst_va, uint64_t src_va, uint64_t bytes) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_copy_buffer_region");
     impl_->cmd_copy_buffer_region(dst_va, src_va, bytes);
 }
 void DirectRecorder::cmd_copy_buffer_image(bool to_image, const CmdCopyBufferImage& c) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_copy_buffer_image");
     impl_->cmd_copy_buffer_image(to_image, c);
 }
 void DirectRecorder::cmd_copy_image(const CmdCopyImage& c) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_copy_image");
     impl_->cmd_copy_image(c);
 }
 void DirectRecorder::cmd_copy_memory(uint64_t dst_va, uint64_t src_va, uint64_t bytes, uint32_t flags,
                                      uint64_t caller) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_copy_memory");
     impl_->cmd_copy_memory(dst_va, src_va, bytes, flags, caller);
 }
 void DirectRecorder::cmd_texture_readback(Image* img, std::shared_ptr<textures::TextureReadbackBuffer> handoff,
                                           uint64_t handoff_gen, uint32_t mip_mask, uint64_t src_offset,
                                           uint64_t caller) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_texture_readback");
     impl_->cmd_texture_readback(img, std::move(handoff), handoff_gen, mip_mask, src_offset, caller);
 }
 void DirectRecorder::cmd_copy_back(uint64_t va, uint64_t bytes) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_copy_back");
     impl_->cmd_copy_back(va, bytes);
 }
 void DirectRecorder::cmd_begin_query(QueryPool* pool, uint32_t d3d_type, uint32_t index) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_begin_query");
     impl_->cmd_begin_query(pool, d3d_type, index);
 }
 void DirectRecorder::cmd_end_query(QueryPool* pool, uint32_t d3d_type, uint32_t index) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_end_query");
     impl_->cmd_end_query(pool, d3d_type, index);
 }
 void DirectRecorder::cmd_resolve_query(QueryPool* pool, uint32_t d3d_type, uint32_t start, uint32_t count,
                                        uint64_t dst_va) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_resolve_query");
     impl_->cmd_resolve_query(pool, d3d_type, start, count, dst_va);
 }
 void DirectRecorder::cmd_write_dword(const CmdWriteDword& c) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_write_dword");
     impl_->cmd_write_dword(c);
 }
 void DirectRecorder::cmd_write_qword(const CmdWriteQword& c) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_write_qword");
     impl_->cmd_write_qword(c);
 }
 void DirectRecorder::cmd_write_timestamp(const CmdWriteTimestamp& c) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_write_timestamp");
     impl_->cmd_write_timestamp(c);
 }
 void DirectRecorder::cmd_wait_memory(const CmdWaitMemory& c) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_wait_memory");
     impl_->cmd_wait_memory(c);
 }
 void DirectRecorder::cmd_list_config_sync(bool is_131, const uint64_t q[4]) {
+    if (__builtin_expect(Translator::split_geometry_on_hook(), 0))
+        impl_->split_before_op(2, "cmd_list_config_sync");
     impl_->cmd_list_config_sync(is_131, q);
 }
 

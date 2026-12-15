@@ -2216,6 +2216,31 @@ mod tests {
         QUOTA_LIMIT.set(None);
     }
 
+    /// The launcher's save editor (launcher/nativ64_launcher/save_copy.py `encode`) writes
+    /// containers itself; its test asserts it produces these same bytes.
+    const LAUNCHER_VECTOR: &str = "6e36346773617601080000004142434430303037080000004142434430303037020000000e000000\
+536176652047616d652044617461040000000000000010000000536176652047616d65204865616465720200000000000000\
+415341560600";
+
+    #[test]
+    fn the_launcher_save_encoder_matches_the_runner() {
+        let root = TempRoot::new();
+        let path = container_path(&root.0, "ABCD0007");
+        assert_eq!(path, root.0.join("^a^b^c^d0007.sav"));
+        let blobs: [(&[u8], Source<'_>); 2] = [
+            (b"Save Game Data", Source::New(b"ASAV")),
+            (b"Save Game Header", Source::New(b"\x06\x00")),
+        ];
+        commit(&root.0, &path, "ABCD0007", "ABCD0007", &blobs, None).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        let hex: String = written.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, LAUNCHER_VECTOR);
+        let c = read_contents(&path).unwrap().unwrap();
+        assert_eq!((c.name.as_str(), c.display.as_str()), ("ABCD0007", "ABCD0007"));
+        let sizes: Vec<(&[u8], u64)> = c.blobs.iter().map(|b| (&b.name[..], b.size)).collect();
+        assert_eq!(sizes, [(&b"Save Game Data"[..], 4), (&b"Save Game Header"[..], 2)]);
+    }
+
     #[test]
     fn escaped_names_round_trip() {
         for name in [&b"Slot"[..], b"slot", b"a/B.c-d_e", b"\xff%^~", b""] {

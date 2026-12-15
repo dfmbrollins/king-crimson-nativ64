@@ -76,6 +76,38 @@ label = "Advanced"
 id = "developer"
 label = "Developer"
 
+# The pages of vkx's in-game settings menu (F10), in order. Its rows are these switches, with their labels and choices:
+# `rows` by variable, then every vkx switch of the `sections`. The launcher writes the run's menu (ingame_menu in
+# settings.py) and takes back what the menu saved (ingame.conf). The Cheats page, when cheats are on, comes last.
+[[ingame_page]]
+id = "upscaling"
+label = "Upscaling"
+rows = ["LARP_UPSCALER", "LARP_UPSCALER_SCALE", "LARP_DLSS_PRESET", "NATIV64_VKX_DLSS_RR",
+        "NATIV64_VKX_DLSS_RR_PRETRANSP"]
+
+[[ingame_page]]
+id = "framegen"
+label = "Frame generation"
+rows = ["NATIV64_VKX_MOTION_FG", "NATIV64_VKX_DLSS_FG", "NATIV64_VKX_REFLEX", "NATIV64_VKX_ANTI_LAG",
+        "NATIV64_VKX_FG_PACING", "NATIV64_VKX_FG_CUT_HOLD"]
+
+[[ingame_page]]
+id = "display"
+label = "Display"
+rows = ["LARP_FRAME_RATE", "NATIV64_VKX_VSYNC", "NATIV64_VKX_HDR", "NATIV64_VKX_HUD_PLACEMENT", "NATIV64_VKX_HUD",
+        "NATIV64_VKX_HUD_CORNER", "NATIV64_VKX_HUD_TRANSPARENCY"]
+
+[[ingame_page]]
+id = "game"
+label = "Game settings"
+rows = ["NATIV64_VKX_PRESET"]
+sections = ["vkx game settings"]
+
+[[ingame_page]]
+id = "performance"
+label = "Performance"
+rows = ["NATIV64_VKX_RT_POOL_UNALIAS"]
+
 [[switch]]
 id = "card"
 group = "engine"
@@ -138,6 +170,16 @@ choices = [
   { value = "3000x2000", label = "3000x2000 (3:2)" },
   { value = "3240x2160", label = "3240x2160 (3:2)" },
   { value = "3840x2560", label = "3840x2560 (3:2)" },
+  { value = "1280x800", label = "1280x800 (16:10)" },
+  { value = "1440x900", label = "1440x900 (16:10)" },
+  { value = "1680x1050", label = "1680x1050 (16:10)" },
+  { value = "1920x1200", label = "1920x1200 (16:10)" },
+  { value = "2240x1400", label = "2240x1400 (16:10)" },
+  { value = "2560x1600", label = "2560x1600 (16:10)" },
+  { value = "2880x1800", label = "2880x1800 (16:10)" },
+  { value = "3072x1920", label = "3072x1920 (16:10)" },
+  { value = "3200x2000", label = "3200x2000 (16:10)" },
+  { value = "3840x2400", label = "3840x2400 (16:10)" },
   { value = "2560x1080", label = "2560x1080 (ultrawide)" },
   { value = "3440x1440", label = "3440x1440 (ultrawide)" },
   { value = "5120x1440", label = "5120x1440 (ultrawide)" },
@@ -157,6 +199,22 @@ choices = [
   { value = "", label = "Use larp setting" },
   { value = "centered", label = "Centered 16:9 area" },
   { value = "screen edges", label = "Screen edge (experimental)" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HUD_PLACEMENT"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "Ultrawide"
+label = "HUD placement"
+description = "Only affects native ultrawide output with Menu and HUD scaling on. Automatic lays the HUD, radar and menus out across the whole screen at an ultrawide resolution, so the radar and the top-right info sit at the screen edges, and keeps them centered at any other resolution. Centered keeps them in the middle 16:9 area. Restart to apply."
+experiment = true
+default = "auto"
+choices = [
+  { value = "auto", label = "Automatic (screen edges at an ultrawide resolution)" },
+  { value = "centered", label = "Centered 16:9 area" },
+  { value = "screen edges", label = "Screen edges (experimental)" },
 ]
 
 [[switch]]
@@ -240,7 +298,7 @@ group = "engine"
 page = "graphics"
 section = "DLSS options"
 label = "DLSS model preset"
-description = "DLSS only. Larp asks for M by default. Choose NGX default to let the driver pick the model."
+description = "DLSS only. On Default, larp asks for M. Vkx uses E below 100% render scale, where it keeps swaying leaves from flashing, and the driver's pick at DLAA. Choose NGX default to let the driver pick the model."
 default = ""
 choices = [
   { value = "", label = "Default" },
@@ -679,7 +737,7 @@ group = "console"
 page = "controls"
 section = "Keyboard and mouse"
 label = "Direct mouse camera"
-description = "On sends captured mouse motion to the camera instead of the right stick. Shift plus movement sprints with the default direct bindings. F10 releases the pointer. Restart to change modes."
+description = "On sends captured mouse motion to the camera instead of the right stick. Shift plus movement sprints with the default direct bindings. F11 releases the pointer. Restart to change modes."
 default = ""
 choices = [
   { value = "", label = "Use larp setting (normally off)" },
@@ -693,12 +751,13 @@ group = "console"
 page = "controls"
 section = "Keyboard and mouse"
 label = "Button prompts"
-description = "Keyboard shows keys for pad buttons using the active bindings at startup. PlayStation shows cross, circle, square, triangle, L1/R1/L2/R2, the touchpad and Options. Animated prompts stay unchanged. Does not switch with the controller or require the direct mouse camera."
-default = ""
+description = "Keyboard shows keys for pad buttons using the active bindings at startup. PlayStation shows cross, circle, square, triangle, L1/R1/L2/R2, the touchpad and Options. Automatic picks PlayStation when a PlayStation pad is connected at startup. Animated prompts stay unchanged. Does not switch with the controller while playing or require the direct mouse camera."
+default = "auto"
 choices = [
   { value = "", label = "Use environment (normally stock)" },
   { value = "xbox", label = "Stock" }, { value = "keys", label = "Keyboard" },
   { value = "playstation", label = "PlayStation" },
+  { value = "auto", label = "Automatic (PlayStation with a PlayStation pad)" },
 ]
 
 [[switch]]
@@ -854,6 +913,45 @@ choices = [
   { value = "magenta", label = "Magenta" },
   { value = "white", label = "White" },
   { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_DS_HAPTICS"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "DualSense haptics"
+description = "Play the game's haptic effects on a DualSense or DualSense Edge connected by USB cable. The pad's sound card must be in a 4-channel profile (Analog Surround 4.0). Bluetooth pads get rumble only."
+default = "1"
+choices = [
+  { value = "0", label = "Off" },
+  { value = "1", label = "On (USB)" },
+]
+
+[[switch]]
+var = "NATIV64_DS_SPEAKER"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "DualSense speaker"
+description = "Play the sounds the PS5 version sends to the controller, such as the police scanner, on a USB DualSense's speaker. Needs DualSense haptics on. Without a USB pad they play from your speakers as usual. Experimental."
+default = "0"
+choices = [
+  { value = "0", label = "Off" },
+  { value = "1", label = "On (USB, experimental)" },
+]
+
+[[switch]]
+var = "NATIV64_DS_NOTCH"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "DualSense throttle notch"
+description = "Add the PS5 version's point of resistance on R2 while driving. Needs DualSense adaptive triggers on. Experimental."
+default = "0"
+choices = [
+  { value = "0", label = "Off" },
+  { value = "1", label = "On (experimental)" },
 ]
 
 # Sound: the console's DSP streams (2026-11-29). Run 43's log: the title uses nine of them.
@@ -1408,6 +1506,21 @@ choices = [
 ]
 
 [[switch]]
+var = "NATIV64_VKX_FG_CUT_HOLD"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Hold frames at scene cuts"
+description = "With ANR frame generation, show the rendered frame instead of a generated one when the picture cuts to a new scene, so no frame blends two shots. Restart to apply."
+default = "on"
+experiment = true
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
 var = "NATIV64_VKX_DLSS_RR"
 engines = ["vkx"]
 group = "engine"
@@ -1478,13 +1591,91 @@ choices = [
 ]
 
 [[switch]]
+var = "NATIV64_VKX_SPLIT_GEOMETRY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Split geometry"
+description = "Runs six heavy geometry-pass programs in two parts so more of their work can be in flight on the GPU. It learns which programs are safe to split as you play, so the first run after a Prepare splits little and later runs split most. Auto and On are the same. Restart to apply."
+experiment = true
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SPLIT_LISTS"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Split geometry lists"
+description = "Optional. A folder with program lists (storefree.txt and nobufwrite.txt) that make Split geometry stricter than what it learns. Empty: a split-geometry folder beside the custom shader folder, if there is one. Restart to apply."
+experiment = true
+default = ""
+free = true
+choices = [
+  { value = "", label = "Beside the shader folder" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_RT_POOL_UNALIAS"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Ray tracing pool overlap"
+description = "Keeps ray-tracing buffers the GPU may use at the same time out of shared memory, so the graphics and compute queues wait on each other less. Uses more video memory (about 300 MB at 3440x1440). Auto turns it on for cards with 16 GB or more and off for 12 GB and smaller. Restart to apply."
+experiment = true
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_COMPUTE"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "DLSS on the compute queue"
+description = "Runs DLSS on the compute queue, overlapping the next frame's work. Known broken: with Ray Reconstruction it flashes and draws squares, and it was slower on an RTX 5090. For testing only. Only without frame generation: with it on, DLSS stays on the graphics queue. Restart to apply."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TEXTURE_LOD_BIAS"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Texture LOD bias"
+description = "For testing foliage that flickers below full render resolution. Samples textures with mipmaps sharper by the amount chosen, on top of the game's own setting. Auto uses the upscaler's render scale (about -0.58 at 67%, -1 at 50%) and does nothing without an upscaler. Sharper textures can shimmer more on their own. Restart to apply."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "auto", label = "Auto (from the render scale)" },
+  { value = "-0.5", label = "-0.5" },
+  { value = "-1", label = "-1" },
+  { value = "-1.5", label = "-1.5" },
+]
+
+[[switch]]
 var = "NATIV64_VKX_PROVEN_PATHS"
 engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
 label = "Safe Vulkan Paths"
-description = "Sends work to the GPU the way vkd3d-proton does where vkx can: state resent before compute shaders and draws, no NVIDIA-only loads, simpler shader control flow and no oversized indirect dispatches. Always on for GeForce RTX 30 and 40 series. About 10% slower. Run Prepare again after changing it."
+description = "Sends work to the GPU the way vkd3d-proton does where vkx can: state resent before compute shaders, no NVIDIA-only loads and simpler shader control flow. Always on for GeForce RTX 30 and 40 series. The slower checks it used to bring (Graphics state refresh and Guard indirect dispatches) are now on the Developer page and in the RTX 30/40 diagnostics profile. Run Prepare again after changing it."
 default = "off"
 choices = [
   { value = "off", label = "Off" },
@@ -1513,7 +1704,7 @@ group = "engine"
 page = "developer"
 section = "vkx"
 label = "Graphics state refresh"
-description = "Diagnostics. Auto follows Safe Vulkan Paths, which always include Compatibility. Full also refreshes shader parameters before the current draw. Both can cost performance."
+description = "Diagnostics. Auto is off. Compatibility resends graphics state before draws; Full also refreshes shader parameters before the current draw. Both cost performance. The RTX 30/40 diagnostics profile uses Compatibility."
 default = "auto"
 choices = [
   { value = "auto", label = "Auto" },
@@ -1529,7 +1720,7 @@ group = "engine"
 page = "developer"
 section = "vkx"
 label = "Guard indirect dispatches"
-description = "Diagnostics. Auto follows Safe Vulkan Paths, which always include it. Skips compute dispatches with more than 65,535 groups on any axis. Unlike full validation, this does not trace writers or check draws."
+description = "Diagnostics. Auto is off. Skips compute dispatches with more than 65,535 groups on any axis, at the cost of an extra pass before each indirect dispatch. Unlike full validation, this does not trace writers or check draws. The RTX 30/40 diagnostics profile turns it on."
 default = "auto"
 choices = [
   { value = "auto", label = "Auto" },
@@ -1541,7 +1732,7 @@ choices = [
 var = "NATIV64_VKX_DESCRIPTOR_GUARD"
 engines = ["vkx"]
 group = "engine"
-page = "graphics"
+page = "developer"
 section = "vkx"
 label = "Guard descriptor indices"
 description = "Redirect out-of-range descriptor array indices to slot zero and log counts. May hide objects. Requires separate pipeline compilation."
@@ -1555,7 +1746,7 @@ choices = [
 var = "NATIV64_VKX_HEAP_WATCH"
 engines = ["vkx"]
 group = "engine"
-page = "graphics"
+page = "developer"
 section = "vkx"
 label = "Check heap reads"
 description = "Check the descriptor buffer length and word offsets when Custom shaders read it. Logs discrepancies without changing the requested word."
@@ -1569,7 +1760,7 @@ choices = [
 var = "NATIV64_VKX_NO_UPDATE_COMPACTION"
 engines = ["vkx"]
 group = "engine"
-page = "graphics"
+page = "developer"
 section = "vkx"
 label = "Skip compaction for dynamic geometry"
 description = "Build updateable ray tracing geometry without compaction. May use more video memory."
@@ -1583,7 +1774,7 @@ choices = [
 var = "NATIV64_VKX_LOOP_GUARD"
 engines = ["vkx"]
 group = "engine"
-page = "graphics"
+page = "developer"
 section = "vkx"
 label = "Stop on long shader loops"
 description = "Translated shaders only. End runaway loops and report the program and instruction. May stop valid long loops."
@@ -1597,7 +1788,7 @@ choices = [
 var = "NATIV64_VKX_SAMPLER_FAULTS"
 engines = ["vkx"]
 group = "engine"
-page = "graphics"
+page = "developer"
 section = "vkx"
 label = "Stop on unwritten samplers"
 description = "Translated shaders only. Stop and report the program when it samples through an unwritten sampler."
@@ -1611,7 +1802,7 @@ choices = [
 var = "NATIV64_VKX_INDIRECT_SENTINEL"
 engines = ["vkx"]
 group = "engine"
-page = "graphics"
+page = "developer"
 section = "vkx"
 label = "Indirect dispatch validation"
 description = "Checks indirect draw and dispatch counts before running them. Skips excessive work and logs it. This disables some batching and can slow rendering or leave objects missing."

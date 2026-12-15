@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <time.h>
 #include <utility>
@@ -50,6 +51,27 @@ inline VkBuildAccelerationStructureFlagsKHR d3d12_to_vk_build_flags(uint32_t f) 
     return out;
 }
 
+// DIAGNOSTIC (perf-frametime): GFX_RT_UPDATABLE_PREF selects the build preference of ALLOW_UPDATE BLASes.
+//   unset/0: vkx default (PREFER_FAST_BUILD forced); 1: the game's own flags; 2: PREFER_FAST_TRACE forced.
+inline int rt_updatable_pref_mode() noexcept {
+    static const int mode = [] {
+        const char* v = std::getenv("GFX_RT_UPDATABLE_PREF");
+        return (v && v[0] >= '0' && v[0] <= '2') ? int(v[0] - '0') : 0;
+    }();
+    return mode;
+}
+
+// DIAGNOSTIC (perf-frametime): what the game asks of the native BLAS path (printed with GFX_DIAG_PERIODIC=1).
+struct RtDiagCounters {
+    std::atomic<uint64_t> blas_ops{0}, upd_req{0}, upd_done{0}, upd_fell_back{0}, rebuild_existing{0};
+    std::atomic<uint64_t> au_ops{0}, au_fast_trace{0}, au_fast_build{0}, st_ops{0}, st_fast_trace{0}, st_fast_build{0};
+    std::atomic<uint64_t> st_compact{0}, geoms{0}, geoms_opaque{0}, geoms_aabb{0};
+};
+inline RtDiagCounters& rt_diag() noexcept {
+    static RtDiagCounters c;
+    return c;
+}
+
 // Build flags of a native BLAS: the D3D12 flags, ALLOW_DATA_ACCESS while position fetch is on, and ALLOW_UPDATE BLASes
 // (skinned meshes refit every frame) built PREFER_FAST_BUILD instead of PREFER_FAST_TRACE, for both the initial build
 // and every refit so blas_sig_matches() stays exact.
@@ -61,10 +83,34 @@ inline VkBuildAccelerationStructureFlagsKHR blas_vk_build_flags(uint32_t inputs_
     if ((out & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0) {
         if (no_update_compaction)
             out &= ~VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
-        out &= ~VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-        out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+        const int mode = rt_updatable_pref_mode(); // perf-frametime diagnostic: 2 = PREFER_FAST_TRACE; else upstream's
+        if (mode == 2) {
+            out &= ~VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+            out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        } else {
+            out &= ~VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+            out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+        }
     }
     return out;
+}
+
+// The memory type a host-visible RT buffer moves to when its device-local allocation fails: the first type the
+// buffer allows that is HOST_VISIBLE | HOST_COHERENT and not DEVICE_LOCAL, so it lands in system RAM instead of
+// stopping the run (public issue 20: "BLAS map allocation failed" on a 12 GB card). UINT32_MAX when there is none or
+// the failed type was not device-local.
+inline uint32_t rt_sysmem_fallback_type(const VkPhysicalDeviceMemoryProperties& mem, uint32_t type_bits,
+                                        uint32_t failed_type) noexcept {
+    if (failed_type >= mem.memoryTypeCount ||
+        !(mem.memoryTypes[failed_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        return UINT32_MAX;
+    const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
+        const VkMemoryPropertyFlags f = mem.memoryTypes[i].propertyFlags;
+        if ((type_bits & (1u << i)) && (f & hv) == hv && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            return i;
+    }
+    return UINT32_MAX;
 }
 
 // Build flags of a native TLAS (rebuilt every frame): prefer fast trace over fast build so RayQuery traversal

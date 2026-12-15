@@ -31,13 +31,17 @@ INPUT_VARS = ("NATIV64_INPUT_SCRIPT", "NATIV64_INPUT_SOCKET")
 # larp-gpu does not implement the alternate layout in nativ64-larp/src/xg.rs.
 LARP_UNSET = ("NATIV64_XG_CONSOLE_DEFAULTS",)
 RUN_DIR = "<run dir>"
+# The run's in-game menu description, in its run folder (vkx).
+INGAME_MENU = "ingame-menu.txt"
 # The Graphics card setting's id and values (switches.toml).
 CARD_ID = "card"
 NVIDIA, AMD = CARDS
 ANR_MODES = {"anr", "anr3", "anr4", "anr5", "anr6"}
+# Resolution choices only vkx lays out (larp keeps 16:9 and ultrawide).
+VKX_ONLY_SIZES = ("(3:2)", "(16:10)")
 # Keep saved DLSS choices for a switch back to NVIDIA.
 VKX_DLSS_SWITCHES = ("NATIV64_VKX_DLSS_FG", "NATIV64_VKX_DLSS_RR",
-                     "NATIV64_VKX_DLSS_RR_PRETRANSP", "NATIV64_VKX_DLSS_NR")
+                     "NATIV64_VKX_DLSS_RR_PRETRANSP", "NATIV64_VKX_DLSS_NR", "NATIV64_VKX_DLSS_COMPUTE")
 VKX_AMD_OFF = (*VKX_DLSS_SWITCHES, "NATIV64_VKX_FAULT_CHECKPOINTS")
 VKX_AMD_UNSET = ("NATIV64_VKX_REFLEX",
                  "LARP_DLSS_PRESET", "LARP_DLSS_PATH",
@@ -198,14 +202,16 @@ DRIVER_CACHE_BYTES = 16 * 1024 ** 3
 DRIVER_CACHE_DIRS = ("__GL_SHADER_DISK_CACHE_PATH", "MESA_SHADER_CACHE_DIR")
 
 
-def driver_cache(state: Path, card: str = NVIDIA) -> list[tuple[str, str]]:
+def driver_cache(state: Path, card: str = NVIDIA, parent: Path | None = None) -> list[tuple[str, str]]:
     """The variables that give a run and a prepare the title's own shader cache of the card's
     driver, 16 GiB, the folder first. NVIDIA: `larp-cache/nvidia-glcache`, no cleanup.
-    AMD (Mesa): `larp-cache/mesa-cache`. Other drivers ignore them."""
+    AMD (Mesa): `larp-cache/mesa-cache`. Other drivers ignore them. `parent`: the folder
+    Maintenance > Folders chose instead of `larp-cache`."""
+    parent = parent or state / "larp-cache"
     if card == AMD:
-        return [("MESA_SHADER_CACHE_DIR", str(state / "larp-cache" / "mesa-cache")),
+        return [("MESA_SHADER_CACHE_DIR", str(parent / "mesa-cache")),
                 ("MESA_SHADER_CACHE_MAX_SIZE", f"{DRIVER_CACHE_BYTES // 1024 ** 3}G")]
-    return [("__GL_SHADER_DISK_CACHE_PATH", str(state / "larp-cache" / "nvidia-glcache")),
+    return [("__GL_SHADER_DISK_CACHE_PATH", str(parent / "nvidia-glcache")),
             ("__GL_SHADER_DISK_CACHE_SIZE", str(DRIVER_CACHE_BYTES)),
             ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")]
 
@@ -331,6 +337,11 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
     card_src = "fixed" if c.card == NVIDIA else "card"
     put("NATIV64_GPU", paths.card_name(c.card), card_src)
     put("NATIV64_WINDOW_TITLE", WINDOW_TITLE, "fixed")
+    if engine == "vkx":
+        # The in-game settings menu (F10) writes its choices to ingame.conf beside settings.json; its pages are the
+        # run folder's ingame-menu.txt, which the launcher writes at the start (settings.ingame_menu).
+        put("NATIV64_INGAME_CONFIG", str(paths.config), "fixed")
+        put("NATIV64_INGAME_MENU", f"{run_dir}/{INGAME_MENU}", "fixed")
     if paths.window_icon.is_file():
         put("NATIV64_WINDOW_ICON_PNG", str(paths.window_icon), "fixed")
     put("NATIV64_TIMEOUT", "0", "fixed")
@@ -338,8 +349,25 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
     # every program that starts applies its own size limit to all of it and removes what is
     # over (2026-11-30: the title's 1 GB was gone at the next start, and the run after it
     # compiled 3,900 pipelines while the opening played: two minutes of dropped draws).
-    for k, v in driver_cache(paths.state, c.card):
-        put(k, v, "engine" if k in DRIVER_CACHE_DIRS else card_src)
+    drivers = paths.folders.get("drivers")
+    for k, v in driver_cache(paths.state, c.card, drivers):
+        put(k, v, ("folders" if drivers else "engine") if k in DRIVER_CACHE_DIRS else card_src)
+    if drivers and not drivers.is_dir():
+        c.errors.append(f"The driver shader cache folder {drivers} is missing. Connect its drive, "
+                        "or choose another folder in Maintenance > Folders.")
+    saves = paths.folders.get("saves")
+    if saves:
+        from .paths import SAVE_DIR_VAR
+        put(SAVE_DIR_VAR, str(saves), "folders")
+        if not saves.is_dir():
+            c.errors.append(f"The saves folder {saves} is missing. Connect its drive, "
+                            "or choose another folder in Maintenance > Folders.")
+    store = paths.folders.get("vkx_store")
+    if store and engine == "vkx":
+        put("NATIV64_VKX_PIPELINE_CACHE", str(store), "folders")
+        if not store.is_dir():
+            c.errors.append(f"The vkx pipeline cache folder {store} is missing. Connect its drive, "
+                            "or choose another folder in Maintenance > Folders.")
     if c.card == AMD:
         found, notes = amd_card(paths)
         for k, v in found:

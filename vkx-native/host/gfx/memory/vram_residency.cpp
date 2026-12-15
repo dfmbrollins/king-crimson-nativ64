@@ -188,6 +188,7 @@ void GpuMemory::Impl::watch_card_locked(StateLock& lk, const CardMemory::Ledger*
                     game_budgets_update_live(*next);
             }
             publish_live_budget_stats_locked();
+            log_pool_steer_locked("step", h.usage, h.budget);
         }
         if (paged >= reported_paged + kHeadroomTrigger || (paged == 0 && reported_paged)) {
             char ql[512];
@@ -301,6 +302,7 @@ void GpuMemory::Impl::tighten_live_budget_for_oom_locked(uint64_t deficit_bytes)
     if (const auto next = live_budget_controller.on_oom(deficit_bytes, now_ns()))
         game_budgets_update_live(*next);
     publish_live_budget_stats_locked();
+    log_pool_steer_locked("oom", 0, 0);
 }
 
 bool GpuMemory::Impl::make_room_locked(StateLock* lk, uint64_t need_bytes, bool for_tier1_page,

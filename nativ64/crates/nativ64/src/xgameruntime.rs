@@ -224,7 +224,8 @@ static SYSTEM_VTBL: SystemVtbl = SystemVtbl {
 static SYSTEM_IIDS: [Guid; 1] = [IID_SYSTEM];
 
 /// The answer to a request for an API: the system, user, task queue and game save APIs exist,
-/// and the title, persistent local storage and store APIs unless `NATIV64_RUNTIME_AREAS=0`.
+/// the display, capture and shell APIs while an engine serves them (vkx), and the title,
+/// persistent local storage and store APIs unless `NATIV64_RUNTIME_AREAS=0`.
 fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     if *api == API_SYSTEM && *iid == IID_SYSTEM {
         Some(SystemObj::create(&SYSTEM_VTBL, &SYSTEM_IIDS, ()) as *mut c_void)
@@ -233,6 +234,7 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
             .or_else(|| crate::xasync::query(api, iid))
             .or_else(|| crate::xgamesave::query(api, iid))
             .or_else(|| crate::xdisplay::query(api, iid))
+            .or_else(|| crate::xappcapture::query(api, iid))
             .or_else(|| crate::xgame::query_areas(api, iid))
     }
 }

@@ -373,6 +373,7 @@ int32_t VkDeviceContext::enqueue_present(const PresentRequest& req, std::functio
         }
 
         const uint64_t cur_frame = profile_.frame.fetch_add(1, std::memory_order_acq_rel);
+        wait_epoch_on_present(); // gate 56: peer serials submitted before the next frame
         const uint64_t present_frame = cur_frame + 1;
         const uint64_t draws = close_stats_.draws.load(std::memory_order_relaxed);
         if (profile_.busy_base == UINT64_MAX &&

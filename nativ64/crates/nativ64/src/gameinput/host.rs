@@ -143,6 +143,11 @@ pub(super) struct Host {
     steam: bool,
     axes: Option<[f32; 6]>,
     steam_since: Option<Instant>,
+    /// The selected PlayStation pad's touchpad click, pressed as View.
+    touch: Option<super::touchpad::Touchpad>,
+    /// The input `touch` was looked up for.
+    touch_for: Option<PathBuf>,
+    touch_down: bool,
 }
 
 impl Host {
@@ -172,6 +177,9 @@ impl Host {
             steam: false,
             axes: None,
             steam_since: None,
+            touch: None,
+            touch_for: None,
+            touch_down: false,
         }
     }
     fn refresh(&mut self, diagnostic: bool) -> Vec<String> {
@@ -507,7 +515,48 @@ impl Host {
         self.steam = steam;
         lines
     }
-    fn sample(&mut self, mut changed: impl FnMut(u64, PadState)) -> Drain {
+    /// Follows the selected pad's touchpad click. Whether it changed (a new selection lets go of
+    /// a held click).
+    fn poll_touch(&mut self) -> bool {
+        let selected = self.selected_input().map(std::path::Path::to_path_buf);
+        if selected != self.touch_for {
+            self.touch = selected.as_deref().and_then(|s| {
+                use super::touchpad::{Touchpad, Unavailable};
+                match Touchpad::open(s) {
+                    Ok(t) => {
+                        eprintln!(
+                            "nativ64: PlayStation touchpad click presses View (read from {}{})",
+                            t.node.display(),
+                            if t.from_hidraw() { ", the pad's reports" } else { "" }
+                        );
+                        Some(t)
+                    }
+                    Err(Unavailable::NotSony) => None,
+                    Err(Unavailable::Unreadable(why)) => {
+                        eprintln!(
+                            "nativ64: PlayStation touchpad click unavailable, Create stays View ({why}); \
+                             install the DualSense udev rule (docs/launcher.md, Controller)"
+                        );
+                        None
+                    }
+                }
+            });
+            self.touch_for = selected;
+            return std::mem::take(&mut self.touch_down);
+        }
+        let Some(t) = self.touch.as_mut() else { return false };
+        match t.read() {
+            Ok(changed) => {
+                self.touch_down = t.down();
+                changed
+            }
+            Err(_) => {
+                self.touch = None;
+                std::mem::take(&mut self.touch_down)
+            }
+        }
+    }
+    fn sample(&mut self, changed: impl FnMut(u64, PadState)) -> Drain {
         if self.instance.is_none()
             && self.kernel.is_none()
             && self.next.is_none_or(|t| Instant::now() >= t)
@@ -515,6 +564,14 @@ impl Host {
             self.refresh(false);
             self.next = Some(Instant::now() + DISCOVERY);
         }
+        // Every level handed on carries the click, so a pad event never reads as its release.
+        let touch_changed = self.poll_touch();
+        let touch = if self.touch_down { super::VIEW } else { 0 };
+        let mut outer = changed;
+        let mut changed = move |time: u64, mut pad: PadState| {
+            pad.buttons |= touch;
+            outer(time, pad)
+        };
         if let Some(time) = self.opened_at.take() {
             changed(time, self.sdl_state);
         }
@@ -566,7 +623,11 @@ impl Host {
         } else {
             None
         };
-        let s = state.unwrap_or_default();
+        let mut s = state.unwrap_or_default();
+        s.buttons |= touch;
+        if touch_changed {
+            changed(super::now_micros(), s);
+        }
         if self.steam && self.steam_since.is_some() {
             let axes = [
                 s.left_x,
@@ -740,6 +801,7 @@ impl Host {
             wake_fd,
             watch,
             self.kernel.as_ref().map_or(-1, |k| k.reader.fd()),
+            self.touch.as_ref().map_or(-1, |t| t.fd()),
         ]
         .map(|fd| libc::pollfd {
             fd,
@@ -748,7 +810,7 @@ impl Host {
         });
         let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
         unsafe {
-            libc::poll(fds.as_mut_ptr(), 3, ms);
+            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms);
             if fds[0].revents != 0 {
                 libc::eventfd_read(wake_fd, &mut 0);
             }
@@ -840,7 +902,10 @@ pub(crate) fn stop_before_exit() {
 pub fn list_pads(picker: bool) -> String {
     let mut host = Host::new();
     host.picker = picker;
-    host.refresh(true).join("\n")
+    let mut lines = host.refresh(true);
+    // Picker rows start with PAD; the launcher skips these lines there.
+    lines.extend(super::playstation::access_report());
+    lines.join("\n")
 }
 #[cfg(test)]
 mod tests {

@@ -5,6 +5,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include "gfx/vk_backend.h"
 #include "gfx/vk_fsr.h"
 #include "gfx/vk_present_state.h"
+#include "gfx/wsi_probe.h"
 #include "gfx/xg_layout.h"
 #include "mem/xmem.h"
 #include "os/file.h"
@@ -100,6 +102,30 @@ bool has_cstr_ext(const std::vector<const char*>& exts, const char* name) {
 // Multisampled images over game memory are also tracked separately so CPU-write checks (q24) stay O(|MSAA|).
 
 } // namespace
+
+bool VkDeviceContext::wsi_needs_copy_path() {
+    if (!phys_)
+        return false;
+    VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    p2.pNext = &drv;
+    vkGetPhysicalDeviceProperties2(phys_, &p2);
+    if (!wsi_probe_applies(drv.driverID, surface_ != VK_NULL_HANDLE, mesa_wsi_debug_set()))
+        return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const VkResult probed = probe_direct_swapchain(phys_, family_, surface_);
+    const double probe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const bool refused = wsi_probe_refused(probed);
+    DIAG_ALWAYS(gpu_device, "type=wsi_path path=%s probe_code=%d probe_ms=%.1f driver=\"%s\"",
+                refused ? "copy" : "direct", int(probed), probe_ms, drv.driverInfo);
+    if (!refused)
+        return false;
+    std::fprintf(stderr,
+                 "vkx: the Vulkan driver (%s %s) refused a direct swapchain for the window (code %d); using its copy "
+                 "path (MESA_VK_WSI_DEBUG=buffer)\n",
+                 drv.driverName, drv.driverInfo, int(probed));
+    return true;
+}
 
 bool VkDeviceContext::create_instance_and_device() {
     // Auto is resolved from the display variables by apply_standalone_env; a host config without it gets a window.
@@ -365,6 +391,10 @@ bool VkDeviceContext::create_instance_and_device() {
     ici.ppEnabledLayerNames = layers.data();
     ici.enabledExtensionCount = uint32_t(inst_exts.size());
     ici.ppEnabledExtensionNames = inst_exts.data();
+    // A RADV build whose direct Wayland swapchain is refused: the instance is made again once, with Mesa's copy path
+    // (below, after the card is chosen).
+    bool wsi_copy_path_retried = false;
+create_instance:
     if (const VkResult result = vkCreateInstance(&ici, nullptr, &instance_); result != VK_SUCCESS) {
         DIAG(gpu_vk_error, "operation=vkCreateInstance code=%d", int(result));
         return false;
@@ -479,6 +509,25 @@ bool VkDeviceContext::create_instance_and_device() {
     if (!phys_) {
         DIAG(gpu_init_failed, "type=no_compatible_queue");
         return false;
+    }
+    if (!wsi_copy_path_retried && wsi_needs_copy_path()) {
+        // Everything made from this instance so far goes; the card is chosen again by the same rules.
+        wsi_copy_path_retried = true;
+        use_mesa_wsi_copy_path();
+        auto rm = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"));
+        for (VkDebugUtilsMessengerEXT* m : {&addr_messenger_, &messenger_}) {
+            if (*m && rm)
+                rm(instance_, *m, nullptr);
+            *m = VK_NULL_HANDLE;
+        }
+        if (surface_)
+            vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+        vkDestroyInstance(instance_, nullptr);
+        instance_ = VK_NULL_HANDLE;
+        phys_ = VK_NULL_HANDLE;
+        goto create_instance;
     }
     // DLSS (SR, FG, RR, NR) runs on NVIDIA's cards only: on any other card the settings go off here, before NGX's
     // device extensions are asked for and before init_ngx_dlss.
@@ -831,6 +880,19 @@ bool VkDeviceContext::create_instance_and_device() {
         mrc.pNext = ul.pNext;
         quad.pNext = &mrc;
         ul.pNext = &quad;
+    }
+    // DIAGNOSTIC (perf-frametime): GFX_PIPELINE_STATS_HASHES enables pipeline executable statistics (registers, spills,
+    // shared memory) for the listed compute programs (vk_pipelines.cpp).
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pexe{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    caps_.pipeline_exec_stats = false;
+    if (std::getenv("GFX_PIPELINE_STATS_HASHES") &&
+        has_device_extension(phys_, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+        dev_exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+        pexe.pipelineExecutableInfo = VK_TRUE;
+        pexe.pNext = ul.pNext;
+        ul.pNext = &pexe;
+        caps_.pipeline_exec_stats = true;
     }
     // A constant depth bias in the depth format's exact unit (2^-n for an n-bit format), as the console applies it:
     // without it the RTX 5080 applies twice that for D24_UNORM_S8_UINT (measured 2026-11-24, the D16S8 check).
@@ -1517,6 +1579,12 @@ bool VkDeviceContext::create_instance_and_device() {
             present_metering_ext_ = true;
         }
     }
+    if (surface_ && config_.dlss_fg_mode != DlssFgMode::Off)
+        DIAG_ALWAYS(gpu_present_info, "what=flip_metering_probe asked=%d extension=%d feature=%d on=%d fg_pacing=%d",
+                    int(config_.display.present_metering),
+                    int(has_device_extension(phys_, VK_NV_PRESENT_METERING_EXTENSION_NAME)),
+                    int(pm_feat.presentMetering == VK_TRUE), int(present_metering_ext_),
+                    int(config_.display.fg_pacing));
 
     // Sampler correctness extensions (after enabled_: never perturb PipelineBinaryStore keys):
     // 1. VK_EXT_non_seamless_cube_map (honors RDNA2 SQ_IMG_SAMP_WORD0::DISABLE_CUBE_WRAP)
@@ -1755,9 +1823,27 @@ bool VkDeviceContext::create_instance_and_device() {
     dci2.pNext = &f2;
     VkDeviceQueueCreateInfo families[4] = {qci, qci, qci, qci};
     uint32_t fam_count = 1;
+    // gate 73 (GFX_MB=1): one more compute-family queue for M-b offload segments, outside the lane table
+    uint32_t mb_queue_index = UINT32_MAX, flag_queue_index = UINT32_MAX;
     if (dedicated_compute()) {
         families[fam_count].queueCount = (vk_queue_count_ - 1u) + (present_family_ == compute_family_ ? 1u : 0u);
         families[fam_count].queueFamilyIndex = compute_family_;
+        const char* e_mb = std::getenv("GFX_MB");
+        const char* e_p3 = std::getenv("GFX_MB_P3");
+        const bool want_mb = (e_mb && *e_mb == '1') || (e_p3 && *e_p3 == '1');
+        if (want_mb) {
+            uint32_t nqf = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(phys_, &nqf, nullptr);
+            std::vector<VkQueueFamilyProperties> qfp(nqf);
+            vkGetPhysicalDeviceQueueFamilyProperties(phys_, &nqf, qfp.data());
+            if (compute_family_ < nqf && families[fam_count].queueCount < qfp[compute_family_].queueCount &&
+                families[fam_count].queueCount < kMaxQueues + 1u)
+                mb_queue_index = families[fam_count].queueCount++;
+            // gate 77 (GFX_MB_P3): one more, idle, for the game's frame flag (never behind an M-b fork's wait)
+            if (e_p3 && *e_p3 == '1' && mb_queue_index != UINT32_MAX && compute_family_ < nqf &&
+                families[fam_count].queueCount < qfp[compute_family_].queueCount)
+                flag_queue_index = families[fam_count].queueCount++;
+        }
         ++fam_count;
     }
     if (want_transfer_q) {
@@ -1857,6 +1943,16 @@ bool VkDeviceContext::create_instance_and_device() {
     caps_.high_global_priority = try_high_prio;
     for (uint32_t q = 0; q < vk_queue_count_; ++q)
         vkGetDeviceQueue(device_, family_for_queue(q), dedicated_compute() && q ? q - 1 : q, &queues_[q]);
+    mb_queue_ = VK_NULL_HANDLE;
+    if (mb_queue_index != UINT32_MAX) {
+        vkGetDeviceQueue(device_, compute_family_, mb_queue_index, &mb_queue_);
+        std::fprintf(stderr, "[gfx] M-b: offload queue = compute family %u index %u\n", compute_family_, mb_queue_index);
+    }
+    flag_queue_ = VK_NULL_HANDLE;
+    if (flag_queue_index != UINT32_MAX) {
+        vkGetDeviceQueue(device_, compute_family_, flag_queue_index, &flag_queue_);
+        std::fprintf(stderr, "[gfx] M-b P3: frame-flag queue = compute family %u index %u\n", compute_family_, flag_queue_index);
+    }
     queue_ = queues_[0];
     if (fsr_ && external_sr)
         fsr_set_external(*fsr_, config_.fsr, config_.fsr_scale, config_.fsr_assets, queue_, q0_submit_mutex_);

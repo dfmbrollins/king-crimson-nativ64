@@ -181,7 +181,7 @@ impl Keyboard {
         for k in 8..=u8::MAX {
             if keys[usize::from(k / 8 - 1)] & (1 << (k % 8)) != 0 {
                 if let Some(code) = self.edge(k, true) {
-                    if !input.kbm || code != crate::wsi::input::KEY_F10 {
+                    if !input.kbm || code != crate::wsi::input::KEY_F11 {
                         apply_key(&mut input.pressed, code, true);
                     }
                     key_event(KeyEvent::Held(code));

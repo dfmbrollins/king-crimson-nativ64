@@ -870,6 +870,8 @@ struct GpuMemory::Impl {
     uint64_t reported_over_ns HOST_GUARDED_BY(state_mu) = 0; // when over budget was last reported
     uint64_t sized_for HOST_GUARDED_BY(state_mu) = 0;        // the budget the page pool was sized for (0: not told)
     uint64_t reported_squeezed_ns HOST_GUARDED_BY(state_mu) = 0;
+    uint64_t logged_pool HOST_GUARDED_BY(state_mu) = 0;    // the page-pool size memory.pool_steer last reported
+    uint64_t logged_pool_ns HOST_GUARDED_BY(state_mu) = 0; // when
     uint64_t post_trim_target_free_seq HOST_GUARDED_BY(state_mu) =
         0; // defer live-budget tighten until driver sample covers post-trim frees
     uint64_t post_trim_deadline_ns HOST_GUARDED_BY(state_mu) = 0;
@@ -877,6 +879,7 @@ struct GpuMemory::Impl {
     mutable host::os::CheckedMutex live_budget_mu;
     DynamicBudgetStats live_budget_snapshot HOST_GUARDED_BY(live_budget_mu){};
     void publish_live_budget_stats_locked() HOST_REQUIRES(state_mu);
+    void log_pool_steer_locked(const char* cause, uint64_t driver_usage, uint64_t driver_budget) HOST_REQUIRES(state_mu);
     LiveVramSample build_live_vram_sample_locked(const CardMemory::Ledger& l, uint64_t paged, bool pressure) const
         HOST_REQUIRES(state_mu);
     void tighten_live_budget_for_oom_locked(uint64_t deficit_bytes) HOST_REQUIRES(state_mu);

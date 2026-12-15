@@ -1,5 +1,9 @@
 #include "preset_overrides.h"
 
+#include "ultrawide_layout.h"
+
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 extern "C" {
@@ -59,12 +63,36 @@ bool interface_plane_wanted(uint32_t display_width, uint32_t display_height, boo
            (generating || display_width != kInterfacePlaneWidth || display_height != kInterfacePlaneHeight);
 }
 
-uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, bool plane) noexcept {
+InterfacePlaneSize interface_plane_size(uint32_t display_width, uint32_t display_height, bool edges,
+                                        uint32_t hud_scale_pct) noexcept {
+    if (!edges || !is_ultrawide_resolution(display_width, display_height))
+        return {};
+    const double w = display_width, h = display_height;
+    const double scale = std::clamp(hud_scale_pct ? hud_scale_pct / 100.0 : 1.0, 0.8, 1.5);
+    double k = std::max({2160.0 / h, 3840.0 / w, 1.0}) / scale;
+    k = std::min(k, 16384.0 / std::max(w, h));
+    constexpr double kMaxPixels = 6450.0 * 2700.0;
+    // Nearest even size; at the pixel cap round down so the canvas stays under it.
+    double round = 1.0;
+    if (w * k * h * k > kMaxPixels * (1.0 + 1e-9)) {
+        k = std::sqrt(kMaxPixels / (w * h));
+        round = 0.0;
+    }
+    auto even = [round](double v) { return std::max<uint32_t>(2u, static_cast<uint32_t>((v + round) / 2.0) * 2u); };
+    return {even(w * k), even(h * k)};
+}
+
+uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, uint32_t plane_width,
+                                       uint32_t plane_height) noexcept {
     auto tiled = [](uint64_t w, uint64_t h) { return ((w + 127u) / 128u) * ((h + 127u) / 128u) * 65536u; };
-    const uint64_t bytes = (plane ? 2u * tiled(kInterfacePlaneWidth, kInterfacePlaneHeight) : 0u) +
-                           2u * tiled(display_width, display_height);
+    const uint64_t bytes = 2u * tiled(plane_width, plane_height) + 2u * tiled(display_width, display_height);
     constexpr uint64_t kAlign = 2u << 20;
     return static_cast<uint32_t>((bytes + kAlign - 1u) / kAlign * kAlign);
+}
+
+uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, bool plane) noexcept {
+    return interface_plane_ui_pool_bytes(display_width, display_height, plane ? kInterfacePlaneWidth : 0u,
+                                         plane ? kInterfacePlaneHeight : 0u);
 }
 
 bool preset_overrides_needed(const PresetOverrideConfig& cfg) noexcept {
@@ -137,8 +165,8 @@ void preset_overrides_apply_to_struct(uint8_t* fw_settings, const PresetOverride
         const bool plane = cfg.interface_plane;
         write_field<uint8_t>(fw_settings, kUiOverlay, plane ? 1 : 0);
         if (plane) {
-            write_field<uint32_t>(fw_settings, kUiOverlayWidth, kInterfacePlaneWidth);
-            write_field<uint32_t>(fw_settings, kUiOverlayHeight, kInterfacePlaneHeight);
+            write_field<uint32_t>(fw_settings, kUiOverlayWidth, cfg.plane_width);
+            write_field<uint32_t>(fw_settings, kUiOverlayHeight, cfg.plane_height);
         }
     }
 

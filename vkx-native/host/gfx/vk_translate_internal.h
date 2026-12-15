@@ -22,6 +22,7 @@
 #include <string>
 #include <unordered_set>
 
+#include "gfx/vk_census.h"
 #include "gfx/backing_span.h"
 #include "gfx/cmd_recorder.h"
 #include "gfx/d3d12_xs_internal.h"
@@ -504,6 +505,24 @@ class Translator final : public NativeRootViewResolver {
     static bool layout_has_unbounded_uav(const RootLayout& rl) noexcept;
     __attribute__((noinline)) void refresh_gfx_uav_layout(const void* pso, const RootLayout* prog_layout,
                                                           const RootLayout* bound_layout) noexcept;
+    __attribute__((always_inline)) void prepare_graphics_binder() {
+        ensure_binder();
+        if (__builtin_expect((bind_flags_ & kBindHeapsChanged) != 0, 0)) {
+            set_heaps();
+            bind_flags_ &= ~kBindHeapsChanged;
+        }
+    }
+    __attribute__((always_inline)) void prepare_compute_binder() {
+        ensure_binder();
+        if (__builtin_expect((bind_flags_ & kBindHeapsChanged) != 0, 0)) {
+            set_heaps();
+            bind_flags_ &= ~kBindHeapsChanged;
+        }
+        const bool want_table = (compute_info_.launch == LaunchLayout::RootTableAddress);
+        if (__builtin_expect(binder_->table_form() != want_table, 0))
+            binder_->set_launch_form(want_table);
+        sync_native_views(true);
+    }
     __attribute__((always_inline)) void record_graphics_uav_writes() {
         if (__builtin_expect(!gfx_uav_dirty_, 1))
             return;
@@ -609,7 +628,38 @@ class Translator final : public NativeRootViewResolver {
         last_work_ = compute ? 1 : 2;
         dispatches_since_dependency_ += compute;
     }
+    // DIAGNOSTIC (perf-frametime): GFX_PASS_LABELS=1 (with GFX_DEBUG_LABELS=1) nests a "pass <id>" debug label per
+    // game render pass inside each segment's "list r s" label, for GPU tools (Nsight GPU Trace).
+    static bool pass_labels_enabled() noexcept {
+        static const bool on = [] {
+            const char* v = std::getenv("GFX_PASS_LABELS");
+            return v && v[0] == '1';
+        }();
+        return on;
+    }
+    void switch_pass_label() noexcept {
+        if (!cmd_ || !cb_open_ || cur_pass_id_ == label_pass_)
+            return;
+        if (pass_label_open_)
+            ctx_.debug_labels().end(cmd_);
+        if (cur_pass_id_ < 256u)
+            ctx_.debug_labels().begin(cmd_, "pass %u", unsigned(cur_pass_id_));
+        else
+            ctx_.debug_labels().begin(cmd_, "pass unknown");
+        pass_label_open_ = true;
+        label_pass_ = cur_pass_id_;
+    }
+    void close_pass_label() noexcept {
+        if (pass_label_open_ && cmd_)
+            ctx_.debug_labels().end(cmd_);
+        pass_label_open_ = false;
+        label_pass_ = 0xFFFF;
+    }
+    uint16_t label_pass_ = 0xFFFF;
+    bool pass_label_open_ = false;
     void note_segment_pass() noexcept {
+        if (__builtin_expect(ctx_.debug_labels().on(), 0) && pass_labels_enabled())
+            switch_pass_label();
         if (!rec_ || seg_idx_ >= rec_->segments.size())
             return;
         auto& seg = rec_->segments[seg_idx_];
@@ -712,7 +762,7 @@ class Translator final : public NativeRootViewResolver {
     void trigger_intralist_pool_handoff_slow(Image* img, uint8_t immediate_flush_domains);
     void queue_alias_handoff_image(Image* img);
     void queue_alias_handoff_image(Image* img, uint32_t base_mip, uint32_t mip_count, uint32_t base_layer,
-                                   uint32_t layer_count, uint8_t aspect_mask);
+                                   uint32_t layer_count, uint8_t aspect_mask, bool zero_fill = false);
     void note_discarded_attachment(const Image* img, uint16_t base_mip, uint16_t mip_count, uint16_t base_layer,
                                    uint16_t layer_count, uint8_t aspects) noexcept;
     bool consume_discarded_attachment(const ImageView* view, uint8_t aspect_bit) noexcept {
@@ -907,6 +957,130 @@ class Translator final : public NativeRootViewResolver {
         bool stride_locked = false;
     };
     PendingIndirectDraw pending_ind_draw_{};
+    // Split geometry (perf-frametime; vk_translate_split.cpp): the open stretch's prologue and its draw groups.
+    struct SplitGroup {
+        const SplitTwin* twin = nullptr;
+        uint32_t chunk = 0, n = 0, max_wg = 0;
+        uint8_t* inst_cpu = nullptr;
+        uint64_t inst_bda = 0, rec_bda = 0, map_bda = 0, map_off = 0;
+        VkBuffer map_buf = VK_NULL_HANDLE;
+        std::vector<uint64_t> arg_bdas;
+        alignas(8) uint8_t push[kPushDataBytes];
+    };
+    std::vector<SplitGroup> split_groups_;
+    VkCommandBuffer split_pre_ = VK_NULL_HANDLE;
+    bool split_open_ = false;
+    uint32_t split_seg_ = UINT32_MAX;
+    uint16_t split_pass_ = 0xFFFF;
+    uint32_t split_prof_q_ = UINT32_MAX;
+    uint32_t split_stretches_ = 0; // stretches opened by this recording
+    uint32_t split_pool_words_last_ = 0; // the last stretch's pool (log)
+    // Async phase 1 (gate 28, GFX_SPLIT_ASYNC, default on): the culling dispatch (learned: the last dispatch of the
+    // recording before its first stretch, keyed by pass and program) ends its segment; with nothing that may write
+    // memory recorded between that cut and a stretch, the stretch's prologue forks onto the compute queue there.
+    uint64_t split_last_disp_key_ = 0; // the recording's last dispatch: pass << 48 ^ program hash (0: none)
+    bool split_cut_pending_ = false;   // a learned dispatch was just recorded: cut before the next op
+    uint32_t split_cull_seg_ = UINT32_MAX; // the segment the last cut closed (this recording)
+    bool split_cull_dirty_ = false;    // something that may write memory was recorded since that cut
+    bool split_async_cur_ = false;     // the open stretch's prologue is async
+    bool split_gfx_root_uav_ = false;  // a graphics root UAV view was set in this recording
+    // Zero-cut split (gate 32, GFX_SPLIT_ZEROCUT=1): phase 1 pre-recorded inline right after a learned writer dispatch,
+    // its slots (one InstanceRecord chunk, an argument table, a workgroup map and an index table each, per ready twin)
+    // filled as the stretch's draws are recorded; no segment cut.
+    struct ZcSlot {
+        const SplitTwin* twin = nullptr;
+        uint8_t* inst_cpu = nullptr;
+        uint64_t inst_bda = 0, args_bda = 0, map_bda = 0, idx_bda = 0;
+        uint64_t* args_cpu = nullptr;
+        uint32_t n = 0;
+        uint32_t cap = 256; // gate 63: draws it takes (its InstanceRecord and argument table sizes)
+    };
+    struct ZcPrologue {
+        bool active = false;
+        uint8_t* jobs_cpu = nullptr;
+        uint64_t pool_bda = 0;
+        uint32_t used_draws = 0;
+        uint64_t pos = 0; // the position (dispatch-history signature) it was recorded at
+        VkBuffer pool_buf = VK_NULL_HANDLE;
+        bool reset_flagged = false; // a slot's job carries the pool-header reset (its first draw)
+        bool phase_b = false;       // gate 47: the A/B phase it was recorded in (per-phase telemetry)
+        bool arena = false;         // gate 61: its records go to the record arena (not a slab)
+        std::vector<ZcSlot> slots;
+        alignas(8) uint8_t push_ref[kPushDataBytes];
+    };
+    ZcPrologue zc_;
+    uint64_t zc_sig_ = 0;          // running hash of every dispatch (pass, program) recorded so far in this recording
+    uint64_t zc_last_disp_sig_ = 0; // the signature right after the last dispatch
+    uint64_t zc_run_key_ = 0;       // the key of the last dispatch
+    std::vector<uint64_t> zc_keys_; // the distinct dispatches recorded so far in this recording (zc_sig_ is their set)
+    bool zc_pending_ = false;       // an armed position's run is open: the prologue goes in when the run ends
+    uint64_t zc_pending_sig_ = 0;
+    bool zc_img_written_ = false;   // a draw writing images (no buffers) ran since the prologue
+    uint32_t zc_win_draws_ = 0;     // gate 61: draws since the prologue (each writes its render targets)
+    bool split_dirty_rt_ = false;   // gate 61: the window ended by the render-target barrier rule
+    bool zc_first_op_ = true;       // the recording's first draw is still to come (first-draw positions)
+    uint64_t zc_fd_key_ = 0;        // this list's first-draw position (no dispatch before it, no render pass open), or 0
+    bool zc_fd_fire_ = false;       // that position is armed: the first draw's handler records the prologue
+  public:
+    void zc_first_draw_prologue();
+  private:
+    void zc_retire();               // the current prologue's use counts toward its position
+  public:
+    void split_note_barrier();
+    // Nsight Perf per-dispatch ranges (perf-frametime research, GFX_NVPERF_DISPATCH_PASSES=32,23,...): each dispatch of
+    // the listed passes runs alone (pending compute instancing flushed around it) inside its own stable range
+    // d<pass>.<program>.<n>, n counting that program's dispatches in the pass this frame.
+    static bool nvp_dispatch_on() noexcept {
+        static const bool on = std::getenv("GFX_NVPERF_DISPATCH_PASSES") != nullptr;
+        return on;
+    }
+    void nvp_dispatch_begin();
+    void nvp_dispatch_end();
+  private:
+    VkCommandBuffer nvp_cb_ = VK_NULL_HANDLE;
+    void zc_record_prologue(uint64_t pos);
+    bool zc_take(const SplitTwin& twin);
+    bool zc_draw(const CmdExecuteIndirect* c, uint32_t stride);
+    void zc_add_draw(const SplitTwin& twin, uint64_t ind_bda, uint64_t out_push[2]);
+    int zc_store_free(const void* pso); // 2 no memory writes, 1 no buffer stores / atomics (image writes), 0 other
+    const void* zc_sf_pso_ = nullptr;
+    int zc_sf_level_ = 0;
+  public:
+    static bool split_zerocut_mode() noexcept {
+        static const bool on = [] {
+            const char* e = std::getenv("GFX_SPLIT_ZEROCUT");
+            return e && e[0] == '1';
+        }();
+        return on;
+    }
+  private:
+    const void* split_uav_pso_ = nullptr; // the last graphics pipeline checked for UAV writes
+    bool split_uav_pso_writes_ = false;
+    int split_uav_pso_why_ = 0; // 2 unknown/unbounded/bindless, 3 UAV table slots (diagnostic)
+  public: // the DirectRecorder hooks (split geometry, perf-frametime)
+    static bool split_geometry_on_hook() noexcept { return split_geometry_on(); }
+    static bool split_cut_only_hook() noexcept { return split_cut_only_mode(); }
+    void split_before_op(int kind, const char* what); // 0 draw, 1 dispatch, 2 other (a possible write)
+    void split_after_dispatch();
+    bool split_ei_is_dispatch(const CmdExecuteIndirect& c) const;
+  private:
+    void split_cull_cut();
+    bool split_range_ = false;     // the open prologue carries an Nsight Perf range
+    bool split_eligible(const CmdExecuteIndirect* c, uint32_t stride) const;
+    static bool split_cut_only_mode() noexcept {
+        static const bool on = [] {
+            const char* e = std::getenv("GFX_SPLIT_CUT_ONLY");
+            return e && e[0] == '1';
+        }();
+        return on;
+    }
+    static bool split_geometry_on() noexcept {
+        static const bool on = std::getenv("GFX_SPLIT_GEOMETRY") != nullptr;
+        return on;
+    }
+    void split_open_stretch();
+    void split_add_draw(const SplitTwin& twin, uint64_t ind_bda, uint64_t out_push[2]);
+    void split_finish();
     __attribute__((noinline)) void flush_pending_indirect_draw();
     __attribute__((always_inline)) void flush_indirect_draw_run_if_active() {
         if (__builtin_expect(pending_ind_draw_.kind != PendingIndirectDraw::Kind::None, 0))
@@ -950,9 +1124,10 @@ class Translator final : public NativeRootViewResolver {
                                                    bool allow_spec_in = true);
     template <bool Tracing>
     void launch_dispatch_impl(const CmdDraw* c, const DispatchShape& shape, bool allow_spec_in,
-                              VkPipeline trace_pipeline);
+                              VkPipeline trace_pipeline, uint64_t trace_addr = 0);
     void launch_packet_dispatch(const CmdDraw* c, const DispatchShape& shape, bool allow_spec_in, uint32_t capture_op);
-    VkPipeline bind_packet_trace(uint32_t capture_op);
+    VkPipeline bind_packet_trace(uint32_t capture_op, uint64_t* out_trace_addr);
+    void push_packet_trace(uint64_t trace_addr);
     // Online compute-run instancing holdback.
     struct HeldCsDispatch {
         batched_cs::InstanceRecord inst{};
@@ -1291,9 +1466,19 @@ class Translator final : public NativeRootViewResolver {
     VkPipeline bound_graphics_ = VK_NULL_HANDLE;
     bool last_op_compute_ = false;
     void close_segment_command_buffers();
+    // gate 67c: a draw in a GPU census granule (set by census_draw): its pipeline bind takes the census twin if one
+    // is registered (census::gfx_lookup), with the granule's bitmaps
+    census::Granule* census_gfx_g_ = nullptr;
+    VkPipeline census_bind_gfx(VkPipeline pipeline);
     void bind_guest_pipeline(bool compute, VkPipeline pipeline) {
+        if (__builtin_expect(census_gfx_g_ != nullptr, 0) && !compute) {
+            pipeline = census_bind_gfx(pipeline);
+            census_gfx_g_ = nullptr;
+        }
         const VkPipelineBindPoint point = compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
         VkPipeline& bound = compute ? bound_compute_ : bound_graphics_;
+        if (compute)
+            nvp_bound_ = pipeline; // (per-dispatch range naming)
         if (pipeline != bound) {
             flush_indirect_draw_run_if_active();
             vkCmdBindPipeline(cmd_, point, pipeline);
@@ -1308,8 +1493,34 @@ class Translator final : public NativeRootViewResolver {
     }
     void bind_descriptor_heaps();
     template <typename F, typename... Args> __attribute__((always_inline)) void record_cmd(F&& f, Args... args) {
+        if constexpr (std::is_same_v<std::decay_t<F>, decltype(&vkCmdBindPipeline)>) { // the compute pipeline bound now
+            if (__builtin_expect(nvp_dispatch_on(), 0) &&
+                reinterpret_cast<void*>(f) == reinterpret_cast<void*>(&vkCmdBindPipeline))
+                nvp_note_bind(args...);
+        }
+        if constexpr (std::is_same_v<std::decay_t<F>, decltype(&vkCmdDispatch)> ||
+                      std::is_same_v<std::decay_t<F>, decltype(&vkCmdDispatchIndirect)>) {
+            // perf-frametime: per-dispatch Nsight Perf ranges wrap exactly the Vulkan dispatch (never across buffers)
+            if (__builtin_expect(nvp_dispatch_on(), 0) &&
+                (reinterpret_cast<void*>(f) == reinterpret_cast<void*>(&vkCmdDispatch) ||
+                 reinterpret_cast<void*>(f) == reinterpret_cast<void*>(&vkCmdDispatchIndirect))) {
+                const bool open = nvp_range_begin();
+                f(cmd_, args...);
+                if (open)
+                    nvp_range_end();
+                return;
+            }
+        }
         f(cmd_, args...);
     }
+    bool nvp_range_begin();
+    void nvp_range_end();
+    VkPipeline nvp_bound_ = VK_NULL_HANDLE; // the compute pipeline last bound in cmd_ (per-dispatch range naming)
+    template <typename... A> void nvp_note_bind(VkPipelineBindPoint point, VkPipeline p, A...) {
+        if (point == VK_PIPELINE_BIND_POINT_COMPUTE)
+            nvp_bound_ = p;
+    }
+    template <typename... A> void nvp_note_bind(A...) {}
     void write_recorded_breadcrumb(uint32_t value, bool serialize = false) {
         record_cmd([&](VkCommandBuffer cb) { ctx_.write_breadcrumb(cb, rec_->breadcrumb_slot, value, serialize); });
     }
@@ -1374,8 +1585,13 @@ class Translator final : public NativeRootViewResolver {
     RootBinder* binder_ = nullptr;
     __attribute__((noinline)) DrawTopology check_topology(const CmdDraw* c);
     void bind_arguments(bool compute);
+    void prepare_graphics_push_block_cpu();
     void reemit_compute_state();
+    uint32_t acquire_native_heap_words();
     void push_native_heap_words();
+    void push_native_full(const void* block, uint32_t block_bytes);
+    // A full native-v1 push goes out as one contiguous push (push_native_full): Safe Vulkan Paths (RTX 30/40) only.
+    bool merge_native_push() const noexcept { return ctx_.config().diag.proven_paths; }
     void
     sync_native_views(bool compute); // the binder's root-view form from the bound pipeline (first in bind_arguments)
     // info_ for the bound graphics pipeline, re-read when the PSO changed. Every draw calls it before
@@ -1388,8 +1604,28 @@ class Translator final : public NativeRootViewResolver {
             st_.dirty |= kDirtyPsoDyn;
             if (st_.pso)
                 note_seg_pipeline_use(false, info_.uses_rt);
+            if (st_.pso && info_.mesh && !info_.split)
+                split_auto_note_bind(); // gate 63: an automatic split candidate's use
         }
     }
+    void split_auto_note_bind();
+    // perf-frametime gate 67: access census (vk_census.h, vk_translate_census.cpp)
+  public:
+    void census_draw();
+    // M-b Phase 2a (gate 73): the current segment is an offload segment; per-op and per-pass state machine
+    bool mb_off_ = false;
+    void mb_pre_op(CmdOp op);
+    void mb_pass_changed();
+    void mb_end_offload(bool join_now);
+    void census_depth(Image* depth_written); // gate 69
+  private:
+    census::Granule* census_granule();
+    void census_dispatch();
+    void census_copy(const Image* dst, const Image* src, uint64_t dst_va, uint64_t src_va, uint64_t bytes);
+    void census_clear(const HostDescriptor& d, DescriptorKind kind);
+    Recording* census_rec_ = nullptr;
+    int census_cur_ = -1;
+    uint32_t census_op_ = 0;
     __attribute__((noinline)) void bind_changed(bool compute);
     uint64_t last_pushed_zero_span_addr_ = 0;
     // The native binding ABI's heap-words SSBO index (push byte 176, native_binding_abi.h) for the bound resource heap:

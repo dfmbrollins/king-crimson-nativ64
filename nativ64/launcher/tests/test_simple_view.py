@@ -179,7 +179,7 @@ class SimpleWindow(TempHome):
         self.assertIs(self.w.tabs.currentWidget(), page)
         self.assertEqual(self.w.tabs.tabText(0), "Play")
         self.assertEqual([self.w.tabs.tabText(i) for i in range(self.w.tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Saves", "Help"])
+                         ["Play", "Settings", "Prepare", "History", "Saves", "Folders", "Help"])
         self.assertEqual(self.w.page_title.text(), "Play")
         page.shader_details.click()
         self.assertIs(self.w.tabs.currentWidget(), self.w.prepare_page)

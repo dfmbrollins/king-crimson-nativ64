@@ -4,6 +4,21 @@
 #include <xlat/heap_trace.h>
 
 #include <sstream>
+#include <chrono>
+#include <algorithm>
+#include <cstdlib>
+#include <thread>
+#include "gfx/vk_census.h"
+#include "gfx/ab_toggle.h"
+#include "xlat/heap_trace.h"
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace host::gfx {
 
@@ -154,6 +169,8 @@ MonoGraphicsOutcome build_or_restore_mono_graphics(XsDevice* dev, PipelineEntry&
                           (t[i].refusal.empty() ? "" : ": " + t[i].refusal));
         if (t[i].stage != n.stage)
             return refuse(std::string("the translation of the ") + n.name + " is of another stage");
+        if (static const bool sg = std::getenv("GFX_SPLIT_GEOMETRY") != nullptr; sg)
+            program_write_note(n.ref->hash_fnv1a, t[i].spirv); // perf-frametime gate 61
         if (t[i].needs_uniform_control_flow && !dev->ctx->supports_uniform_control_flow())
             return refuse(std::string("the translation of the ") + n.name +
                           " needs VK_KHR_shader_subgroup_uniform_control_flow, which this device lacks");
@@ -290,6 +307,709 @@ MonoGraphicsOutcome build_or_restore_mono_graphics(XsDevice* dev, PipelineEntry&
     out.persisted = persisted;
     return out;
 }
+
+// ---------------------------------------------------------------- program write facts: the background job (gate 61/62)
+// (the table and the SPIR-V scan: vk_translate_split.cpp) For pipelines a warm load restores without translating:
+// lazily. At creation a program whose write level is not known is parked (one copy of its bytes per program, at most
+// 256 MiB in all; past that it stays unknown, a writer); only when a split window asks about it (program_write_level of
+// an unknown program marks it wanted) does one low-priority thread translate it (no driver compile), learn its level and
+// free its bytes. Programs no window asks about are never translated.
+namespace {
+struct ParkedProgram {
+    XsDevice* dev = nullptr;
+    ProgramStage stage;
+    bool mesh = false, gs = false;
+    std::vector<uint8_t> bytes;
+};
+struct WriteFactQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool worker = false;
+    std::unordered_map<uint64_t, ParkedProgram> parked;
+    uint64_t bytes = 0, dropped = 0;
+};
+WriteFactQueue& wfq() {
+    static WriteFactQueue* q = new WriteFactQueue();
+    return *q;
+}
+bool split_geometry_on() {
+    static const bool on = std::getenv("GFX_SPLIT_GEOMETRY") != nullptr;
+    return on;
+}
+void write_fact_worker() {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 15);
+    WriteFactQueue& q = wfq();
+    std::vector<uint64_t> wanted;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(q.mu);
+            q.cv.wait_for(lk, std::chrono::milliseconds(200));
+        }
+        if (!program_write_take_wanted(wanted))
+            continue;
+        for (uint64_t h : wanted) {
+            ParkedProgram p;
+            {
+                std::lock_guard<std::mutex> lk(q.mu);
+                const auto it = q.parked.find(h);
+                if (it == q.parked.end())
+                    continue; // not parked (dropped): stays unknown
+                p = std::move(it->second);
+                q.bytes -= p.bytes.size();
+                q.parked.erase(it);
+            }
+            TranslationContext tc = make_translation_context(p.dev);
+            configure_stage_translation(tc, p.stage, vertex_translation_payload(p.mesh, p.gs), false);
+            ProgramTranslation t;
+            const bool ok = find_translation(h, p.bytes.data(), p.bytes.size(), tc, t);
+            program_write_done(h, ok ? &t.spirv : nullptr, ok ? &t.rect_stage : nullptr);
+        }
+        std::lock_guard<std::mutex> lk(q.mu);
+        program_write_queue_stats(q.parked.size(), q.dropped);
+    }
+}
+// At a graphics pipeline's creation (every path): park its programs whose write level is not known yet.
+void request_write_facts(XsDevice* dev, const GraphicsPipelineDesc& desc) {
+    if (!split_geometry_on())
+        return;
+    const std::pair<const ShaderProgramRef*, ProgramStage> st[] = {
+        {&desc.vs, ProgramStage::Vertex}, {&desc.hs, ProgramStage::Hull},     {&desc.ds, ProgramStage::Domain},
+        {&desc.gs, ProgramStage::Geometry}, {&desc.ps, ProgramStage::Pixel}, {&desc.ms, ProgramStage::Mesh}};
+    WriteFactQueue& q = wfq();
+    std::lock_guard<std::mutex> lk(q.mu);
+    bool any = false;
+    for (const auto& [ref, stage] : st) {
+        if (!ref->present() || q.parked.count(ref->hash_fnv1a))
+            continue;
+        if (q.bytes + ref->size_bytes > (256ull << 20)) { // bounded: past it the program stays unknown (a writer)
+            ++q.dropped;
+            continue;
+        }
+        if (!program_write_claim(ref->hash_fnv1a))
+            continue; // known, or already parked
+        ParkedProgram p;
+        p.dev = dev;
+        p.stage = stage;
+        p.mesh = desc.ms.present();
+        p.gs = desc.gs.present();
+        const auto* b = static_cast<const uint8_t*>(ref->guest_ptr);
+        p.bytes.assign(b, b + ref->size_bytes);
+        q.bytes += ref->size_bytes;
+        q.parked.emplace(ref->hash_fnv1a, std::move(p));
+        any = true;
+    }
+    if (!any)
+        return;
+    program_write_queue_stats(q.parked.size(), q.dropped);
+    if (!q.worker) {
+        q.worker = true;
+        std::thread(write_fact_worker).detach();
+    }
+}
+} // namespace
+
+// ---------------------------------------------------------------- split geometry twins (perf-frametime)
+// GFX_SPLIT_GEOMETRY=<mesh program hash>[,<hash>...]: for a mesh pipeline of one of those programs, build in the
+// background (1) phase 1, the mesh program as batched compute writing records (xlat Input::mesh_split = 1), and (2)
+// the copy-mesh pipeline: the same fixed state and pixel program, the copy-mesh (mesh_split = 2) in the mesh stage.
+// Both translations prune to the pixel program's input words, so their record layouts agree. Until both exist the
+// draws stay whole (PipelineDrawInfo::split stays null).
+namespace {
+bool split_geometry_wants(uint64_t ms_hash) {
+    static const std::vector<uint64_t> hashes = [] {
+        std::vector<uint64_t> v;
+        if (const char* e = std::getenv("GFX_SPLIT_GEOMETRY"))
+            for (const char* q = e; *q;) {
+                char* end = nullptr;
+                const uint64_t h = std::strtoull(q, &end, 16);
+                if (end == q)
+                    break;
+                if (h)
+                    v.push_back(h);
+                q = *end ? end + 1 : end;
+            }
+        return v;
+    }();
+    return std::find(hashes.begin(), hashes.end(), ms_hash) != hashes.end();
+}
+
+uint32_t split_auto_max_inflight() {
+    static const uint32_t v = [] {
+        const char* e = std::getenv("GFX_SPLIT_AUTO_MAX_INFLIGHT");
+        const long n = e ? std::strtol(e, nullptr, 10) : 0;
+        return n >= 1 && n <= 16 ? uint32_t(n) : 2u;
+    }();
+    return v;
+}
+bool split_auto_on() {
+    static const bool on = [] {
+        if (!std::getenv("GFX_SPLIT_GEOMETRY"))
+            return false;
+        const char* e = std::getenv("GFX_SPLIT_AUTO"); // gate 63: opt-in (=1); measured -0.017 ms as built
+        return e && *e == '1';
+    }();
+    return on;
+}
+struct SplitAutoState;
+SplitAutoState& sas();
+void split_auto_verdict(uint64_t ms, uint64_t ps, bool ok, uint32_t inflight);
+// ---- 5B stage 1 (perf-frametime gate 67): a split twin's native pixel pairing ----
+// The game's native pack pixel shader (GFX_NATIVE_PS_DIR's override of this pixel program, `abi native-v1`) behind the
+// lean copy-mesh (mesh_split 2: no fallback body, so it reads no root views and no descriptors), as one native-v1
+// pipeline. Built only when provably safe; otherwise the twin keeps its translated pixel shader:
+//   - the pixel override is native-v1 and declares no push word in bytes 64..79 (the copy-mesh's record pointers);
+//   - the lean copy-mesh declares no descriptor binding and has the twin's record layout;
+//   - every input component the native pixel shader reads is an output component of the copy-mesh.
+namespace {
+struct IfaceSlot {
+    uint32_t loc, comp, width;
+    bool per_prim;
+};
+// Locations / components / widths of a stage's Input or Output interface variables (storage 1 Input, 3 Output).
+std::vector<IfaceSlot> spirv_interface(const std::vector<uint32_t>& w, uint32_t storage) {
+    std::unordered_map<uint32_t, uint32_t> loc, comp, ptr_to, vec_n, arr_of;
+    std::unordered_set<uint32_t> perprim;
+    std::vector<std::pair<uint32_t, uint32_t>> vars; // (id, pointer type)
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            break;
+        if (op == 71 && n >= 4 && w[i + 2] == 30) // Location
+            loc[w[i + 1]] = w[i + 3];
+        if (op == 71 && n >= 4 && w[i + 2] == 31) // Component
+            comp[w[i + 1]] = w[i + 3];
+        if (op == 71 && n >= 3 && w[i + 2] == 5271) // PerPrimitiveEXT
+            perprim.insert(w[i + 1]);
+        if (op == 32 && n >= 4)
+            ptr_to[w[i + 1]] = w[i + 3];
+        if (op == 23 && n >= 4)
+            vec_n[w[i + 1]] = w[i + 3];
+        if ((op == 28 || op == 29) && n >= 3)
+            arr_of[w[i + 1]] = w[i + 2];
+        if (op == 59 && n >= 4 && w[i + 3] == storage)
+            vars.push_back({w[i + 2], w[i + 1]});
+        i += n;
+    }
+    std::vector<IfaceSlot> out;
+    for (const auto& [id, pt] : vars) {
+        const auto l = loc.find(id);
+        if (l == loc.end())
+            continue;
+        uint32_t t = ptr_to.count(pt) ? ptr_to[pt] : 0;
+        if (arr_of.count(t))
+            t = arr_of[t]; // a mesh output array per vertex / primitive
+        const uint32_t width = vec_n.count(t) ? vec_n[t] : 1u;
+        out.push_back({l->second, comp.count(id) ? comp[id] : 0u, width, perprim.count(id) != 0});
+    }
+    return out;
+}
+// The instruction ranges [begin, end) of the functions reachable from the module's entry points (OpFunctionCall
+// edges): a dead function (the copy-mesh's unused body) is never executed, so the guards below skip it.
+std::vector<std::pair<size_t, size_t>> spirv_reachable_functions(const std::vector<uint32_t>& w) {
+    std::unordered_map<uint32_t, std::pair<size_t, size_t>> range;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> calls;
+    std::vector<uint32_t> entries;
+    uint32_t cur = 0;
+    size_t begin = 0;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            return {{5, w.size()}}; // malformed: scan everything
+        if (op == 15 && n >= 3)
+            entries.push_back(w[i + 2]);
+        if (op == 54 && n >= 3) {
+            cur = w[i + 2];
+            begin = i;
+        }
+        if (op == 57 && n >= 4 && cur)
+            calls[cur].push_back(w[i + 3]);
+        if (op == 56 && cur) {
+            range[cur] = {begin, i + n};
+            cur = 0;
+        }
+        i += n;
+    }
+    std::vector<std::pair<size_t, size_t>> out;
+    std::unordered_set<uint32_t> seen;
+    while (!entries.empty()) {
+        const uint32_t f = entries.back();
+        entries.pop_back();
+        if (!seen.insert(f).second)
+            continue;
+        if (const auto it = range.find(f); it != range.end())
+            out.push_back(it->second);
+        for (const uint32_t c : calls[f])
+            entries.push_back(c);
+    }
+    return out;
+}
+// A descriptor-bound variable the module's code references (an operand inside a function), "" when none. A declared
+// but unreferenced one is harmless; a referenced one may take its address from push data (the table blocks' mappings),
+// which the native root arguments overwrite.
+std::string spirv_referenced_binding(const std::vector<uint32_t>& w) {
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> bound; // id -> (set, binding)
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            return "malformed module";
+        if (op == 71 && n >= 4 && w[i + 2] == 34)
+            bound[w[i + 1]].first = w[i + 3];
+        if (op == 71 && n >= 4 && w[i + 2] == 33)
+            bound[w[i + 1]].second = w[i + 3];
+        i += n;
+    }
+    for (const auto& [b, e] : spirv_reachable_functions(w))
+        for (size_t i = b; i < e;) {
+            const uint32_t n = w[i] >> 16;
+            if (!n)
+                return "malformed module";
+            for (uint32_t k = 1; k < n; ++k)
+                if (const auto it = bound.find(w[i + k]); it != bound.end())
+                    return "set " + std::to_string(it->second.first) + " binding " + std::to_string(it->second.second);
+            i += n;
+        }
+    return {};
+}
+// Byte offsets of the push-constant members a module accesses (OpAccessChain / OpInBoundsAccessChain on a PushConstant
+// variable with a constant first index); false when an access is not through a constant member index.
+bool spirv_push_accesses(const std::vector<uint32_t>& w, std::vector<uint32_t>& offsets) {
+    std::unordered_map<uint32_t, uint32_t> ptr_to, consts;
+    std::unordered_map<uint64_t, uint32_t> member_off; // (struct << 32 | member) -> offset
+    std::unordered_map<uint32_t, uint32_t> push_var_struct;
+    for (size_t i = 5; i < w.size();) { // declarations
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            return false;
+        if (op == 72 && n >= 5 && w[i + 3] == 35)
+            member_off[uint64_t(w[i + 1]) << 32 | w[i + 2]] = w[i + 4];
+        if (op == 32 && n >= 4)
+            ptr_to[w[i + 1]] = w[i + 3];
+        if (op == 43 && n >= 4)
+            consts[w[i + 2]] = w[i + 3];
+        if (op == 59 && n >= 4 && w[i + 3] == 9)
+            push_var_struct[w[i + 2]] = ptr_to.count(w[i + 1]) ? ptr_to[w[i + 1]] : 0u;
+        i += n;
+    }
+    for (const auto& [fb, fe] : spirv_reachable_functions(w))
+    for (size_t i = fb; i < fe;) { // accesses in reachable code only
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > fe)
+            return false;
+        if ((op == 65 || op == 66) && n >= 4) {
+            const auto pv = push_var_struct.find(w[i + 3]);
+            if (pv != push_var_struct.end()) {
+                if (n < 5 || !consts.count(w[i + 4]))
+                    return false;
+                const auto mo = member_off.find(uint64_t(pv->second) << 32 | consts[w[i + 4]]);
+                if (mo == member_off.end())
+                    return false;
+                offsets.push_back(mo->second);
+            }
+        }
+        if (op == 61 && n >= 4 && push_var_struct.count(w[i + 3]))
+            return false; // a load of the whole block
+        i += n;
+    }
+    return true;
+}
+bool spirv_push_member_in(const std::vector<uint32_t>& w, uint32_t lo, uint32_t hi) {
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffffu, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            return true;
+        if (op == 72 && n >= 5 && w[i + 3] == 35 && w[i + 4] >= lo && w[i + 4] < hi) // OpMemberDecorate Offset
+            return true;
+        i += n;
+    }
+    return false;
+}
+} // namespace
+
+// The interface words (location L component C at bit 4L + C) of a pixel shader's declared inputs.
+InterfaceWords native_input_words(const std::vector<uint32_t>& spirv) {
+    InterfaceWords w;
+    for (const IfaceSlot& s : spirv_interface(spirv, 1))
+        for (uint32_t c = s.comp; c < s.comp + s.width && c < 4u; ++c) {
+            const uint32_t bit = 4u * s.loc + c;
+            if (bit < 128u)
+                w.bits[bit >> 6] |= 1ull << (bit & 63u);
+        }
+    return w;
+}
+
+VkPipeline build_native_pairing(XsDevice* dev, const GraphicsPipelineDesc& d, const void* ps_ptr, uint64_t ps_size,
+                                const void* ms_ptr, uint64_t ms_size, TranslationContext mc, const ProgramTranslation& p1,
+                                const HeapGraphicsPipeline& hp_translated, VkPipeline& rest_out) {
+    rest_out = VK_NULL_HANDLE;
+    auto refuse = [&](const char* why) {
+        std::fprintf(stderr, "[gfx] native pixel pairing for MS %016llx PS %016llx: not built (%s)\n",
+                     static_cast<unsigned long long>(d.ms.hash_fnv1a), static_cast<unsigned long long>(d.ps.hash_fnv1a),
+                     why);
+        return VkPipeline(VK_NULL_HANDLE);
+    };
+    TranslationContext tc = make_translation_context(dev);
+    configure_stage_translation(tc, ProgramStage::Pixel, vertex_translation_payload(true, false), false);
+    tc.dual_src_blend = blends_dual_source(d);
+    tc.full_precision_rt_mask = full_precision_rt_mask(d);
+    const bool v1lean = natpix_v1lean(); // gate 69 bisect: lean copy-mesh + translated pixel shader, all v1
+    tc.native_ps = v1lean ? 0 : 1;
+    ProgramTranslation nps;
+    if (!find_translation(d.ps.hash_fnv1a, ps_ptr, ps_size, tc, nps))
+        return refuse("no native pixel translation");
+    if (!v1lean && !nps.native_abi)
+        return refuse("the pixel override is not native-v1");
+    if (!v1lean && spirv_push_member_in(nps.spirv, 152, 168))
+        return refuse("the native pixel shader declares push bytes 152..167");
+    mc.mesh_split = v1lean ? 2 : 4; // lean, its words at 152/160 (v1lean: at 64)
+    ProgramTranslation copy2;
+    if (!find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, copy2))
+        return refuse("no lean copy-mesh translation");
+    if (copy2.split_record_words != p1.split_record_words)
+        return refuse("lean copy-mesh record layout differs");
+    if (const std::string b = v1lean ? std::string() : spirv_referenced_binding(copy2.spirv); !b.empty())
+        return refuse(("the lean copy-mesh uses a descriptor binding (" + b + ")").c_str());
+    {   // the native root arguments fill bytes 0..151: the copy-mesh may read only its own words (152..167)
+        std::vector<uint32_t> offs;
+        if (!spirv_push_accesses(copy2.spirv, offs))
+            return refuse("the lean copy-mesh's push accesses are not all constant members");
+        for (const uint32_t o : offs)
+            if (!v1lean && (o < 152u || o >= 168u))
+                return refuse("the lean copy-mesh reads push bytes outside 152..167");
+        if (offs.empty())
+            return refuse("the lean copy-mesh reads no record words");
+    }
+    if (!v1lean && (!mc.prune_outputs || !mc.live_outputs.contains(native_input_words(nps.spirv))))
+        return refuse("the copy-mesh's live outputs miss components the native pixel shader reads"); // gate 70
+    const std::vector<IfaceSlot> outs = spirv_interface(copy2.spirv, 3), ins = spirv_interface(nps.spirv, 1);
+    for (const IfaceSlot& in : ins)
+        for (uint32_t c = in.comp; c < in.comp + in.width; ++c) {
+            bool covered = false;
+            for (const IfaceSlot& o : outs)
+                covered |= o.loc == in.loc && o.per_prim == in.per_prim && c >= o.comp && c < o.comp + o.width;
+            if (!covered)
+                return refuse("a native pixel input component the copy-mesh does not write");
+        }
+    if (const char* dd = std::getenv("GFX_NATPIX_DUMP_DIR"); dd && *dd) { // gate 77: the exact SPIR-V the driver gets
+        auto put = [&](const char* tag, const std::vector<uint32_t>& w) {
+            char path[1024];
+            std::snprintf(path, sizeof path, "%s/%016llx_%016llx_%s.spv", dd, static_cast<unsigned long long>(d.ms.hash_fnv1a),
+                          static_cast<unsigned long long>(d.ps.hash_fnv1a), tag);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fwrite(w.data(), 4, w.size(), f);
+                std::fclose(f);
+            }
+        };
+        put("native_ps", nps.spirv);
+        put("copy_mesh", copy2.spirv);
+        char path[1024];
+        std::snprintf(path, sizeof path, "%s/%016llx_%016llx_spec.txt", dd, static_cast<unsigned long long>(d.ms.hash_fnv1a),
+                      static_cast<unsigned long long>(d.ps.hash_fnv1a));
+        if (FILE* f = std::fopen(path, "w")) {
+            std::fprintf(f, "native_ps specialisation (%zu):\n", nps.specialisation.size());
+            for (const auto& [id, v] : nps.specialisation)
+                std::fprintf(f, "  id %u = %u\n", id, v);
+            std::fprintf(f, "copy_mesh specialisation (%zu):\n", copy2.specialisation.size());
+            for (const auto& [id, v] : copy2.specialisation)
+                std::fprintf(f, "  id %u = %u\n", id, v);
+            std::fprintf(f, "dual_src_blend %d quad_sample_mask %d\n", int(tc.dual_src_blend), int(tc.quad_sample_mask));
+            std::fclose(f);
+        }
+    }
+    HeapGraphicsPipeline hp = hp_translated;
+    hp.stage_count = 0;
+    hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_MESH_BIT_EXT, &copy2.spirv, &copy2.specialisation,
+                                   copy2.full_subgroups, copy2.required_subgroup_size, !v1lean};
+    hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_FRAGMENT_BIT, &nps.spirv, &nps.specialisation, false, 0, !v1lean};
+    // the complement (mode 5): the twin's translated pair, its copy-mesh drawing only the groups without a record
+    mc.mesh_split = 5;
+    ProgramTranslation copy5;
+    if (!find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, copy5))
+        return refuse("no complement copy-mesh translation");
+    if (copy5.split_record_words != p1.split_record_words)
+        return refuse("complement copy-mesh record layout differs");
+    HeapGraphicsPipeline hr = hp_translated;
+    hr.stages[0].spirv = &copy5.spirv;
+    hr.stages[0].specialisation = &copy5.specialisation;
+    std::string why;
+    const VkPipeline rest = dev->ctx->create_heap_graphics_pipeline(hr, why, dev->vk_cache, nullptr, "native pairing rest");
+    if (!rest)
+        return refuse(("complement: " + why).c_str());
+    const VkPipeline pipe = dev->ctx->create_heap_graphics_pipeline(hp, why, dev->vk_cache, nullptr, "native pixel pairing");
+    if (!pipe)
+        return refuse(why.c_str());
+    rest_out = rest;
+    std::fprintf(stderr, "[gfx] native pixel pairing ready: MS %016llx PS %016llx (%zu native inputs)\n",
+                 static_cast<unsigned long long>(d.ms.hash_fnv1a), static_cast<unsigned long long>(d.ps.hash_fnv1a),
+                 ins.size());
+    return pipe;
+}
+
+// The twins' build (both pipelines, in the background): listed twins (GFX_SPLIT_GEOMETRY) always, automatic ones
+// (gate 63) when the footprint law and the write facts allow (else the verdict is kept and nothing is compiled).
+void build_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry,
+                      const std::shared_ptr<SavedGraphicsDesc>& saved, bool auto_twin) {
+        const GraphicsPipelineDesc& d = saved->desc;
+        auto fail = [&](const std::string& why) {
+            std::fprintf(stderr, "[gfx] split twin for MS %016llx (%s): %s\n",
+                         static_cast<unsigned long long>(d.ms.hash_fnv1a), entry->identity.c_str(), why.c_str());
+        };
+        const auto& ps_bytes = saved->stage_bytes[4];
+        const auto& ms_bytes = saved->stage_bytes[5];
+        const void* ps_ptr = ps_bytes.empty() ? d.ps.guest_ptr : ps_bytes.data();
+        const uint64_t ps_size = ps_bytes.empty() ? d.ps.size_bytes : ps_bytes.size();
+        const void* ms_ptr = ms_bytes.empty() ? d.ms.guest_ptr : ms_bytes.data();
+        const uint64_t ms_size = ms_bytes.empty() ? d.ms.size_bytes : ms_bytes.size();
+        TranslationContext tc = make_translation_context(dev);
+        configure_stage_translation(tc, ProgramStage::Pixel, vertex_translation_payload(true, false), false);
+        tc.dual_src_blend = blends_dual_source(d);
+        tc.full_precision_rt_mask = full_precision_rt_mask(d);
+        ProgramTranslation ps;
+        if (!find_translation(d.ps.hash_fnv1a, ps_ptr, ps_size, tc, ps))
+            return fail("no pixel translation: " + ps.refusal);
+        // gate 70 (5B): with the native pixel pairing on, the twin's copy-meshes and phase 1 keep the components the
+        // native pixel shader reads as well (its code reads interpolants the translated one does not, e.g. TEXCOORD7
+        // at location 6 .w): live outputs = translated loads | native declared inputs. Both A/B phases share them.
+        InterfaceWords live = ps.input_words;
+        if (std::getenv("GFX_NATIVE_PS_DIR") && !natpix_v1lean() && (!natpix_only() || natpix_only() == d.ms.hash_fnv1a) &&
+            (!natpix_only_ps() || natpix_only_ps() == d.ps.hash_fnv1a)) {
+            TranslationContext ntc = tc;
+            ntc.native_ps = 1;
+            ProgramTranslation nps;
+            if (find_translation(d.ps.hash_fnv1a, ps_ptr, ps_size, ntc, nps) && nps.native_abi)
+                live = live | native_input_words(nps.spirv);
+        }
+        TranslationContext mc = make_translation_context(dev);
+        configure_stage_translation(mc, ProgramStage::Mesh, vertex_translation_payload(true, false), false, &live);
+        ProgramTranslation copy, p1;
+        mc.mesh_split = 3; // the copy-mesh with the program's body in place for a group without a record (exact)
+        if (!find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, copy))
+            return fail("no copy-mesh translation: " + copy.refusal);
+        mc.mesh_split = 1;
+        if (!find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, p1))
+            return fail("no phase-1 translation: " + p1.refusal);
+        if (!copy.split_record_words || copy.split_record_words != p1.split_record_words)
+            return fail("record layouts disagree (" + std::to_string(copy.split_record_words) + " vs " +
+                        std::to_string(p1.split_record_words) + " words)");
+        {   // gate 63 (M4B): the footprint law's meshlets in flight (49,152 B / (max vertices x 4 B x recorded channels
+            // + max primitives x 3 B + shared memory)) and the mesh program's own writes; automatic twins need <= the
+            // knob (GFX_SPLIT_AUTO_MAX_INFLIGHT, default 2) and no memory writes at all
+            const uint32_t chans = p1.split_record_words > 129u ? (p1.split_record_words - 129u) / 128u : 0u;
+            const uint64_t foot = uint64_t(copy.mesh_max_vertices) * 4u * chans + uint64_t(copy.mesh_max_primitives) * 3u +
+                                  copy.shared_bytes;
+            const uint32_t inflight = foot ? uint32_t(49152u / foot) : 99u;
+            int lvl = program_write_level(d.ms.hash_fnv1a);
+            if (lvl < 0) { // not known yet: the program's own translation tells
+                ProgramTranslation orig;
+                mc.mesh_split = 0;
+                if (find_translation(d.ms.hash_fnv1a, ms_ptr, ms_size, mc, orig)) {
+                    program_write_note(d.ms.hash_fnv1a, orig.spirv);
+                    lvl = program_write_level(d.ms.hash_fnv1a);
+                }
+                mc.mesh_split = 1;
+            }
+            const bool native = copy.native_abi || p1.native_abi;
+            const bool ok = !native && lvl == 2 && inflight <= split_auto_max_inflight();
+            char why[160];
+            std::snprintf(why, sizeof why, "%u in flight (%u channels, %u/%u vertices/primitives, %u B shared), writes %d%s",
+                          inflight, chans, copy.mesh_max_vertices, copy.mesh_max_primitives, copy.shared_bytes, lvl,
+                          native ? ", native ABI" : "");
+            if (auto_twin) {
+                split_auto_verdict(d.ms.hash_fnv1a, d.ps.hash_fnv1a, ok, inflight);
+                if (!ok) {
+                    std::fprintf(stderr, "[gfx] split auto: MS %016llx PS %016llx not eligible: %s\n",
+                                 static_cast<unsigned long long>(d.ms.hash_fnv1a),
+                                 static_cast<unsigned long long>(d.ps.hash_fnv1a), why);
+                    return;
+                }
+            }
+            std::fprintf(stderr, "[gfx] split twin %s: MS %016llx PS %016llx %s\n", auto_twin ? "auto" : "listed",
+                         static_cast<unsigned long long>(d.ms.hash_fnv1a), static_cast<unsigned long long>(d.ps.hash_fnv1a),
+                         why);
+        }
+        HeapGraphicsPipeline hp;
+        hp.mesh = true;
+        hp.desc = &d;
+        hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_MESH_BIT_EXT, &copy.spirv, &copy.specialisation,
+                                       copy.full_subgroups, copy.required_subgroup_size, copy.native_abi};
+        hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_FRAGMENT_BIT, &ps.spirv, &ps.specialisation, false, 0,
+                                       ps.native_abi};
+        std::string why;
+        const auto t0 = std::chrono::steady_clock::now();
+        const VkPipeline cp = dev->ctx->create_heap_graphics_pipeline(hp, why, dev->vk_cache, nullptr, "split copy-mesh");
+        if (!cp)
+            return fail("copy-mesh pipeline: " + why);
+        const VkPipeline pp = dev->ctx->create_heap_compute_pipeline(p1, why, dev->vk_cache, "split phase 1", nullptr,
+                                                                     nullptr);
+        if (!pp)
+            return fail("phase-1 pipeline: " + why);
+        auto twin = std::make_shared<SplitTwin>();
+        twin->phase1 = pp;
+        twin->copy = cp;
+        twin->words = p1.split_record_words;
+        twin->ms_hash = d.ms.hash_fnv1a;
+        twin->auto_twin = auto_twin;
+        twin->p1_key = 0xcbf29ce484222325ull;
+        for (uint32_t w : p1.spirv)
+            twin->p1_key = (twin->p1_key ^ w) * 0x100000001b3ull;
+        for (size_t i = 5; i < p1.spirv.size();) { // OpSampledImage .. OpImageQuerySamples, OpImageTexelPointer
+            const uint32_t op = p1.spirv[i] & 0xffffu, n = p1.spirv[i] >> 16;
+            if (!n)
+                break;
+            // OpSampledImage..OpImageQuerySamples (every sample / fetch / gather / read / write / query), OpImageTexelPointer,
+            // OpImageSparse*, OpImageSampleFootprintNV, OpColor/Depth/StencilAttachmentReadEXT
+            if ((op >= 86 && op <= 107) || op == 60 || (op >= 305 && op <= 320) || op == 5283 || (op >= 4160 && op <= 4162))
+                twin->reads_images = true;
+            i += n;
+        }
+        if (std::getenv("GFX_NATIVE_PS_DIR") && (!natpix_only() || natpix_only() == d.ms.hash_fnv1a) &&
+            (!natpix_only_ps() || natpix_only_ps() == d.ps.hash_fnv1a)) // gate 67 (5B)
+            twin->native_copy = build_native_pairing(dev, d, ps_ptr, ps_size, ms_ptr, ms_size, mc, p1, hp, twin->native_rest);
+        entry->split_twin = std::move(twin);
+        entry->split_ready.store(true, std::memory_order_release);
+        std::fprintf(stderr, "[gfx] split twin ready%s: MS %016llx PS %016llx, record %u words, frame %llu, built in %.0f ms (%s)\n",
+                     auto_twin ? " (auto)" : "", static_cast<unsigned long long>(d.ms.hash_fnv1a),
+                     static_cast<unsigned long long>(d.ps.hash_fnv1a), p1.split_record_words,
+                     static_cast<unsigned long long>(dev->ctx->frame_number()),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                     entry->identity.c_str());
+}
+
+// ---- Automatic split twins (gate 63, M4B; GFX_SPLIT_AUTO=1, off by default: g63_m4b measured -0.017 ms gpu_busy) ----
+// A mesh+pixel pipeline not listed: its verdict (split_auto.txt beside the pipeline store: "ms ps eligible inflight",
+// rewritten atomically, tmp + rename, whenever a verdict is new) decides at creation: eligible, its twins build at once
+// (background); not eligible, never; unknown, its description is kept and its twins are built once it is bound in 3
+// frames (Translator::split_auto_note_bind -> split_auto_hook), on two low-priority threads.
+struct SplitAutoState {
+    std::mutex mu;
+    bool loaded = false;
+    std::unordered_map<std::string, std::pair<bool, uint32_t>> verdict; // "ms ps" -> (eligible, in flight)
+    std::condition_variable cv;
+    std::deque<std::pair<std::shared_ptr<PipelineEntry>, std::shared_ptr<SavedGraphicsDesc>>> jobs;
+    XsDevice* dev = nullptr;
+    int workers = 0;
+};
+SplitAutoState& sas() {
+    static SplitAutoState* s = new SplitAutoState();
+    return *s;
+}
+std::string split_auto_path() {
+    const std::string& cap = runtime_config().pipeline_capture_path;
+    if (cap.empty())
+        return {};
+    const size_t slash = cap.find_last_of('/');
+    return (slash == std::string::npos ? std::string(".") : cap.substr(0, slash)) + "/split_auto.txt";
+}
+std::string split_auto_key(uint64_t ms, uint64_t ps) {
+    char b[40];
+    std::snprintf(b, sizeof b, "%016llx %016llx", static_cast<unsigned long long>(ms), static_cast<unsigned long long>(ps));
+    return b;
+}
+void split_auto_load_locked(SplitAutoState& s) {
+    if (s.loaded)
+        return;
+    s.loaded = true;
+    const std::string path = split_auto_path();
+    if (FILE* f = path.empty() ? nullptr : std::fopen(path.c_str(), "r")) {
+        char ms[24], ps[24];
+        int ok = 0;
+        unsigned n = 0;
+        while (std::fscanf(f, "%20s %20s %d %u", ms, ps, &ok, &n) == 4)
+            s.verdict[std::string(ms) + " " + ps] = {ok != 0, n};
+        std::fclose(f);
+    }
+    std::fprintf(stderr, "[gfx] split auto: %zu verdicts from %s\n", s.verdict.size(), path.c_str());
+}
+void split_auto_verdict(uint64_t ms, uint64_t ps, bool ok, uint32_t inflight) {
+    SplitAutoState& s = sas();
+    std::lock_guard<std::mutex> lk(s.mu);
+    split_auto_load_locked(s);
+    auto [it, fresh] = s.verdict.emplace(split_auto_key(ms, ps), std::make_pair(ok, inflight));
+    if (!fresh)
+        return;
+    const std::string path = split_auto_path();
+    if (path.empty())
+        return;
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "w");
+    if (!f)
+        return;
+    for (const auto& [k, v] : s.verdict)
+        std::fprintf(f, "%s %d %u\n", k.c_str(), v.first ? 1 : 0, v.second);
+    const bool good = std::fflush(f) == 0;
+    std::fclose(f);
+    if (good)
+        std::rename(tmp.c_str(), path.c_str());
+}
+void split_auto_worker() {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+    SplitAutoState& s = sas();
+    for (;;) {
+        std::pair<std::shared_ptr<PipelineEntry>, std::shared_ptr<SavedGraphicsDesc>> job;
+        XsDevice* dev;
+        {
+            std::unique_lock<std::mutex> lk(s.mu);
+            s.cv.wait(lk, [&] { return !s.jobs.empty(); });
+            job = std::move(s.jobs.front());
+            s.jobs.pop_front();
+            dev = s.dev;
+        }
+        build_split_twin(dev, job.first, job.second, true);
+    }
+}
+void split_auto_enqueue(XsDevice* dev, std::shared_ptr<PipelineEntry> entry, std::shared_ptr<SavedGraphicsDesc> saved) {
+    if (entry->split_started.exchange(true))
+        return;
+    SplitAutoState& s = sas();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.dev = dev;
+    s.jobs.emplace_back(std::move(entry), std::move(saved));
+    while (s.workers < 2) {
+        ++s.workers;
+        std::thread(split_auto_worker).detach();
+    }
+    s.cv.notify_one();
+}
+// Translator::split_auto_note_bind: the pipeline was bound in its 3rd frame
+void split_auto_hook(const void* com_pso) {
+    const auto* p = static_cast<const XsPipelineState*>(com_pso);
+    if (!p || !p->entry || p->entry->split_started.load(std::memory_order_acquire))
+        return;
+    std::shared_ptr<SavedGraphicsDesc> saved = std::atomic_load(&p->entry->split_saved);
+    if (saved)
+        split_auto_enqueue(p->dev, p->entry, std::move(saved));
+}
+const bool g_split_auto_hook_set = split_auto_on() ? (set_split_auto_hook(&split_auto_hook), true) : false;
+
+void start_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry, const GraphicsPipelineDesc& desc) {
+    if (!desc.ms.present() || !desc.ps.present())
+        return;
+    if (!split_geometry_wants(desc.ms.hash_fnv1a)) {
+        if (!split_auto_on() || entry->split_started.load(std::memory_order_acquire))
+            return;
+        int known = -1; // 1 eligible, 0 not, -1 no verdict yet
+        {
+            SplitAutoState& s = sas();
+            std::lock_guard<std::mutex> lk(s.mu);
+            split_auto_load_locked(s);
+            const auto it = s.verdict.find(split_auto_key(desc.ms.hash_fnv1a, desc.ps.hash_fnv1a));
+            if (it != s.verdict.end())
+                known = it->second.first ? 1 : 0;
+        }
+        if (known == 0)
+            return;
+        std::shared_ptr<SavedGraphicsDesc> saved = make_saved_graphics_desc(desc);
+        if (known == 1)
+            split_auto_enqueue(dev, entry, std::move(saved)); // eligible in an earlier run: build now
+        else
+            std::atomic_store(&entry->split_saved, std::move(saved)); // built once bound in 3 frames
+        return;
+    }
+    if (entry->split_started.exchange(true))
+        return;
+    std::shared_ptr<SavedGraphicsDesc> saved = make_saved_graphics_desc(desc);
+    std::thread([dev, entry, saved] { build_split_twin(dev, entry, saved, false); }).detach();
+}
+} // namespace
 
 std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipelineDesc& desc, uint64_t rip,
                                               bool record, std::string_view compile_name, uint64_t* out_desc_hash,
@@ -655,6 +1375,7 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
         if (desc.as.present())
             return refuse("an amplification program (subobject 0x17): the game ships none (q66), so the layer builds "
                           "no task stage");
+        request_write_facts(dev, desc); // perf-frametime gate 61: split geometry's zero-cut hazard rule
         if (mesh) {
             if (desc.vs.present() || desc.hs.present() || desc.ds.present() || desc.gs.present())
                 return refuse("a mesh program with a vertex, hull, domain or geometry program");
@@ -665,10 +1386,16 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
                 return refuse("a mesh program, and this device lacks VK_EXT_mesh_shader");
             entry->topology_type = 0;
             p.mesh = true;
+            start_split_twin(dev, entry, desc); // perf-frametime: GFX_SPLIT_GEOMETRY only
         } else if (!desc.vs.present()) {
             return refuse("no vertex program");
         }
-        if (!packet && dev->ctx->supports_gpl()) {
+        // gate 70 (diagnostic): a pipeline with a listed census program (GFX_CENSUS_GFX) is built monolithically, so its
+        // instrumented census twin can be made (VkDeviceContext::census_gfx_twin); every other pipeline keeps GPL
+        const bool census_mono = census::enabled() && (census::gfx_wants(desc.ms.hash_fnv1a) ||
+                                                       census::gfx_wants(desc.vs.hash_fnv1a) ||
+                                                       census::gfx_wants(desc.ps.hash_fnv1a));
+        if (!packet && dev->ctx->supports_gpl() && !census_mono) {
             build_graphics_gpl(dev, entry, desc, rip, record, compile_name, allow_prune, mesh, rect, timing, out_miss);
             return;
         }
@@ -773,6 +1500,8 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
                               (t[i].refusal.empty() ? "" : ": " + t[i].refusal));
             if (t[i].stage != n.stage)
                 return refuse(std::string("the translation of the ") + n.name + " is of another stage");
+            if (static const bool sg = std::getenv("GFX_SPLIT_GEOMETRY") != nullptr; sg)
+            program_write_note(n.ref->hash_fnv1a, t[i].spirv); // perf-frametime gate 61
             if (t[i].needs_uniform_control_flow && !dev->ctx->supports_uniform_control_flow())
                 return refuse(std::string("the translation of the ") + n.name +
                               " needs VK_KHR_shader_subgroup_uniform_control_flow, which this device lacks");

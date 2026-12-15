@@ -10,6 +10,7 @@ pub mod module;
 #[cfg(feature = "vkx")]
 pub mod sdk;
 mod pe;
+pub mod save_tag;
 mod stubs;
 pub mod teb;
 mod threads;

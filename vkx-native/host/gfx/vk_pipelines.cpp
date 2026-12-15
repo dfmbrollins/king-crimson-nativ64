@@ -1,3 +1,6 @@
+#include "xlat/heap_trace.h"
+#include "gfx/prepare_stats.h"
+#include "gfx/vk_census.h"
 #include <zstd.h>
 
 #include <algorithm>
@@ -17,9 +20,11 @@
 #include "gfx/memory/heavy_compile_lock.h"
 #include "gfx/root_binding.h"
 #include "gfx/vk_backend.h"
-#include <xlat/heap_trace.h>
+#include "census/spv_census.h"
 
 namespace host::gfx {
+void dump_pipeline_exec_stats(VkDevice device, VkPipeline pipe, uint64_t hash); // DIAGNOSTIC (perf-frametime)
+
 
 namespace {
 
@@ -507,6 +512,7 @@ uint32_t VkDeviceContext::heap_mappings(VkDescriptorSetAndBindingMappingEXT (&ma
 }
 
 bool VkDeviceContext::extract_and_release_binaries(VkPipeline pipe, std::vector<PipelineBinaryBlob>& out) {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::binary_extract);
     out.clear();
     if (!caps_.pipeline_binary || !pipe)
         return false;
@@ -563,6 +569,7 @@ bool VkDeviceContext::extract_and_release_binaries(VkPipeline pipe, std::vector<
 
 bool VkDeviceContext::create_binary_handles(const std::vector<PipelineBinaryBlob>& blobs,
                                             std::vector<VkPipelineBinaryKHR>& out, std::string& why) {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::binary_handles);
     out.clear();
     if (!caps_.pipeline_binary || blobs.empty()) {
         why = !caps_.pipeline_binary ? "device lacks VK_KHR_pipeline_binary" : "empty binary list";
@@ -678,6 +685,9 @@ VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslatio
     VkPipelineCreateFlags2CreateInfo f2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
     f2.flags =
         VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT | (capture ? VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR : 0ull);
+    const uint64_t stats_hash = std::exchange(g_pipeline_stats_hash, 0); // DIAGNOSTIC (perf-frametime)
+    if (stats_hash && caps_.pipeline_exec_stats)
+        f2.flags |= VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR;
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, &f2};
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     ci.stage.pNext = &mi;
@@ -724,12 +734,14 @@ VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslatio
     // a prebuild) never waits behind another engineer's compile (the game's own watchdog ends it at 30 s).
     if (!capture && (in_cache || t.spirv.size() >= memory::HeavyCompileLock::words)) {
         f2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-        const VkResult r = vkCreateComputePipelines(device_, use_cache, 1, &ci, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateComputePipelines(device_, use_cache, 1, &ci, nullptr, &pipe); });
         f2.flags &= ~VkPipelineCreateFlags2(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
         if (in_cache)
             *in_cache = r == VK_SUCCESS;
         if (r == VK_SUCCESS) {
             vkDestroyShaderModule(device_, mod, nullptr);
+            if (stats_hash && caps_.pipeline_exec_stats)
+                dump_pipeline_exec_stats(device_, pipe, stats_hash); // DIAGNOSTIC (perf-frametime)
             record_sampled_read(pipe);
             return note_pipeline_native(pipe, t.native_abi);
         }
@@ -738,12 +750,14 @@ VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslatio
         *in_cache = false;
     }
     memory::HeavyCompileLock compile_lock({t.spirv.size()}, name, memory::heavy_compile_ticket);
-    if (vkCreateComputePipelines(device_, use_cache, 1, &ci, nullptr, &pipe) != VK_SUCCESS) {
+    if (prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateComputePipelines(device_, use_cache, 1, &ci, nullptr, &pipe); }) != VK_SUCCESS) {
         why = "vkCreateComputePipelines failed";
         pipe = VK_NULL_HANDLE;
     }
     compile_lock.release();
     vkDestroyShaderModule(device_, mod, nullptr);
+    if (pipe && stats_hash && caps_.pipeline_exec_stats)
+        dump_pipeline_exec_stats(device_, pipe, stats_hash); // DIAGNOSTIC (perf-frametime)
     if (pipe && capture)
         extract_and_release_binaries(pipe, *capture_out);
     record_sampled_read(pipe);
@@ -790,7 +804,7 @@ VkPipeline VkDeviceContext::restore_heap_compute_pipeline(const ComputeBinaryRes
         ci.stage.pNext = &rss;
     }
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult r = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe);
+    const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_restore, [&] { return vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe); });
     destroy_binary_handles(handles);
     if (r != VK_SUCCESS) {
         why = "vkCreateComputePipelines (binary restore) failed (" + std::to_string(int(r)) + ")";
@@ -1001,7 +1015,7 @@ VkPipeline VkDeviceContext::create_or_restore_heap_graphics_pipeline(
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
     if (restore_blobs) {
-        const VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_restore, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); });
         destroy();
         if (r != VK_SUCCESS) {
             why = "vkCreateGraphicsPipelines (binary restore) failed (" + std::to_string(int(r)) + ")";
@@ -1014,7 +1028,7 @@ VkPipeline VkDeviceContext::create_or_restore_heap_graphics_pipeline(
     // lock: a cache hit never waits behind another engineer's compile.
     if (!capture && (in_cache || largest >= memory::HeavyCompileLock::words)) {
         f2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-        const VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); });
         f2.flags &= ~VkPipelineCreateFlags2(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
         if (in_cache)
             *in_cache = r == VK_SUCCESS;
@@ -1027,7 +1041,7 @@ VkPipeline VkDeviceContext::create_or_restore_heap_graphics_pipeline(
         *in_cache = false;
     }
     memory::HeavyCompileLock compile_lock(largest, name, memory::heavy_compile_ticket);
-    if (VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines failed (" + std::to_string(int(r)) + ")";
         pipe = VK_NULL_HANDLE;
     }
@@ -1038,16 +1052,57 @@ VkPipeline VkDeviceContext::create_or_restore_heap_graphics_pipeline(
     return note_pipeline_native(pipe, pipe_native);
 }
 
+// gate 67c (GFX_CENSUS_GFX): a graphics pipeline with a listed stage program gets an instrumented census twin,
+// registered for Translator::census_bind_gfx (pass 53's draws in GPU census frames)
+void VkDeviceContext::census_gfx_twin(const HeapGraphicsPipeline& p, VkPipeline pipe, std::string_view name) {
+    if (!pipe || !census::enabled() || !p.desc || name.find("[census]") != std::string_view::npos)
+        return;
+    if (!census::gfx_wants(p.desc->ms.hash_fnv1a) && !census::gfx_wants(p.desc->vs.hash_fnv1a) &&
+        !census::gfx_wants(p.desc->ps.hash_fnv1a))
+        return;
+    HeapGraphicsPipeline cp = p;
+    std::vector<uint32_t> mods[6];
+    std::string why;
+    bool ok = heaps_.max_push_data_size() >= xlat::CensusLayout::kPushOffset + sizeof(uint64_t);
+    for (uint32_t i = 0; ok && i < p.stage_count; ++i) {
+        if (!p.stages[i].spirv) {
+            ok = false;
+            why = "no SPIR-V";
+            break;
+        }
+        mods[i] = *p.stages[i].spirv;
+        ok = xlat::instrument_census(mods[i], why);
+        cp.stages[i].spirv = &mods[i];
+    }
+    VkPipeline c = VK_NULL_HANDLE;
+    if (ok) {
+        std::string cname = std::string(name) + " [census]";
+        c = create_or_restore_heap_graphics_pipeline(cp, nullptr, why, VK_NULL_HANDLE, nullptr, cname, nullptr);
+    }
+    if (c)
+        census::gfx_register(reinterpret_cast<uint64_t>(pipe), reinterpret_cast<uint64_t>(c));
+    std::fprintf(stderr, "[gfx] census graphics variant MS %016llx VS %016llx PS %016llx: %s%s\n",
+                 static_cast<unsigned long long>(p.desc->ms.hash_fnv1a),
+                 static_cast<unsigned long long>(p.desc->vs.hash_fnv1a),
+                 static_cast<unsigned long long>(p.desc->ps.hash_fnv1a), c ? "built" : "not built: ", c ? "" : why.c_str());
+}
+
 VkPipeline VkDeviceContext::create_heap_graphics_pipeline(const HeapGraphicsPipeline& p, std::string& why,
                                                           VkPipelineCache cache, bool* in_cache, std::string_view name,
                                                           std::vector<PipelineBinaryBlob>* capture_out) {
-    return create_or_restore_heap_graphics_pipeline(p, nullptr, why, cache, in_cache, name, capture_out);
+    const VkPipeline pipe = create_or_restore_heap_graphics_pipeline(p, nullptr, why, cache, in_cache, name, capture_out);
+    if (__builtin_expect(census::enabled(), 0))
+        census_gfx_twin(p, pipe, name);
+    return pipe;
 }
 
 VkPipeline VkDeviceContext::restore_heap_graphics_pipeline(const HeapGraphicsPipeline& p,
                                                            const std::vector<PipelineBinaryBlob>& blobs,
                                                            std::string& why) {
-    return create_or_restore_heap_graphics_pipeline(p, &blobs, why, VK_NULL_HANDLE, nullptr, {}, nullptr);
+    const VkPipeline pipe = create_or_restore_heap_graphics_pipeline(p, &blobs, why, VK_NULL_HANDLE, nullptr, {}, nullptr);
+    if (__builtin_expect(census::enabled(), 0))
+        census_gfx_twin(p, pipe, {});
+    return pipe;
 }
 
 VkPipeline VkDeviceContext::create_gpl_vertex_input(const GplVertexInputDesc& d, std::string& why) {
@@ -1071,14 +1126,14 @@ VkPipeline VkDeviceContext::create_gpl_vertex_input(const GplVertexInputDesc& d,
     gi.pInputAssemblyState = &ia;
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_other, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL VI) failed (" + std::to_string(int(r)) + ")";
         return VK_NULL_HANDLE;
     }
     return note_pipeline_native(pipe, false);
 }
 
-VkPipeline VkDeviceContext::create_gpl_pre_raster(const GplPreRasterDesc& d, std::string& why, VkPipelineCache cache,
+VkPipeline VkDeviceContext::create_gpl_pre_raster_impl(const GplPreRasterDesc& d, std::string& why, VkPipelineCache cache,
                                                   bool* in_cache, std::string_view name,
                                                   std::vector<PipelineBinaryBlob>* capture_out) {
     if (d.conservative_raster == 1u && !caps_.conservative_raster) {
@@ -1191,7 +1246,7 @@ VkPipeline VkDeviceContext::create_gpl_pre_raster(const GplPreRasterDesc& d, std
     VkPipeline pipe = VK_NULL_HANDLE;
     if (!capture && (in_cache || largest >= memory::HeavyCompileLock::words)) {
         f2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-        const VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); });
         f2.flags &= ~VkPipelineCreateFlags2(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
         if (in_cache)
             *in_cache = r == VK_SUCCESS;
@@ -1204,7 +1259,7 @@ VkPipeline VkDeviceContext::create_gpl_pre_raster(const GplPreRasterDesc& d, std
         *in_cache = false;
     }
     memory::HeavyCompileLock compile_lock(largest, name, memory::heavy_compile_ticket);
-    if (VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL PR) failed (" + std::to_string(int(r)) + ")";
         pipe = VK_NULL_HANDLE;
     }
@@ -1215,7 +1270,7 @@ VkPipeline VkDeviceContext::create_gpl_pre_raster(const GplPreRasterDesc& d, std
     return note_pipeline_native(pipe, lib_native, /*shader_library=*/true);
 }
 
-VkPipeline VkDeviceContext::restore_gpl_pre_raster(const GplPreRasterDesc& d,
+VkPipeline VkDeviceContext::restore_gpl_pre_raster_impl(const GplPreRasterDesc& d,
                                                    const std::vector<PipelineBinaryBlob>& blobs, std::string& why) {
     if (d.conservative_raster == 1u && !caps_.conservative_raster) {
         why = "conservative rasterisation, and " + gpu_name_ + " lacks VK_EXT_conservative_rasterization";
@@ -1316,7 +1371,7 @@ VkPipeline VkDeviceContext::restore_gpl_pre_raster(const GplPreRasterDesc& d,
     gi.pRasterizationState = &rs;
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe);
+    const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_restore, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); });
     destroy_binary_handles(handles);
     if (r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL PR binary restore) failed (" + std::to_string(int(r)) + ")";
@@ -1325,7 +1380,7 @@ VkPipeline VkDeviceContext::restore_gpl_pre_raster(const GplPreRasterDesc& d,
     return note_pipeline_native(pipe, lib_native, /*shader_library=*/true);
 }
 
-VkPipeline VkDeviceContext::create_gpl_fragment_shader(const GplFragmentShaderDesc& d, std::string& why,
+VkPipeline VkDeviceContext::create_gpl_fragment_shader_impl(const GplFragmentShaderDesc& d, std::string& why,
                                                        VkPipelineCache cache, bool* in_cache, std::string_view name,
                                                        std::vector<PipelineBinaryBlob>* capture_out) {
     VkDescriptorSetAndBindingMappingEXT maps[kHeapMappingCountMax];
@@ -1390,7 +1445,7 @@ VkPipeline VkDeviceContext::create_gpl_fragment_shader(const GplFragmentShaderDe
     VkPipeline pipe = VK_NULL_HANDLE;
     if (!capture && d.has_stage && (in_cache || words >= memory::HeavyCompileLock::words)) {
         f2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-        const VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); });
         f2.flags &= ~VkPipelineCreateFlags2(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
         if (in_cache)
             *in_cache = r == VK_SUCCESS;
@@ -1405,7 +1460,7 @@ VkPipeline VkDeviceContext::create_gpl_fragment_shader(const GplFragmentShaderDe
         *in_cache = !d.has_stage;
     }
     memory::HeavyCompileLock compile_lock(words, name, memory::heavy_compile_ticket);
-    if (VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL FS) failed (" + std::to_string(int(r)) + ")";
         pipe = VK_NULL_HANDLE;
     }
@@ -1418,7 +1473,7 @@ VkPipeline VkDeviceContext::create_gpl_fragment_shader(const GplFragmentShaderDe
                                 /*shader_library=*/d.has_stage && !d.descriptor_free);
 }
 
-VkPipeline VkDeviceContext::restore_gpl_fragment_shader(const GplFragmentShaderDesc& d,
+VkPipeline VkDeviceContext::restore_gpl_fragment_shader_impl(const GplFragmentShaderDesc& d,
                                                         const std::vector<PipelineBinaryBlob>& blobs,
                                                         std::string& why) {
     if (!d.has_stage) {
@@ -1479,7 +1534,7 @@ VkPipeline VkDeviceContext::restore_gpl_fragment_shader(const GplFragmentShaderD
     gi.pDepthStencilState = &ds;
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe);
+    const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_restore, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); });
     destroy_binary_handles(handles);
     if (r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL FS binary restore) failed (" + std::to_string(int(r)) + ")";
@@ -1531,14 +1586,14 @@ VkPipeline VkDeviceContext::create_gpl_fragment_output(const GplFragmentOutputDe
     gi.pColorBlendState = &cb;
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_other, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL FO) failed (" + std::to_string(int(r)) + ")";
         return VK_NULL_HANDLE;
     }
     return note_pipeline_native(pipe, false);
 }
 
-VkPipeline VkDeviceContext::link_gpl_pipeline(const VkPipeline* libs, uint32_t lib_count, std::string& why) {
+VkPipeline VkDeviceContext::link_gpl_pipeline_impl(const VkPipeline* libs, uint32_t lib_count, std::string& why) {
     VkPipelineLibraryCreateInfoKHR li{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
     li.libraryCount = lib_count;
     li.pLibraries = libs;
@@ -1546,7 +1601,7 @@ VkPipeline VkDeviceContext::link_gpl_pipeline(const VkPipeline* libs, uint32_t l
     f2.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &f2};
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_other, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL link) failed (" + std::to_string(int(r)) + ")";
         return VK_NULL_HANDLE;
     }
@@ -1662,6 +1717,148 @@ const std::vector<uint32_t>& VkDeviceContext::quad_sample_mask_helper_spirv() {
         emit(56 /*OpFunctionEnd*/, {});
     });
     return quad_sample_mask_helper_spirv_;
+}
+
+} // namespace host::gfx
+
+namespace host::gfx {
+// DIAGNOSTIC (perf-frametime): prints every statistic of every executable of `pipe` (GFX_PIPELINE_STATS_HASHES).
+void dump_pipeline_exec_stats(VkDevice device, VkPipeline pipe, uint64_t hash) {
+    auto get_props = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+        vkGetDeviceProcAddr(device, "vkGetPipelineExecutablePropertiesKHR"));
+    auto get_stats = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+        vkGetDeviceProcAddr(device, "vkGetPipelineExecutableStatisticsKHR"));
+    if (!get_props || !get_stats || !pipe)
+        return;
+    VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, nullptr, pipe};
+    uint32_t n = 0;
+    get_props(device, &pi, &n, nullptr);
+    std::vector<VkPipelineExecutablePropertiesKHR> props(n, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
+    get_props(device, &pi, &n, props.data());
+    for (uint32_t e = 0; e < n; ++e) {
+        VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, nullptr, pipe, e};
+        uint32_t sn = 0;
+        get_stats(device, &ei, &sn, nullptr);
+        std::vector<VkPipelineExecutableStatisticKHR> st(sn, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+        get_stats(device, &ei, &sn, st.data());
+        std::string line;
+        for (const auto& s : st) {
+            char buf[160];
+            switch (s.format) {
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+                std::snprintf(buf, sizeof buf, "%s=%u; ", s.name, unsigned(s.value.b32));
+                break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+                std::snprintf(buf, sizeof buf, "%s=%lld; ", s.name, static_cast<long long>(s.value.i64));
+                break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+                std::snprintf(buf, sizeof buf, "%s=%llu; ", s.name, static_cast<unsigned long long>(s.value.u64));
+                break;
+            default:
+                std::snprintf(buf, sizeof buf, "%s=%g; ", s.name, s.value.f64);
+            }
+            line += buf;
+        }
+        std::fprintf(stderr, "[gfx] pipeline_stats: hash=%016llx exe=%u name=\"%s\" subgroup=%u %s\n",
+                     static_cast<unsigned long long>(hash), e, props[e].name, props[e].subgroupSize, line.c_str());
+    }
+}
+} // namespace host::gfx
+
+namespace host::gfx {
+// ---- gate 69: census twins of graphics pipeline libraries (GFX_CENSUS_GFX, pass 53's GPL-linked pipelines) ----
+namespace {
+template <typename Desc> bool census_instrument_stages(Desc& d, std::vector<uint32_t>* mods, uint32_t n,
+                                                       HeapGraphicsPipeline::Stage* stages, std::string& why) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!stages[i].spirv) {
+            why = "no SPIR-V";
+            return false;
+        }
+        mods[i] = *stages[i].spirv;
+        if (!xlat::instrument_census(mods[i], why))
+            return false;
+        stages[i].spirv = &mods[i];
+    }
+    (void)d;
+    return true;
+}
+} // namespace
+void VkDeviceContext::census_pr_twin(const GplPreRasterDesc& d, VkPipeline lib) {
+    if (!lib || !census::enabled() || !census::gfx_scope_wanted())
+        return;
+    GplPreRasterDesc c = d;
+    std::vector<uint32_t> mods[4];
+    std::string why;
+    VkPipeline t = VK_NULL_HANDLE;
+    if (census_instrument_stages(c, mods, c.stage_count, c.stages, why))
+        t = create_gpl_pre_raster_impl(c, why, VK_NULL_HANDLE, nullptr, "census pre-raster", nullptr);
+    if (t)
+        census::lib_register(reinterpret_cast<uint64_t>(lib), reinterpret_cast<uint64_t>(t));
+    std::fprintf(stderr, "[gfx] census GPL pre-raster twin: %s%s\n", t ? "built" : "not built: ", t ? "" : why.c_str());
+}
+void VkDeviceContext::census_fs_twin(const GplFragmentShaderDesc& d, VkPipeline lib) {
+    if (!lib || !census::enabled() || !d.has_stage || !census::gfx_scope_wanted())
+        return;
+    GplFragmentShaderDesc c = d;
+    std::vector<uint32_t> mods[1];
+    std::string why;
+    VkPipeline t = VK_NULL_HANDLE;
+    if (census_instrument_stages(c, mods, 1, &c.stage, why))
+        t = create_gpl_fragment_shader_impl(c, why, VK_NULL_HANDLE, nullptr, "census fragment", nullptr);
+    if (t)
+        census::lib_register(reinterpret_cast<uint64_t>(lib), reinterpret_cast<uint64_t>(t));
+    std::fprintf(stderr, "[gfx] census GPL fragment twin: %s%s\n", t ? "built" : "not built: ", t ? "" : why.c_str());
+}
+VkPipeline VkDeviceContext::create_gpl_pre_raster(const GplPreRasterDesc& d, std::string& why, VkPipelineCache cache,
+                                                  bool* in_cache, std::string_view name,
+                                                  std::vector<PipelineBinaryBlob>* capture_out) {
+    const VkPipeline lib = create_gpl_pre_raster_impl(d, why, cache, in_cache, name, capture_out);
+    if (__builtin_expect(census::enabled(), 0))
+        census_pr_twin(d, lib);
+    return lib;
+}
+VkPipeline VkDeviceContext::restore_gpl_pre_raster(const GplPreRasterDesc& d, const std::vector<PipelineBinaryBlob>& blobs,
+                                                   std::string& why) {
+    const VkPipeline lib = restore_gpl_pre_raster_impl(d, blobs, why);
+    if (__builtin_expect(census::enabled(), 0))
+        census_pr_twin(d, lib);
+    return lib;
+}
+VkPipeline VkDeviceContext::create_gpl_fragment_shader(const GplFragmentShaderDesc& d, std::string& why,
+                                                       VkPipelineCache cache, bool* in_cache, std::string_view name,
+                                                       std::vector<PipelineBinaryBlob>* capture_out) {
+    const VkPipeline lib = create_gpl_fragment_shader_impl(d, why, cache, in_cache, name, capture_out);
+    if (__builtin_expect(census::enabled(), 0))
+        census_fs_twin(d, lib);
+    return lib;
+}
+VkPipeline VkDeviceContext::restore_gpl_fragment_shader(const GplFragmentShaderDesc& d,
+                                                        const std::vector<PipelineBinaryBlob>& blobs, std::string& why) {
+    const VkPipeline lib = restore_gpl_fragment_shader_impl(d, blobs, why);
+    if (__builtin_expect(census::enabled(), 0))
+        census_fs_twin(d, lib);
+    return lib;
+}
+VkPipeline VkDeviceContext::link_gpl_pipeline(const VkPipeline* libs, uint32_t lib_count, std::string& why) {
+    const VkPipeline pipe = link_gpl_pipeline_impl(libs, lib_count, why);
+    if (__builtin_expect(census::enabled(), 0) && pipe && lib_count <= 8) {
+        VkPipeline twin_libs[8];
+        bool any = false;
+        for (uint32_t i = 0; i < lib_count; ++i) {
+            const uint64_t t = census::lib_lookup(reinterpret_cast<uint64_t>(libs[i]));
+            twin_libs[i] = t ? reinterpret_cast<VkPipeline>(t) : libs[i];
+            any |= t != 0;
+        }
+        if (any) {
+            std::string cwhy;
+            const VkPipeline c = link_gpl_pipeline_impl(twin_libs, lib_count, cwhy);
+            if (c)
+                census::gfx_register(reinterpret_cast<uint64_t>(pipe), reinterpret_cast<uint64_t>(c));
+            std::fprintf(stderr, "[gfx] census GPL link twin: %s%s\n", c ? "built" : "not built: ", c ? "" : cwhy.c_str());
+        }
+    }
+    return pipe;
 }
 
 } // namespace host::gfx

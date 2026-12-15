@@ -317,6 +317,24 @@ class Compose(EngineHome):
         self.assertIn("LD_PRELOAD", env)
         self.assertIn("LARP_CAPTURE", env)
 
+    def test_a_vkx_play_writes_the_in_game_menu_with_the_values_it_starts_with(self):
+        from nativ64_launcher import compose as comp
+        self.c.set_engine("vkx")
+        self.assertEqual(self.c.compose(RUN).set["NATIV64_INGAME_MENU"], f"{RUN}/{comp.INGAME_MENU}")
+        run_dir = self.root / "run-menu"
+        run_dir.mkdir()
+        run = self.c.run_compose()(str(run_dir))
+        path = Path(run.set["NATIV64_INGAME_MENU"])
+        self.assertEqual(path, run_dir / comp.INGAME_MENU)
+        rows = {f[1]: f[3] for f in (line.split("\t") for line in path.read_text(encoding="utf-8").splitlines())
+                if f[0] == "row"}
+        self.assertEqual((rows["NATIV64_VKX_PRESET"], rows["NATIV64_VKX_DLSS_FG"]), ("ultra", "2x"))
+        self.assertEqual(rows["LARP_UPSCALER"], run.set["LARP_UPSCALER"])
+        # The probe a start makes first writes nothing.
+        self.c.run_compose()(RUN)
+        self.c.set_engine("larp")
+        self.assertNotIn("NATIV64_INGAME_MENU", self.c.compose(RUN).set)
+
     def test_a_vkx_run_has_no_larp_only_variable(self):
         self.c.set_engine("vkx")
         composed = self.c.compose(RUN)
@@ -338,7 +356,7 @@ class Compose(EngineHome):
         for engine in ("larp", "vkx"):
             self.c.set_engine(engine)
             env = self.c.compose(RUN).environ({triggers: "0", light: "off", "NATIV64_RUMBLE": "0"})
-            self.assertNotIn(prompts, env)
+            self.assertEqual(env[prompts], "auto", "the default: PlayStation prompts with a PlayStation pad")
             self.assertEqual((env["NATIV64_RUMBLE"], env[triggers], env[light]), ("1", "1", "title"))
         for style in ("keys", "playstation", "xbox"):
             for trigger, colour in (("0", "title"), ("1", "title"), ("1", "FF0080"), ("0", "off")):
@@ -751,7 +769,7 @@ class Window(EngineHome):
     def test_the_switch_is_on_the_play_page_and_flips_the_options(self):
         self.window()
         self.assertTrue(self.w.run_page.isAncestorOf(self.row.engine))
-        self.assertEqual([self.row.engine.itemText(i) for i in range(2)], ["larp", "vkx"])
+        self.assertEqual([self.row.engine.itemText(i) for i in range(2)], ["larp (legacy)", "vkx"])
         self.assertEqual(self.shown(), self.expected("larp"))
         self.assertFalse(self.shown() & VKX_ONLY)
         self.flip("vkx")
@@ -1111,6 +1129,7 @@ class Window(EngineHome):
         self.assertEqual(self.c.compose().set["NATIV64_VKX_MOTION_FG"], "amd")
         self.flip("larp")
         self.assertEqual(size.findData("3840x2560"), -1)
+        self.assertEqual(size.findData("1920x1200"), -1, "16:10 is vkx's too")
         self.assertNotIn("LARP_RESOLUTION", self.c.compose().set)
         self.assertNotIn("NATIV64_VKX_MINIMAP_ZOOM", self.c.compose().set)
         self.flip("vkx")
@@ -1188,6 +1207,20 @@ class Window(EngineHome):
         self.assertEqual(self.c.preparer.readiness(binary), "never")
         index.write_bytes(bytes(64 + 48))
         self.assertEqual(self.c.preparer.readiness(binary), "ready")
+        # A stamp that names its translator: the runner's own decides, not the build.
+        stamp_text = (cache / "prepare-stamp.txt").read_text()
+        (cache / "prepare-stamp.txt").write_text(stamp_text + "translator=xlat-86-cb6658f947461038\n")
+        with patch.object(prep, "runner_translator", return_value="xlat-86-ee226a9f69cd7aae"):
+            self.assertEqual(self.c.preparer.readiness(binary), "other-translator")
+            self.w.settings_changed()
+            self.w.tick()
+            self.assertIn("another shader translator", run.shaders.text())
+            self.assertIn(prep.HINT_TRANSLATOR, run.hint.text())
+            self.assertIn("with another shader translator", page.last.text())
+        with patch.object(prep, "runner_translator", return_value="xlat-86-cb6658f947461038"):
+            os.utime(binary, (st.st_atime, st.st_mtime + 60))
+            self.assertEqual(self.c.preparer.readiness(binary), "ready", "rebuilt, same translator")
+            os.utime(binary, (st.st_atime, st.st_mtime))
         self.w.settings_changed()
         self.w.tick()
         self.assertIn("Prepared for this card. 0 failed. 0.3 GiB cached.", run.shaders.text())

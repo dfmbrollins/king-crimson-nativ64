@@ -11,6 +11,7 @@
 #include "guest_hook.h"
 #include "patch_site.h"
 #include "preset_overrides.h"
+#include "rt_pool_hooks.h"
 #include "vkx.h"
 #include "../abi/vkx_start_diag.h"
 
@@ -273,6 +274,19 @@ void interface_plane_checks() {
     check("three_two_display_budget", interface_plane_ui_pool_bytes(3840, 2560, false) == (76u << 20) &&
           interface_plane_ui_pool_bytes(3840, 2560) == (140u << 20));
     check("three_two_bounds", is_three_two(3000, 2000) && !is_three_two(3843, 2562) && !is_three_two(1920, 1200));
+    ultrawide_layout_configure(1920, 1200, true);
+    auto sixteen_ten = ultrawide_layout_config();
+    check("sixteen_ten_full_width", sixteen_ten.active && sixteen_ten.safezone_w == 1920 &&
+          sixteen_ten.ndc_x_scale == 1.0f && ultrawide_get_display_aspect() == 1.6f && !sixteen_ten.hud_edges);
+    check("sixteen_ten_bounds", is_native_tall(1920, 1200) && is_native_tall(3840, 2400) && is_native_tall(1280, 800) &&
+          is_native_tall(3000, 2000) && !is_native_tall(1920, 1080) && !is_native_tall(1200, 750) &&
+          !is_native_tall(3842, 2401) && !is_ultrawide_resolution(1920, 1200));
+    // No edges canvas at 16:10: the interface plane stays 3840x2160, fitted inside the taller display.
+    const auto tall_plane = interface_plane_size(2560, 1600, true);
+    check("sixteen_ten_plane_stays_16_9", tall_plane.width == 3840 && tall_plane.height == 2160);
+    check("sixteen_ten_display_budget", interface_plane_ui_pool_bytes(3840, 2400, false) > (64u << 20));
+    ultrawide_layout_configure(1920, 1080, false);
+    check("sixteen_nine_untouched", !ultrawide_layout_config().active);
     ultrawide_layout_configure(1920, 1080, false);
     D3D12XboxPresentPlaneParams planes[2]{};
     check("present_sdr_picture_first", present_picture_plane(2, planes) == 0);
@@ -314,6 +328,43 @@ void interface_plane_checks() {
     const bool at_4k = fw[kUiOverlay] == 0 && u32(fw, kUiOverlayWidth) == 0xeeeeeeeeu &&
                        u32(fw, kResolutionWidth) == 3840u;
     check("interface_plane_settings", plane && at_4k);
+
+    // The HUD at the screen edges: the canvas at the display's shape and 4K height.
+    auto size_is = [](InterfacePlaneSize s, uint32_t w, uint32_t h) { return s.width == w && s.height == h; };
+    check("plane_size_edges", size_is(interface_plane_size(3440, 1440, true), 5160, 2160) &&
+                                  size_is(interface_plane_size(2560, 1080, true), 5120, 2160) &&
+                                  size_is(interface_plane_size(5120, 1440, true), 7680, 2160) &&
+                                  size_is(interface_plane_size(5120, 2160, true), 5120, 2160));
+    check("plane_size_centred", size_is(interface_plane_size(3440, 1440, false), 3840, 2160) &&
+                                    size_is(interface_plane_size(2560, 1440, true), 3840, 2160) &&
+                                    size_is(interface_plane_size(1920, 1200, true), 3840, 2160) &&
+                                    size_is(interface_plane_size(3840, 2560, true), 3840, 2160));
+    // HUD scale: 150 % at 3440x1440 is the display itself; 80 % hits the 6450x2700 cap exactly or below it.
+    const auto s80 = interface_plane_size(5120, 1440, true, 80);
+    check("plane_size_hud_scale", size_is(interface_plane_size(3440, 1440, true, 150), 3440, 1440) &&
+                                      size_is(interface_plane_size(3440, 1440, true, 125), 4128, 1728) &&
+                                      size_is(interface_plane_size(3440, 1440, true, 80), 6450, 2700) &&
+                                      size_is(interface_plane_size(3440, 1440, true, 0), 5160, 2160) &&
+                                      size_is(interface_plane_size(3440, 1440, true, 300), 3440, 1440) &&
+                                      uint64_t(s80.width) * s80.height <= 6450ull * 2700ull && s80.width > 7680 &&
+                                      s80.width % 2 == 0 && s80.height % 2 == 0);
+    check("plane_pool_edges", interface_plane_ui_pool_bytes(3440, 1440, 5160, 2160) == 0x8000000u &&
+                                  interface_plane_ui_pool_bytes(2560, 1080, 5120, 2160) == 108u << 20 &&
+                                  interface_plane_ui_pool_bytes(5120, 1440, 7680, 2160) == 188u << 20 &&
+                                  interface_plane_ui_pool_bytes(3440, 1440, 3840, 2160) ==
+                                      interface_plane_ui_pool_bytes(3440, 1440));
+    PresetOverrideConfig edges_cfg;
+    edges_cfg.display_width = 3440;
+    edges_cfg.display_height = 1440;
+    edges_cfg.interface_plane = true;
+    edges_cfg.plane_width = 5160;
+    edges_cfg.plane_height = 2160;
+    std::memset(fw, 0xee, sizeof fw);
+    preset_overrides_apply_to_struct(fw, edges_cfg);
+    check("plane_settings_edges", fw[kUiOverlay] == 1 && u32(fw, kUiOverlayWidth) == 5160u &&
+                                      u32(fw, kUiOverlayHeight) == 2160u && u32(fw, kResolutionWidth) == 3440u);
+    const auto full = fit_aspect_rect(5160, 2160, 33, 0, 3406, 1412);
+    check("plane_edges_fills_picture", full.x0 == 33 && full.x1 == 3406 && full.y0 == 0 && full.y1 == 1412);
 }
 
 // A single synthetic .text section. Exercise the real binder and finish path, including a host that
@@ -350,6 +401,7 @@ void interface_budget_checks() {
     vkx_hooks_default_switches(&sw);
     sw.display_width = 2560;
     sw.display_height = 1440;
+    uint32_t expect_pool = 0, expect_plane_w = 3840;
     auto run = [&](std::initializer_list<uint32_t> offsets, bool extended, bool place = true) {
         uint8_t pe[0x1000]{};
         auto put = [&](size_t at, uint32_t v) { std::memcpy(pe + at, &v, 4); };
@@ -380,7 +432,9 @@ void interface_budget_checks() {
                 return w.rva == at && w.expect_len == len && !std::memcmp(w.expect, pe + at, len) &&
                        w.bytes_len == len && !std::memcmp(w.bytes, bytes, len);
             };
-            const char* pool_size = sw.display_width == 3840 ? "\0\0\0\x08" : "\0\0\xe0\x05";
+            const uint32_t pool_bytes = expect_pool ? expect_pool : sw.display_width == 3840 ? 0x8000000u : 0x5e00000u;
+            char pool_size[4];
+            std::memcpy(pool_size, &pool_bytes, 4);
             budget_ok = site.write_count == (extended ? 3u : 1u) && write(0, budget + 23, "\x90\x90\x90", 3) &&
                         (!extended || (write(1, pool + 1, pool_size, 4) && write(2, pool + 6, pool_size, 4))) &&
                         (!place || vkx_hooks_applied(i, 0x140000000, 0x140000000, nullptr, 0) == 2);
@@ -390,8 +444,10 @@ void interface_budget_checks() {
         uint8_t fw[0x1000];
         std::memset(fw, 0xee, sizeof fw);
         host_preset_overrides_on_applied(fw);
+        uint32_t plane_w = 0;
+        std::memcpy(&plane_w, fw + kUiOverlayWidth, 4);
         return fw[kUiOverlay] == (extended && place) &&
-               (extended && place ? fw[kUiOverlayWidth + 1] == 15 : fw[kUiOverlayWidth + 1] == 0xee);
+               (extended && place ? plane_w == expect_plane_w : fw[kUiOverlayWidth + 1] == 0xee);
     };
     check("interface_budget_three_writes", run({pool}, true));
     check("interface_budget_not_placed", run({pool}, true, false));
@@ -402,7 +458,8 @@ void interface_budget_checks() {
     check("interface_plane_default_on", sw.interface_plane == 1 && VKX_ABI_MINOR >= 28);
     sw.interface_plane = 0;
     check("interface_budget_off_original_only", run({pool}, false));
-    static_assert(offsetof(VkxHookSwitches, interface_plane) == 96 && sizeof(VkxHookSwitches) == 104);
+    static_assert(offsetof(VkxHookSwitches, interface_plane) == 96 && offsetof(VkxHookSwitches, hud_edges) == 100 &&
+                  sizeof(VkxHookSwitches) == 112);
     sw.struct_size = offsetof(VkxHookSwitches, interface_plane);
     sw.fov_scale_pct = 0;
     vkx_hooks_default_switches(&sw);
@@ -420,6 +477,43 @@ void interface_budget_checks() {
     check("interface_4k_fg_missing_budget", run({}, false));
     sw.interface_plane = 0;
     check("interface_4k_fg_manual_off", run({pool}, false));
+
+    // 0.44, the HUD at the screen edges: a 5160x2160 plane at 3440x1440 and the UI pool for it (128 MiB).
+    sw.interface_plane = 1;
+    sw.frame_generation = 0;
+    sw.display_width = 3440;
+    sw.display_height = 1440;
+    sw.ultrawide = 1;
+    check("hud_edges_default_off", sw.hud_edges == 0 && sw.hud_scale_pct == 100 && VKX_ABI_MINOR >= 44);
+    expect_pool = 0x6a00000u;
+    check("hud_centred_plane_3840", run({pool}, true));
+    sw.hud_edges = 1;
+    expect_pool = 0x8000000u;
+    expect_plane_w = 5160;
+    check("hud_edges_plane_5160", run({pool}, true));
+    sw.ultrawide = 0;
+    expect_pool = 0x6a00000u;
+    expect_plane_w = 3840;
+    check("hud_edges_needs_ultrawide", run({pool}, true));
+    sw.ultrawide = 1;
+    sw.display_width = 2560;
+    expect_pool = 0;
+    check("hud_edges_16_9_keeps_3840", run({pool}, true));
+    // An 0.43 caller: its struct_size (104) covers hud_edges, which lies in its tail padding; it is not read.
+    sw.display_width = 3440;
+    sw.struct_size = 104;
+    sw.hud_edges = 0x5a5a5a5a;
+    expect_pool = 0x6a00000u;
+    check("hud_edges_043_caller_padding_ignored", run({pool}, true));
+    sw.struct_size = 104;
+    sw.hud_scale_pct = 7;
+    vkx_hooks_default_switches(&sw);
+    check("hud_edges_043_defaults_untouched", sw.hud_scale_pct == 7);
+    sw.struct_size = sizeof(sw);
+    sw.hud_edges = 0;
+    sw.hud_scale_pct = 100;
+    sw.ultrawide = 0;
+    expect_pool = 0;
 }
 
 // The shared port's check (test_game_events.cpp 3c): physical entries (R14 >= RAX) retire [RCX, RCX + R9), virtual
@@ -710,10 +804,145 @@ void native_rt_pool_checks() {
     dlss_seam_reset_for_test();
 }
 
+// graphics.rt-pool-grow (rules/graphics.rt-pool-grow.toml): the stub runs at grcRtPool_CommitGroup 0x142473e74 with
+// rax = the group's peak bytes and rbp = the commit's frame. It stores rax at [rbp-0x20] as the covered instruction
+// did and goes to `fits` or `trap`. The runner below gives it that entry state and reports where it went.
+struct GrowRun {
+    int went = 0;            // 1 fits, 2 trap
+    uint64_t frame_slot = 0; // [rbp-0x20] after the stub
+    uint64_t rbx = 0, rsi = 0, rdi = 0, r12 = 0, r13 = 0, r14 = 0, r15 = 0;
+};
+__attribute__((noinline)) GrowRun run_grow_stub(uint64_t asked, uint64_t* held) {
+    alignas(16) uint64_t frame[16]{};
+    GrowRun out{};
+    uint64_t fits = 0, trap = 0;
+    asm volatile("lea 1f(%%rip), %[f]\n"
+                 "lea 2f(%%rip), %[t]\n"
+                 : [f] "=r"(fits), [t] "=r"(trap));
+    host::app::RtPoolHooksTestBindings b{};
+    b.grow_held = reinterpret_cast<uint64_t>(held);
+    b.grow_fits = fits;
+    b.grow_trap = trap;
+    host::app::rt_pool_hooks_bind_for_test(b);
+    struct Args {
+        uint64_t asked;
+        uint64_t rbp;
+        void* entry;
+        GrowRun* out;
+    } args{asked, reinterpret_cast<uint64_t>(&frame[8]), host::app::rt_pool_grow_entry(), &out};
+    asm volatile("push %%rbp\n"
+                 "push %%rbx\n"
+                 "push %%r12\n"
+                 "push %%r13\n"
+                 "push %%r14\n"
+                 "push %%r15\n"
+                 "push %%rsi\n"
+                 "push %%rdi\n"
+                 "push %[a]\n"
+                 "sub $8, %%rsp\n" // 16-byte aligned at the jump, as in the commit
+                 "mov %[a], %%r10\n"
+                 "mov $0x1111, %%rbx\n"
+                 "mov $0x2222, %%rsi\n"
+                 "mov $0x3333, %%rdi\n"
+                 "mov $0x4444, %%r12\n"
+                 "mov $0x5555, %%r13\n"
+                 "mov $0x6666, %%r14\n"
+                 "mov $0x7777, %%r15\n"
+                 "mov 0(%%r10), %%rax\n"
+                 "mov 8(%%r10), %%rbp\n"
+                 "jmp *16(%%r10)\n"
+                 "1:\n"
+                 "mov $1, %%eax\n"
+                 "jmp 3f\n"
+                 "2:\n"
+                 "mov $2, %%eax\n"
+                 "3:\n"
+                 "mov 8(%%rsp), %%r10\n"
+                 "mov 24(%%r10), %%r10\n"
+                 "mov %%eax, 0(%%r10)\n"
+                 "mov %%rbx, 16(%%r10)\n"
+                 "mov %%rsi, 24(%%r10)\n"
+                 "mov %%rdi, 32(%%r10)\n"
+                 "mov %%r12, 40(%%r10)\n"
+                 "mov %%r13, 48(%%r10)\n"
+                 "mov %%r14, 56(%%r10)\n"
+                 "mov %%r15, 64(%%r10)\n"
+                 "add $16, %%rsp\n"
+                 "pop %%rdi\n"
+                 "pop %%rsi\n"
+                 "pop %%r15\n"
+                 "pop %%r14\n"
+                 "pop %%r13\n"
+                 "pop %%r12\n"
+                 "pop %%rbx\n"
+                 "pop %%rbp\n"
+                 :
+                 : [a] "r"(&args)
+                 : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc");
+    out.frame_slot = frame[8 - 4];
+    return out;
+}
+
+void rt_pool_grow_checks() {
+    using namespace host::app;
+    dlss_seam_reset_for_test();
+    // The 4K boot floor (28 chunks); the array behind it holds the whole reserve and never moves.
+    const uint64_t floor = 28 * kRtPoolChunkFrames;
+    uint64_t* ids = nullptr;
+    dlss_seam_set_rt_pool_target_for_test(&ids, floor);
+    uint64_t held = dlss_alloc_rt_pool_frames();
+    const uint64_t* boot_ids = ids;
+    check("rt_pool_grow_boot_count_is_the_floor", held == floor);
+    check("rt_pool_grow_array_holds_the_reserve",
+          ids && ids[kRtPoolReserveFrames - 1] == (kSyntheticRtPoolFrameTag | (kRtPoolReserveFrames - 1)));
+
+    RtPoolGrowth g = dlss_rt_pool_grow(&held, floor << 16);
+    check("rt_pool_grow_fits_within_the_count", g.fits && !g.grew && held == floor);
+    // XeSS Native + ANR at 4K asked past the floor: one byte over grows by one 64 MiB chunk.
+    g = dlss_rt_pool_grow(&held, (floor << 16) + 1);
+    check("rt_pool_grow_rounds_up_to_a_chunk", g.fits && g.grew && g.held_before == floor &&
+                                                   held == floor + kRtPoolChunkFrames && g.held_after == held);
+    g = dlss_rt_pool_grow(&held, 0x9c400000ull); // 2,500 MiB
+    check("rt_pool_grow_large_group", g.fits && g.grew && held == 40 * kRtPoolChunkFrames && ids == boot_ids);
+    // Smaller groups never shrink it.
+    g = dlss_rt_pool_grow(&held, 0x10000000ull);
+    check("rt_pool_grow_never_shrinks", g.fits && !g.grew && held == 40 * kRtPoolChunkFrames);
+    // Beyond the reserve: no fit, the count unchanged (the game's int3 follows).
+    g = dlss_rt_pool_grow(&held, (kRtPoolReserveFrames << 16) + 1);
+    check("rt_pool_grow_refuses_beyond_reserve", !g.fits && held == 40 * kRtPoolChunkFrames &&
+                                                     g.reserve == kRtPoolReserveFrames);
+    // Exactly the reserve fits.
+    uint64_t held2 = floor;
+    g = dlss_rt_pool_grow(&held2, kRtPoolReserveFrames << 16);
+    check("rt_pool_grow_up_to_the_reserve", g.fits && held2 == kRtPoolReserveFrames);
+
+    // The stub: covered store, decision, callee-saved registers kept.
+    held = floor;
+    GrowRun r = run_grow_stub(floor << 16, &held);
+    check("rt_pool_grow_stub_fits", r.went == 1 && r.frame_slot == (floor << 16) && held == floor);
+    r = run_grow_stub((floor + 5) << 16, &held);
+    check("rt_pool_grow_stub_grows", r.went == 1 && r.frame_slot == ((floor + 5) << 16) &&
+                                         held == floor + kRtPoolChunkFrames);
+    r = run_grow_stub((kRtPoolReserveFrames + 1) << 16, &held);
+    check("rt_pool_grow_stub_traps_beyond_reserve", r.went == 2 && held == floor + kRtPoolChunkFrames);
+    check("rt_pool_grow_stub_keeps_registers", r.rbx == 0x1111 && r.rsi == 0x2222 && r.rdi == 0x3333 &&
+                                                   r.r12 == 0x4444 && r.r13 == 0x5555 && r.r14 == 0x6666 &&
+                                                   r.r15 == 0x7777);
+
+    // Not vkx's array (the expand rules not placed): above the count is the game's int3.
+    dlss_seam_reset_for_test();
+    held = 0x2c60;
+    r = run_grow_stub(0x2c61ull << 16, &held);
+    check("rt_pool_grow_game_array_traps", r.went == 2 && held == 0x2c60);
+    host::app::rt_pool_hooks_bind_for_test({});
+    dlss_seam_reset_for_test();
+}
+
 } // namespace
 
 int main() {
     native_rt_pool_checks();
+    rt_pool_grow_checks();
     start_diagnostics_checks();
     host::app::guest_hook_configure();
     binder_checks();

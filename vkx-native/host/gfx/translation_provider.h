@@ -348,6 +348,7 @@ struct ProgramTranslation {
     uint32_t console_group[3] = {1, 1, 1};
     uint32_t wave_groups = 1; // compute: workgroups launched per console group along x (translator Description)
     bool full_subgroups = false;
+    uint32_t split_record_words = 0; // xlat Description::split_record_words (mesh_split translations)
     uint32_t required_subgroup_size = 0;
     uint32_t shared_bytes = 0;
     // Emitted convergent with subgroup-uniform control flow (translator Description::extensions): the device must
@@ -490,6 +491,11 @@ struct alignas(8) TranslationFacts {
     // Ignore installed shader overrides and translate the stock program (used on demand to recover stock PS
     // input_words for stock-pruned prebuild manifest matching when an override bypasses stock translation).
     bool ignore_overrides = false;
+    // Split geometry (GFX_SPLIT_GEOMETRY, perf-frametime): xlat::Input::mesh_split (1 phase-1 compute, 2 copy-mesh).
+    uint8_t mesh_split = 0;
+    // perf-frametime gate 67 (5B): a pixel program's override comes from GFX_NATIVE_PS_DIR's set first (the native pack
+    // pixel shaders a split draw's copy-mesh pairs with); part of the facts, so such translations are cached apart.
+    uint8_t native_ps = 0;
 
     bool operator==(const TranslationFacts&) const = default;
 };

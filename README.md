@@ -5,19 +5,21 @@ services the game expects and renders through Vulkan. You don't need Wine, Proto
 at runtime. You do need your own unpacked game files. This repository contains no game files
 or instructions for obtaining or decrypting them.
 
-**1.6.1** stops the game closing when you put on a diving suit while carrying a bag. Frame
-generation now also works on Radeon desktops where it made no frames. **1.6.0** always translates
-shaders with compute batching on, adds **Safe Vulkan Paths**, **VSync**, ANR frame generation and
-a starting-weather choice, and the launcher finds and exports saves on its own. See the
-[release notes](RELEASE-NOTES.md).
+**1.7.0** makes Prepare faster, starts again on Radeon with newer Mesa Wayland drivers, brings
+fixes for GeForce RTX 30 and 40 series, puts the HUD at the screen edges on ultrawide displays
+and adds an in-game settings menu (F10), a Saves page with an alpha save editor, a Folders page
+and PlayStation pad features. The first start after updating runs a full Prepare once. DLSS and
+FSR 4 (experimental) are still being refined: see
+[the release notes](RELEASE-NOTES.md#dlss-and-fsr-4-are-still-being-refined).
 
 **vkx is the default renderer on AMD Radeon and NVIDIA GeForce.** Radeon users can start
 at native resolution or try FSR, XeSS and experimental DLSS preset M. The launcher keeps
 your engine choice. **larp** remains available on Play.
 
-**GeForce RTX 30 and 40 series support is alpha.** An RTX 3060 reached gameplay but still
-crashed. We need [diagnostic logs](#rtx-30-and-40-series-reports) from both generations,
-including successful runs. Use a normal GeForce profile for play.
+**GeForce RTX 30 and 40 series support is alpha.** With 1.7.0 the game runs on an RTX 3080,
+but performance on RTX 30 series still needs work. We need
+[diagnostic logs](#rtx-30-and-40-series-reports) from both generations, including successful
+runs. Use a normal GeForce profile for play.
 
 [Quick start](#quick-start) · [Choose a profile](#choosing-settings-for-your-hardware) ·
 [Controls](#launcher-and-in-game-controls) · [Known issues](#known-issues) ·
@@ -37,9 +39,9 @@ Recommended for most systems. It includes glibc, Python, PySide6, Qt and the Vul
 You still need your system's graphics driver. Install FUSE 3 for normal startup.
 
 ```sh
-sha256sum -c nativ64-linux-1.6.1-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.6.1-x86_64.AppImage
-./nativ64-linux-1.6.1-x86_64.AppImage
+sha256sum -c nativ64-linux-1.7.0-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.7.0-x86_64.AppImage
+./nativ64-linux-1.7.0-x86_64.AppImage
 ```
 
 Without FUSE, add `--appimage-extract-and-run` to the last command. Startup takes longer
@@ -52,9 +54,9 @@ loader, Python 3.11 or newer and PySide6 for the launcher window. Check glibc wi
 `ldd --version`. If it's older, use the AppImage or build from source.
 
 ```sh
-sha256sum -c nativ64-linux-1.6.1-x86_64.tar.zst.sha256
-tar --zstd -xf nativ64-linux-1.6.1-x86_64.tar.zst
-cd nativ64-linux-1.6.1-x86_64
+sha256sum -c nativ64-linux-1.7.0-x86_64.tar.zst.sha256
+tar --zstd -xf nativ64-linux-1.7.0-x86_64.tar.zst
+cd nativ64-linux-1.7.0-x86_64
 ./run.sh
 ```
 
@@ -84,7 +86,7 @@ shader cache and prepare again** on Prepare clears vkx's compiled pipelines and 
 then rebuilds every pipeline your runs have recorded.
 
 If the launcher won't open, run `./run.sh --self-check` or
-`./nativ64-linux-1.6.1-x86_64.AppImage --self-check`. This checks the package and lists
+`./nativ64-linux-1.7.0-x86_64.AppImage --self-check`. This checks the package and lists
 detected cards without reading game files. You only need one GPU vendor.
 
 ## Requirements
@@ -206,10 +208,11 @@ Load the profile or turn on **Neural rendering** in **Settings > Graphics > vkx*
 | Key in vkx | Action |
 | --- | --- |
 | **F9** | Cycle the performance overlay. |
+| **F10** | Open or close the in-game settings menu. With Cheats on, its last page holds the cheats. |
+| **F11** | Release the mouse. Click the game window to capture it again. |
+| **Alt+Enter** | Switch between fullscreen and a window. |
 | **Shift+F7** | Start or stop a performance recording, up to 30 seconds. |
 | **F7** | Capture two frames of rendering details when **Frame capture** is enabled. |
-| **F10** | Release the mouse. Click the game window to capture it again. |
-| **F8** | Open the optional single-player cheats menu. |
 
 ### Menu and HUD scaling
 
@@ -292,7 +295,7 @@ The ZIP option keeps native containers and a manifest for storage. It's not a Vi
 sharing ZIP. Export never replaces an existing saves folder or ZIP.
 
 To use single-player cheats, enable **Settings > Sound and game > Cheats** before starting.
-Press **F8** in vkx or use the last page of larp's **F10** menu. Navigate with the arrows,
+In both engines the cheats are the last page of the **F10** menu. Navigate with the arrows,
 Enter and Escape. **Some changes, including money, can persist in a save.**
 
 **Settings > Sound and game > Starting weather** holds Sunny, Clear, Cloudy, Overcast, Rain or
@@ -352,6 +355,7 @@ screenshots and your owned product list. Review it before attaching it yourself.
 | Square shadows | Remove conflicting Extra variables, then report it with your logs. |
 | Hitches on the first visit to a scene | Run Prepare again after playing. A driver may still need to build new pipelines during play. |
 | Stutters with FSR 4 (experimental) | Select FSR 3.1 directly to compare without the model. |
+| Swaying leaves flash with DLSS or FSR 4 (experimental) below 100% render scale | DLSS now uses model E there by default. Use DLAA, FSR 3.1 or a higher render scale. See the [release notes](RELEASE-NOTES.md#dlss-and-fsr-4-are-still-being-refined). |
 | Uneven frame times at a steady 60 fps | Turn on VRR for the screen. Without VRR, set **VSync** to On or pick a refresh rate that is a multiple of 60. |
 | Stretched HUD at the edges of an ultrawide display | Return to the centered HUD layout. |
 | X11 window problems | We haven't tested gameplay on a real Xorg session. On Wayland, remove any forced X11 backend. |
@@ -396,7 +400,7 @@ bring back hitches. Don't add larp tuning variables to vkx profiles.
 ## Command-line options
 
 These examples use the tarball or a staged source build. With the AppImage, replace
-`./run.sh` with `./nativ64-linux-1.6.1-x86_64.AppImage`. Choose your engine on Play first.
+`./run.sh` with `./nativ64-linux-1.7.0-x86_64.AppImage`. Choose your engine on Play first.
 
 | Command | What it does |
 | --- | --- |

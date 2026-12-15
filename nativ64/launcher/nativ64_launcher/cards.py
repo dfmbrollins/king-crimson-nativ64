@@ -65,6 +65,7 @@ class Device:
     model: str
     integrated: bool
     vram: int
+    sysfs: Path | None = None  # the PCI function's folder under /sys/devices
 
 
 def _preferred(devices: list[Device]) -> list[Device]:
@@ -103,6 +104,18 @@ class DetectedCards:
         matches = [d for d in self.devices if d.vendor == "amd" and d.render
                    and (name == LABELS["amd"] or name in d.model or name in d.pci_name)]
         return [d.address for d in _preferred(matches)]
+
+    def chosen(self, vendor: str, address: str | None = None) -> Device | None:
+        """The card a run on `vendor` uses: the configured PCI address, else the preferred one."""
+        candidates = [d for d in self.devices if d.vendor == vendor]
+        if address:
+            picked = [d for d in candidates if address.replace("pci-", "").rstrip("!") in
+                      (d.address, re.sub(r"[:.]", "_", d.address))]
+            if picked:
+                return picked[0]
+        render = [d for d in candidates if d.render]
+        best = _preferred(render or candidates)
+        return best[0] if best else None
 
 
 def detect_cards(drm: Path, ids_file: Path, *, nvidia_gpus: Path | None = None,
@@ -157,7 +170,7 @@ def detect_cards(drm: Path, ids_file: Path, *, nvidia_gpus: Path | None = None,
                                         f"{description} {label}", re.IGNORECASE))
         vram = _number(dev / "mem_info_vram_total", 10) if vendor == "amd" else None
         devices[dev] = Device(vendor, dev.name, node.name.startswith("renderD"),
-                              f"{brand} {description}".strip(), model, integrated, vram or 0)
+                              f"{brand} {description}".strip(), model, integrated, vram or 0, dev)
     return DetectedCards(list(devices.values()))
 
 
