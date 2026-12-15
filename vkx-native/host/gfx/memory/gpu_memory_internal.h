@@ -122,6 +122,7 @@ struct GpuMemory::Impl {
     bool has_memory_budget = false;
     uint32_t rebar_type = UINT32_MAX;
     uint32_t rebar_heap = UINT32_MAX;
+    bool small_bar_host = false; // keep the aperture for renderer tables; place bulk data in coherent host memory
     uint32_t placed_wb_sysmem_type = UINT32_MAX; // HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, !DEVICE_LOCAL
     uint64_t bar_cap = 0;
     uint64_t bar_used HOST_GUARDED_BY(state_mu) = 0;
@@ -278,12 +279,15 @@ struct GpuMemory::Impl {
     void note_arena_cpu_view_unmapped_locked(RegionState* rs, uint64_t page) noexcept HOST_REQUIRES(state_mu);
     void update_arena_alias_bound_locked(RegionState* rs, uint64_t page, uint32_t old, uint32_t f) noexcept
         HOST_REQUIRES(state_mu);
-    void set_bound_locked(RegionState* rs, uint64_t page, uint32_t f) noexcept HOST_REQUIRES(state_mu) {
+    void set_bound_locked(RegionState* rs, uint64_t page, uint32_t f, uint64_t submit_seq,
+                          AliasPageHistory::Event clear = AliasPageHistory::Event::Unbind) noexcept HOST_REQUIRES(state_mu) {
         const uint32_t old = rs->bound[page];
         if (rs->cls.arena_alias && (old != 0) != (f != 0))
             update_arena_alias_bound_locked(rs, page, old, f);
-        if (old != f && page < rs->bound_gen.size())
+        if (old != f && page < rs->bound_gen.size()) {
             ++rs->bound_gen[page];
+            if (!rs->alias_history.empty()) rs->alias_history[page].record(old, f, submit_seq, clear);
+        }
         __atomic_store_n(&rs->bound[page], f, __ATOMIC_RELEASE);
     }
     uint32_t bump_frame_gen_locked(uint32_t f) noexcept HOST_REQUIRES(state_mu) {

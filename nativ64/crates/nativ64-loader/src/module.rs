@@ -48,18 +48,48 @@ pub fn load_checked(
     check: &dyn Fn(&[u8]) -> Result<(), String>,
     resolve: impl Fn(&str, &str) -> Option<u64> + Send + Sync + 'static,
 ) -> Result<LoadedModule, LoadError> {
+    load_impl(path, check, resolve, false)
+}
+
+/// The renderer SDK must never execute a trap-bound import or adopt a DLL
+/// mapped earlier under a different resolver. The caller owns initialization.
+#[cfg(feature = "vkx")]
+pub(crate) fn load_sdk(
+    path: &Path,
+    check: &dyn Fn(&[u8]) -> Result<(), String>,
+    resolve: impl Fn(&str, &str) -> Option<u64> + Send + Sync + 'static,
+) -> Result<LoadedModule, LoadError> {
+    load_impl(path, check, resolve, true)
+}
+
+fn load_impl(
+    path: &Path,
+    check: &dyn Fn(&[u8]) -> Result<(), String>,
+    resolve: impl Fn(&str, &str) -> Option<u64> + Send + Sync + 'static,
+    strict: bool,
+) -> Result<LoadedModule, LoadError> {
     let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let name = full
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if strict && (nativ64::process::registered_module(&name).is_some()
+        || loaded.iter().any(|l| Path::new(l.image.path()) == full)) {
+        return Err(LoadError::Refused(format!("{name} already registered")));
+    }
     if let Some(l) = loaded.iter().find(|l| Path::new(l.image.path()) == full) {
         return Ok(LoadedModule { base: l.image.base(), size: l.image.size() });
     }
     let data = std::fs::read(&full).map_err(|e| LoadError::Os("read", e.raw_os_error().unwrap_or(0)))?;
     check(&data).map_err(LoadError::Refused)?;
     let image = Image::load_late(&data, &name, &full, Resolve(std::sync::Arc::new(resolve)))?;
+    if strict {
+        let missing: Vec<_> = image.unresolved().map(|i| i.display()).collect();
+        if !missing.is_empty() {
+            return Err(LoadError::Refused(format!("{name}: unresolved imports {missing:?}")));
+        }
+    }
     let (base, size) = (image.base(), image.size());
     nativ64::process::register_image_range(base as usize, size);
     let ex = image.exports_arc();

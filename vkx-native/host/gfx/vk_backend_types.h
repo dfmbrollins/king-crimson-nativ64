@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <span>
+#include <string>
 
 #include "diag/frame_spec.h"
 #include "gfx/perf_hud_draw.h"
@@ -307,7 +308,9 @@ struct DeviceProcs {
 
 struct WindowState {
     bool sdl_initialized = false;
+    void* wayland_content = nullptr;
     SDL_Window* window = nullptr;
+    std::string video_driver = "none";
     VkExtent2D native_display_mismatch_reported{};
     bool hdr_pq_to_sdr_active = false;
     float last_hdr_max_nits = 1000.0f;
@@ -315,6 +318,8 @@ struct WindowState {
     uint64_t last_mouse_activity_ns = 0; // main thread only: idle cursor auto-hide
     bool cursor_hidden_by_host = false;  // main thread only
     bool was_relative_mouse = false;     // main thread only: relative->cursor transitions
+    bool fullscreen_said = false;        // the fullscreen flag gfx.window_state last reported (pumping thread)
+    uint32_t display_said = 0;           // the SDL_DisplayID gfx.window_state last reported (pumping thread)
 };
 
 struct NvdictState {

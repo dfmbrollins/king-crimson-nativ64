@@ -1083,6 +1083,7 @@ bool start(const GfxRuntimeConfig& config) {
     auto ctx = std::make_unique<VkDeviceContext>();
     if (!ctx->initialize(g_config.vk))
         return false;
+    g_config.vk.rtx_compat = ctx->config().rtx_compat;
     const auto effective_version = [&](uint64_t version) {
         return effective_translator_version(version, ctx->supports_native_rt(), ctx->tier1_xlat_ext_mask(),
                                             ctx->xlat_fast_math_mode());
@@ -1108,6 +1109,10 @@ bool start(const GfxRuntimeConfig& config) {
         total += ns;
     }
     logf("[gfx] device set-up %.1f ms: %s\n", double(total) / 1e6, line.c_str());
+    // The slot-78 period caps simulation, not each vkQueuePresentKHR. Both
+    // Reflex origin hooks need the negotiated count to use a zero driver
+    // minimum and apply that period just once per real frame on the host.
+    g_config.pacing.fg_multi_frame_count = g_ctx->dlss_fg_active() ? g_ctx->dlss_fg_multi_frame_count() : 0;
     g_pacing = std::make_unique<FramePacingPolicy>(g_config.pacing);
     FramePacingPolicy* pacing = g_pacing.get();
     VkDeviceContext* ctx_ptr = g_ctx.get();

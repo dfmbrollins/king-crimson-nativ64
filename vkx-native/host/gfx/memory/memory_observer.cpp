@@ -68,6 +68,7 @@ void GpuMemory::on_region_created(Region& r) {
     if (c.arena_alias) {
         rs->bound.assign(rs->npages, 0);
         rs->bound_gen.assign(rs->npages, 0);
+        if (m.opt.alias_history) rs->alias_history.resize(rs->npages);
         // The alias is reserved right after its CPU view, with the same size (0x141e1d00a, 0x141e1d039).
         RegionState* view = nullptr;
         for (auto it = m.arena_views.rbegin(); it != m.arena_views.rend(); ++it)
@@ -146,7 +147,7 @@ void GpuMemory::on_region_released(Region& r) {
         if (rs->cls.arena_alias) {
             for (uint64_t p = 0; p < rs->bound.size(); ++p) {
                 if (const uint32_t f = rs->bound[p]) {
-                    m.set_bound_locked(rs, p, 0);
+                    m.set_bound_locked(rs, p, 0, 0, AliasPageHistory::Event::Release);
                     auto [lo, hi] = m.binds_of.equal_range(f);
                     for (auto it = lo; it != hi; ++it) {
                         if (it->second.first == rs && it->second.second == p) {

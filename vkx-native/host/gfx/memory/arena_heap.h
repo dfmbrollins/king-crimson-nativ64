@@ -55,6 +55,7 @@ class ArenaHeap {
         bool host_coherent = true;
         uint32_t fallback_mem_type = UINT32_MAX; // HOST_VISIBLE sysmem fallback if device-local ReBAR OOMs
         bool fallback_host_coherent = true;
+        bool host_only = false;
         bool unified_memory = false;
         VkBufferUsageFlags usage = 0;
         std::function<void(uint64_t guest_va, uint64_t bytes, uint64_t device_address)> on_span_mapped;
@@ -523,8 +524,9 @@ class ArenaHeap {
 
     enum class AllocPolicy : uint8_t {
         VramThenSysmem,  // Try ReBAR (with drain+retry), then HOST_VISIBLE sysmem on OOM.
-        VramOnly,        // Try ReBAR (with drain+retry), fail without sysmem fallback.
+        PooledVram,      // Capacity is the minimum: grow up to the class slab size if the budget allows.
         VramOnlyNoDrain, // Single ReBAR probe after caller already drained warm empty slabs.
+        OptionalVram,    // Reserve the driver requirement, never drain or spill.
         SysmemOnly,      // Allocate directly on HOST_VISIBLE fallback_mem_type after ReBAR OOM.
     };
 
@@ -536,8 +538,8 @@ class ArenaHeap {
     uint64_t largest_free_locked() const HOST_REQUIRES(mu_);
     std::shared_ptr<Block> create_block_unlocked(uint8_t sc, uint64_t capacity, bool dedicated, AllocPolicy policy,
                                                  VkResult* out_primary_result = nullptr,
-                                                 VkResult sysmem_reason_result = VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                                                 bool allow_oom_drain = true) HOST_EXCLUDES(mu_);
+                                                 VkResult sysmem_reason_result = VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        HOST_EXCLUDES(mu_);
     std::shared_ptr<Block> allocate_block_unlocked(uint8_t sc, uint64_t capacity, bool dedicated,
                                                    AllocPolicy policy = AllocPolicy::VramThenSysmem,
                                                    VkResult* out_primary_result = nullptr,

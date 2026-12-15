@@ -132,6 +132,12 @@ class Paths:
         return self.data / "applications"
 
 
+def system_cards(drm: Path = DRM, pci_ids: Path | None = None) -> DetectedCards:
+    return detect_cards(drm, pci_ids or _pci_ids(),
+                        amd_ids=Path("/usr/share/libdrm/amdgpu.ids") if drm == DRM else None,
+                        nvidia_gpus=Path("/proc/driver/nvidia/gpus") if drm == DRM else None)
+
+
 def load(env: dict | None = None, game: str | None = None, *,
          drm: Path = DRM, pci_ids: Path | None = None) -> Paths:
     """Paths from the environment, the config file, then the --game-dir option."""
@@ -142,7 +148,7 @@ def load(env: dict | None = None, game: str | None = None, *,
     kc_home = env.get("KING_CRIMSON_HOME", "").strip()
     if kc_home:
         config = Path(kc_home) / "config"
-    detected = detect_cards(drm, pci_ids or _pci_ids())
+    detected = system_cards(drm, pci_ids)
     names = detected.names()
     for card in CARDS:
         names[card] = env.get(f"NATIV64_CARD_{card.upper()}", "").strip() or names[card]
@@ -155,9 +161,6 @@ def load(env: dict | None = None, game: str | None = None, *,
         state=(Path(kc_home) / "state") if kc_home else _xdg(env, "XDG_STATE_HOME", home, ".local/state") / APP,
         data=_xdg(env, "XDG_DATA_HOME", home, ".local/share"),
     )
-    for card in CARDS:  # run.sh: the cards it found (config.toml's card_* still win)
-        if env.get(f"NATIV64_CARD_{card.upper()}", "").strip():
-            paths.cards[card] = env[f"NATIV64_CARD_{card.upper()}"].strip()
     cfg_file = config / "config.toml"
     if cfg_file.is_file():
         with open(cfg_file, "rb") as f:

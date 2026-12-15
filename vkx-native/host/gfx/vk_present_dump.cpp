@@ -115,7 +115,8 @@ void VkDeviceContext::ensure_dump_config_locked() {
         frame_dump_->dump_every = config_.display.dump_frames_every;
         frame_dump_->dump_latest_every = 25;
     } else {
-        frame_dump_->dump_latest_every = 25;
+        // A directory alone only selects the destination for explicit frames and bursts.
+        frame_dump_->dump_every = frame_dump_->dump_latest_every = 0;
     }
 }
 
@@ -329,6 +330,7 @@ void VkDeviceContext::shutdown_dump_writer() {
         s.cap = 0;
         s.in_use.store(false, std::memory_order_relaxed);
     };
+    free_slot(frame_dump_->anr_ui);
     for (DumpSlot& s : frame_dump_->dump_ring)
         free_slot(s);
     for (DumpSlot& s : frame_dump_->health_ring)

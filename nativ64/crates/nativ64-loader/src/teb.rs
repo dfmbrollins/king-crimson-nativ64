@@ -13,7 +13,10 @@ use crate::LoadError;
 use std::sync::OnceLock;
 
 pub const TEB_SIZE: usize = 0x2000;
-const PEB_SIZE: usize = 0x1000;
+// Second page: a zeroed RTL_USER_PROCESS_PARAMETERS. The static MSVC CRT
+// reads ProcessParameters->Flags directly when starting a worker thread.
+const PEB_SIZE: usize = 0x2000;
+const PEB_PROCESS_PARAMETERS: usize = 0x20;
 
 const ARCH_SET_GS: libc::c_long = 0x1001;
 
@@ -61,7 +64,10 @@ pub fn peb() -> Result<*mut u8, LoadError> {
     }
     let p = alloc_zeroed_pages(PEB_SIZE, "mmap(PEB)")?;
     // SAFETY: `p` is a fresh writable page.
-    unsafe { put(p, PEB_PROCESS_HEAP, process_heap()) };
+    unsafe {
+        put(p, PEB_PROCESS_HEAP, process_heap());
+        put(p, PEB_PROCESS_PARAMETERS, p.add(0x1000) as usize);
+    }
     match PEB.set(p as usize) {
         Ok(()) => Ok(p),
         Err(_) => {
@@ -137,4 +143,12 @@ pub fn install_for_current_thread(stack_base: usize, stack_limit: usize) -> Resu
         return Err(LoadError::Os("arch_prctl(ARCH_SET_GS)", e));
     }
     Ok(Teb { ptr })
+}
+
+#[test]
+fn static_crt_can_read_process_flags() {
+    let p = peb().unwrap();
+    let params = unsafe { p.add(0x20).cast::<*const u8>().read() };
+    assert!(!params.is_null());
+    assert_eq!(unsafe { params.add(8).cast::<u32>().read() }, 0);
 }

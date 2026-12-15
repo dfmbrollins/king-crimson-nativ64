@@ -75,6 +75,12 @@ inline constexpr bool slot_is_image(const uint32_t* w) noexcept {
 inline constexpr bool slot_is_buffer(const uint32_t* w) noexcept {
     return is_native_tagged(w) || (w[4] | w[5] | w[6] | w[7]) == 0u;
 }
+// Diagnostic table walks have no per-slot shader declarations for unused slots.
+// A buffer below 4 GiB has a zero high address word. Its format is not a type
+// discriminator: use the V# TYPE bits, just as the capture survey does.
+inline constexpr bool diagnostic_buffer_slot(const uint32_t* w) noexcept {
+    return is_native_tagged(w) || (slot_is_buffer(w) && w[3] != 0 && (w[3] >> 30) == 0);
+}
 inline constexpr SlotKind slot_kind(const uint32_t* w) noexcept {
     if (is_native_tagged(w))
         return SlotKind((w[kWordTag] & kKindMask) >> kKindShift);

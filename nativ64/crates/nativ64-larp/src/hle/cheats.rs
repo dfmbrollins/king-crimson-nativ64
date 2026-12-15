@@ -150,6 +150,7 @@ static DISPATCH: Mutex<()> = Mutex::new(());
 /// The existing render-phase creation hook brackets session startup. Don't
 /// admit picks again until a reader *after* creation publishes a player.
 pub(crate) fn session_loading(loading: bool) {
+    if loading { script::session_started(); }
     if !PLACED.load(Ordering::Acquire) { return; }
     let dispatch = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
     let mut w = world();
@@ -276,6 +277,9 @@ pub fn placed() {
     PLACED.store(on() && HOOKED.get().is_some(), Ordering::Release);
     if on() && HOOKED.get().is_some_and(|h| h.speed.is_some()) { set_vehicle_speed(VehicleSpeed::NoReading); }
 }
+
+/// Ready for the vkx menu only after the checked reader was installed.
+pub fn active() -> bool { PLACED.load(Ordering::Acquire) }
 
 /// Whether item `item` of `larp_game::cheats::ITEMS` can run in this
 /// process.

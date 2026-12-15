@@ -16,6 +16,10 @@ namespace vkx::xlat_offline {
 struct DeviceProfile {
     const char* name = "portable";
     bool flushes_denormals = false;
+    uint32_t mesh_preferred_workgroup = 0;
+    uint32_t max_push_data = 0;
+    bool contracts_const_mul = false, f2i_saturates = false, log2_edges_exact = false;
+    bool minmax_orders_zero = false, raw_access_chains = false;
     bool fma = false;
     bool float16 = false;
     bool float16_szinp = false;
@@ -31,7 +35,7 @@ struct DeviceProfile {
 };
 
 const DeviceProfile& portable_profile();
-const DeviceProfile& nvidia_profile(); // the RTX 50 series as the provider configures it by default
+const DeviceProfile& nvidia_profile(); // nominal profile; override measured facts for comparisons
 
 struct Result {
     bool translated = false;

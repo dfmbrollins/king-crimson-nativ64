@@ -194,22 +194,34 @@ impl Host {
         lines
     }
     fn select_inventory(&mut self, diagnostic: bool, nodes: &[linux::Node]) -> Vec<String> {
-        self.select_with(diagnostic, nodes, linux::Reader::open)
+        self.select_with(diagnostic, nodes, linux::idle_gamepad, linux::Reader::open)
     }
     fn select_with(
         &mut self,
         diagnostic: bool,
         nodes: &[linux::Node],
+        idle_gamepad: impl Fn(&linux::Node) -> bool,
         mut open: impl FnMut(&linux::Node, Layout) -> std::io::Result<linux::Reader>,
     ) -> Vec<String> {
         let mut select = self.select.clone();
         if self.picker {
             select.preferred = None;
         }
-        let lines = self.discover(diagnostic, nodes, &select, &mut open);
+        // Probe at selection, not at sysfs scan: an analog keyboard can start
+        // reporting without a hotplug. Never evict a connected controller.
+        let mut idle = HashSet::new();
+        if matches!(self.mode, Mode::Auto | Mode::Sdl)
+            && self.instance.is_none() && self.kernel.is_none()
+            && select.index.is_none() && select.name.is_none()
+        {
+            for n in nodes.iter().filter(|n| idle_gamepad(n)) {
+                idle.insert(n.input.as_path());
+            }
+        }
+        let lines = self.discover(diagnostic, nodes, &select, &idle, &mut open);
         if !diagnostic && self.instance.is_none() && self.kernel.is_none() {
             if select.preferred.take().is_some() {
-                return self.discover(false, nodes, &select, &mut open);
+                return self.discover(false, nodes, &select, &idle, &mut open);
             }
         }
         lines
@@ -219,8 +231,11 @@ impl Host {
         diagnostic: bool,
         nodes: &[linux::Node],
         select: &Selector,
+        idle: &HashSet<&std::path::Path>,
         open: &mut impl FnMut(&linux::Node, Layout) -> std::io::Result<linux::Reader>,
     ) -> Vec<String> {
+        const IDLE: &str = "uninitialized gamepad sticks; select explicitly to use";
+        let skip_idle = |path: &std::path::Path| select.preferred.is_none() && idle.contains(path);
         let mut lines = vec![];
         let mut found = HashSet::new();
         if diagnostic && self.sdl.is_none() && matches!(self.mode, Mode::Auto | Mode::Sdl) {
@@ -280,10 +295,13 @@ impl Host {
                     &i.name,
                     i.parent.as_deref(),
                 );
+                let uninitialized = i.parent.as_deref().is_some_and(skip_idle);
                 let reason = if select.preferred.as_ref().is_some_and(|p| p != &key) {
                     "not the saved controller"
                 } else if !i.mapped {
                     "no SDL mapping"
+                } else if uninitialized {
+                    IDLE
                 } else {
                     let reject = select
                         .preferred
@@ -324,7 +342,7 @@ impl Host {
                             i.parent.as_deref(),
                             if !i.mapped {
                                 "diagnostic-only"
-                            } else if select.reject(index.unwrap(), &i.name).is_some() {
+                            } else if uninitialized || select.reject(index.unwrap(), &i.name).is_some() {
                                 "explicit-only"
                             } else {
                                 "automatic"
@@ -376,7 +394,7 @@ impl Host {
                 n,
                 legacy,
                 key,
-                layout.and_then(|l| l.for_selection(explicit)),
+                layout.and_then(|l| if skip_idle(&n.input) { Err(IDLE) } else { l.for_selection(explicit) }),
                 index,
             ));
         }
@@ -795,6 +813,7 @@ pub fn init_host_pad() -> impl Drop {
                     watch.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 );
             }
+            sony.update(host.generation(), None);
         })
         .map_err(|e| {
             ACTIVE.store(false, Ordering::Release);
@@ -895,7 +914,7 @@ mod tests {
                 sdl::Info {
                     key,
                     instance: key,
-                    parent: None,
+                    parent: Some("fake-virtual-pad".into()),
                     name: "Steam".into(),
                     guid: "abcd".into(),
                     vendor: 0x28de,
@@ -1223,13 +1242,13 @@ mod tests {
                 0,
             )))
         };
-        host.select_with(false, &[], &mut open);
-        host.select_with(false, std::slice::from_ref(&node), &mut open);
+        host.select_with(false, &[], |_| false, &mut open);
+        host.select_with(false, std::slice::from_ref(&node), |_| false, &mut open);
         assert_eq!(host.kernel.take().unwrap().node, "event7");
         // Even a normally Automatic pad must satisfy the fallback name filter.
         node.layout = Ok(Layout::default());
         host.select.preferred = Some("missing".into());
-        host.select_with(false, std::slice::from_ref(&node), &mut open);
+        host.select_with(false, std::slice::from_ref(&node), |_| false, &mut open);
         assert!(host.kernel.is_none());
         host.picker = true;
         for (name, index, chosen) in [
@@ -1239,7 +1258,7 @@ mod tests {
         ] {
             host.select.name = Some(name.into());
             host.select.index = Some(index.into());
-            let lines = host.select_with(true, std::slice::from_ref(&node), &mut open);
+            let lines = host.select_with(true, std::slice::from_ref(&node), |_| false, &mut open);
             let row = lines.iter().find(|line| line.starts_with("PAD\t")).unwrap();
             assert_eq!(row.split('\t').nth(2), Some(yes(chosen)));
             assert_eq!(
@@ -1248,6 +1267,48 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn idle_gamepad_skips_all_siblings_until_the_first_report() {
+        let nodes = ["js0", "event7"].map(|node| linux::Node {
+            node: node.into(),
+            input: "fake-virtual-pad".into(),
+            name: "Pad".into(),
+            guid: String::new(),
+            vendor: 1,
+            product: 2,
+            layout: Ok(Layout::default()),
+        });
+        let idle = |n: &linux::Node| n.node == "event7";
+        let never = |_: &linux::Node, _: Layout| panic!("idle input opened");
+        let mut host = Host::with_backend(Mode::Auto, Selector::default(), None);
+        host.picker = true;
+        let mut rows = host.select_with(true, &nodes, idle, never);
+        rows.retain(|l| l.starts_with("PAD\t"));
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|l| l.starts_with("PAD\texplicit-only\tno\t") && l.contains("uninitialized")));
+        host.picker = false;
+        host.select_with(false, &nodes, idle, never);
+        assert!(host.kernel.is_none());
+        let open = |_: &linux::Node, layout| Ok(linux::Reader::Event(linux::Events::from_file(
+            std::fs::File::open("/dev/null").unwrap(), layout, 0,
+        )));
+        host.select_with(false, &nodes, |_| false, open);
+        assert_eq!(host.kernel.take().unwrap().node, "event7");
+        host.select.preferred = Some(pad_key("joydev", 1, 2, "Pad", None));
+        host.select_with(false, &nodes, idle, open);
+        assert_eq!(host.kernel.unwrap().node, "js0");
+
+        let api = Fake::default();
+        api.plugged.store(1, Relaxed);
+        let mut host = Host::with_backend(Mode::Auto, Selector::default(), Some(Box::new(api)));
+        host.picker = true;
+        let rows = host.select_with(true, &nodes, idle, never);
+        assert!(rows[0].starts_with("PAD\texplicit-only\tno\t"));
+        assert!(rows[1].starts_with("PAD\tautomatic\tyes\t"));
+        host.select_with(false, &nodes, idle, never);
+        assert_eq!(host.instance, Some(99), "the next mapped pad is usable");
+    }
+
     #[test]
     fn auto_prefers_timestamped_event_sibling_but_explicit_js_still_opens() {
         let nodes = ["js0", "event7"].map(|node| linux::Node {
@@ -1276,7 +1337,7 @@ mod tests {
                 },
                 None,
             );
-            host.select_with(false, &nodes, |_, layout| {
+            host.select_with(false, &nodes, |_| false, |_, layout| {
                 Ok(linux::Reader::Event(linux::Events::from_file(
                     std::fs::File::open("/dev/null").unwrap(),
                     layout,

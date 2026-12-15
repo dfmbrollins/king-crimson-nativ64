@@ -127,6 +127,13 @@ fn king_crimson_profile() {
     put("GFX_RT_POOL_BACKWARD_WINDOWS", "1");
     put("NATIV64_WINDOW_TITLE", "King Crimson");
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
+        // The mixed shader pack (colour geometry translated, the rest the pack, Fix 1): vkx 1.6 looks up no
+        // bundled set, so name King Crimson's own unless a folder (or "off") was chosen.
+        let shaders = dir.join("../lib/vkx-shaders");
+        let chosen = std::env::var("NATIV64_VKX_SHADERS").map(|v| v.trim().to_string()).unwrap_or_default();
+        if (chosen.is_empty() || chosen == "king-crimson") && shaders.is_dir() {
+            std::env::set_var("NATIV64_VKX_SHADERS", shaders.canonicalize().unwrap_or(shaders));
+        }
         for base in [dir.join("../lib/king-crimson"), dir.join("lib/king-crimson")] {
             let (sf, nb) = (base.join("storefree.txt"), base.join("nobufwrite.txt"));
             if sf.is_file() && nb.is_file() {
@@ -144,12 +151,25 @@ fn main() -> ExitCode {
     // The engines this runner can start (the launcher asks before offering vkx): one line.
     if args == ["--check", "--engines"] || args == ["--engines"] {
         println!("engines: larp{}", if cfg!(feature = "vkx") { " vkx" } else { "" });
+        #[cfg(feature = "vkx")]
+        if nativ64_vkx::has_amd_fg() { println!("vkx amd-fg: available"); }
         // Where a vkx run would take DLSS 5's nvngx_dlssnr.dll from with no file set: the
         // launcher shows it (one search, the runner's).
         #[cfg(feature = "vkx")]
         {
-            let exe = std::env::current_exe().ok();
+            let exe = nativ64::self_exe();
             let get = |k: &str| std::env::var(k).ok();
+            if nativ64_vkx::settings::xess_path(exe.as_deref(), &get).is_some_and(|p| nativ64_loader::sdk::intel::verified(&p)) {
+                println!("vkx xess: available");
+            }
+            if nativ64_vkx::settings::xefg_dir(exe.as_deref(), &get).is_some_and(|p| nativ64_loader::sdk::verified_xefg(&p)) {
+                println!("vkx xefg: available");
+            }
+            if nativ64_loader::sdk::anr::available(&get) { println!("vkx anr: available"); }
+            if nativ64_vkx::abi_version().1 >= 36 && nativ64_vkx::settings::radeon_fg_path(&get).is_some() {
+                println!("vkx radeon-fg: files");
+            }
+            if nativ64_vkx::settings::d4r_path(&get).is_some() { println!("vkx d4r: files"); }
             match nativ64_vkx::trust::dlssnr_path(None, exe.as_deref(), get) {
                 Some(p) => println!("vkx dlss-nr: {}", p.display()),
                 None => println!(
@@ -165,10 +185,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args == ["--check", "--build-features"] {
-        // private build only: begin
         #[cfg(feature = "owner-durables")]
-        println!("NATIV64_PRIVATE_BUILD=1\nowner-durables");
-        // private build only: end
+        println!("owner-durables");
         return ExitCode::SUCCESS;
     }
     // Standalone connection diagnostic: never load a title. Play scripts do
@@ -177,8 +195,16 @@ fn main() -> ExitCode {
         return start_window_backend();
     }
     // The launcher includes --check so an older binary cannot start a title.
-    if args.starts_with(&["--check".into(), "--convert-larp-saves".into()]) {
-        return match nativ64::xgamesave::larp_import::convert_args(&args[2..]) {
+    if args.starts_with(&["--check".into(), "--convert-larp-saves".into()])
+        || args.starts_with(&["--check".into(), "--export-larp-saves".into()])
+    {
+        use nativ64::xgamesave::larp_import::{convert_args, export_args};
+        let convert = if args[1] == "--export-larp-saves" {
+            export_args
+        } else {
+            convert_args
+        };
+        return match convert(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("save conversion: {e}");
@@ -307,7 +333,7 @@ fn main() -> ExitCode {
             native_modules,
             // Hash the same source PE we map, before relocation or any provider writes. vkx
             // places its own observation rules.
-            patches: if vkx { vkx_patches() } else { Some(nativ64_larp::provider(&data, check)) },
+            patches: if vkx { vkx_patches(&data) } else { Some(nativ64_larp::provider(&data, check)) },
             imports: if vkx { vkx_import_hook() } else { Some(nativ64_larp::import_hook()) },
             ..LoadOptions::default()
         },
@@ -403,12 +429,33 @@ fn main() -> ExitCode {
 #[cfg(feature = "vkx")]
 const VKX_RULE_GROUPS: &str = "stream,memory,graphics,timing";
 
+/// Apply vkx's rules before the shared camera, menu, map, DualSense and prompt hooks.
 #[cfg(feature = "vkx")]
-fn vkx_patches() -> Option<nativ64_loader::patch::Provider> {
-    Some(nativ64_vkx::patches::provider(VKX_RULE_GROUPS, vkx_settings().switches()))
+fn vkx_patches(source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
+    let vkx = nativ64_vkx::patches::provider(VKX_RULE_GROUPS, vkx_settings().switches());
+    let larp_sets = nativ64_larp::vkx_provider(source_pe);
+    let zoom = vkx_settings().minimap_zoom;
+    let effects = vkx_settings().disabled_effects;
+    Some(nativ64_loader::patch::Provider::new(move |patcher| {
+        (vkx.0)(patcher);
+        if let Some(sets) = &larp_sets { (sets.0)(patcher); }
+        if zoom != 5 {
+            match nativ64_vkx::minimap::install(patcher, &nativ64_larp::hooks::REVIEWED_SHA256, zoom) {
+                Ok(()) => eprintln!("vkx minimap: level {zoom}"),
+                Err(why) => eprintln!("vkx minimap: unchanged: {why}"),
+            }
+        }
+        if effects != Default::default() {
+            match effects.install(patcher, &nativ64_larp::hooks::REVIEWED_SHA256) {
+                Ok(()) => eprintln!("vkx effects: disabled vignette={} depth_of_field={} heat_haze={}",
+                    effects.vignette, effects.depth_of_field, effects.heat_haze),
+                Err(why) => eprintln!("vkx effects: unchanged: {why}"),
+            }
+        }
+    }))
 }
 
-/// F7's frame capture under vkx (`NATIV64_VKX_CAPTURE=on`): a new folder under nativ64's state
+/// Frame or packet capture under vkx (`NATIV64_VKX_CAPTURE=on`): a new folder under nativ64's state
 /// folder, named in the log, and the display's centre as the watched pixel.
 #[cfg(feature = "vkx")]
 fn vkx_capture_frames() -> Option<(std::path::PathBuf, Option<String>)> {
@@ -420,20 +467,18 @@ fn vkx_capture_frames() -> Option<(std::path::PathBuf, Option<String>)> {
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))?;
-    let secs = std::time::SystemTime::now()
+    let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let dir = state.join("nativ64/vkx-captures").join(secs.to_string());
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+        .map_or(0, |d| d.as_nanos());
+    let parent = state.join("nativ64/vkx-captures");
+    let dir = parent.join(format!("{stamp}-{}", std::process::id()));
+    use std::os::unix::fs::DirBuilderExt;
+    if let Err(e) = std::fs::create_dir_all(&parent).and_then(|_| std::fs::DirBuilder::new().mode(0o700).create(&dir)) {
         eprintln!("nativ64-vkx: no frame capture: {}: {e}", dir.display());
         return None;
     }
     let watch = s.capture_watch();
-    eprintln!(
-        "nativ64-vkx: frame capture: F7 takes two frames into {}, the draws under pixel {} one by one",
-        dir.display(),
-        watch.as_deref().unwrap_or("(none: no display size)")
-    );
+    eprintln!("nativ64-vkx: capture {} into {}", s.capture_summary(), dir.display());
     Some((dir, watch))
 }
 
@@ -443,13 +488,13 @@ fn vkx_capture_frames() -> Option<(std::path::PathBuf, Option<String>)> {
 fn vkx_settings() -> &'static nativ64_vkx::settings::Settings {
     static S: std::sync::OnceLock<nativ64_vkx::settings::Settings> = std::sync::OnceLock::new();
     S.get_or_init(|| {
-        let exe = std::env::current_exe().ok();
+        let exe = nativ64::self_exe();
         nativ64_vkx::settings::from_env_at(|k| std::env::var(k).ok(), exe.as_deref())
     })
 }
 
 #[cfg(not(feature = "vkx"))]
-fn vkx_patches() -> Option<nativ64_loader::patch::Provider> {
+fn vkx_patches(_source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
     None
 }
 #[cfg(feature = "vkx")]
@@ -489,12 +534,36 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     }
     let full = std::fs::canonicalize(path)
         .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
+    #[cfg(feature = "owner-durables")]
+    nativ64::xstore::init_durables();
     nativ64::process::set_main_module(img.base() as usize, &full);
     nativ64_loader::fault::install(img.base(), img.size());
     for d in img.dlls() {
         nativ64_loader::fault::register_dll(d.name(), d.base(), d.size());
     }
     nativ64_loader::fault::set_timeout(timeout);
+    let anr_worker = if vkx_settings().anr_generated != 0 {
+        match nativ64_loader::sdk::anr::configure() {
+            Ok(worker) => Some(worker),
+            Err(why) => {
+                eprintln!("vkx: cannot enable ANR FG: {why}");
+                return ExitCode::from(2);
+            }
+        }
+    } else { None };
+    if let Some(dir) = &vkx_settings().xefg {
+        if let Err(why) = nativ64_loader::sdk::configure_xefg(dir) {
+            eprintln!("vkx: cannot enable XeFG: {why}");
+            return ExitCode::from(2);
+        }
+    }
+    if vkx_settings().fsr.version == 5 {
+        let result = vkx_settings().fsr.library.as_deref().ok_or_else(|| "missing XeSS DLL".to_string())
+            .and_then(|path| nativ64_loader::sdk::intel::configure_for_package(path, img));
+        if let Err(why) = result {
+            eprintln!("vkx: XeSS disabled: {why}. Using FSR 3.1.");
+        }
+    }
     // The sound larp's crate computes for nativ64's audio, as under larp: the XMA decoder (music
     // and most effects) and the DSP's convolutions (TVs, phone calls, reverb). Neither touches
     // larp's renderer.
@@ -542,25 +611,40 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         // One owner: the launcher's settings (vkx_settings); vkx's GFX_* environment stays unread,
         // unless NATIV64_VKX_READ_ENV=1 asks for it (experiments and measurements).
         read_env: std::env::var_os("NATIV64_VKX_READ_ENV").is_some_and(|v| v == "1"),
-        device_name: vkx_settings().device_name.clone(),
         fullscreen: vkx_settings().fullscreen,
         width: vkx_settings().width,
         height: vkx_settings().height,
         dlss: vkx_settings().dlss.clone(),
+        fsr: vkx_settings().fsr.clone(),
+        disable_anti_lag: vkx_settings().disable_anti_lag,
+        motion_fg: vkx_settings().motion_fg,
+        anr_worker,
+        anr_generated: vkx_settings().anr_generated,
+        amd_fg: vkx_settings().amd_fg,
+        intel_fg: vkx_settings().xefg.is_some(),
+        radeon_fg_dir: vkx_settings().radeon_fg_dir.clone(),
         hud: vkx_settings().hud,
-        shader_overrides: vkx_settings().shader_overrides.clone(),
         capture,
         // The launcher's themed icon as a PNG (larp's window names it to the compositor instead).
         icon: std::env::var_os("NATIV64_WINDOW_ICON_PNG")
             .filter(|p| !p.is_empty())
             .map(std::path::PathBuf::from),
         hdr: vkx_settings().hdr,
-        low_latency: vkx_settings().reflex,
+        vsync: vkx_settings().vsync,
         output: vkx_settings().output.clone(),
         capture_frames: vkx_capture_frames(),
+        diagnostics: vkx_settings().diagnostics,
+        reflex: vkx_settings().reflex,
+        rt_pool_lookback: vkx_settings().rt_pool_lookback,
+        rt_pool_isolate: vkx_settings().rt_pool_isolate,
+        profile_lazy: vkx_settings().profile_lazy,
+        no_batch_shader: vkx_settings().no_batch_shader,
+        nvperf: vkx_settings().nvperf.clone(),
+        nvperf_metrics: vkx_settings().nvperf_metrics.clone(),
+        fg_pacing: vkx_settings().fg_pacing,
         // The window's keyboard, mouse, focus and close go through nativ64's own input path.
         input: true,
-        ..Default::default()
+        ..vkx_settings().device_base()
     };
     if let Err(e) = nativ64_vkx::device::start(&device) {
         eprintln!("nativ64-run: {e}");
@@ -613,13 +697,23 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     {
         let h = vkx_settings().hud;
         eprintln!(
-            "nativ64-vkx: performance overlay {} at {}: F9 steps it (off, fps, frame, full); building-shaders line {}",
+            "nativ64-vkx: performance overlay {} at {}: F9 steps it (off, fps, frame, full); building-shaders line {}; background transparency {}%",
             nativ64_vkx::device::HUD_LEVELS[h.level as usize],
             nativ64_vkx::device::HUD_CORNERS[h.corner as usize],
-            if h.compile_notice { "on" } else { "off" }
+            if h.compile_notice { "on" } else { "off" }, h.transparency
         );
     }
     // vkx's window is the title's: its messages, pumped at every peek of the title's queue.
+    if nativ64_larp::hle::cheats::active() {
+        if !nativ64_larp::glue::start_vkx_menu(nativ64_vkx::window::menu_text)
+            || !nativ64_vkx::window::set_menu_key(nativ64_larp::glue::vkx_menu_key)
+        {
+            eprintln!("vkx: single-player menu input already claimed");
+            nativ64_vkx::device::stop();
+            return ExitCode::from(2);
+        }
+        eprintln!("vkx: F8 single-player cheats; arrows, Enter, Escape");
+    }
     nativ64::windowing::set_backend(nativ64_vkx::window::backend());
     match img.run_main() {
         Ok(code) => ExitCode::from(code as u8),

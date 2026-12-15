@@ -8,9 +8,10 @@ import sys
 import time
 from pathlib import Path
 
-from . import WINDOW_TITLE, compose, desktop, history, paths, ziplogs
+from . import WINDOW_TITLE, compose, dependencies, desktop, history, paths, saves, ziplogs
 from .core import Core, PAD_PREFERENCE, larp_binary, picker_rows, use_larp
-from .larp_saves import Importer
+from .larp_saves import FAMILY_PATHS, Importer
+from .save_export import Exporter
 from .paths import mask_user
 from .prepare import PrepareError, Progress
 from .runs import RunError
@@ -41,10 +42,17 @@ def parser() -> argparse.ArgumentParser:
                    help="zip a run's logs and the settings for a bug report, the user's name masked, no saves "
                         "(default: the newest run)")
     g.add_argument("--import-saves", nargs="?", const="", metavar="SRC",
-                   help="list upstream larp saves, or import from SRC")
+                   help="list larp, Victory and VictoryX saves, or import from SRC")
+    g.add_argument("--export-saves", type=Path, metavar="DIR", help="export versioned saves to a prefix or folder")
+    ap.add_argument("--save-family", type=str.lower, choices=[f.lower() for f in FAMILY_PATHS],
+                    help="with --export-saves: choose the build folder inside a prefix (default: larp)")
+    g.add_argument("--export-zip", type=Path, metavar="FILE", help="save native containers in a new ZIP file")
+    g.add_argument("--backup-saves", action="store_true", help="back up current saves")
+    g.add_argument("--list-backups", action="store_true", help="list save backups")
+    g.add_argument("--restore-saves", metavar="NAME", help="back up current saves and replace them with a listed backup")
     ap.add_argument("--scan-deep", action="store_true", help="with --import-saves: also scan mounted drives")
     ap.add_argument("--dry-run", action="store_true", help="preview a save import without writing")
-    ap.add_argument("--config", action="append", metavar="ID", help="native save configuration ID (default: the game's own; ~none for no ID)")
+    ap.add_argument("--config", action="append", metavar="ID", help="advanced: resolve ambiguous provider spelling or use ~none for no ID")
     ap.add_argument("--overwrite", action="store_true", help="replace existing containers when importing")
     ap.add_argument("--load-preset", metavar="NAME",
                     help="load a preset or built-in profile into the settings, as the Settings page's Load "
@@ -63,6 +71,7 @@ def follow_prepare(core: Core, out, poll: float = 0.2) -> int:
     progress = Progress()
     offset, rest = 0, b""
     stopping = gone = False
+    missing = None
     while True:
         try:
             try:
@@ -77,9 +86,13 @@ def follow_prepare(core: Core, out, poll: float = 0.2) -> int:
             for raw in lines:
                 line = raw.decode("utf-8", "replace")
                 progress.feed(line)
+                if "cannot open shared object file" in line:
+                    missing = dependencies.detect(line) or missing
                 if not line.startswith("exit "):
                     print(mask_user(line), file=out, flush=True)
             if progress.exit is not None:
+                if progress.exit and missing:
+                    print(missing.message, file=out)
                 core.preparer.finish()  # the card record of a prepare that did everything
                 return progress.exit
             if not core.preparer.running():
@@ -132,21 +145,29 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
     err = err or sys.stderr
     ap = parser()
     a = ap.parse_args(argv)
+    if a.save_family and not a.export_saves:
+        ap.error("--save-family requires --export-saves DIR")
     if a.scan_deep and a.import_saves != "":
         ap.error("--scan-deep requires --import-saves without SRC")
     if (a.dry_run or a.overwrite or a.config is not None) and not a.import_saves:
         ap.error("--dry-run, --overwrite and --config require --import-saves SRC")
     stores = a.load_preset is not None or a.card is not None or a.controller is not None
+    save_action = any([a.export_saves, a.export_zip, a.backup_saves, a.list_backups, a.restore_saves is not None])
+    if save_action and stores:
+        ap.error("manage saves separately from changing settings")
     if a.import_saves is not None and stores:
         ap.error("import saves separately from changing settings")
     action = any([a.print_env, a.play, a.prepare, a.stop, a.history, a.presets, a.check,
                   a.list_pads, a.detect_controllers, a.install_desktop_entry,
-                  a.zip_logs is not None, a.import_saves is not None])
+                  a.zip_logs is not None, a.import_saves is not None, save_action])
     core = core or Core(paths.load(game=a.game_dir))
     if not action and not stores:
         try:
             from .gui import run_gui
         except ImportError as e:
+            if missing := dependencies.detect(str(e)):
+                print(missing.message, file=err)
+                return 1
             if e.name != "PySide6" and not (e.name or "").startswith("PySide6."):
                 raise
             print("The launcher window needs PySide6 and Python 3.11 or newer.\n"
@@ -179,6 +200,34 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
     if stores and not action:
         return 0
 
+    if save_action:
+        try:
+            if a.export_saves or a.export_zip:
+                family = next(f for f in FAMILY_PATHS if f.lower() == (a.save_family or 'larp'))
+                message = Exporter(core).run(a.export_saves or a.export_zip, portable=bool(a.export_zip), family=family)
+            else:
+                root = core.save_root()
+                backups = root / saves.BACKUPS
+                if a.list_backups:
+                    message = "\n".join(p.name for p, _, _ in saves.list_backups(backups)) or "No backups found"
+                elif a.backup_saves:
+                    message = f"Backed up to {saves.backup(root, backups)}"
+                else:
+                    if not a.restore_saves or Path(a.restore_saves).name != a.restore_saves:
+                        raise ValueError("Choose a backup name from --list-backups")
+                    result = saves.restore(root, backups, backups / a.restore_saves, core.run_up)
+                    message = f"Restored {a.restore_saves}."
+                    if result.before:
+                        message += f" Backup: {result.before}. Previous saves kept in {result.retained}."
+                    if result.notice_warning:
+                        message += f" {result.notice_warning}"
+            print(mask_user(message), file=out)
+            return 0
+        except KeyboardInterrupt:
+            return 130
+        except (OSError, ValueError, RunError, saves.RestoreRefused) as e:
+            print(mask_user(str(e)), file=err)
+            return 1
     if a.import_saves is not None:
         importer = None
         try:
@@ -189,8 +238,19 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
                 return 0 if ok else 1
             print(mask_user(f"Destination: {importer.destination}"), file=out)
             hits = {}
+            last = 0
+
+            def diagnostic(text):
+                print(mask_user(text), file=err)
+
+            def progress(path):
+                nonlocal last
+                if walk and time.monotonic() - last >= .15:
+                    diagnostic(path)
+                    last = time.monotonic()
+
             for walk in ([False, True] if a.scan_deep else [False]):
-                for hit in importer.discover(walk, progress=lambda d: print(mask_user(d), file=err)):
+                for hit in importer.discover(walk, progress=progress, diagnostic=diagnostic):
                     hits.setdefault(hit.path, hit)
             for hit in sorted(hits.values(), key=lambda h: h.newest, reverse=True):
                 print(mask_user(hit.description()), file=out)
@@ -284,6 +344,8 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         code, text = core.list_pads(picker=True)
         if code:
             print(mask_user(text), file=err)
+            if missing := dependencies.detect(text):
+                print(missing.message, file=err)
             return 1
         rows = picker_rows(text, a.show_all_devices)
         for pad in rows:
@@ -291,13 +353,12 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         if not rows:
             print("No controllers found.", file=out)
         return 0
-    if a.list_pads:
-        code, text = core.list_pads()
+    if a.list_pads or a.check:
+        code, text = core.list_pads() if a.list_pads else core.check()
         print(mask_user(text.rstrip()), file=out)
-        return 0 if code == 0 else 1
-    if a.check:
-        code, text = core.check()
-        out.write(mask_user(text))
-        print(f"check: exit {code}", file=out)
+        if code and (missing := dependencies.detect(text)):
+            print(missing.message, file=out)
+        if a.check:
+            print(f"check: exit {code}", file=out)
         return 0 if code == 0 else 1
     return 0

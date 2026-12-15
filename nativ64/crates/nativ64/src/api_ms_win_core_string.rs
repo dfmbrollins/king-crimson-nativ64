@@ -125,6 +125,53 @@ fn utf16_to_utf8(src: &[u16], strict: bool) -> Option<Vec<u8>> {
 
 win32! {
     module "api-ms-win-core-string" => "kernel32";
+    // C-locale comparison used by the desktop C++ runtime. A negative
+    // count excludes the terminating NUL here, unlike the conversion APIs.
+    Native fn CompareStringEx(locale: *const u16, flags: u32, a: *const u16, na: i32,
+                               b: *const u16, nb: i32, reserved: usize, version: usize, param: isize) -> i32 {
+        if flags & !(1 | 0x1000) != 0 || reserved != 0 || version != 0 || param != 0
+            || crate::api_ms_win_core_localization::LocaleNameToLCID(locale, 0) == 0 {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let get = |p, n| {
+            if n == 0 { return Some(Vec::new()); }
+            let units = input(p,n,|u| *u == 0u16)?;
+            let units = &units[..units.len() - usize::from(n < 0)];
+            Some(if flags & 1 == 0 { units.to_vec() } else {
+                String::from_utf16_lossy(units).to_uppercase().encode_utf16().collect()
+            })
+        };
+        match (get(a,na), get(b,nb)) {
+            (Some(x), Some(y)) => 2 + x.cmp(&y) as i32,
+            _ => { set_last_error(ERROR_INVALID_PARAMETER); 0 }
+        }
+    }
+    Native fn GetStringTypeW(kind: u32, src: *const u16, len: i32, out: *mut u16) -> i32 {
+        let Some(units) = input(src,len,|u| *u == 0u16) else {
+            set_last_error(ERROR_INVALID_PARAMETER); return 0;
+        };
+        if kind != 1 || out.is_null() || out.cast_const() == src {
+            set_last_error(ERROR_INVALID_PARAMETER); return 0;
+        }
+        for (i,&unit) in units.iter().enumerate() {
+            let mut mask = 0u16;
+            if let Some(ch) = char::from_u32(u32::from(unit)) {
+                mask = 0x200; // C1_DEFINED
+                if ch.is_uppercase() { mask |= 1; }
+                if ch.is_lowercase() { mask |= 2; }
+                if ch.is_ascii_digit() { mask |= 4; }
+                if ch.is_whitespace() { mask |= 8; }
+                if ch.is_ascii_punctuation() { mask |= 16; }
+                if ch.is_control() { mask |= 32; }
+                if matches!(ch,' '|'\t') { mask |= 64; }
+                if ch.is_ascii_hexdigit() { mask |= 128; }
+                if ch.is_alphabetic() { mask |= 256; }
+            }
+            out.add(i).write_unaligned(mask);
+        }
+        1
+    }
     Native fn MultiByteToWideChar(code_page: u32, flags: u32, src: *const u8, src_len: i32,
                                   dst: *mut u16, dst_len: i32) -> i32 {
         let (Some(p), Some(s)) = (page(code_page), input(src, src_len, |b| *b == 0)) else {

@@ -347,6 +347,20 @@ class Amd(CardHome):
 
 
 class FindingTheCard(CardHome):
+    def test_radeon_pci_revision_selects_exact_variant(self):
+        from nativ64_launcher.cards import detect_cards
+        ids = self.root / "amdgpu.ids"
+        ids.write_text("1.0.0\n# model by revision\n7550, C3, AMD Radeon RX 9070\n"
+                       "7550, C0, AMD Radeon RX 9070 XT\n7550, C2, AMD Radeon RX 9070 GRE\n")
+        for revision, name in [("c0", "9070 XT"), ("c2", "9070 GRE"), ("c3", "9070"), ("ff", "9070")]:
+            (self.drm / "renderD128/device/revision").write_text("0x" + revision)
+            cards = detect_cards(self.drm, self.ids, amd_ids=ids)
+            self.assertEqual(cards.names()["amd"], "Radeon RX " + name)
+            self.assertEqual(cards.amd_addresses("Radeon RX " + name), [CARDS_HERE[0][1]])
+            self.assertEqual(cards.names()["nvidia"], "GeForce RTX 5090")
+        self.assertEqual(detect_cards(self.drm, self.ids, amd_ids=self.root / "missing").names()["amd"],
+                         "Radeon RX 9070")
+
     def test_detected_name_and_address_agree_when_apu_is_first(self):
         onboard = ("renderD128", "0000:06:00.0", 0x1002, 0x13c0)
         discrete = ("renderD129", "0000:0a:00.0", 0x1002, 0x7550)
@@ -549,6 +563,9 @@ class Prepare(CardHome):
     def test_the_stamp_check(self):
         self.assertTrue(prep.other_card({"host": HOST_NVIDIA}, "Radeon RX 9070"))
         self.assertFalse(prep.other_card({"host": HOST_AMD}, "Radeon RX 9070"))
+        self.assertFalse(prep.other_card({"host": HOST_AMD}, "Radeon RX 9070 XT"))
+        self.assertTrue(prep.other_card({"host": HOST_AMD}, "Radeon RX 7900 XT"))
+        self.assertTrue(prep.other_card({"host": "AMD Radeon RX 9070 (RADV)"}, "Radeon RX 9070 XT"))
         self.assertFalse(prep.other_card({"binary": "/x"}, "Radeon RX 9070"))
         self.assertFalse(prep.other_card({"host": HOST_NVIDIA}, None))
 

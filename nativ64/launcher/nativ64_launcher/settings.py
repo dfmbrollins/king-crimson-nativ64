@@ -19,11 +19,9 @@ from pathlib import Path
 TABLE = Path(__file__).with_name("switches.toml")
 PROFILES = Path(__file__).with_name("profiles.toml")
 KEY = re.compile(r"^[A-Z0-9_]+$")
-# The engines a run can use: larp (Direct3D 12 over vkd3d-proton) and vkx (experimental).
+# The engines a run can use: larp (Direct3D 12 over vkd3d-proton) and vkx.
 ENGINES = ("larp", "vkx")
-# The engine a new home (or one with none saved) starts with; a card that cannot run it falls back to larp.
-DEFAULT_ENGINE = "vkx"
-ENGINE_LABELS = {"larp": "larp", "vkx": "vkx (experimental)"}
+ENGINE_LABELS = {"larp": "larp", "vkx": "vkx"}
 
 
 @dataclass
@@ -187,7 +185,7 @@ class OwnSettings:
     # The profile last loaded with each engine, while its values are still the profile's.
     loaded_profiles: dict[str, str] = field(default_factory=dict)
     # The engine chosen (outside the profiles); the one a run uses unless it is not available. Empty: none chosen,
-    # DEFAULT_ENGINE applies.
+    # use the default for the detected GPU.
     engine: str = ""
     # The profile last picked with each engine (the list shows it when the engine comes back).
     picked_profiles: dict[str, str] = field(default_factory=dict)
@@ -277,7 +275,8 @@ def write_own(path: Path, own: OwnSettings) -> None:
 class Store:
     """Store settings in JSON; archive the old line-based file on first use."""
 
-    def __init__(self, table: Table, victory_file: Path, own_file: Path):
+    def __init__(self, table: Table, victory_file: Path, own_file: Path, *, default_engine: str):
+        self.default_engine = default_engine
         self.table = table
         self.own_file = own_file
         archive = victory_file.with_suffix(".txt.imported")
@@ -355,8 +354,8 @@ class Store:
 
     @property
     def engine(self) -> str:
-        """The engine chosen, or DEFAULT_ENGINE when none is (Core.engine says which one a run uses)."""
-        return self.own().engine or DEFAULT_ENGINE
+        """The engine chosen, or the GPU default when none is (Core.engine says which one a run uses)."""
+        return self.own().engine or self.default_engine
 
     @property
     def engine_chosen(self) -> bool:
@@ -397,16 +396,18 @@ class Store:
         return {"values": values, "extra": self.extra()}
 
     def apply_snapshot(self, snap: dict, *, profile: str | None = None, engine: str | None = None) -> None:
-        """Sets the engine's switches (all without one) to the snapshot's values, the others it does
-        not name to their defaults; the other engine's switches keep their values."""
+        """Ordinary snapshots reset unspecified switches. A changes-only profile keeps
+        other choices and the extra line so the same scene can be compared."""
         switches = self.table.switches if engine is None else self.table.for_engine(engine)
-        vals: dict[str, str | None] = {s.id: None for s in switches}
-        for k, v in canonical(snap.get("values", {})).items():
+        partial = snap.get("changes_only") is True
+        choices = canonical(snap.get("values", {}))
+        vals: dict[str, str | None] = {s.id: None for s in switches if not partial or s.id in choices}
+        for k, v in choices.items():
             if k in vals:
                 vals[k] = str(v)
         own = self.own()
-        changed = self._update_choices(own, vals, str(snap.get("extra", "")))
-        target = engine or own.engine or DEFAULT_ENGINE
+        changed = self._update_choices(own, vals, None if partial else str(snap.get("extra", "")))
+        target = engine or own.engine or self.default_engine
         if changed:
             for e in {e for sid in vals for e in self.table.by_id(sid).engines} - {target}:
                 own.loaded_profiles.pop(e, None)
@@ -419,7 +420,7 @@ class Store:
 
     def forget_profile(self, name: str, engine: str | None = None) -> None:
         own = self.own()
-        engine = engine or own.engine or DEFAULT_ENGINE
+        engine = engine or own.engine or self.default_engine
         changed = own.loaded_profiles.get(engine) == name and own.loaded_profiles.pop(engine, None) is not None
         if own.picked_profiles.get(engine) == name:
             own.picked_profiles.pop(engine)
@@ -441,6 +442,8 @@ class Profile:
     base_profile: str | None = None  # another built-in profile
     base_preset: str | None = None  # the user's preset of this name, if there is one
     engine: str = "larp"  # the engine whose list it is in
+    changes_only: bool = False
+    rtx_series: tuple[int, ...] = ()  # Optional GUI filter, not an engine override.
 
 
 def load_profiles(path: Path = PROFILES) -> dict[str, Profile]:
@@ -464,9 +467,12 @@ def load_profiles(path: Path = PROFILES) -> dict[str, Profile]:
         engine = str(e.get("engine", "larp"))
         if engine not in ENGINES:
             raise ValueError(f"{path.name}: {name}: engine is one of {ENGINES}")
+        series = e.get("rtx_series", [])
+        if not isinstance(series, list) or any(v not in (30, 40, 50) for v in series) or (series and engine != "vkx"):
+            raise ValueError(f"{name}: expected vkx GeForce series numbers")
         out[name] = Profile(name, {str(k): str(v) for k, v in dict(e.get("values", {})).items()}, str(extra),
                             bool(e.get("played", False)), str(e.get("about", "")),
-                            base.get("profile"), base.get("preset"), engine)
+                            base.get("profile"), base.get("preset"), engine, e.get("changes_only") is True, tuple(series))
     return out
 
 
@@ -583,6 +589,8 @@ class Presets:
         values = {str(k): str(v) for k, v in dict(base.get("values", {})).items()}
         values.update(p.values)
         extra = " ".join(x for x in (str(base.get("extra", "")).strip(), p.extra) if x)
+        if p.changes_only:
+            return {"values": values, "extra": "", "changes_only": True}
         return {"values": values, "extra": extra}
 
     def all(self) -> dict[str, dict]:
@@ -591,9 +599,21 @@ class Presets:
         out.update(user)
         return out
 
-    def names(self) -> list[str]:
+    def names(self, *, card: str | None = None, automatic: str | None = None) -> list[str]:
+        """The GUI filters by the card Load would select. CLI inventory stays complete."""
         profiles = self.profiles()
-        return [*profiles, *sorted(self.user().keys() - profiles.keys(), key=str.casefold)]
+        user = self.user()
+        names = [*profiles, *sorted(user.keys() - profiles.keys(), key=str.casefold)]
+        if card is None:
+            return names
+        visible = []
+        for name in names:
+            snap = user[name] if name in user else self.profile(name, user)
+            # Unpinned snapshots restore Automatic. Partial profiles keep the current card.
+            default = card if snap.get("changes_only") is True else automatic
+            if snap.get("values", {}).get("card", default) == card:
+                visible.append(name)
+        return visible
 
     def save(self, name: str, snap: dict) -> None:
         """Saves a preset of the user's (under a built-in's name too: it then takes its place)."""
@@ -631,6 +651,8 @@ class Presets:
         snap = self.get(name)
         data = {"format": EXPORT_FORMAT, "engine": self.engine, "name": name,
                 "values": dict(snap.get("values", {})), "extra": str(snap.get("extra", ""))}
+        if snap.get("changes_only") is True:
+            data["changes_only"] = True
         _atomic_write(file, json.dumps(data, indent=2, sort_keys=True) + "\n")
 
     def import_from(self, file: Path) -> str:
@@ -652,8 +674,11 @@ class Presets:
         while name in self.user() or name in self.profiles():
             n += 1
             name = f"{base} ({n})"
-        self.save(name, {"values": {str(k): str(v) for k, v in dict(data.get("values", {})).items()},
-                         "extra": str(data.get("extra", ""))})
+        snap = {"values": {str(k): str(v) for k, v in dict(data.get("values", {})).items()},
+                "extra": str(data.get("extra", ""))}
+        if data.get("changes_only") is True:
+            snap["changes_only"] = True
+        self.save(name, snap)
         return name
 
     def delete(self, name: str) -> None:

@@ -5,14 +5,20 @@
 #include "vkx.h"
 #include "vkx_host.h"
 #include "vkx_hud.h"
+#include "vkx_start_diag.h"
 
 #include "diag/diag.h"
+#include "gfx/memory/card_lock.h"
 #include "gfx/memory/heavy_compile_lock.h"
 #include "gfx/d3d12_xs.h"
 #include "gfx/desc/pipeline_desc.h"
 #include "gfx/desc/root_signature.h"
 #include "gfx/ngx_dlss.h"
+#include "gfx/amd_fg.h"
+#include "gfx/xe_fg.h"
+#include "gfx/vk_fsr.h"
 #include "gfx/vk_backend.h"
+#include "gfx/vk_nvperf.h"
 #include "mem/xmem.h"
 #include "gfx/pipeline_capture.h"
 #include "runlog.h"
@@ -26,7 +32,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <string>
@@ -228,19 +237,58 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
             ? config->shader_override_dir
             : nullptr;
     // The provider first, as the shared port's main does: the graphics layer keys its pipeline store on its version.
+    host::gfx::GfxRuntimeConfig cfg;
     host::app::TranslatorConfig tc;
+    if (!vkx::apply_start_diagnostics(*config, cfg.vk, tc))
+        return -1;
+    if (config->struct_size >= offsetof(VkxStartConfig, profile_lazy) + sizeof(config->profile_lazy) &&
+        config->nvperf && config->nvperf[0] && !config->prebuild) {
+#if HOST_GFX_HAVE_NVPERF
+        cfg.vk.nvperf = host::gfx::parse_nvperf_request(config->nvperf, config->nvperf_metrics, nullptr, nullptr);
+#else
+        host::app::runlog_line(true, "vkx: counter collection unavailable: built without the Nsight Perf SDK");
+#endif
+    }
     tc.shader_override_dir = overrides && overrides[0] ? overrides : "";
     g_translator_line = host::app::register_translation_provider(tc);
     host::app::runlog_line(false, "%s", g_translator_line.c_str());
-    host::gfx::GfxRuntimeConfig cfg;
     cfg.vk.window_mode = static_cast<host::gfx::WindowMode>(config->window_mode);
     cfg.vk.width = config->width ? config->width : 1280;
     cfg.vk.height = config->height ? config->height : 720;
     cfg.vk.window_title = config->window_title && config->window_title[0] ? config->window_title : "vkx";
     cfg.vk.enable_validation = config->validation != 0;
+    if (config->struct_size >= offsetof(VkxStartConfig, prebuild) + sizeof(config->prebuild) && !config->prebuild) {
+        std::filesystem::path state;
+        if (const char* xdg = std::getenv("XDG_STATE_HOME"); xdg && xdg[0] == '/') state = xdg;
+        else if (const char* home = std::getenv("HOME"); home && home[0] == '/') state = std::filesystem::path(home) / ".local/state";
+        if (!state.empty()) cfg.vk.performance_dir = (state / "nativ64-launcher/performance").string();
+    }
     cfg.vk.read_standalone_env = config->read_env != 0;
     cfg.pipeline_cache_path =
         config->pipeline_cache_path && config->pipeline_cache_path[0] ? config->pipeline_cache_path : "-";
+    if (!config->read_env) {
+        // A host that reads no environment configures the process-wide locks itself (gfx/memory/README.md). The
+        // Radeon lock is the shared port's, for test suites sharing one card: off, or it cuts a run to one queue.
+        host::gfx::memory::set_card_lock_off();
+        // The heavy compile lock beside the pipeline store (the run's own, claimed with the run's lock): without a
+        // path it stops the process at the first module of 750,000 words, which RADV reaches before NVIDIA does.
+        // Such a compile may take minutes there, so the deadline is long.
+        if (config->pipeline_cache_path && config->pipeline_cache_path[0]) {
+            const std::filesystem::path lock = std::filesystem::path(config->pipeline_cache_path).parent_path() / "heavy.lock";
+            bool existed = false;
+            int err = 0;
+            const host::os::Fd fd =
+                host::os::open_file(lock, host::os::OpenMode::read_write, host::os::OpenDisp::open_always, existed, err);
+            if (fd != host::os::kNoFd) {
+                host::os::close(fd);
+                host::gfx::memory::HeavyCompileLockConfig hc;
+                hc.lock_path = lock.string();
+                hc.front = false;
+                hc.limit_s = 600;
+                host::gfx::memory::HeavyCompileLock::configure(std::move(hc));
+            }
+        }
+    }
     cfg.set_event = config->set_event;
     if (config->struct_size >= offsetof(VkxStartConfig, on_window_event)) {
         if (config->dlss_feature_dir && config->dlss_feature_dir[0])
@@ -275,8 +323,52 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
             cfg.vk.dlss_nr_dll_path = config->dlss_nr_dll;
     }
     // The performance HUD: F9 on the window steps it whatever it starts at (a 0.18 caller: off).
+    if (config->struct_size >= offsetof(VkxStartConfig, disable_anti_lag) + sizeof(config->disable_anti_lag))
+        cfg.vk.anti_lag = !config->disable_anti_lag;
+    if (config->struct_size >= offsetof(VkxStartConfig, radeon_fg_dir) && config->motion_fg) {
+        if (config->motion_fg == 4) {
+            if (config->struct_size < offsetof(VkxStartConfig, radeon_fg_dir) + sizeof(config->radeon_fg_dir) ||
+                !config->radeon_fg_dir || config->radeon_fg_dir[0] != '/' || config->prebuild || !config->fsr)
+                return -1;
+            cfg.vk.radeon_fg_dir = config->radeon_fg_dir;
+        }
+        cfg.vk.intel_fg = config->motion_fg == 3;
+        if (config->motion_fg == 5) {
+            if (config->struct_size < offsetof(VkxStartConfig, anr_generated) + sizeof(config->anr_generated) ||
+                !config->anr_worker || !config->anr_generated || config->anr_generated > 5 ||
+                config->radeon_fg_dir || config->prebuild) return -1;
+            cfg.vk.anr_worker = config->anr_worker;
+            cfg.vk.anr_generated = config->anr_generated;
+        }
+        if (config->motion_fg > 5 || (!config->fsr && !((cfg.vk.intel_fg || cfg.vk.anr_worker) && config->dlss_sr)) ||
+            config->dlss_fg || (cfg.vk.intel_fg && !host::gfx::XeFg::installed())) return -1;
+        cfg.vk.amd_fg = config->motion_fg == 2;
+        if (cfg.vk.amd_fg && !host::gfx::AmdFg::supported()) return -1;
+        cfg.vk.motion_fg = true;
+        // ANR honors the same explicit spacing choice as native DLSS-G.
+        // Other motion providers have always requested software spacing.
+        if (!cfg.vk.anr_worker) cfg.vk.display.fg_pacing = true;
+    }
+    cfg.vk.display.dlss_hudless = cfg.vk.motion_fg || cfg.vk.dlss_fg_mode != host::gfx::DlssFgMode::Off;
+    if (config->struct_size >= offsetof(VkxStartConfig, fsr_assets) + sizeof(config->fsr_assets) && config->fsr) {
+        if ((config->fsr < 3 || config->fsr > 6) || !(config->fsr_scale >= 0.33f && config->fsr_scale <= 1.0f) ||
+            config->dlss_sr || config->dlss_fg || config->dlss_rr || config->dlss_nr)
+            return -1;
+        cfg.vk.fsr = config->fsr;
+        cfg.vk.fsr_scale = config->fsr_scale;
+        if (config->fsr == 6 && config->fsr_assets) cfg.vk.fsr_assets = config->fsr_assets;
+        if (config->fsr == 4 && config->fsr_library && config->fsr_assets) {
+            cfg.vk.fsr_library = config->fsr_library;
+            cfg.vk.fsr_assets = config->fsr_assets;
+        }
+    }
+    const uint32_t transparency = config->struct_size >= offsetof(VkxStartConfig, hud_transparency_plus_one) +
+                                                           sizeof(config->hud_transparency_plus_one)
+                                      ? config->hud_transparency_plus_one : 0;
+    if (transparency > 101) return -1;
     if (config->struct_size >= offsetof(VkxStartConfig, compile_notice) + sizeof(config->compile_notice))
-        vkx::hud_configure(config->hud_level, config->hud_corner, config->compile_notice != 2);
+        vkx::hud_configure(config->hud_level, config->hud_corner, config->compile_notice != 2,
+                           transparency ? transparency - 1 : 10);
     else
         vkx::hud_configure(VKX_HUD_OFF, VKX_HUD_TOP_LEFT, true);
     cfg.vk.on_hud_toggle_hotkey = &vkx::kc_overlay_toggle; // King Crimson: F9 overlay
@@ -299,39 +391,20 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
     if (config->struct_size >= offsetof(VkxStartConfig, window_icon_png) + sizeof(config->window_icon_png) &&
         config->window_icon_png && config->window_icon_png[0])
         cfg.vk.window_icon_path = config->window_icon_png;
-    if (config->struct_size >= offsetof(VkxStartConfig, capture_watch) + sizeof(config->capture_watch) &&
-        config->capture_dir && config->capture_dir[0]) {
-        host::gfx::FrameCaptureConfig& fc = cfg.vk.capture;
-        fc.dir = config->capture_dir;
-        fc.frame_spec.clear(); // nothing until F7
-        fc.raw_mode = 2;       // stats and previews, no raw dumps
-        if (config->capture_watch && config->capture_watch[0]) {
-            unsigned ww = 0, wh = 0, wx = 0, wy = 0, wr = 8;
-            if (std::sscanf(config->capture_watch, "%ux%u:%u,%u:%u", &ww, &wh, &wx, &wy, &wr) >= 4 && ww && wh &&
-                wx < ww && wy < wh) {
-                fc.watch_w = ww;
-                fc.watch_h = wh;
-                fc.watch_x = wx;
-                fc.watch_y = wy;
-                fc.watch_radius = std::min(wr, 64u);
-                fc.watch_draws = true;
-            }
-        }
-        cfg.vk.capture_hotkey = true;
-    }
     if (config->struct_size >= offsetof(VkxStartConfig, output_name) + sizeof(config->output_name) &&
         config->output_name && config->output_name[0]) {
         cfg.vk.output_name = config->output_name;
         cfg.vk.display.fullscreen = true;
     }
-    if (config->struct_size >= offsetof(VkxStartConfig, low_latency) + sizeof(config->low_latency))
-        cfg.vk.display.low_latency = config->low_latency == VKX_LOW_LATENCY_OFF     ? host::gfx::LowLatencyMode::Off
-                                     : config->low_latency == VKX_LOW_LATENCY_BOOST ? host::gfx::LowLatencyMode::Boost
-                                                                                    : host::gfx::LowLatencyMode::On;
     if (config->struct_size >= offsetof(VkxStartConfig, hdr_mode) + sizeof(config->hdr_mode))
         cfg.vk.display.hdr_mode = config->hdr_mode == VKX_HDR_ON    ? host::gfx::HdrMode::On
                                   : config->hdr_mode == VKX_HDR_OFF ? host::gfx::HdrMode::Off
                                                                     : host::gfx::HdrMode::Auto;
+    if (config->struct_size >= offsetof(VkxStartConfig, vsync) + sizeof(config->vsync) && config->vsync)
+        cfg.vk.display.vsync = config->vsync == VKX_VSYNC_ON    ? host::gfx::VsyncMode::On
+                               : config->vsync == VKX_VSYNC_OFF ? host::gfx::VsyncMode::Off
+                                                                : host::gfx::VsyncMode::Auto;
+    cfg.pacing.aim_at_refreshes = cfg.vk.display.vsync != host::gfx::VsyncMode::Off;
     g_window_thread = std::this_thread::get_id(); // SDL's window and its events belong to this thread
     g_window_thread_moved = false;
     cfg.translator_version = host::app::translation_provider_version();
@@ -422,15 +495,40 @@ extern "C" const char* vkx_translator_line(void) {
     return host::gfx::started() ? g_translator_line.c_str() : nullptr;
 }
 
+// Renderer integration test: the recorded op must keep the actual provider
+// alive even after the guest discards its context before submission.
+extern "C" int32_t vkx_test_sr_handoff() {
+    auto* dev = host::gfx::active_device();
+    if (!dev || !dev->config().fsr) return -1;
+    host::gfx::DlssEvaluateDesc op{};
+    op.ctx_id = UINT64_MAX;
+    op.render_width = op.max_render_width = 640;
+    op.render_height = op.max_render_height = 384;
+    op.output_width = 960;
+    op.output_height = 576;
+    host::gfx::Recording::DlssEvalOp prepared{};
+    if (!dev->dlss_sr_prepare_evaluate(op, {}, nullptr, prepared)) return -2;
+    dev->dlss_sr_destroy_context(op.ctx_id);
+    if (!prepared.fsr || prepared.op.ctx_id != op.ctx_id) return -3;
+    if (dev->config().fsr >= 5 && !host::gfx::fsr_has_external(*prepared.fsr)) return -4;
+    return 0;
+}
+
 extern "C" int32_t vkx_dlss_probe(uint32_t width, uint32_t height, VkxDlssStatus* out) {
     if (!out || out->struct_size < sizeof(VkxDlssStatus))
         return -1;
     host::gfx::VkDeviceContext* dev = host::gfx::active_device();
     if (!host::gfx::started() || !dev)
         return -1;
-    out->active_mask = (dev->dlss_sr_active() ? 1u : 0u) | (dev->dlss_fg_active() ? 2u : 0u) |
+    // FSR and motion interpolation reuse the FFX command path, not NGX features.
+    if (dev->config().fsr) {
+        out->active_mask = out->created_mask = out->fg_multi_frame_count = 0;
+        out->why[0] = 0;
+        return 0;
+    }
+    out->active_mask = (dev->dlss_sr_active() ? 1u : 0u) | (dev->dlss_fg_active() && !dev->config().motion_fg ? 2u : 0u) |
                        (dev->dlss_rr_active() ? 4u : 0u) | (dev->dlss_nr_active() ? 8u : 0u);
-    out->fg_multi_frame_count = dev->dlss_fg_multi_frame_count();
+    out->fg_multi_frame_count = dev->config().motion_fg ? 0 : dev->dlss_fg_multi_frame_count();
     std::string why;
     uint32_t created = 0;
     dev->dlss_probe_features(width, height, created, why);
@@ -519,6 +617,14 @@ extern "C" int32_t vkx_prebuild_shipped(const VkxPrebuildRequest* req, VkxPrebui
         if (host::gfx::read_pipeline_capture(req->capture_path, req->capture_tag ? req->capture_tag : "", cap, why)) {
             captured = host::app::captured_state(cap);
             out->captured = uint32_t(captured.descriptions);
+            if (!out->captured)
+                std::fprintf(stderr, "prepare: note pipelines.capture contains no graphics descriptions\n");
+        } else {
+            // Do not copy untrusted header bytes or local paths into the run log.
+            const char* reason = why.starts_with("the capture was made for another executable") ? "different executable"
+                                : why.starts_with("the capture is of another format") ? "different format or layout"
+                                                                                      : "unreadable file";
+            std::fprintf(stderr, "prepare: note ignoring pipelines.capture: %s; using default targets\n", reason);
         }
     }
     void* dev = com_device();
@@ -576,7 +682,7 @@ extern "C" int32_t vkx_prebuild_shipped(const VkxPrebuildRequest* req, VkxPrebui
 
 // Tests: pushes one synthetic SDL event at vkx's window (SDL_PushEvent), for vkx_window_pump to hand out. kind is a
 // VKX_EVENT_* (KEY: code a scancode; BUTTON: code an SDL button; MOTION: x, y, dx, dy; WHEEL: dy; FOCUS; POINTER),
-// or 100 for a close request. 1 pushed, 0 refused by SDL, -1 no window.
+// 100 for a close request or 101 for a shifted key. 1 pushed, 0 refused by SDL, -1 no window.
 extern "C" int32_t vkx_window_test_push(uint32_t kind, int32_t down, uint32_t code, float x, float y, float dx,
                                         float dy) {
     int count = 0;
@@ -589,6 +695,9 @@ extern "C" int32_t vkx_window_test_push(uint32_t kind, int32_t down, uint32_t co
     SDL_free(wins);
     SDL_Event ev{};
     switch (kind) {
+    case 101:
+        ev.key.mod = SDL_KMOD_LSHIFT;
+        [[fallthrough]];
     case VKX_EVENT_KEY:
         ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
         ev.key.windowID = id;

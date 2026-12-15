@@ -1,16 +1,20 @@
 #include "diag/diag.h"
+#include <SDL3/SDL_video.h>
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <string>
 #include <utility>
 
+#include "gfx/d3d12_xs.h"
 #include "gfx/gfx_auditor.h"
+#include "gfx/present_diag.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_internal.h"
 #include "gfx/vk_submit_internal.h"
-#include "os/clock.h"
 #include "os/thread.h"
 #include "threads/guest_thread.h"
 
@@ -37,6 +41,76 @@ void VkDeviceContext::drain_hidden_releases(bool wait_all) {
         if (present_->swapchain != VK_NULL_HANDLE && !device_lost_.load(std::memory_order_acquire))
             (void)present_->swapchain_maint.release_image(present_->swapchain, idx);
     }
+}
+
+bool VkDeviceContext::ensure_picture_sampler() noexcept {
+    auto& pic = present_->picture;
+    if (pic.map)
+        return true;
+    if (pic.unavailable || !device_)
+        return false;
+    pic.unavailable = true; // until it is made: one attempt per run
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = VkDeviceSize(kPictureSampleBytes) * PresentState::kDisplaySlots;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    gpu_memory_.card().share_between_queues(bci);
+    if (vkCreateBuffer(device_, &bci, nullptr, &pic.buffer) != VK_SUCCESS) {
+        pic.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, pic.buffer, &req);
+    uint32_t mt = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mt == UINT32_MAX)
+        mt = find_memory_type(req.memoryTypeBits,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = mt;
+    if (mt == UINT32_MAX ||
+        gpu_memory_.card().allocate(memory::MemClass::Internal, ai, &pic.memory) != VK_SUCCESS) {
+        pic.memory = VK_NULL_HANDLE;
+        vkDestroyBuffer(device_, pic.buffer, nullptr);
+        pic.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    if (vkBindBufferMemory(device_, pic.buffer, pic.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(device_, pic.memory, 0, VK_WHOLE_SIZE, 0, &pic.map) != VK_SUCCESS) {
+        pic.map = nullptr;
+        vkDestroyBuffer(device_, pic.buffer, nullptr);
+        gpu_memory_.card().free(pic.memory);
+        pic.buffer = VK_NULL_HANDLE;
+        pic.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    pic.unavailable = false;
+    return true;
+}
+
+void VkDeviceContext::read_picture_sample(uint32_t display_slot) noexcept {
+    auto& pic = present_->picture;
+    auto& p = pic.pending[display_slot];
+    if (!p.on)
+        return;
+    p.on = false;
+    if (!pic.map || device_lost_.load(std::memory_order_acquire))
+        return;
+    const auto* texels = static_cast<const uint8_t*>(pic.map) + size_t(display_slot) * kPictureSampleBytes;
+    const PictureSample s = classify_picture_sample(texels, kPictureSamples, p.format);
+    if (!s.read)
+        return;
+    const int lit = s.lit > 0 ? 1 : 0;
+    // Two sites, each limited on its own: the steady samples, and the turns between black and lit.
+    DIAG(gpu_present_picture, "frame=%llu lit=%u/%u max=%.3f mean=%.3f size=%ux%u format=%d skipping=%s",
+         static_cast<unsigned long long>(p.frame), s.lit, kPictureSamples, double(s.max_value), double(s.mean_value),
+         p.width, p.height, int(p.format), present_skip_name(p.skipping));
+    if (pic.last_lit != -1 && lit != pic.last_lit)
+        DIAG(gpu_present_picture, "frame=%llu became=%s lit=%u/%u max=%.3f skipping=%s",
+             static_cast<unsigned long long>(p.frame), lit ? "lit" : "black", s.lit, kPictureSamples,
+             double(s.max_value), present_skip_name(p.skipping));
+    pic.last_lit = lit;
 }
 
 void VkDeviceContext::drain_present_worker() {
@@ -107,18 +181,15 @@ void VkDeviceContext::present_worker_loop() {
                 // frames instead of presenting stale backlog sequentially. Preserve items requiring synchronous
                 // readback, items of the latest queued frame (keeps its DLSS FG/MFG burst intact), and items finishing
                 // an already-started FG burst.
-                // Not with DLSS FG pacing: there this worker follows the card (fg_pace_before_present), the frames the
-                // title recorded ahead wait here in their order, and each one is shown.
-                const bool fg_paced = dlss_fg_active_ && config_.display.fg_pacing;
-                const bool uncapped_coalesce = !fg_paced &&
-                                               ((config_.display.vsync == VsyncMode::Off) ||
-                                                (config_.display.vsync == VsyncMode::Auto &&
-                                                 !present_->swapchain_is_fifo.load(std::memory_order_acquire)));
+                const bool uncapped_coalesce = (config_.display.vsync == VsyncMode::Off) ||
+                                               (config_.display.vsync == VsyncMode::Auto &&
+                                                !present_->swapchain_is_fifo.load(std::memory_order_acquire));
                 if (uncapped_coalesce && present_->queue.size() > 1) {
                     const uint64_t latest_frame = present_->queue.back().frame;
                     while (present_->queue.size() > 1) {
                         const DisplayItem& front = present_->queue.front();
-                        if (front.sync_readback || front.frame >= latest_frame ||
+                        if ((config_.display.fg_pacing && front.fg_burst_size > 1) ||
+                            front.sync_readback || front.frame >= latest_frame ||
                             front.frame == active_fg_burst_frame) {
                             break;
                         }
@@ -138,69 +209,6 @@ void VkDeviceContext::present_worker_loop() {
             active_fg_burst_frame = item.is_generated ? item.frame : UINT64_MAX;
             display_present_on_worker(item);
         }
-    }
-}
-
-// DLSS FG/MFG pacing on the present worker, for when the driver's Flip Metering is not doing it. A burst is a real frame
-// and the frames generated between it and the one before; they are queued together, generated ones first, and without
-// this they reach the display within a fraction of a millisecond of each other, followed by a whole frame interval
-// of nothing. Here the first generated frame goes out when the card has finished it, and each later frame of the burst
-// (the real one last) a further interval / burst_size after that, the interval being the smoothed time between the
-// bursts' starts, or the latest such time when that is shorter (the frame rate just rose). Nothing waits when the
-// interval is unknown (the first burst, after a pause) or the frame's time has already passed.
-void VkDeviceContext::fg_pace_before_present(const DisplayItem& item) {
-    constexpr uint64_t kMinIntervalNs = 4'000'000ull;   // 250 real frames a second
-    constexpr uint64_t kMaxIntervalNs = 200'000'000ull; // 5 real frames a second: slower is a pause, not a cadence
-    if (item.is_generated && item.fg_gen_index == 1) {
-        // Bounded: a burst whose first frame the card does not finish in time is shown unpaced.
-        if (item.write_q0_serial > 0 && !device_lost_.load(std::memory_order_acquire) &&
-            !wait_queue_serial_timeout(0, item.write_q0_serial, kMaxIntervalNs, nullptr)) {
-            present_->fg_pace_t0_ns = 0;
-            present_->fg_pace_interval_ns = 0;
-            present_->fg_pace_frame = UINT64_MAX;
-            return;
-        }
-        const uint64_t now = now_monotonic_ns();
-        if (present_->fg_pace_t0_ns != 0 && now > present_->fg_pace_t0_ns) {
-            const uint64_t gap = now - present_->fg_pace_t0_ns;
-            if (gap < kMinIntervalNs || gap > kMaxIntervalNs)
-                present_->fg_pace_interval_ns = 0;
-            else if (present_->fg_pace_interval_ns == 0)
-                present_->fg_pace_interval_ns = gap;
-            else
-                present_->fg_pace_interval_ns = std::min(gap, (present_->fg_pace_interval_ns * 3 + gap) / 4);
-        }
-        present_->fg_pace_t0_ns = now;
-        present_->fg_pace_frame = item.frame;
-        return;
-    }
-    if (item.frame != present_->fg_pace_frame || present_->fg_pace_interval_ns == 0 || item.fg_burst_size < 2)
-        return;
-    const uint32_t step = item.is_generated ? item.fg_gen_index - 1u : item.fg_burst_size - 1u;
-    const uint64_t deadline = present_->fg_pace_t0_ns + present_->fg_pace_interval_ns * step / item.fg_burst_size;
-    // The title records ahead of the card, so the next frame's items are often queued already: that is not being
-    // behind. Being behind is the deadline having passed, and then nothing waits. Nor when the newest queued frame
-    // has no generated frames (frame generation just stopped: a menu, a loading screen): those are shown at once.
-    {
-        std::lock_guard<std::mutex> lock(present_->queue_mutex);
-        if (!present_->queue.empty()) {
-            const DisplayItem& newest = present_->queue.back();
-            if (newest.frame > item.frame && !newest.is_generated && newest.fg_burst_size < 2u) {
-                present_->fg_pace_interval_ns = 0;
-                return;
-            }
-        }
-    }
-    const uint64_t now = now_monotonic_ns();
-    if (deadline <= now)
-        return;
-    os::sleep_until_ns(deadline);
-    ++present_->fg_pace_waits;
-    present_->fg_pace_waited_ns += deadline - now;
-    if (!present_->fg_pace_logged) {
-        present_->fg_pace_logged = true;
-        DIAG_ALWAYS(gpu_present_info, "what=fg_pacing burst=%u interval_us=%llu", item.fg_burst_size,
-                    static_cast<unsigned long long>(present_->fg_pace_interval_ns / 1000));
     }
 }
 
@@ -237,14 +245,12 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         return;
     }
 
-    if (dlss_fg_active_ && config_.display.fg_pacing && surface_ != VK_NULL_HANDLE && !present_->fg_burst_metered &&
-        (item.is_generated || item.fg_burst_size > 1u))
-        fg_pace_before_present(item);
-
     const bool track_stutter = stutter_log_active();
-    uint64_t ps_t = track_stutter ? now_monotonic_ns() : 0;
+    const bool record_timing = present_capture_.active();
+    const bool measure_laps = track_stutter || record_timing;
+    uint64_t ps_t = measure_laps ? now_monotonic_ns() : 0;
     auto ps_lap = [&]() -> uint64_t {
-        if (!track_stutter)
+        if (!measure_laps)
             return 0;
         const uint64_t now = now_monotonic_ns();
         const uint64_t d = now - ps_t;
@@ -305,8 +311,10 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
             present_->timing.clear_query_for_retry();
     };
 
-    DisplaySlot& dslot = present_->display_slots[present_->display_cursor++ % PresentState::kDisplaySlots];
+    const uint32_t dslot_index = present_->display_cursor++ % PresentState::kDisplaySlots;
+    DisplaySlot& dslot = present_->display_slots[dslot_index];
     wait_present_timeline(dslot.serial);
+    read_picture_sample(dslot_index); // the slot's last submission (and its sample copy) has finished
     const uint64_t wait_slot_ns = ps_lap();
 
     uint64_t recreate_ns = 0;
@@ -327,7 +335,12 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
             swapchain_needs_recreate_.store(false, std::memory_order_release);
         }
     } else {
-        drain_hidden_releases(/*wait_all=*/false);
+        // Images acquired for a hidden (or untransferable) frame go back only through this release. Waiting for every
+        // pending one before acquiring again keeps them from piling up: with releases still pending, the acquire
+        // below could reach the swapchain's limit and wait for an image only this thread can release, timing out
+        // after a second with the frame failed (issue #3's window test: about 20 of 70 hidden frames). Nothing
+        // waits when no release is pending.
+        drain_hidden_releases(/*wait_all=*/true);
         present_->swapchain_maint.reap();
         const bool surf_hdr10 = present_->surface_supports_hdr10.load(std::memory_order_acquire);
         const bool req_hdr10 = should_request_hdr10_swapchain(item.color_space, config_.display.hdr_mode, surf_hdr10);
@@ -433,7 +446,27 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         return;
     }
 
+    // gpu.present_skipped: one line where a run of frames that never reach the display starts, one where it ends.
+    auto note_skip = [&](PresentSkip why) {
+        if (item.is_generated)
+            return;
+        const PresentSkipLog::Change c = present_->skip_log.note(why);
+        if (c.ended)
+            DIAG(gpu_present_skipped, "state=end reason=%s skipped=%llu frame=%llu",
+                 present_skip_name(c.ended_reason), static_cast<unsigned long long>(c.ended_count),
+                 static_cast<unsigned long long>(present_frame));
+        if (c.started) {
+            const uint64_t wf = window_state_.window ? uint64_t(SDL_GetWindowFlags(window_state_.window)) : 0;
+            DIAG(gpu_present_skipped, "state=start reason=%s frame=%llu flags=%s swapchain=%ux%u",
+                 present_skip_name(c.reason), static_cast<unsigned long long>(present_frame),
+                 window_flag_names(wf).c_str(), present_->swapchain_extent.width,
+                 present_->swapchain_extent.height);
+        }
+    };
+
     if (surface_minimized) {
+        present_->fg_clock = {};
+        note_skip(PresentSkip::zero_surface);
         dlss_->fg_metering_active = false;
         if (item.write_q0_serial > 0 && !device_lost_.load(std::memory_order_acquire))
             wait_queue_serial(0, item.write_q0_serial);
@@ -486,11 +519,29 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
     const bool skip_present = release_instead_of_present || skip_present_untransferable;
     if (skip_present)
         dlss_->fg_metering_active = false;
+    if (surface_ != VK_NULL_HANDLE)
+        note_skip(hidden_release ? PresentSkip::hidden_window
+                  : skip_present ? PresentSkip::untransferable
+                                 : PresentSkip::none);
 
     vkResetCommandBuffer(dslot.cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(dslot.cmd, &bi);
+    // gpu.present_picture: a sparse copy of the composed picture (the ring image is in TRANSFER_SRC_OPTIMAL, as for
+    // the copy to the swapchain below), read when this display slot comes round again.
+    if (!item.is_generated && picture_sample_due(++present_->picture.accepted) && ensure_picture_sampler()) {
+        VkBufferImageCopy regions[kPictureSamples];
+        const uint32_t n = picture_sample_regions(ring.width, ring.height, ring.format,
+                                                  VkDeviceSize(dslot_index) * kPictureSampleBytes, regions);
+        if (n) {
+            vkCmdCopyImageToBuffer(dslot.cmd, ring.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   present_->picture.buffer, n, regions);
+            cmd_copy_to_host_barrier(dslot.cmd);
+            present_->picture.pending[dslot_index] = {true, present_frame, ring.format, ring.width, ring.height,
+                                                      present_->skip_log.current()};
+        }
+    }
     if (!skip_present && (exact_copy || can_blit)) {
         const VkPipelineStageFlags2 dst_stage = can_blit ? VK_PIPELINE_STAGE_2_BLIT_BIT : VK_PIPELINE_STAGE_2_COPY_BIT;
         cmd_image_barrier(dslot.cmd,
@@ -690,7 +741,32 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         }
     }
 
+    // The WSI semaphore already orders the copy before scanout. At a known
+    // cadence, pace from production, without a second CPU wait for that copy.
+    // Uncapped bursts retain the first-ready-copy anchor.
+    if (config_.display.fg_pacing) {
+        if (pi.swapchainCount && item.fg_burst_size > 1 && !present_metering_ext_) {
+            uint64_t period = 0;
+            if (item.fg_gen_index == 1) {
+                if (auto* pacing = active_pacing()) period = pacing->interval_ns();
+                if (!period) wait_present_timeline(copy_serial);
+            }
+            const uint64_t delay = present_->fg_clock.delay_ns(item.frame, item.fg_gen_index, item.fg_burst_size,
+                                                               item.fg_produced_ns, now_monotonic_ns(), period);
+            if (delay && !present_->stop_worker.load(std::memory_order_acquire)) {
+                if (!present_->fg_pacing_logged) {
+                    DIAG_ALWAYS(gpu_present_info, "what=software_fg_pacing burst=%u index=%u delay_us=%llu",
+                                item.fg_burst_size, item.fg_gen_index, static_cast<unsigned long long>(delay / 1000));
+                    present_->fg_pacing_logged = true;
+                }
+                std::this_thread::sleep_for(std::chrono::nanoseconds(delay));
+            }
+        } else {
+            present_->fg_clock = {};
+        }
+    }
     VkResult pr = VK_SUCCESS;
+    uint64_t present_ns = 0;
     if (pi.swapchainCount) {
         const GuestThread::CallScope in_call("vkQueuePresentKHR");
         const diag::SlowSpan span("vkQueuePresentKHR (the driver queuing the frame for the display)", copy_serial,
@@ -698,11 +774,15 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         if (item.ll_present_id)
             low_latency_.mark(item.ll_present_id, ll_oob ? VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV
                                                          : VK_LATENCY_MARKER_PRESENT_START_NV);
+        anti_lag_.present(item.anti_lag_id);
+        const uint64_t begin_present = record_timing ? now_monotonic_ns() : 0;
         pr = vkQueuePresentKHR(present_vk_queue_, &pi);
         if (chained_timing && pr == VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT) {
             drain_present_timing(present_feedback, /*clear_retry=*/true, pr, /*record_result=*/true);
             pr = vkQueuePresentKHR(present_vk_queue_, &pi);
         }
+        if (record_timing)
+            present_ns = now_monotonic_ns() - begin_present;
         if (chained_timing)
             present_->timing.on_present_result(pr);
         if (item.ll_present_id)
@@ -732,6 +812,9 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
     VkResult effective_pr = pr;
     if (!item.is_generated && test_present_result != VK_SUCCESS)
         effective_pr = test_present_result;
+    if (pi.swapchainCount && !skip_present && (effective_pr == VK_SUCCESS || effective_pr == VK_SUBOPTIMAL_KHR))
+        present_capture_.present(item.frame, item.width, item.height, item.is_generated,
+                                 record_timing ? acquire_ns : 0, present_ns);
     if (effective_pr == VK_ERROR_DEVICE_LOST)
         stop_device_lost("vkQueuePresentKHR", kMaxQueues, copy_serial);
     if (surface_ != VK_NULL_HANDLE && (effective_pr == VK_SUBOPTIMAL_KHR || effective_pr == VK_ERROR_OUT_OF_DATE_KHR))

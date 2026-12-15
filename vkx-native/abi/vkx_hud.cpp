@@ -25,6 +25,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <memory>
+#include <string>
 
 #include <dlfcn.h>
 
@@ -37,8 +39,11 @@ using host::gfx::PerfHudStats;
 
 std::atomic<uint8_t> g_level{uint8_t(PerfHudLevel::Off)};
 std::atomic<uint8_t> g_corner{uint8_t(host::gfx::PerfHudCorner::TopLeft)};
+std::atomic<std::shared_ptr<const std::string>> g_menu;
+std::atomic<bool> g_menu_visible{false};
 std::atomic<uint64_t> g_drawn{0}; // presents the HUD put quads on
 std::atomic<bool> g_notice_on{true};
+std::atomic<uint32_t> g_transparency{10};
 std::atomic<uint64_t> g_notice_presents{0};
 std::atomic<uint32_t> g_compiling{0};
 constexpr uint64_t kNoticeLingerNs = 2'000'000'000ull; // the notice stays this long after the last compile
@@ -130,7 +135,7 @@ uint64_t now_ns() {
 namespace kc {
 
 std::atomic<bool> g_overlay{false};
-std::atomic<bool> g_menu{false};
+std::atomic<bool> g_menu_open{false};
 
 struct NvmlUtil { unsigned int gpu, memory; };
 struct NvmlMem { unsigned long long total, free, used; };
@@ -428,16 +433,28 @@ void close_menu_locked() {
         m.status = save_locked(why) ? "Saved" : why;
         m.dirty = false;
     }
-    g_menu.store(false, std::memory_order_release);
+    g_menu_open.store(false, std::memory_order_release);
     host::app::runlog_line(false, "King Crimson: settings menu closed (%s)", m.status.c_str());
 }
 
 } // namespace kc
 } // namespace
 
+extern "C" void vkx_set_menu_text(const char* text, uint32_t bytes) {
+    if (text && bytes && bytes <= 4096) {
+        g_menu.store(std::make_shared<const std::string>(text, bytes), std::memory_order_release);
+        g_menu_visible.store(true, std::memory_order_release);
+    } else {
+        g_menu_visible.store(false, std::memory_order_release);
+        g_menu.store(nullptr, std::memory_order_release);
+    }
+}
+
 namespace vkx {
 
-void hud_configure(uint32_t level, uint32_t corner, bool compile_notice) {
+void hud_configure(uint32_t level, uint32_t corner, bool compile_notice, uint32_t transparency) {
+    vkx_set_menu_text(nullptr, 0);
+    g_transparency.store(transparency, std::memory_order_release);
     g_notice_on.store(compile_notice, std::memory_order_release);
     g_level.store(uint8_t(level <= VKX_HUD_FULL ? level : VKX_HUD_OFF), std::memory_order_release);
     g_corner.store(uint8_t(corner <= VKX_HUD_BOTTOM_RIGHT ? corner : VKX_HUD_TOP_LEFT), std::memory_order_release);
@@ -467,7 +484,7 @@ void hud_attach(host::gfx::VkDeviceContext& dev) {
         static std::vector<host::gfx::PerfHudQuad> combined;
         static std::vector<host::gfx::HudRow> rows;
         const bool overlay = kc::g_overlay.load(std::memory_order_acquire);
-        const bool menu = kc::g_menu.load(std::memory_order_acquire);
+        const bool menu = kc::g_menu_open.load(std::memory_order_acquire);
         const auto corner = host::gfx::PerfHudCorner(g_corner.load(std::memory_order_acquire));
         const uint64_t now = now_ns();
         compiles.look(now);
@@ -488,6 +505,14 @@ void hud_attach(host::gfx::VkDeviceContext& dev) {
                 g_notice_presents.fetch_add(1, std::memory_order_relaxed);
             return q;
         };
+        // A host menu (upstream's, e.g. F8 cheats) is independent of the overlay: it takes the layer while shown.
+        if (g_menu_visible.load(std::memory_order_acquire)) {
+            if (auto host_menu = g_menu.load(std::memory_order_acquire)) {
+                static PerfHud host_menu_hud;
+                auto q = host_menu_hud.menu(*host_menu, picture.width, picture.height);
+                return host::gfx::VkDeviceContext::PresentHud{q, &host_menu_hud.atlas()};
+            }
+        }
         if (!overlay && !menu) {
             delete overlay_hud;
             overlay_hud = nullptr;
@@ -607,16 +632,16 @@ int kc_menu_input(int kind, uint32_t sc, bool down, bool repeat) {
             return 1;
         std::lock_guard<std::mutex> lk(kc::g_menu_mu);
         kc::menu_init_locked();
-        if (!kc::g_menu.load(std::memory_order_acquire)) {
+        if (!kc::g_menu_open.load(std::memory_order_acquire)) {
             kc::g_menu_state.status.clear();
-            kc::g_menu.store(true, std::memory_order_release);
+            kc::g_menu_open.store(true, std::memory_order_release);
             host::app::runlog_line(false, "King Crimson: settings menu opened (F10)");
             return 2;
         }
         kc::close_menu_locked();
         return 1;
     }
-    if (!kc::g_menu.load(std::memory_order_acquire))
+    if (!kc::g_menu_open.load(std::memory_order_acquire))
         return 0;
     if (kind != 0 || !down)
         return 1; // the menu holds the mouse and key releases while it is open
@@ -699,4 +724,15 @@ extern "C" int32_t vkx_hud_test_present(uint32_t frames, uint32_t width, uint32_
     }
     img->release();
     return done;
+}
+
+// Tests (not in vkx.h): marks the window hidden (1) or shown (0) as SDL's minimized/hidden/occluded events do, so the
+// next presents take the hidden-window path (images released, not presented; gpu.present_skipped). 0, or -1 before
+// vkx_start.
+extern "C" int32_t vkx_window_test_hidden(int32_t hidden) {
+    auto* dev = host::gfx::started() ? host::gfx::active_device() : nullptr;
+    if (!dev)
+        return -1;
+    dev->set_window_hidden_for_test(hidden != 0);
+    return 0;
 }

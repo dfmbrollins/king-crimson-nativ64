@@ -17,6 +17,24 @@ pub enum Window {
     Headless = 3,
 }
 
+/// Optional vkx.h 0.29 diagnostics. A zeroed tail retains F7-only capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Diagnostics {
+    pub fault_history: u32,
+    pub fault_checkpoints: u32,
+    pub sync_validation: u32,
+    pub log_probes: u32,
+    pub first_frame: u32,
+    pub frame_count: u32,
+    pub busy_relative: u32,
+    pub shader_count: u32,
+    pub packet_limit: u32,
+    /// vkx.h 0.30: graphics re-emission and independent command-recording controls.
+    pub recording_flags: u32,
+    pub shader_hashes: [u64; 8],
+}
+
 /// How [`start`] sets the device up.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -31,6 +49,30 @@ pub struct Config {
     pub set_event: Option<SetEvent>,
     /// The Vulkan validation layers.
     pub validation: bool,
+    /// Device write guards and checking-mode auditors (vkx.h 0.27).
+    pub checking: bool,
+    /// Hang trace detail, an index into [`BREADCRUMB_MODES`].
+    pub breadcrumbs: u32,
+    pub diagnostics: Diagnostics,
+    /// ABI 0.31: Reflex 0 on, 1 off, 2 boost. Only windowed NVIDIA devices use it.
+    pub reflex: u32,
+    pub fg_pacing: bool,
+    pub custom_compute_only: bool,
+    pub rt_pool_lookback: u32,
+    /// vkx.h 0.43 rt_pool_isolate: which pool items NATIV64_VKX_RT_POOL_NO_ALIAS takes (0: all).
+    pub rt_pool_isolate: u32,
+    pub profile_lazy: bool,
+    pub no_batch_shader: u64,
+    pub fsr: Fsr,
+    pub disable_anti_lag: bool,
+    pub motion_fg: bool,
+    pub anr_worker: Option<AnrWorker>,
+    pub anr_generated: u32,
+    pub amd_fg: bool,
+    pub intel_fg: bool,
+    pub radeon_fg_dir: Option<std::path::PathBuf>,
+    pub nvperf: Option<String>,
+    pub nvperf_metrics: Option<String>,
     /// Also read the `GFX_*` environment the shared port reads.
     pub read_env: bool,
     /// Built shader overrides (`<hash>.spv`, `<hash>.desc`); `None`: every program through the
@@ -65,8 +107,8 @@ pub struct Config {
     pub icon: Option<std::path::PathBuf>,
     /// HDR10 output, `VKX_HDR_*` (vkx.h 0.24): 0 auto, 1 on, 2 off.
     pub hdr: u32,
-    /// NVIDIA Reflex low-latency mode, `VKX_LOW_LATENCY_*` (vkx.h 0.27): 0 on, 1 off, 2 boost.
-    pub low_latency: u32,
+    /// Swapchain present mode, `VKX_VSYNC_*` (vkx.h 0.39): 0 auto, 1 on, 2 off.
+    pub vsync: u32,
     /// The screen to open on by connector name, full screen there (vkx.h 0.25).
     pub output: Option<String>,
     /// F7's frame capture folder and watched pixel (vkx.h 0.26); `None`: no capture.
@@ -81,6 +123,8 @@ pub struct Hud {
     pub level: u32,
     /// 0 top left, 1 top right, 2 bottom left, 3 bottom right.
     pub corner: u32,
+    /// Performance panel background transparency, 0..100 percent.
+    pub transparency: u32,
     /// "Building shaders: N in progress, M done" while the driver compiles pipelines, at any
     /// level (on by default).
     pub compile_notice: bool,
@@ -88,7 +132,7 @@ pub struct Hud {
 
 impl Default for Hud {
     fn default() -> Self {
-        Hud { level: 0, corner: 0, compile_notice: true }
+        Hud { level: 0, corner: 0, transparency: 10, compile_notice: true }
     }
 }
 
@@ -97,8 +141,11 @@ pub const HUD_LEVELS: [&str; 4] = ["off", "fps", "frame", "full"];
 pub const HUD_CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 /// `NATIV64_VKX_HDR`'s values, in vkx.h's `VKX_HDR_*` order.
 pub const HDR_MODES: [&str; 3] = ["auto", "on", "off"];
-/// `NATIV64_VKX_REFLEX`'s values, in vkx.h's `VKX_LOW_LATENCY_*` order.
-pub const REFLEX_MODES: [&str; 3] = ["on", "off", "boost"];
+/// `NATIV64_VKX_VSYNC`'s values, in vkx.h's `VKX_VSYNC_*` order.
+pub const VSYNC_MODES: [&str; 3] = ["auto", "on", "off"];
+
+/// `NATIV64_VKX_BREADCRUMBS` in vkx.h's `VKX_BREADCRUMBS_*` order (zero is the default).
+pub const BREADCRUMB_MODES: [&str; 3] = ["list", "off", "full"];
 
 /// The overlay now (`vkx_hud`): its level and corner, the presents it drew on, the presents the
 /// shader-building line was on, whether that line is on, and the compiles running at the last
@@ -143,6 +190,15 @@ pub fn hud(set_level: Option<u32>) -> HudState {
         compile_notice: raw.compile_notice != 0,
         compiling: raw.compiling,
     }
+}
+
+/// FidelityFX Vulkan super resolution (ABI 0.33). Version zero leaves the game's provider alone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fsr {
+    pub version: u32,
+    pub scale: f32,
+    pub library: Option<std::path::PathBuf>,
+    pub assets: Option<std::path::PathBuf>,
 }
 
 /// The DLSS features a run asks vkx for (`vkx.h` 0.13). Off by default.
@@ -214,6 +270,26 @@ impl Default for Config {
             set_event: None,
             validation: false,
             read_env: false,
+            checking: false,
+            breadcrumbs: 0,
+            diagnostics: Diagnostics::default(),
+            reflex: 0,
+            fg_pacing: false,
+            custom_compute_only: false,
+            rt_pool_lookback: 0,
+            rt_pool_isolate: 0,
+            profile_lazy: false,
+            no_batch_shader: 0,
+            fsr: Fsr::default(),
+            disable_anti_lag: false,
+            motion_fg: false,
+            anr_worker: None,
+            anr_generated: 0,
+            amd_fg: false,
+            intel_fg: false,
+            radeon_fg_dir: None,
+            nvperf: None,
+            nvperf_metrics: None,
             shader_overrides: None,
             dlss_feature_dir: dlss_model_dir(),
             dlss_data_dir: dlss_data_dir(),
@@ -226,7 +302,7 @@ impl Default for Config {
             capture: None,
             icon: None,
             hdr: 0,
-            low_latency: 0,
+            vsync: 0,
             output: None,
             capture_frames: None,
         }
@@ -269,8 +345,48 @@ struct StartConfig {
     output_name: *const c_char,
     capture_dir: *const c_char,
     capture_watch: *const c_char,
-    low_latency: u32,
+    checking: u32,
+    breadcrumbs: u32,
+    diagnostics: Diagnostics,
+    reflex: u32,
+    fg_pacing: u32,
+    custom_compute_only: u32,
+    rt_pool_lookback: u32,
+    nvperf: *const c_char,
+    nvperf_metrics: *const c_char,
+    profile_lazy: u32,
+    no_batch_shader: u64,
+    fsr: u32,
+    fsr_scale: f32,
+    fsr_library: *const c_char,
+    fsr_assets: *const c_char,
+    motion_fg: u32,
+    disable_anti_lag: u32,
+    radeon_fg_dir: *const c_char,
+    hud_transparency_plus_one: u32,
+    vsync: u32,
+    anr_worker: Option<AnrWorker>,
+    anr_generated: u32,
+    rt_pool_isolate: u32,
 }
+
+/// ABI 0.40. Call the renderer's worker body with a Win64 NGX export table.
+pub type AnrWorker = unsafe extern "C" fn(unsafe extern "C" fn(*mut std::ffi::c_void, *const u64), *mut std::ffi::c_void,
+    unsafe extern "C" fn(*const c_char) -> *mut std::ffi::c_void) -> i32;
+
+const _: () = assert!(std::mem::offset_of!(StartConfig, checking) == 208
+    && std::mem::offset_of!(StartConfig, diagnostics) == 216
+    && std::mem::offset_of!(Diagnostics, shader_hashes) == 40
+    && std::mem::offset_of!(StartConfig, reflex) == 320
+    && std::mem::offset_of!(StartConfig, nvperf) == 336
+    && std::mem::offset_of!(StartConfig, no_batch_shader) == 360 && std::mem::offset_of!(StartConfig, fsr) == 368
+    && std::mem::offset_of!(StartConfig, motion_fg) == 392
+    && std::mem::offset_of!(StartConfig, disable_anti_lag) == 396
+    && std::mem::offset_of!(StartConfig, radeon_fg_dir) == 400
+    && std::mem::offset_of!(StartConfig, hud_transparency_plus_one) == 408
+    && std::mem::offset_of!(StartConfig, vsync) == 412 && std::mem::offset_of!(StartConfig, anr_worker) == 416
+    && std::mem::offset_of!(StartConfig, anr_generated) == 424
+    && std::mem::offset_of!(StartConfig, rt_pool_isolate) == 428 && size_of::<StartConfig>() == 432);
 
 /// `VkxDeviceInfo` of `vkx.h`.
 #[repr(C)]
@@ -378,7 +494,59 @@ pub fn claim_pipeline_cache(dir: &std::path::Path) -> Result<(std::path::PathBuf
     Ok((dir.join("vk_pipeline_cache.bin"), held))
 }
 
+fn check_anr(config: &Config, minor: u32) -> Result<(), String> {
+    if config.anr_worker.is_some() || config.anr_generated != 0 {
+        if minor < 40 || config.anr_worker.is_none() || !(1..=5).contains(&config.anr_generated)
+            || config.prebuild || !config.motion_fg || config.radeon_fg_dir.is_some() || config.amd_fg || config.intel_fg
+            || config.dlss.fg != 0 || (config.fsr.version == 0 && config.dlss.sr == 0) {
+            return Err("ANR FG requires ABI 0.40, an upscaler and exclusive frame generation (2x..6x)".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn start(config: &Config) -> Result<(), String> {
+    if (config.diagnostics.frame_count != 0 || config.diagnostics.shader_count != 0)
+        && config.capture_frames.as_ref().is_none_or(|(dir, _)| dir.as_os_str().is_empty())
+    {
+        return Err("vkx targeted capture needs a private capture directory; check XDG_STATE_HOME or HOME and write permissions".into());
+    }
+    if config.rt_pool_isolate != 0 && crate::abi_version().1 < 43 {
+        return Err("NATIV64_VKX_RT_POOL_NO_ALIAS with a filter requires vkx ABI 0.43 or newer".into());
+    }
+    if (config.reflex != 0 || config.fg_pacing || config.custom_compute_only || config.rt_pool_lookback != 0
+        || config.profile_lazy || config.nvperf.is_some())
+        && crate::abi_version().1 < 31
+    {
+        return Err("performance options require vkx ABI 0.31 or newer".into());
+    }
+    if (config.diagnostics.recording_flags & !0x3fff != 0 || config.no_batch_shader != 0) && crate::abi_version().1 < 32 {
+        return Err("dispatch and descriptor diagnostics require vkx ABI 0.32 or newer".into());
+    }
+    if config.hud.transparency > 100 || (config.hud.transparency != 10 && crate::abi_version().1 < 37) {
+        return Err("overlay transparency requires 0..100 and vkx ABI 0.37 or newer".into());
+    }
+    if config.diagnostics.recording_flags & 0x3e00000 != 0 && crate::abi_version().1 < 38 {
+        return Err("RTX 30/40 push probes require vkx ABI 0.38 or newer".into());
+    }
+    if config.diagnostics.recording_flags & 0x4000000 != 0 && crate::abi_version().1 < 41 {
+        return Err("NATIV64_VKX_RT_POOL_NO_ALIAS requires vkx ABI 0.41 or newer".into());
+    }
+    if config.diagnostics.recording_flags & 0x8000000 != 0 && crate::abi_version().1 < 42 {
+        return Err("NATIV64_VKX_POOL_HAZARDS requires vkx ABI 0.42 or newer".into());
+    }
+    if config.vsync > 2 || (config.vsync != 0 && crate::abi_version().1 < 39) {
+        return Err("VSync On or Off requires vkx ABI 0.39 or newer".into());
+    }
+    if config.diagnostics.recording_flags & 0x100000 != 0 && crate::abi_version().1 < 35 {
+        return Err("Performance history requires vkx ABI 0.35 or newer".into());
+    }
+    if config.diagnostics.recording_flags != 0 && crate::abi_version().1 < 30 {
+        return Err("recording diagnostics require vkx ABI 0.30 or newer".into());
+    }
+    if config.diagnostics != Diagnostics::default() && crate::abi_version().1 < 29 {
+        return Err("targeted diagnostics require vkx ABI 0.29 or newer".into());
+    }
     let title = CString::new(config.title.as_str()).map_err(|e| e.to_string())?;
     let path = |p: &Option<std::path::PathBuf>| match p {
         Some(p) => CString::new(p.to_string_lossy().as_bytes())
@@ -386,6 +554,28 @@ pub fn start(config: &Config) -> Result<(), String> {
             .map_err(|e| e.to_string()),
         None => Ok(None),
     };
+    let nvperf = config.nvperf.as_deref().map(CString::new).transpose().map_err(|e| e.to_string())?;
+    let metrics = config.nvperf_metrics.as_deref().map(CString::new).transpose().map_err(|e| e.to_string())?;
+    if config.intel_fg && (crate::abi_version().1 < 35 || config.amd_fg || !config.motion_fg || config.dlss.fg != 0) {
+        return Err("Intel XeFG requires ABI 0.35 and exclusive frame generation".into());
+    }
+    if config.amd_fg && (config.fsr.version == 0 || !config.motion_fg || !crate::has_amd_fg()) {
+        return Err("AMD FSR frame generation requires FidelityFX SR and a vkx build with GPUOpen FG".into());
+    }
+    if config.fsr.version >= 5 && crate::abi_version().1 < 35 {
+        return Err("External SR requires vkx ABI 0.35 or newer".into());
+    }
+    if config.fsr.version != 0 && crate::abi_version().1 < 33 {
+        return Err("FidelityFX requires vkx ABI 0.33 or newer".into());
+    }
+    let fsr_library = path(&config.fsr.library)?;
+    if config.radeon_fg_dir.is_some() && (crate::abi_version().1 < 36 || config.prebuild || config.fsr.version == 0
+        || !config.motion_fg || config.amd_fg || config.intel_fg || config.dlss.fg != 0) {
+        return Err("Radeon DLSS-G requires ABI 0.36 and an exclusive FFX upscaler".into());
+    }
+    check_anr(config, crate::abi_version().1)?;
+    let radeon_fg = path(&config.radeon_fg_dir)?;
+    let fsr_assets = path(&config.fsr.assets)?;
     let cache = path(&config.pipeline_cache)?;
     let overrides = path(&config.shader_overrides)?;
     let feature_dir = path(&config.dlss_feature_dir)?;
@@ -454,6 +644,8 @@ pub fn start(config: &Config) -> Result<(), String> {
         dlss_nr_dll: nr_dll.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         hud_level: config.hud.level,
         hud_corner: config.hud.corner,
+        hud_transparency_plus_one: config.hud.transparency + 1,
+        vsync: config.vsync,
         compile_notice: if config.hud.compile_notice { 1 } else { 2 },
         prebuild: config.prebuild as u32,
         pipeline_capture_path: capture_path.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
@@ -463,7 +655,31 @@ pub fn start(config: &Config) -> Result<(), String> {
         output_name: output.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         capture_dir: capture_dir.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         capture_watch: capture_watch.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        low_latency: config.low_latency,
+        checking: u32::from(config.checking),
+        breadcrumbs: config.breadcrumbs,
+        diagnostics: config.diagnostics,
+        reflex: config.reflex,
+        fg_pacing: u32::from(config.fg_pacing),
+        custom_compute_only: u32::from(config.custom_compute_only),
+        rt_pool_lookback: config.rt_pool_lookback,
+        nvperf: nvperf.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        nvperf_metrics: metrics.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        profile_lazy: u32::from(config.profile_lazy),
+        no_batch_shader: config.no_batch_shader,
+        radeon_fg_dir: radeon_fg.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        anr_worker: config.anr_worker,
+        anr_generated: config.anr_generated,
+        rt_pool_isolate: config.rt_pool_isolate,
+        motion_fg: if config.anr_worker.is_some() { 5 }
+            else if config.radeon_fg_dir.is_some() { 4 }
+            else if config.intel_fg { 3 }
+            else if config.amd_fg { 2 }
+            else { u32::from(config.motion_fg) },
+        disable_anti_lag: u32::from(config.disable_anti_lag),
+        fsr: config.fsr.version,
+        fsr_scale: config.fsr.scale,
+        fsr_library: fsr_library.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        fsr_assets: fsr_assets.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
     };
     keep_default_stop_signals();
     // SAFETY: `c` and the strings it points at live across the call.
@@ -774,6 +990,43 @@ pub fn info() -> Option<Info> {
 mod tests {
 
     #[test]
+    fn anr_requires_new_abi_valid_multiplier_worker_and_exclusivity() {
+        unsafe extern "C" fn worker(_: unsafe extern "C" fn(*mut std::ffi::c_void, *const u64),
+            _: *mut std::ffi::c_void, _: unsafe extern "C" fn(*const c_char) -> *mut std::ffi::c_void) -> i32 { -1 }
+        let mut cfg = Config::default();
+        assert!(check_anr(&cfg, 39).is_ok());
+        cfg.anr_generated = 1;
+        cfg.motion_fg = true;
+        cfg.fsr.version = 3;
+        assert!(check_anr(&cfg, 40).is_err());
+        cfg.anr_worker = Some(worker);
+        assert!(check_anr(&cfg, 39).is_err());
+        assert!(check_anr(&cfg, 40).is_ok());
+        cfg.anr_generated = 6;
+        assert!(check_anr(&cfg, 40).is_err());
+        cfg.anr_generated = 5;
+        cfg.dlss.fg = 1;
+        assert!(check_anr(&cfg, 40).is_err());
+        cfg.dlss.fg = 0;
+        cfg.prebuild = true;
+        assert!(check_anr(&cfg, 40).is_err());
+    }
+
+    #[test]
+    fn targeted_capture_refuses_a_missing_folder_before_starting_vulkan() {
+        for (frame_count, shader_count) in [(1, 0), (0, 1)] {
+            let mut cfg = Config::default();
+            cfg.diagnostics.frame_count = frame_count;
+            cfg.diagnostics.shader_count = shader_count;
+            cfg.diagnostics.shader_hashes[0] = 123;
+            for dir in [None, Some((std::path::PathBuf::new(), None))] {
+                cfg.capture_frames = dir;
+                assert!(start(&cfg).unwrap_err().contains("private capture directory"));
+            }
+        }
+    }
+
+    #[test]
     fn a_pipeline_cache_folder_is_claimed_once() {
         let dir = std::env::temp_dir().join(format!("n64-vkx-pc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -849,10 +1102,13 @@ mod tests {
         start(&Config {
             window: Window::Headless,
             title: "vkx test".into(),
-            device_name: settings.device_name.clone(),
-            // NATIV64_VKX_SHADERS: the shared port's shaders, as a run gets them.
-            shader_overrides: settings.shader_overrides.clone(),
-            ..Config::default()
+            diagnostics: settings.diagnostics,
+            no_batch_shader: settings.no_batch_shader,
+            capture_frames: settings.capture.then(|| {
+                let dir = std::env::var_os("NATIV64_VKX_TEST_CAPTURE_DIR").expect("provide a fresh test capture directory");
+                (dir.into(), settings.capture_watch())
+            }),
+            ..settings.device_base()
         })
         .unwrap();
         let took = t0.elapsed();
@@ -1011,5 +1267,124 @@ mod tests {
         stop();
         assert!(!started());
         assert!(info().is_none());
+    }
+
+    /// Issue #3's run log facts on a real window: the window SDL gave (driver, fullscreen, screen),
+    /// each swapchain, and the picture sample of what vkx hands to the display. Opens a window and
+    /// uses the GPU, so it runs only in a private compositor and only when asked:
+    /// `NATIV64_VKX_WINDOW_TEST=1` (`NATIV64_VKX_WINDOW_TEST_FULLSCREEN=1` for fullscreen), with
+    /// `WAYLAND_DISPLAY` or `DISPLAY` naming that compositor, never the desktop.
+    #[test]
+    #[ignore = "opens a window and uses the GPU: NATIV64_VKX_WINDOW_TEST=1 in a private compositor"]
+    fn window_present_diagnostics() {
+        if std::env::var_os("NATIV64_VKX_WINDOW_TEST").is_none() {
+            eprintln!("skipped: set NATIV64_VKX_WINDOW_TEST=1");
+            return;
+        }
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fullscreen = std::env::var("NATIV64_VKX_WINDOW_TEST_FULLSCREEN").as_deref() == Ok("1");
+        // vkx's event lines go to descriptor 2 without a run folder: keep them in a file to read.
+        let log = std::env::temp_dir().join(format!("vkx-window-test-{}.log", std::process::id()));
+        let file = std::fs::File::create(&log).unwrap();
+        // SAFETY: plain descriptor duplication; descriptor 2 is restored before the test ends.
+        let saved = unsafe { libc::dup(2) };
+        assert!(saved >= 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), 2) }, 2);
+        crate::memory::start(&crate::memory::Config {
+            title_budget: "stock".into(),
+            trace_vm: false,
+        })
+        .unwrap();
+        let mut pe = vec![0u8; 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        assert!(crate::patches::test_bind(&pe, "stream,memory", crate::patches::Switches::default()) > 0);
+        let settings = crate::settings::from_env(|k| std::env::var(k).ok());
+        start(&Config {
+            window: Window::Visible,
+            width: 1280,
+            height: 720,
+            title: "vkx window test".into(),
+            device_name: settings.device_name.clone(),
+            fullscreen,
+            output: settings.output.clone(),
+            // The full overlay at the top left, where the sample grid's first cell lies.
+            hud: Hud { level: 3, corner: 0, transparency: 10, compile_notice: true },
+            ..Config::default()
+        })
+        .unwrap();
+        unsafe extern "C" {
+            fn vkx_hud_test_present(frames: u32, width: u32, height: u32) -> i32;
+            fn vkx_window_test_hidden(hidden: i32) -> i32;
+        }
+        // 70 shown, 70 hidden, 70 shown: samples at 1 and 61 (shown), 121 (hidden) and 181 (shown
+        // again), each read when its display slot comes round.
+        // SAFETY: vkx is started; each call makes and releases its own image.
+        let presented = unsafe {
+            let mut n = vkx_hud_test_present(70, 1280, 720);
+            assert_eq!(vkx_window_test_hidden(1), 0);
+            n += vkx_hud_test_present(70, 1280, 720);
+            assert_eq!(vkx_window_test_hidden(0), 0);
+            n + vkx_hud_test_present(70, 1280, 720)
+        };
+        stop();
+        // SAFETY: restores the saved descriptor 2.
+        unsafe {
+            libc::dup2(saved, 2);
+            libc::close(saved);
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        let ours: Vec<&str> = text
+            .lines()
+            .filter(|l| ["gfx.window_state", "gpu.swapchain", "gpu.present_picture", "gpu.present_skipped"]
+                .iter()
+                .any(|e| l.contains(e)))
+            .collect();
+        for l in &ours {
+            eprintln!("{l}");
+        }
+        // Every frame presented, hidden or not: no acquire that timed out waiting for an image vkx
+        // itself held (each cost a second and failed its frame before the release wait).
+        assert_eq!(presented, 210, "{text}");
+        assert!(!text.contains("gpu.vulkan_error"), "{text}");
+        let created: Vec<_> = ours.iter().filter(|l| l.contains("what=created")).collect();
+        assert_eq!(created.len(), 1, "one creation line");
+        assert!(created[0].contains(&format!("fullscreen_asked={}", u32::from(fullscreen))), "{}", created[0]);
+        assert!(created[0].contains(" driver=") && created[0].contains(" sdl=3."), "{}", created[0]);
+        if fullscreen {
+            assert!(created[0].contains(" fullscreen=1"), "the compositor granted fullscreen: {}", created[0]);
+        }
+        assert!(
+            ours.iter().any(|l| l.contains("gpu.swapchain") && l.contains(" extent=")),
+            "a swapchain line"
+        );
+        let samples: Vec<_> = ours.iter().filter(|l| l.contains("gpu.present_picture")).collect();
+        assert!(samples.len() >= 4, "picture samples: {samples:?}");
+        // The overlay is drawn over a black picture: some samples lit, most black.
+        assert!(
+            samples.iter().all(|l| l.contains("lit=") && !l.contains("lit=64/64")),
+            "{samples:?}"
+        );
+        // The hidden stretch: its frames were accepted but never presented, and the log says so.
+        let skipped: Vec<_> = ours.iter().filter(|l| l.contains("gpu.present_skipped")).collect();
+        assert!(
+            skipped.iter().any(|l| l.contains("state=start reason=hidden_window")),
+            "{skipped:?}"
+        );
+        assert!(
+            skipped.iter().any(|l| l.contains("state=end reason=hidden_window skipped=70 ")),
+            "{skipped:?}"
+        );
+        assert!(
+            samples.iter().any(|l| l.contains("frame=121 ") && l.contains("skipping=hidden_window")),
+            "the sample taken while hidden says so: {samples:?}"
+        );
+        assert!(
+            samples.iter().any(|l| l.contains("frame=181 ") && l.contains("skipping=none")),
+            "{samples:?}"
+        );
     }
 }

@@ -656,6 +656,7 @@ std::shared_ptr<PipelineEntry> create_lazy_compute(XsDevice* dev, const ComputeP
         }
         if (__builtin_expect(dev->ctx && dev->ctx->frame_capture().config().dispatch_packet, 0) && desc.cs.guest_ptr &&
             desc.cs.size_bytes > 0) {
+            dev->ctx->frame_capture().remember_compute_program(desc.cs.hash_fnv1a, desc.cs.guest_ptr, desc.cs.size_bytes);
             const auto& fc_cfg = dev->ctx->frame_capture().config();
             if ((entry->own_directly_indexed || (key & kRootHeapDirectlyIndexed)) &&
                 (!fc_cfg.has_focus_shader() || fc_cfg.matches_focus_hash(entry->hash) ||
@@ -736,6 +737,11 @@ std::shared_ptr<PipelineEntry> create_lazy_compute(XsDevice* dev, const ComputeP
                     should_bg_prep = false;
             }
         }
+        // The boot drain waits for every queued compute job, even if the title
+        // never dispatches that shader. In lazy mode materialize_compute builds
+        // from the retained bytes on first dispatch. Offline Prepare is separate.
+        if (dev->ctx->config().perf.defer_cold_compute(!entry->deferred_bytecode.empty()))
+            should_bg_prep = false;
         if (should_bg_prep)
             enqueue_compute_prepare(dev, entry);
     });
@@ -896,6 +902,7 @@ BootComputeDrainResult drain_boot_compute_pipelines(void* com_device, uint64_t n
     }
     GplCache& gpl = ensure_gpl_cache(dev);
     const auto t0 = std::chrono::steady_clock::now();
+    DIAG_ALWAYS(gfx_boot_compute_drain, "stage=begin lazy=%d", int(dev->ctx && dev->ctx->config().perf.profile_lazy));
     const PipelineDrainResult dr =
         gpl.scheduler.wait_kind_for(PipelineJobKind::ComputeCompile, std::chrono::milliseconds(no_progress_timeout_ms));
     const uint64_t elapsed_ms =
@@ -1005,8 +1012,9 @@ BootComputeDrainResult drain_boot_compute_pipelines(void* com_device, uint64_t n
             const PipelineSchedulerStats before = gpl.scheduler.stats();
             gpl.scheduler.set_phase(PipelineSchedulerPhase::Play);
             const PipelineSchedulerStats after = gpl.scheduler.stats();
-            DIAG(gfx_boot_compute_drain, "compiled=%zu elapsed_ms=%llu boot_workers=%zu play_workers=%zu", out.compiled,
-                 static_cast<unsigned long long>(out.elapsed_ms), before.boot_budget, after.play_budget);
+            DIAG_ALWAYS(gfx_boot_compute_drain,
+                        "stage=complete compiled=%zu elapsed_ms=%llu boot_workers=%zu play_workers=%zu", out.compiled,
+                        static_cast<unsigned long long>(out.elapsed_ms), before.boot_budget, after.play_budget);
         }
     }
     prebuild_device_utility_pipelines(dev->ctx);

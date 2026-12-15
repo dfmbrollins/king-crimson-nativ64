@@ -192,6 +192,8 @@ fn truthy(v: &str) -> bool {
 pub struct PcControls {
     /// (evdev code, gamepad bit).
     pub buttons: Vec<(u32, u32)>,
+    /// Explicit bindings that take priority over an implicit mouse prompt.
+    pub(super) rebound_mouse: Vec<super::pad::PadControl>,
     pub sprint_mode: Option<SprintMode>,
     pub sprint: Vec<u32>,
     pub interact: Vec<u32>,
@@ -217,6 +219,7 @@ impl PcControls {
     pub fn from_ini(custom: &HashMap<String, String>) -> (PcControls, Vec<String>) {
         let mut notes = Vec::new();
         let sprint_mode = custom.get("sprintmode").and_then(|v| SprintMode::parse(v));
+        let mut rebound_mouse = Vec::new();
         let mut key_for = |names: &[&str], default: &str| -> Vec<u32> {
             for &name in names {
                 let Some(raw) = custom.get(name) else { continue };
@@ -231,6 +234,13 @@ impl PcControls {
                     }
                 }
                 if !codes.is_empty() {
+                    use super::pad::PadControl as C;
+                    match names[0] {
+                        "lt" => rebound_mouse.push(C::LeftTrigger),
+                        "rt" => rebound_mouse.push(C::RightTrigger),
+                        "rs" => rebound_mouse.push(C::RightStick),
+                        _ => (),
+                    }
                     return codes;
                 }
             }
@@ -283,6 +293,7 @@ impl PcControls {
             look_down: key_for(&["lookdown", "look_down"], "K"),
             look_left: key_for(&["lookleft", "look_left"], "J"),
             look_right: key_for(&["lookright", "look_right"], "L"),
+            rebound_mouse,
             sensitivity,
             invert_y: custom.get("invert_y").map(|v| truthy(v)),
             wheel_invert: custom.get("wheel_invert").map(|v| truthy(v)),

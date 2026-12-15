@@ -127,6 +127,14 @@ void NvPerfRangeMeta::note_label(std::string_view label) {
     pix_labels.push_back(std::move(clean));
 }
 
+std::string NvPerfRangeNames::next(uint64_t frame, uint16_t pass) {
+    std::lock_guard lock(mutex_);
+    const uint32_t ordinal = counters_[frame][pass]++;
+    while (counters_.size() > 8)
+        counters_.erase(counters_.begin());
+    return "p" + std::to_string(pass) + "#" + std::to_string(ordinal);
+}
+
 std::string nvperf_range_meta_header() {
     return "# vkx gpu/nvperf/ranges_meta.tsv v2\n"
            "pass\tframe\trange\tqueue\tpix_labels\tdraws\tdispatches\trt_ops\ttop_shaders\tfolded_dispatches\n";
@@ -171,7 +179,7 @@ std::string format_nvperf_range_meta_row(uint64_t pass, uint64_t frame, uint32_t
     }
     char prefix[128];
     std::snprintf(prefix, sizeof prefix, "%llu\t%llu\t%s\t%u\t", static_cast<unsigned long long>(pass),
-                  static_cast<unsigned long long>(frame), range_buf, queue);
+                  static_cast<unsigned long long>(frame), meta.range_name.empty() ? range_buf : meta.range_name.c_str(), queue);
     char counts[64];
     std::snprintf(counts, sizeof counts, "\t%u\t%u\t%u\t", meta.draws, meta.dispatches, meta.rt_ops);
     std::string row;

@@ -365,6 +365,8 @@ void VkDeviceContext::drain_faults_if_quiescent() {
         std::lock_guard<std::mutex> flk(fault_sync_mutex_);
         if (!is_gpu_quiescent_locked())
             return;
+        if (guard_slot_)
+            safe_page_.report_descriptor_guards(false);
         taken = safe_page_.take_faults(&lost);
         drained_since_poll_.store(true, std::memory_order_relaxed);
     }

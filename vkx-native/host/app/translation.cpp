@@ -199,6 +199,7 @@ void build_xlat_input(uint64_t hash, const void* bytes, uint64_t size, const gfx
     in.full_precision_rt_mask = ctx.full_precision_rt_mask;
     // Keep the legacy BDA layout for stock translations. Native heap bindings come from the override ABI.
     in.native_buffer_caps.max_push_data_size = ctx.native_buffer_caps.max_push_data_size;
+    in.caps.no_flat_break_scopes = ctx.no_flat_break_scopes;
     in.quad_sample_mask = ctx.quad_sample_mask;
     in.prune_outputs = ctx.prune_outputs;
     in.live_outputs.bits[0] = ctx.live_outputs.bits[0];
@@ -713,7 +714,13 @@ bool translate_program(uint64_t hash, const void* bytes, uint64_t size, const gf
 
 std::string register_translation_provider(const TranslatorConfig& cfg) {
     g_cfg = cfg;
-    g_overrides = gfx::load_shader_overrides(cfg.shader_override_dir);
+    g_overrides = gfx::load_shader_overrides(cfg.shader_override_dir, false, cfg.custom_compute_only);
+    if (cfg.custom_compute_only) {
+        size_t count = 0;
+        for (const auto& entry : g_overrides.stages)
+            count += !entry.second.builtin;
+        runlog_line(false, "[shader-override] mixed: %zu custom compute stages, translated graphics", count);
+    }
     if (!g_overrides.error.empty())
         runlog_line(true, "[shader-override] refused override pack %s; overrides unscoped", g_overrides.error.c_str());
     g_base_provider_version = provider_version(0);

@@ -111,10 +111,8 @@ pub fn preinit() {
     default_env("NATIV64_WINDOW_TITLE", nativ64_gpu::wsi::DEFAULT_WINDOW_TITLE);
     default_env("NATIV64_WINDOW_ICON", "applications-games");
     logging();
-    // private build only: begin
     #[cfg(feature = "owner-durables")]
     nativ64::xstore::init_durables();
-    // private build only: end
     default_env("LARP_UPSCALER", "off");
     if !SHADER_REPLACE.is_empty() {
         default_env("LARP_SHADER_REPLACE", SHADER_REPLACE);
@@ -162,11 +160,23 @@ pub fn provider(source_pe: &[u8], check_only: bool) -> Provider {
             None => eprintln!("nativ64-larp: title TLS template byte 8: no TLS directory in the image"),
         }
         let check = glue::check_build(patcher);
-        let cheat_digest = if check.is_ok() && hooks::cheats_on() {
+        let cheat_digest = if check.is_ok() && (hooks::cheats_on() || hooks::weather_requested()) {
             patcher.source().and_then(hooks::source_sha256)
         } else { None };
         hooks::install(patcher, check, range_source_matches, cheat_digest, check_only);
     })
+}
+
+/// The larp hook sets the vkx engine takes (it places vkx's own patches instead of the rest):
+/// direct mouse camera, menu and map, DualSense effects and button prompts.
+/// The same build check and source PE check as [`provider`].
+pub fn vkx_provider(source_pe: &[u8]) -> Option<Provider> {
+    if !hooks::vkx_sets_requested() { return None; }
+    let range_source_matches = hooks::range_allocator::matches_source(source_pe);
+    Some(Provider::new(move |patcher| {
+        let check = glue::check_build(patcher);
+        hooks::install_vkx_sets(patcher, check, range_source_matches);
+    }))
 }
 
 /// The import binding hook: the title's imports of its ray-tracing structure builder are bound

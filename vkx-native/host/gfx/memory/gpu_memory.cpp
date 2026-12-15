@@ -2,6 +2,7 @@
 // Observer, resolve/resource, query/diagnostic, and subsystem implementations live in sibling .cpp units.
 
 #include "diag/diag.h"
+#include "gfx/rtx_compat.h"
 #include "gfx/memory/gpu_memory_internal.h"
 #include "gfx/memory/range_c_shadow.h"
 
@@ -679,16 +680,43 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
                 m.bar_cap_explicit = false;
             }
         }
+        {
+            // One line naming the card, its driver and the heaps below, before any requirement check can stop the
+            // run: a player's log then says which driver and whether Resizable BAR was on.
+            VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+            vkGetPhysicalDeviceProperties2(ctx.physical_device, &p2);
+            const uint64_t bar_mib = (m.rebar_type != UINT32_MAX && m.rebar_heap != UINT32_MAX)
+                                         ? m.mem_props.memoryHeaps[m.rebar_heap].size >> 20
+                                         : 0;
+            DIAG(gpu_device,
+                 "name=\"%s\" vendor=%#06x device=%#06x driver=\"%s %s\" api=%u.%u.%u vram_mib=%llu bar_mib=%llu "
+                 "bar_type=%d unified=%d",
+                 props.deviceName, props.vendorID, props.deviceID, drv.driverName, drv.driverInfo,
+                 VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                 VK_API_VERSION_PATCH(props.apiVersion),
+                 static_cast<unsigned long long>(m.mem_props.memoryHeaps[m.device_local_heap].size >> 20),
+                 static_cast<unsigned long long>(bar_mib),
+                 m.rebar_type == UINT32_MAX ? -1 : static_cast<int>(m.rebar_type), m.unified_memory ? 1 : 0);
+        }
         if (!m.unified_memory) {
             const uint64_t rebar_sz = (m.rebar_type != UINT32_MAX && m.rebar_heap != UINT32_MAX)
                                           ? m.mem_props.memoryHeaps[m.rebar_heap].size
                                           : 0;
             const uint64_t dev_sz = m.mem_props.memoryHeaps[m.device_local_heap].size;
+            // Keep the normal mapping whenever BAR capacity is sufficient. The
+            // small-aperture path still needs both placed mapping and FD export.
+            m.small_bar_host = rtx_compat::host_twin(rtx_compat::affected(props.vendorID, props.deviceName),
+                                                     rebar_sz, dev_sz, m.placed_wb_sysmem_type != UINT32_MAX,
+                                                     m.has_placed, m.get_memory_fd != nullptr);
             const std::string req_err =
                 check_discrete_requirements(props.deviceName, m.has_placed_ext, rebar_sz, dev_sz,
-                                            m.get_memory_fd != nullptr, m.get_host_ptr_props != nullptr);
+                                            m.get_memory_fd != nullptr, m.get_host_ptr_props != nullptr, m.small_bar_host);
             if (!req_err.empty())
                 stop("%s", req_err.c_str());
+            if (m.small_bar_host)
+                DIAG_ALWAYS(gpu_device, "type=small_bar_host bar_mib=%llu coherent_type=%u arena=host slot2=host",
+                            static_cast<unsigned long long>(rebar_sz >> 20), m.placed_wb_sysmem_type);
         }
     }
     // Initialize HostHeap (Pool 0 + READBACK committed buffers, in an arena below 2^40 on discrete GPUs).
@@ -752,6 +780,7 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
         const uint32_t fallback_mt =
             (m.placed_wb_sysmem_type != UINT32_MAX) ? m.placed_wb_sysmem_type : m.host_cached_type;
         ah.fallback_mem_type = fallback_mt;
+        ah.host_only = m.small_bar_host;
         ah.fallback_host_coherent = fallback_mt != UINT32_MAX && (m.mem_props.memoryTypes[fallback_mt].propertyFlags &
                                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
         ah.unified_memory = m.unified_memory;

@@ -1,4 +1,6 @@
 #include "gfx/translation_provider.h"
+#include "gfx/d3d12_xs.h"
+#include "gfx/rtx_compat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -76,6 +78,15 @@ bool find_translation(uint64_t program_hash, const void* bytes, uint64_t size, c
     }
     if (!p || !p(program_hash, bytes, size, context, out))
         return false;
+    // Apply after the provider cache returns a private copy and before any
+    // pipeline content hash is calculated. Never mutate the shared translation.
+    if (out.stage == ProgramStage::Compute && !out.native_abi &&
+        rtx_compat::has_vote_fix(program_hash) &&
+        runtime_config().vk.rtx_compat && !runtime_config().vk.diag.shader_is_overridden(program_hash)) {
+        const bool changed = rtx_compat::simplify_vote(program_hash, out.spirv);
+        std::fprintf(stderr, "vkx: RTX compute vote program=%016llx matched=%d\n",
+                     static_cast<unsigned long long>(program_hash), int(changed));
+    }
     remember_program_id(out.program_id, program_hash);
     return true;
 }

@@ -225,6 +225,8 @@ struct DlssEvaluateDesc {
     bool mv_jittered = false;
     bool auto_exposure = true;
     bool enable_sharpening = false;
+    bool infinite_depth = false;
+    float view_space_to_meters = 1.0f;
     CameraMatricesSnapshot camera{}; // Frame-paired render-thread viewport matrices (TLS->current_viewport at dispatch)
 };
 
@@ -277,6 +279,19 @@ struct Recording {
     static constexpr uint8_t kOpVarNativeRq = 1u << 2;
     static constexpr uint8_t kOpVarCompute = 1u << 3;
     std::vector<OpTrace> op_trace;
+    // RTX 30/40 probe (diag.push_history): the push-data bytes each compute dispatch saw, as the translator pushed them
+    // in this command buffer. `defined` has a bit per byte written since the command buffer began or its bound state
+    // was last forgotten; the other bytes are undefined on the card. Read only by the device-loss report.
+    struct PushSnapshot {
+        static constexpr uint32_t kBytes = 192;
+        uint32_t op = 0;
+        uint64_t pso_hash = 0, stage_hash = 0;
+        uint8_t bytes[kBytes] = {};
+        uint8_t defined[kBytes / 8] = {};
+    };
+    static constexpr size_t kMaxPushHistory = 4096;
+    std::vector<PushSnapshot> push_history;
+    uint32_t push_history_dropped = 0;
     // Lightweight deduplicated pipeline entries recorded under GFX_BREADCRUMBS=list (zero GPU markers, reused across
     // resets) so gpu/stall.txt names every shader inside a stalled recording even without per-op tracing.
     static constexpr size_t kMaxListPipelines = 64;
@@ -370,6 +385,7 @@ struct Recording {
     struct DlssEvalOp {
         DlssEvaluateDesc op{};
         DlssSrEvalParams eval_params{};
+        std::shared_ptr<struct FsrContext> fsr;
         Recording* rec = nullptr;
         // Its operation number in `rec`: the submission's evaluation buffer writes it + 1 into `rec`'s breadcrumb
         // after the evaluation (UINT32_MAX: no op trace numbered it).
@@ -725,6 +741,12 @@ struct PresentRequest {
     float dst_rect[4] = {0, 0, 1, 1};
     uint32_t color_space = 0; // D3D12XboxPresentPlaneParams::color_space (0 = SDR, 0xc = HDR10 ST.2084 PQ)
     bool capture_readback = false;
+    // PresentX's second plane, the interface (interface_plane_draw.h): laid over the picture by its alpha, or null.
+    // Its values are sRGB, its colours weighted by its alpha.
+    Image* interface_plane = nullptr;
+    D3D12Rect interface_src_rect{};
+    float interface_dst_rect[4] = {0, 0, 1, 1};
+    uint32_t interface_color_space = 0;
 };
 
 // Live pre-aliasing/pre-UI captures for DLSS 4 Ray Reconstruction & Frame Generation:

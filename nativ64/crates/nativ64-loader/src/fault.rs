@@ -12,6 +12,8 @@ static DLL_END: [AtomicU64; MAX_DLLS] = [const { AtomicU64::new(0) }; MAX_DLLS];
 static DLL_NAME: [[AtomicU8; NAME_LEN]; MAX_DLLS] =
     [const { [const { AtomicU8::new(0) }; NAME_LEN] }; MAX_DLLS];
 const ALT_STACK: usize = 64 * 1024;
+// CPUID.01H:EDX.CLFSH, checked outside the signal handler.
+static CAN_FLUSH: AtomicBool = AtomicBool::new(false);
 /// `NATIV64_NO_SEH=1`: faults are reported, not turned into guest exceptions.
 static NO_SEH: AtomicBool = AtomicBool::new(false);
 
@@ -455,6 +457,17 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_vo
             (*uc).uc_mcontext.gregs[libc::REG_ERR as usize] as u64,
         )
     };
+    // A bad CLWB operand may fault inside our SIGILL handler. Recover only at
+    // the CLFLUSH instruction itself, never at a guest or unrelated host PC.
+    if matches!(sig, libc::SIGSEGV | libc::SIGBUS)
+        && code > 0
+        && rip == flush_line as *const () as u64
+    {
+        unsafe {
+            (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] = flush_failed as *const () as i64;
+        }
+        return;
+    }
     let class = classify(sig, code, err, addr);
     if let Some((status, args, n, back)) = class {
         if dispatchable(rip - back) {
@@ -515,6 +528,10 @@ unsafe fn handle(sig: i32, f: usize, flags: i32) {
 /// Installs the SIGSEGV/SIGILL/SIGBUS/SIGFPE/SIGTRAP reporter for a process whose guest image is at
 /// `[base, base+size)`. Each guest thread must also call [`setup_thread`].
 pub fn install(base: u64, size: usize) {
+    CAN_FLUSH.store(
+        std::arch::x86_64::__cpuid(1).edx & (1 << 19) != 0,
+        Ordering::Relaxed,
+    );
     IMAGE_BASE.store(base, Ordering::Relaxed);
     IMAGE_SIZE.store(size, Ordering::Relaxed);
     NO_SEH.store(
@@ -885,6 +902,62 @@ pub(crate) unsafe fn emulate_sse4a(code: *const u8, xmm: &mut [[u64; 2]; 16]) ->
     Some(len)
 }
 
+// process_vm_readv cannot pin some CPU-accessible mappings, including ReBAR.
+// Let the CPU check access as part of the flush. Keep CLFLUSH first and the
+// stack untouched: on_fault can return false through the same call frame.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn flush_line(_addr: u64) -> bool {
+    core::arch::naked_asm!("clflush [rdi]", "mov eax, 1", "ret");
+}
+
+#[unsafe(naked)]
+unsafe extern "sysv64" fn flush_failed() -> bool {
+    core::arch::naked_asm!("xor eax, eax", "ret");
+}
+
+/// CLWB [rax/rcx/r8/r9] on a host that trapped it. CLFLUSH writes the line back
+/// too, but may evict it. Only coalesce a matching `add reg,64; cmp reg,end; jbe top`
+/// within one readable page. Resume at the last add so the CPU sets flags and branches.
+fn emulate_clwb(regs: &mut Regs, code: &[u8]) -> bool {
+    let (reg, len) = match code {
+        [0x66, 0x0f, 0xae, m @ (0x30 | 0x31), ..] => ((m & 1) as usize, 4),
+        [0x66, 0x41, 0x0f, 0xae, m @ (0x30 | 0x31), ..] => (8 + (m & 1) as usize, 5),
+        _ => return false,
+    };
+    let mut addr = regs.gpr[reg];
+    if !CAN_FLUSH.load(Ordering::Relaxed) {
+        return false;
+    }
+    let last = match code.get(len..len + 9) {
+        Some([rex, 0x83, add, 64, cmp @ .., 0x76, back])
+            if *rex == (0x48 | (reg >> 3) as u8)
+                && *add == (0xc0 | (reg & 7) as u8)
+                && *back == 0u8.wrapping_sub((len + 9) as u8)
+                && regs.eflags & 0x100 == 0 =>
+        // not single-stepping
+        {
+            match decode_cmp(cmp) {
+                Some((a, b)) if a == reg && b != reg => regs.gpr[b].min(addr | 0xfff),
+                _ => addr,
+            }
+        }
+        _ => addr,
+    };
+    loop {
+        // SAFETY: CPUID checked above; install() registered the fault fixup.
+        if !unsafe { flush_line(addr) } {
+            return false;
+        }
+        if last.saturating_sub(addr) < 64 {
+            break;
+        }
+        addr += 64;
+    }
+    regs.gpr[reg] = addr;
+    regs.rip += len as u64;
+    true
+}
+
 /// SIGILL for an instruction the console CPU has and the host lacks: emulates it and resumes.
 /// Async-signal-safe: reads and writes only registers and guest memory.
 unsafe fn emulate_cpu_gap(uc: *mut libc::ucontext_t) -> bool {
@@ -927,7 +1000,17 @@ unsafe fn emulate_cpu_gap(uc: *mut libc::ucontext_t) -> bool {
     }
     // Stay inside the page of the faulting instruction: the neighbouring one may be unmapped.
     let off = rip as usize & 0xfff;
-    if !emulate_clzero(&mut regs, rip as *const u8, off, 0x1000 - off) {
+    let handled = if *code == 0x66 {
+        let mut bytes = [0; 14];
+        let count = peek(rip, &mut bytes[..(0x1000 - off).min(14)]);
+        // A synchronous fault in flush_line must be deliverable on this thread.
+        libc::sigismember(&(*uc).uc_sigmask, libc::SIGSEGV) == 0
+            && libc::sigismember(&(*uc).uc_sigmask, libc::SIGBUS) == 0
+            && emulate_clwb(&mut regs, &bytes[..count])
+    } else {
+        emulate_clzero(&mut regs, code, off, 0x1000 - off)
+    };
+    if !handled {
         return false;
     }
     for (r, i) in regs.gpr.iter().zip(GREG) {
@@ -1145,6 +1228,194 @@ mod tests {
         let mut regs = Regs::default();
         assert!(!run(&[0x0f, 0x01, 0xfd, 0x90], 0, &mut regs));
         assert!(!run(&[0x0f, 0x01], 0, &mut regs));
+    }
+
+    #[test]
+    fn clwb_guest_trap_flushes_the_range_and_resumes_at_the_last_add() {
+        let (_guard, base) = code();
+        let ip = base + 0x1800;
+        let data = base + 0x4000;
+        // Force the SIGILL path even on a CPU that can execute CLWB. Four register
+        // pairs cover the eight loops in the reviewed image, including [r9] at 0x4ecc84a.
+        for (addr, end) in [(9, 0), (8, 9), (1, 0), (0, 1)] {
+            let mut op = vec![0x66];
+            if addr >= 8 {
+                op.push(0x41);
+            }
+            op.extend([0x0f, 0xae, 0x30 | (addr & 7) as u8]);
+            let len = op.len();
+            op.extend([
+                0x48 | (addr >> 3) as u8,
+                0x83,
+                0xc0 | (addr & 7) as u8,
+                64,
+                0x48 | (addr >> 3) as u8 | ((end >> 3) as u8) << 2,
+                0x39,
+                0xc0 | ((end & 7) as u8) << 3 | (addr & 7) as u8,
+                0x76,
+                0u8.wrapping_sub((len + 9) as u8),
+            ]);
+            put(base, ip - base, &op);
+            for (limit, last) in [(31, 0), (64, 64), (191, 128), (4096, 4032)] {
+                let mut uc: libc::ucontext_t = unsafe { std::mem::zeroed() };
+                let g = &mut uc.uc_mcontext.gregs;
+                g[libc::REG_RIP as usize] = ip as i64;
+                g[libc::REG_EFL as usize] = 0x206;
+                g[GREG[addr] as usize] = data as i64;
+                g[GREG[end] as usize] = (data + limit) as i64;
+                let mut expected = *g;
+                expected[libc::REG_RIP as usize] += len as i64;
+                expected[GREG[addr] as usize] += last;
+                assert!(unsafe { emulate_cpu_gap(&mut uc) }, "CLWB [r{addr}]");
+                assert_eq!(uc.uc_mcontext.gregs, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn clwb_rejects_bad_operands_and_does_not_skip_unrelated_code() {
+        let (_guard, _) = code();
+        let mut regs = Regs {
+            rip: 0x1000,
+            ..Regs::default()
+        };
+        let single = [0x66, 0x41, 0x0f, 0xae, 0x31];
+        let before = regs.clone();
+        assert!(!emulate_clwb(&mut regs, &single)); // unreadable [r9]
+        assert_eq!(regs, before);
+        let m = setup();
+        regs.gpr[9] = base(&m);
+        regs.gpr[0] = base(&m) + 128;
+        let before = regs.clone();
+        for bad in [
+            &single[..4],
+            &[0x66, 0x41, 0x0f, 0xae, 0x39], // CLFLUSHOPT
+            &[0x66, 0x41, 0x0f, 0xae, 0xf1], // not a memory operand
+            &[0x66, 0x41, 0x0f, 0xae, 0x34], // SIB, not [r9]
+        ] {
+            assert!(!emulate_clwb(&mut regs, bad));
+            assert_eq!(regs, before);
+        }
+        let mut other = single.to_vec();
+        // The jump targets the add, not CLWB: emulate only one instruction.
+        other.extend([0x49, 0x83, 0xc1, 64, 0x49, 0x39, 0xc1, 0x76, 0xf7]);
+        assert!(emulate_clwb(&mut regs, &other));
+        assert_eq!(
+            regs,
+            Regs {
+                rip: 0x1005,
+                ..before
+            }
+        );
+    }
+
+    #[test]
+    fn clwb_rejects_protected_or_unbacked_pages_without_advancing() {
+        let (_guard, _) = code();
+        // A mapping beyond EOF raises SIGBUS. PROT_NONE on it raises SIGSEGV.
+        unsafe {
+            let fd = libc::memfd_create(c"clwb".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0);
+            let page = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            libc::close(fd);
+            assert_ne!(page, libc::MAP_FAILED);
+            let mut regs = Regs {
+                rip: 0x1000,
+                ..Regs::default()
+            };
+            regs.gpr[1] = page as u64;
+            let before = regs.clone();
+            for prot in [libc::PROT_READ, libc::PROT_NONE] {
+                assert_eq!(libc::mprotect(page, 4096, prot), 0);
+                assert!(!emulate_clwb(&mut regs, &[0x66, 0x0f, 0xae, 0x31]));
+                assert_eq!(regs, before);
+            }
+            assert_eq!(libc::munmap(page, 4096), 0);
+        }
+    }
+
+    #[test]
+    fn clwb_accepts_cpu_accessible_pages_that_peek_cannot_read() {
+        let (_guard, base) = code();
+        // Like a placed GPU buffer, a secretmem page allows CPU access but cannot
+        // be pinned by process_vm_readv. No GPU or actual secret is involved.
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_secret, 0) as i32 };
+        if fd < 0 {
+            eprintln!(
+                "memfd_secret unavailable: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let page = unsafe {
+            assert_eq!(libc::ftruncate(fd, 4096), 0);
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            libc::close(fd);
+            p
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        let addr = page as u64 + 0xb80;
+        unsafe { (addr as *mut u8).write_volatile(42) };
+        assert_eq!(peek(addr, &mut [0]), 0);
+        // CLWB [rcx]; add rcx,64; cmp rcx,rax; jbe top. Stop at the page boundary.
+        put(
+            base,
+            0x1800,
+            &[
+                0x66, 0x0f, 0xae, 0x31, 0x48, 0x83, 0xc1, 0x40, 0x48, 0x39, 0xc1, 0x76, 0xf3,
+            ],
+        );
+        let mut uc: libc::ucontext_t = unsafe { std::mem::zeroed() };
+        let g = &mut uc.uc_mcontext.gregs;
+        g[libc::REG_RIP as usize] = (base + 0x1800) as i64;
+        g[libc::REG_RCX as usize] = addr as i64;
+        g[libc::REG_RAX as usize] = (addr + 0x2fcf) as i64;
+        g[libc::REG_EFL as usize] = 0x210202;
+        let mut expected = *g;
+        expected[libc::REG_RIP as usize] += 4;
+        expected[libc::REG_RCX as usize] = page as i64 + 0xfc0;
+        let handled = unsafe { emulate_cpu_gap(&mut uc) };
+        assert_eq!(unsafe { (addr as *const u8).read_volatile() }, 42);
+        assert_eq!(unsafe { libc::munmap(page, 4096) }, 0);
+        assert!(handled);
+        assert_eq!(uc.uc_mcontext.gregs, expected);
+    }
+
+    #[test]
+    fn clwb_loop_runs_natively_or_through_sigill() {
+        let (_guard, base) = code();
+        // SysV arguments: start, inclusive end. Return the first address past end.
+        put(
+            base,
+            0x1900,
+            &[
+                0x49, 0x89, 0xf9, // mov r9,rdi
+                0x66, 0x41, 0x0f, 0xae, 0x31, // clwb [r9]
+                0x49, 0x83, 0xc1, 64, // add r9,64
+                0x49, 0x39, 0xf1, // cmp r9,rsi
+                0x76, 0xf2, // jbe clwb
+                0x4c, 0x89, 0xc8, 0xc3, // mov rax,r9; ret
+            ],
+        );
+        let run: extern "C" fn(usize, usize) -> usize =
+            unsafe { std::mem::transmute(base + 0x1900) };
+        let data = base + 0x4000;
+        assert_eq!(run(data, data + 31), data + 64);
+        assert_eq!(run(data, data + 4096), data + 4160);
     }
 
     #[test]

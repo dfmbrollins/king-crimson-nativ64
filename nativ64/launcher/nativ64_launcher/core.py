@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import compose as comp
-from . import paths as paths_mod, shader_cache
+from . import dependencies, paths as paths_mod, shader_cache
 from .history import Cache
 from .prepare import PrepareError, PrepareRecord, Preparer
 from .runs import RunError, RunRecord, Runner
@@ -21,9 +21,24 @@ from .settings import ENGINE_LABELS, ENGINES, Presets, Store, Table, load_table,
 
 LARP_BUILD = ("./build.sh")
 LARP_LABEL = "Direct3D 12 over vkd3d-proton, larp base"
-VKX_LABEL = "vkx (experimental): the shared port's Vulkan renderer"
-NEEDS_NVIDIA = "needs an NVIDIA graphics card"
+VKX_LABEL = "vkx: the shared port's Vulkan renderer"
+NEEDS_GPU = "needs an AMD or NVIDIA graphics card"
 NO_VKX_RUNNER = "the runner was built without vkx"
+
+
+def native_provider_dirs(binary: Path) -> dict[str, str]:
+    """Only a trusted install beside the launcher runner, never the game or current directory."""
+    if not binary.is_absolute() or binary.is_symlink():
+        return {}
+    lib = binary.parent / "lib"
+    if lib.is_symlink():
+        return {}
+    result = {}
+    for key, name in (("NATIV64_VKX_D4R_DIR", "d4r"), ("NATIV64_VKX_RADEON_FG_DIR", "radeon-fg")):
+        folder = lib / name
+        if key not in os.environ and not folder.is_symlink() and (folder / "SHA256SUMS").is_file():
+            result[key] = str(folder)
+    return result
 
 
 def runner_answer(binary: Path) -> tuple[int, str, str]:
@@ -31,10 +46,13 @@ def runner_answer(binary: Path) -> tuple[int, str, str]:
     if not (binary.is_file() and os.access(binary, os.X_OK)):
         return -1, "", f"the runner is not built ({binary})"
     try:
-        r = subprocess.run([binary, "--check", "--engines"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=10)
+        r = subprocess.run([binary, "--check", "--engines"], env={**os.environ, **native_provider_dirs(binary)},
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, errors="replace", timeout=10)
     except (OSError, subprocess.TimeoutExpired) as e:
         return -1, "", f"the runner did not answer ({e})"
+    if r.returncode and dependencies.detect(r.stderr):
+        return r.returncode, r.stderr, "the runner could not load its runtime libraries"
     return r.returncode, r.stdout, ""
 
 
@@ -210,13 +228,17 @@ class Core:
                  table: Table | None = None, preparer: Preparer | None = None):
         self.paths = paths or paths_mod.load()
         self.table = table or load_table()
-        if table is None and (vendor := self.paths.detected.sole_vendor()):
+        configured = [v for v, label in CARD_LABELS.items() if self.paths.cards.get(v, label) != label]
+        vendor = self.paths.detected.sole_vendor()
+        if not self.paths.detected.devices and len(configured) == 1:
+            vendor = configured[0]
+        self.has_gpu = bool(self.paths.detected.devices or configured)
+        if table is None and vendor:
             self.table.by_id(comp.CARD_ID).default = vendor
-        self.store = Store(self.table, self.paths.victory_settings, self.paths.own_settings)
-        # private build only: begin
+        self.store = Store(self.table, self.paths.victory_settings, self.paths.own_settings,
+                           default_engine="vkx" if self.has_gpu else "larp")
         from .owner_addons import visible_table
         self.table = self.store.table = visible_table(self.table, self.paths)
-        # private build only: end
         # Each engine has its own profile list (once: a backup of today's files first).
         self.engine_backup = separate_engine_profiles(self.paths.config)
         self._presets: dict[str, Presets] = {}
@@ -240,6 +262,35 @@ class Core:
         """What the runner the launcher starts can run."""
         return engines_of(self.runner_answer())
 
+    def interpolators(self, provider: str, card: str, gpu: str | None = None) -> set[str]:
+        code, output, _ = self.runner_answer()
+        lines = output.splitlines() if code == 0 else []
+        enabled = {"off"}
+        fsr = provider in {"fsr", "fsr4", "2", "xess", "d4r"}
+        if fsr:
+            enabled.add("on")
+            if card == "amd" and "vkx radeon-fg: files" in lines:
+                enabled.add("radeon")
+            if "vkx amd-fg: available" in lines:
+                enabled.add("amd")
+        if (fsr or provider in {"dlss", "1"}) and "vkx xefg: available" in lines:
+            enabled.add("xefg")
+        if (fsr or provider in {"dlss", "1"}) and "vkx anr: available" in lines:
+            model = self.paths.card_name(card) if gpu is None else gpu
+            if card == "amd" or comp.geforce_series(model) in (30, 40, 50):
+                enabled.update(comp.ANR_MODES)
+        return enabled
+
+    def external_upscalers(self, card: str) -> set[str]:
+        code, output, _ = self.runner_answer()
+        lines = output.splitlines() if code == 0 else []
+        providers = set()
+        if "vkx xess: available" in lines:
+            providers.add("xess")
+        if card == "amd" and "vkx d4r: files" in lines:
+            providers.add("d4r")
+        return providers
+
     def vkx_dlssnr(self) -> tuple[str | None, str]:
         """DLSS 5's file as the runner finds it with none set ([`dlssnr_of`])."""
         return dlssnr_of(self.runner_answer())
@@ -254,17 +305,12 @@ class Core:
         return (f"DLSS neural rendering is on, but no nvngx_dlssnr.dll is in {paths_mod.mask_user(looked)}. "
                 "Put the file there or type its path in Neural rendering file.")
 
-    def nvidia_present(self) -> bool:
-        """An NVIDIA card: found by the card detection, or named in config.toml (card_nvidia)."""
-        found = any(d.vendor == "nvidia" for d in self.paths.detected.devices)
-        return found or self.paths.cards.get("nvidia", CARD_LABELS["nvidia"]) != CARD_LABELS["nvidia"]
-
     def engine_available(self, engine: str) -> tuple[bool, str]:
         """Whether the engine can run here, and why not."""
         if engine != "vkx":
             return True, ""
-        if not self.nvidia_present():
-            return False, NEEDS_NVIDIA
+        if not self.has_gpu:
+            return False, NEEDS_GPU
         engines, why = self.runner_engines()
         return ("vkx" in engines), why
 
@@ -320,12 +366,71 @@ class Core:
         """The profile list of the engine in use."""
         return self.presets_for(self.engine)
 
+    def visible_presets(self, card: str) -> list[str]:
+        """Check resolved built-ins against the card and the installed runner.
+
+        Load clears Extra, so use the selected card's configured name here. Keep
+        user presets editable even when a runtime is temporarily unavailable.
+        """
+        presets = self.presets
+        names = presets.names(card=card, automatic=self.table.by_id("card").default)
+        if self.engine != "vkx":
+            return names
+        user = presets.user()
+        model = self.paths.card_name(card)
+        series = comp.geforce_series(model)
+        providers = self.external_upscalers(card)
+        visible = []
+        for name in names:
+            if name not in user:
+                profile = presets.profiles()[name]
+                if profile.rtx_series and series not in profile.rtx_series:
+                    continue
+                options = presets.profile(name, user)["values"]
+                sr = options.get("LARP_UPSCALER", "off")
+                if sr in ("xess", "d4r") and sr not in providers:
+                    continue
+                if options.get("NATIV64_VKX_MOTION_FG", "off") not in self.interpolators(sr, card):
+                    continue
+                if options.get("NATIV64_VKX_DLSS_FG", "off") not in comp.dlss_fg_modes(model):
+                    continue
+            visible.append(name)
+        return visible
+
     def load_preset(self, name: str) -> None:
         self.store.apply_snapshot(self.presets.get(name), profile=name, engine=self.engine)
 
     def compose(self, run_dir: str = comp.RUN_DIR) -> comp.Composed:
         c = comp.compose(self.paths, self.table, self.store.values(),
                          self.store.extra(), run_dir, self.engine)
+        provider = c.set.get("LARP_UPSCALER")
+        if provider in {"xess", "d4r"} and c.source.get("LARP_UPSCALER") != "extra" and (
+                c.engine != "vkx" or provider not in self.external_upscalers(c.card)):
+            c.set["LARP_UPSCALER"] = "off"
+            c.notes.append(f"{provider} unavailable with this engine or card. Using the game's upscaler.")
+        if c.engine == "vkx":
+            provider = c.environ(os.environ).get("LARP_UPSCALER", "off")
+            if c.card == "amd":
+                for key, directory in native_provider_dirs(self.paths.larp_binary).items():
+                    if key not in c.unset and key not in c.set:
+                        c.set[key] = directory
+                        c.source[key] = "engine"
+            fg = c.set.get("NATIV64_VKX_MOTION_FG", "off")
+            if fg not in self.interpolators(provider, c.card, c.set.get("NATIV64_GPU")) and c.source.get("NATIV64_VKX_MOTION_FG") != "extra":
+                c.set["NATIV64_VKX_MOTION_FG"] = "off"
+                c.notes.append("Selected interpolation is unavailable with this upscaler or runner.")
+            elif fg == "radeon":
+                directory = c.environ(os.environ).get("NATIV64_VKX_RADEON_FG_DIR", "")
+                if c.card != "amd" or not Path(directory).is_absolute():
+                    c.set["NATIV64_VKX_MOTION_FG"] = "off"
+                    c.notes.append("Radeon DLSS-G needs an AMD card and a configured runtime.")
+            elif fg in {"xefg", *comp.ANR_MODES} and provider in {"dlss", "1"}:
+                c.set["NATIV64_VKX_DLSS_FG"] = "off"
+        if c.engine == "larp" and c.source.get("LARP_RESOLUTION") != "extra":
+            choice = self.table.by_id("LARP_RESOLUTION").choice_for(c.set.get("LARP_RESOLUTION", ""))
+            if choice and "(3:2)" in choice.label:
+                c.set.pop("LARP_RESOLUTION", None)
+                c.unset.append("LARP_RESOLUTION")
         c.notes += c.warnings
         if note := self.engine_note():
             c.notes.append(note)
@@ -391,6 +496,17 @@ class Core:
                 return c
             if not found:
                 found.append(larp_binary(self.paths, c))
+            if c.engine == "vkx" and c.card == "amd" and c.set.get("NATIV64_VKX_MOTION_FG") == "radeon":
+                # Explicit layer for Play only. Do not load it during Prepare,
+                # dependency checks, controller detection, or other engines.
+                directory = c.environ(os.environ).get("NATIV64_VKX_RADEON_FG_DIR", "")
+                if Path(directory).is_absolute():
+                    root = Path(directory).resolve()
+                    for key, folder in (("VK_ADD_LAYER_PATH", "nvxrt"), ("NVXRT_CACHE", "cache")):
+                        c.set[key] = str(root / folder)
+                        c.source[key] = "engine"
+                        if key in c.unset:
+                            c.unset.remove(key)
             use_larp(c, *found[0])
             c.header += [f"warning: {w}" for w in c.warnings]
             return c
@@ -456,13 +572,13 @@ class Core:
         if c.errors:
             raise PrepareError("; ".join(c.errors))
         protected = (self.paths.saves, self.save_root(c), self.paths.vkd3d, self.paths.config)
+        if c.engine == "vkx":
+            return shader_cache.inspect_vkx(self.paths, self.vkx_pipeline_cache(), protected, confirmed)
         return shader_cache.inspect(self.paths, c.environ(os.environ), protected, confirmed)
 
     def prepare(self, *, clear=None) -> PrepareRecord:
         """`nativ64-run --prepare` with the environment of the next run."""
         c = self.compose()
-        if c.engine == "vkx" and clear is not None:
-            raise PrepareError("Clearing the shader cache is larp's: under vkx, delete its pipeline cache folder.")
         if self.preparer.command is None:
             try:
                 larp_binary(self.paths, c)

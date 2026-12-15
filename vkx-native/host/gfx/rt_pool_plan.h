@@ -109,23 +109,140 @@ struct RtPlanPhaseRange {
 // (`first_phase < entry_phase && last_phase >= entry_phase`) retains its last full-frame contents
 // across repeated executions of the sub-schedule and therefore cannot share memory with any target
 // whose declared lifetime overlaps `active_ranges`.
+//
+// With `carried_keep_contents`, a carried target keeps its bytes across every frame, not only the repeated
+// sub-schedule ones, and shares memory with no other item. The title draws into such a target only where its content
+// changed: the title's 3840x2160 interface target [0x85..0xbf] is blended into at 0xbb on frames where a faded-out HUD
+// element is not drawn again, and so it read the [1..2] compute targets that shared its first bytes (the Radeon
+// bottom-centre tile, run WZuvcR). Lifetimes in phases describe one frame; they cannot say this.
 struct RtPlanSubSchedule {
     uint32_t entry_phase = 0;
     std::span<const RtPlanPhaseRange> active_ranges{};
+    bool carried_keep_contents = false;
+};
+
+// the title's secondary UI/pause/loading schedule (verified via CRenderPhaseMgr_SetScenePhasesEnabled 0x1427e5980,
+// CRenderer_CreateRenderPhases 0x141d87ef0, CHud_ExecuteDrawList 0x140fdaae0, PostFX_Draw 0x1417bd7f0 and
+// CRenderer_DrawSessionLoading 0x144fd1b20). When scene phases (+0x760 == 1) are suspended, non-scene phases keep
+// executing repeatedly:
+//   [0x13..0x14] CRenderPhaseDlHash085DBB73_Draw (0x140986af0)
+//   [0x20..0x21] CRenderPhaseComputeTasks_Draw (0x140c02540)
+//   [0x22..0x23] CRenderPhaseDlHash3FD11B34_Draw (0x1409ad250)
+//   [0x87..max]  PostFX_Draw (0x1417bd7f0 via CHud/SessionLoading) + CHud + FinalDisplay
+// Targets carried from scene phases into PostFX (first < 0x87 && last >= 0x87: gbuf0/1/2/optional and the interface
+// target) keep their contents across repeated pause frames, and the interface target across ordinary frames too.
+inline constexpr RtPlanPhaseRange kTitleViPauseActiveRanges[] = {
+    {0x13u, 0x14u},
+    {0x20u, 0x23u},
+    {0x87u, UINT32_MAX},
+};
+inline constexpr RtPlanSubSchedule kTitleViSubSchedules[] = {
+    {0x87u, kTitleViPauseActiveRanges, /*carried_keep_contents=*/true},
 };
 
 // Describes an async-compute overlap window where work executing in `[async_first, async_last]` on a compute
 // queue is intended to overlap graphics work on the universal queue through `overlap_last`. Any target live
-// during `[async_first, async_last]` must not share memory with any target active during `[async_first, overlap_last]`,
+// during `[async_first, async_last]` must not share memory with any target active during `[overlap_first, overlap_last]`,
 // preventing artificial planner-induced cross-queue memory aliasing between async compute and concurrent graphics.
 struct RtPlanAsyncOverlapWindow {
     uint32_t async_first = 0;
     uint32_t async_last = 0;
     uint32_t overlap_last = 0;
-    // DIAGNOSTIC (perf-frametime): first universal-queue phase the async work can overlap when the game releases it
-    // earlier than its pass ID (UINT32_MAX: async_first, the original forward-only window).
+    // UINT32_MAX means the old forward-only window. Never narrow that window. (perf-frametime: the backward windows
+    // GFX_RT_POOL_BACKWARD_WINDOWS adds set it to the first universal-queue phase the async work can overlap.)
     uint32_t overlap_first = UINT32_MAX;
 };
+
+// The diagnosis switch VkBackendConfig::diag.rt_pool_no_alias: every input loses its lifetime, so plan_rt_pool places
+// each one alone (a dedicated placement) and no two share bytes.
+inline void rt_plan_no_sharing(std::span<RtPlanInput> inputs) noexcept {
+    for (RtPlanInput& in : inputs)
+        in.has_lifetime = false;
+}
+
+// A part of the pool for the switch above, to bisect which item's sharing does harm (VkxStartConfig::rt_pool_isolate):
+// bits 0..3 the kind, 4..15 `lo`, 16..27 `hi` (both inclusive), 28..31 the tag 0xA. A word without the tag selects the
+// whole pool, as before the filter existed.
+enum class RtPlanIsolateKind : uint8_t { All = 0, Index = 1, Phase = 2, Buffers = 3, Images = 4 };
+struct RtPlanIsolate {
+    RtPlanIsolateKind kind = RtPlanIsolateKind::All;
+    uint32_t lo = 0, hi = 0;
+    static constexpr uint32_t kTag = 0xAu;
+    static constexpr RtPlanIsolate decode(uint32_t word) noexcept {
+        if ((word >> 28) != kTag || (word & 0xfu) > 4u)
+            return {};
+        return {RtPlanIsolateKind(word & 0xfu), (word >> 4) & 0xfffu, (word >> 16) & 0xfffu};
+    }
+    static constexpr uint32_t encode(RtPlanIsolateKind kind, uint32_t lo, uint32_t hi) noexcept {
+        return kTag << 28 | (hi & 0xfffu) << 16 | (lo & 0xfffu) << 4 | uint32_t(kind);
+    }
+    // Index: the item's position in the plan (registration order, as the isolate log numbers it). Phase: items whose
+    // declared lifetime meets [lo..hi] (an item without one has no shared bytes anyway).
+    constexpr bool selects(size_t index, const RtPlanInput& in) const noexcept {
+        switch (kind) {
+        case RtPlanIsolateKind::All: return true;
+        case RtPlanIsolateKind::Index: return index >= lo && index <= hi;
+        case RtPlanIsolateKind::Phase: return in.has_lifetime && in.first_phase <= hi && lo <= in.last_phase;
+        case RtPlanIsolateKind::Buffers: return in.is_buffer;
+        case RtPlanIsolateKind::Images: return !in.is_buffer;
+        }
+        return false;
+    }
+};
+
+// The switch for the selected items only: they lose their lifetimes. Returns how many it selected.
+inline size_t rt_plan_no_sharing(std::span<RtPlanInput> inputs, const RtPlanIsolate& filter) noexcept {
+    size_t n = 0;
+    for (size_t i = 0; i < inputs.size(); ++i)
+        if (filter.selects(i, inputs[i])) {
+            inputs[i].has_lifetime = false;
+            ++n;
+        }
+    return n;
+}
+
+// A run of plan items (registration order) that keep their own memory, applied only when the anchors find the
+// same items there: each anchor names an image's index and its declared phases, which do not depend on the
+// render size. the title 1.0.2.1's pool 0: the Radeon bottom-centre tile needs two pairs broken, one with a member
+// among the PostFX/HUD downsample levels at 166..195 and one among the scene targets at 200..206 (bisect runs
+// HLnAuy, apRhJ8 and ga2bT0 removed it; 0..165, 166..189, 190..200 and 200..207 did not). The harmful reads go
+// through descriptor-heap indices the pool checker cannot see. Cost: at most the run's bytes (282 MiB at 4K).
+// Applied on AMD devices only (rt_registry.cpp): the pairs follow the card's memory sizes.
+struct RtPlanAnchor {
+    uint32_t index, first_phase, last_phase;
+};
+struct RtPlanKeepApart {
+    uint32_t lo, hi;
+    std::span<const RtPlanAnchor> anchors;
+};
+inline constexpr RtPlanAnchor kTitleViTileAnchors[] = {
+    {166, 184, 184}, // #1913 1920x1080 at 4K
+    {187, 152, 164}, // #1845 3840x2160 at 4K
+    {200, 40, 86},   // #1532 2560x1440 at 4K
+    {204, 68, 69},   // #1617 1024x1024
+    {206, 70, 70},   // #1645 80x45 at 4K
+};
+inline constexpr RtPlanKeepApart kTitleViKeepApart{166, 207, kTitleViTileAnchors};
+
+// Whether `inputs` holds the run's anchors; if so its items lose their lifetimes (share nothing). Returns the
+// number of items taken, or 0 with `why` set when an anchor does not match.
+inline size_t rt_plan_keep_apart(std::span<RtPlanInput> inputs, const RtPlanKeepApart& run,
+                                 const char** why = nullptr) noexcept {
+    for (const RtPlanAnchor& a : run.anchors) {
+        if (a.index >= inputs.size() || inputs[a.index].is_buffer || !inputs[a.index].has_lifetime ||
+            inputs[a.index].first_phase != a.first_phase || inputs[a.index].last_phase != a.last_phase) {
+            if (why)
+                *why = a.index >= inputs.size() ? "fewer items" : "an anchor's phases differ";
+            return 0;
+        }
+    }
+    size_t n = 0;
+    for (size_t i = run.lo; i <= run.hi && i < inputs.size(); ++i) {
+        inputs[i].has_lifetime = false;
+        ++n;
+    }
+    return n;
+}
 
 // Plans non-sparse aliased placement for all committed targets in one pool commit.
 // `device_local_type_mask` restricts memory-type group merging so a group never loses all

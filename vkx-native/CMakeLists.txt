@@ -155,6 +155,7 @@ set(VKX_GLSL
     "denormal_probe.comp|denormal_probe_comp.inc|"
     "dlss_rr_unpack.comp|dlss_rr_unpack_comp.inc|"
     "dlss_rr_reactive.comp|dlss_rr_reactive_comp.inc|"
+    "motion_fg.comp|motion_fg_comp.inc|"
     "dlss_color_sanitize.comp|dlss_color_sanitize_comp.inc|"
     "dlss_hdr_hudless.comp|dlss_hdr_hudless_comp.inc|"
     "dlss_nr_hdr_encode.comp|dlss_nr_hdr_encode_comp.inc|"
@@ -178,6 +179,8 @@ set(VKX_GLSL
     "im_depth_downsample.frag|im_depth_downsample_m3_frag.inc|-DMODE=3"
     "perf_hud.vert|perf_hud_vert.inc|"
     "perf_hud.frag|perf_hud_frag.inc|"
+    "interface_plane.vert|interface_plane_vert.inc|"
+    "interface_plane.frag|interface_plane_frag.inc|"
     "rt_patch_instances.comp|rt_patch_instances_comp.inc|"
     "rt_patch_instances.comp|rt_patch_instances_check_comp.inc|-DRT_CHECK_INVARIANTS"
     "rt_unpack_rage.comp|rt_unpack_rage_comp.inc|"
@@ -204,12 +207,18 @@ endforeach()
 add_custom_target(vkx_glsl DEPENDS ${VKX_GLSL_OUT})
 
 file(GLOB VKX_GFX_SOURCES CONFIGURE_DEPENDS ${G}/*.cpp ${G}/textures/*.cpp)
-# GPU counters (vk_nvperf_sdk.cpp) need the Nsight Perf SDK's headers: -DVKX_NVPERF_SDK_DIR=<extracted SDK> (NvPerf/include
-# and Samples/NvPerfUtility/include). The host library is dlopened at run time from VKX_NVPERF_LIB_DIR (GFX_NVPERF_DIR).
-set(VKX_NVPERF_SDK_DIR "" CACHE PATH "Nsight Perf SDK root (enables GFX_NVPERF counters)")
-set(VKX_NVPERF_LIB_DIR "" CACHE PATH "directory holding libnvperf_grfx_host.so (default for GFX_NVPERF_DIR)")
-if(NOT VKX_NVPERF_SDK_DIR)
-    list(REMOVE_ITEM VKX_GFX_SOURCES ${G}/vk_nvperf_sdk.cpp) # needs the Nsight Perf SDK
+set(VKX_NVPERF_SDK_DIR "" CACHE PATH "Optional Nsight Perf SDK root (developer builds only)")
+set(VKX_NVPERF_LIB_DIR "" CACHE PATH "Directory containing libnvperf_grfx_host.so")
+if(VKX_NVPERF_SDK_DIR OR VKX_NVPERF_LIB_DIR)
+    find_path(VKX_NVPERF_API nvperf_host_impl.h PATHS "${VKX_NVPERF_SDK_DIR}" PATH_SUFFIXES include API/include
+              NO_DEFAULT_PATH NO_CACHE REQUIRED)
+    find_path(VKX_NVPERF_UTIL NvPerfRangeProfilerVulkan.h PATHS "${VKX_NVPERF_SDK_DIR}"
+              PATH_SUFFIXES include Utilities/include NvPerfUtility/include NO_DEFAULT_PATH NO_CACHE REQUIRED)
+    if(NOT IS_ABSOLUTE "${VKX_NVPERF_LIB_DIR}" OR NOT EXISTS "${VKX_NVPERF_LIB_DIR}/libnvperf_grfx_host.so")
+        message(FATAL_ERROR "Set VKX_NVPERF_LIB_DIR to the SDK's Linux host library directory")
+    endif()
+else()
+    list(REMOVE_ITEM VKX_GFX_SOURCES ${G}/vk_nvperf_sdk.cpp)
 endif()
 add_library(vkx_gfx OBJECT ${VKX_GFX_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_gfx.cpp
     ${H}/app/shipped.cpp ${H}/app/shipped_fill.cpp
@@ -223,14 +232,12 @@ target_include_directories(vkx_gfx PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/glsl ${CM
                                            ${G}/translator/include ${CMAKE_CURRENT_SOURCE_DIR}/abi
                                            ${CMAKE_CURRENT_SOURCE_DIR}/abi/include ${CMAKE_CURRENT_SOURCE_DIR}/shim/app
                                            ${H}/app)
+target_compile_definitions(vkx_gfx PRIVATE HOST_GFX_NGX_PLATFORM="Linux_x86_64")
 if(VKX_NVPERF_SDK_DIR)
-    target_compile_definitions(vkx_gfx PRIVATE HOST_GFX_NGX_PLATFORM="Linux_x86_64" HOST_GFX_HAVE_NVPERF=1
-                                               HOST_GFX_NVPERF_DEFAULT_DIR="${VKX_NVPERF_LIB_DIR}")
-    target_include_directories(vkx_gfx SYSTEM PRIVATE ${VKX_NVPERF_SDK_DIR}/NvPerf/include
-                               ${VKX_NVPERF_SDK_DIR}/NvPerf/include/linux-desktop-x64
-                               ${VKX_NVPERF_SDK_DIR}/Samples/NvPerfUtility/include)
+    target_include_directories(vkx_gfx SYSTEM PRIVATE ${VKX_NVPERF_API} ${VKX_NVPERF_UTIL})
+    target_compile_definitions(vkx_gfx PRIVATE HOST_GFX_HAVE_NVPERF=1 HOST_GFX_NVPERF_DEFAULT_DIR="${VKX_NVPERF_LIB_DIR}")
 else()
-    target_compile_definitions(vkx_gfx PRIVATE HOST_GFX_NGX_PLATFORM="Linux_x86_64" HOST_GFX_HAVE_NVPERF=0)
+    target_compile_definitions(vkx_gfx PRIVATE HOST_GFX_HAVE_NVPERF=0)
 endif()
 target_link_libraries(vkx_gfx PUBLIC Vulkan::Headers PkgConfig::SDL3 PkgConfig::LIBZSTD)
 if(VKX_DLSS_SDK_DIR)
@@ -246,6 +253,34 @@ add_library(vkx STATIC ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_abi.cpp
     $<TARGET_OBJECTS:vkx_os> $<TARGET_OBJECTS:vkx_core> $<TARGET_OBJECTS:vkx_translator> $<TARGET_OBJECTS:vkx_xlat_offline>
     $<TARGET_OBJECTS:vkx_app> $<TARGET_OBJECTS:vkx_hooks>
     $<TARGET_OBJECTS:vkx_gfx_memory> $<TARGET_OBJECTS:vkx_gfx_desc> $<TARGET_OBJECTS:vkx_gfx>)
+# Built by sdk/fg/build.py. Keep FG's copy of the SDK private to its
+# relocatable object: its dynamic views must not use the SR registration code.
+set(VKX_AMD_FG_SDK "" CACHE PATH "Optional GPUOpen SDK 2.4 Kits/FidelityFX directory")
+set(VKX_FSR_COMPAT "${CMAKE_CURRENT_SOURCE_DIR}/../larp-native/crates/larp-gpu/fsr-vk" CACHE PATH "SR portability headers")
+if(VKX_AMD_FG_SDK)
+    find_program(VKX_FG_DXC dxc REQUIRED)
+    find_program(VKX_FG_SPIRV_VAL spirv-val REQUIRED)
+    set(fg_dir "${CMAKE_CURRENT_BINARY_DIR}/amd-fg")
+    set(fg_obj "${fg_dir}/vkx_amd_fg.o")
+    file(GLOB_RECURSE fg_inputs CONFIGURE_DEPENDS
+        "${VKX_AMD_FG_SDK}/framegeneration/fsr3/internal/*" "${VKX_AMD_FG_SDK}/framegeneration/fsr3/include/*"
+        "${VKX_AMD_FG_SDK}/backend/vk/ffx_vk.*" "${VKX_AMD_FG_SDK}/api/internal/*" "${VKX_AMD_FG_SDK}/api/include/*")
+    add_custom_command(OUTPUT "${fg_obj}" "${fg_dir}/motion"
+        COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/sdk/fg/build.py
+                "${VKX_AMD_FG_SDK}" "${VKX_FSR_COMPAT}" "${fg_dir}" --dxc "${VKX_FG_DXC}"
+        DEPENDS ${fg_inputs} sdk/fg/build.py sdk/fg/sdk.cpp tools/fg_shaders.py tests/fidelityfx/motion.cpp
+                ${G}/amd_fg.cpp ${G}/amd_fg.h ${G}/ngx_dlss.h "${VKX_FSR_COMPAT}/sdk.patch"
+                "${VKX_FSR_COMPAT}/frame_bindings.inl" "${VKX_FSR_COMPAT}/recording.h" "${VKX_FSR_COMPAT}/host.h"
+                "${VKX_FG_DXC}" "${VKX_FG_SPIRV_VAL}" VERBATIM)
+    set_source_files_properties("${fg_obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    target_sources(vkx PRIVATE "${fg_obj}")
+    set_source_files_properties(${G}/amd_fg.cpp PROPERTIES COMPILE_DEFINITIONS VKX_HAVE_AMD_FG=1)
+    target_compile_definitions(vkx PRIVATE VKX_HAVE_AMD_FG=1)
+endif()
+# Test-only archive member, only pulled by the opt-in renderer tests.
+set_source_files_properties(tests/fidelityfx/motion.cpp PROPERTIES COMPILE_DEFINITIONS VKX_TEST_XEFG=1)
+target_sources(vkx_gfx PRIVATE tests/fidelityfx/motion.cpp)
+target_sources(vkx_gfx PRIVATE tests/xess_dispatch.cpp)
 target_include_directories(vkx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/abi/include)
 target_compile_definitions(vkx PRIVATE VKX_SOURCE_REVISION="${VKX_SOURCE_REVISION}" VKX_NGX_NOTE="${VKX_NGX_NOTE}")
 target_link_libraries(vkx PUBLIC Vulkan::Vulkan PkgConfig::SDL3 PkgConfig::LIBZSTD PkgConfig::LIBURING ZLIB::ZLIB
@@ -280,12 +315,71 @@ if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_hooks_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
+# Streaming pool sizing and XMem admission at boot, without a device.
+# Standalone software Vulkan regression. Never submits the generated indirect records.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/descriptor_guard_test.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.3 -mfmt=num ${CMAKE_CURRENT_SOURCE_DIR}/tests/descriptor_guard.comp
+            -o ${CMAKE_CURRENT_BINARY_DIR}/descriptor_guard_test.inc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/descriptor_guard.comp)
+add_executable(vkx_dispatch_guard_test tests/dispatch_guard_test.cpp ${CMAKE_CURRENT_BINARY_DIR}/descriptor_guard_test.inc)
+add_dependencies(vkx_dispatch_guard_test vkx_glsl)
+target_include_directories(vkx_dispatch_guard_test PRIVATE ${H} ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/glsl)
+target_link_libraries(vkx_dispatch_guard_test PRIVATE vkx)
+add_executable(vkx_motion_fg_test tests/motion_fg_test.cpp)
+target_include_directories(vkx_motion_fg_test PRIVATE ${H})
+target_link_libraries(vkx_motion_fg_test PRIVATE vkx)
+add_executable(vkx_sdk_vulkan_test tests/sdk_vulkan_test.cpp)
+target_include_directories(vkx_sdk_vulkan_test PRIVATE ${H})
+target_link_libraries(vkx_sdk_vulkan_test PRIVATE vkx)
+add_executable(vkx_vendor_sr_test tests/vendor_sr_test.cpp)
+target_include_directories(vkx_vendor_sr_test PRIVATE ${H})
+target_link_libraries(vkx_vendor_sr_test PRIVATE vkx)
+add_executable(vkx_present_capture_test tests/present_capture_test.cpp)
+target_include_directories(vkx_present_capture_test PRIVATE ${H})
+target_link_libraries(vkx_present_capture_test PRIVATE vkx)
+
+add_executable(vkx_rtx_compat_test tests/rtx_compat_test.cpp)
+target_include_directories(vkx_rtx_compat_test PRIVATE ${H})
+target_link_libraries(vkx_rtx_compat_test PRIVATE vkx)
+
+add_executable(vkx_boot_pool_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/boot_pool_test.cpp)
+target_include_directories(vkx_boot_pool_test PRIVATE ${H})
+target_link_libraries(vkx_boot_pool_test PRIVATE vkx)
+
+# SDL backend preference without opening a window.
+add_executable(vkx_hdr_wayland_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/hdr_wayland_test.cpp)
+target_link_libraries(vkx_hdr_wayland_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_hdr_wayland_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
+
+# The black-screen run-log diagnostics (present_diag.h): names, skipped-present runs, the picture sample. No device.
+add_executable(vkx_present_diag_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/present_diag_test.cpp)
+target_include_directories(vkx_present_diag_test PRIVATE ${H})
+target_link_libraries(vkx_present_diag_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_present_diag_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
+
+# PresentX interface failures with test Vulkan entry points, no device.
+add_executable(vkx_interface_plane_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/interface_plane_test.cpp)
+target_include_directories(vkx_interface_plane_test PRIVATE ${G}/translator/include ${CMAKE_CURRENT_SOURCE_DIR}/shim/app ${H}/app)
+target_link_libraries(vkx_interface_plane_test PRIVATE vkx)
+
 # The custom shaders vkx skips stay out of a loaded folder.
 add_executable(vkx_custom_shader_skip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/custom_shader_skip_test.cpp)
 target_include_directories(vkx_custom_shader_skip_test PRIVATE ${H})
 target_link_libraries(vkx_custom_shader_skip_test PRIVATE vkx)
 if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_custom_shader_skip_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
+
+# A8_UNORM render targets (issue #4): drawn, held and read back as the console does, without a device.
+add_executable(vkx_a8_render_target_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/a8_render_target_test.cpp)
+target_include_directories(vkx_a8_render_target_test PRIVATE ${H})
+target_link_libraries(vkx_a8_render_target_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_a8_render_target_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
 # Their handler tests for the groups vkx places (tests/handlers, ported by tools/port_handler_tests.py), against the
@@ -315,10 +409,15 @@ foreach(t ${VKX_HANDLER_TESTS})
 endforeach()
 
 # Phase 1's offline census: the title's whole shader corpus through the translator (no device, no title code).
-pkg_check_modules(LIBBLAKE3 REQUIRED IMPORTED_TARGET libblake3)
-pkg_check_modules(SPIRV_TOOLS REQUIRED IMPORTED_TARGET SPIRV-Tools)
-add_executable(vkx_census ${CMAKE_CURRENT_SOURCE_DIR}/tools/vkx_census.cpp
-    $<TARGET_OBJECTS:vkx_translator> $<TARGET_OBJECTS:vkx_xlat_offline>)
-target_include_directories(vkx_census PRIVATE ${G}/translator/include)
-target_link_libraries(vkx_census PRIVATE PkgConfig::LIBBLAKE3 PkgConfig::SPIRV_TOOLS ZLIB::ZLIB Threads::Threads
-                                         Vulkan::Headers)
+# A developer tool: built only when libblake3 and SPIRV-Tools are installed, so the vkx archive needs neither.
+pkg_check_modules(LIBBLAKE3 IMPORTED_TARGET libblake3)
+pkg_check_modules(SPIRV_TOOLS IMPORTED_TARGET SPIRV-Tools)
+if(LIBBLAKE3_FOUND AND SPIRV_TOOLS_FOUND)
+    add_executable(vkx_census ${CMAKE_CURRENT_SOURCE_DIR}/tools/vkx_census.cpp
+        $<TARGET_OBJECTS:vkx_translator> $<TARGET_OBJECTS:vkx_xlat_offline>)
+    target_include_directories(vkx_census PRIVATE ${G}/translator/include)
+    target_link_libraries(vkx_census PRIVATE PkgConfig::LIBBLAKE3 PkgConfig::SPIRV_TOOLS ZLIB::ZLIB Threads::Threads
+                                             Vulkan::Headers)
+else()
+    message(STATUS "vkx_census not built: it needs libblake3 and SPIRV-Tools")
+endif()

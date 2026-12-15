@@ -293,6 +293,7 @@ DpadRight = Right
 pub struct Bindings {
     pub buttons: Vec<(u32, u32)>,
     pub axes: [Vec<u32>; 10],
+    rebound_mouse: Vec<super::pad::PadControl>,
     sprint: Vec<u32>,
     sprint_mode: Option<SprintMode>,
     interact: Vec<u32>,
@@ -358,6 +359,11 @@ pub fn parse(file: &str) -> Result<Bindings, String> {
     } else {
         b.buttons.retain(|(k, bit)| *bit != A || !b.sprint.contains(k));
     }
+    // Record explicit assignments before adding stand-in keys.
+    use super::pad::PadControl as C;
+    if !b.axes[0].is_empty() { b.rebound_mouse.push(C::LeftTrigger); }
+    if !b.axes[1].is_empty() { b.rebound_mouse.push(C::RightTrigger); }
+    if b.buttons.iter().any(|&(_, bit)| bit == RIGHT_THUMB) { b.rebound_mouse.push(C::RightStick); }
     Ok(b)
 }
 
@@ -367,9 +373,12 @@ impl Bindings {
         if pc.sprint_mode.is_some() {
             buttons.retain(|(c, bit)| *bit != A || !pc.sprint.contains(c));
         }
-        buttons.extend([(BTN_SIDE, LEFT_SHOULDER), (BTN_EXTRA, RIGHT_SHOULDER)]);
+        for pair in [(BTN_SIDE, LEFT_SHOULDER), (BTN_EXTRA, RIGHT_SHOULDER)] {
+            if !buttons.contains(&pair) { buttons.push(pair); }
+        }
         Self {
             buttons,
+            rebound_mouse: pc.rebound_mouse.clone(),
             axes: [
                 pc.left_trigger.clone(),
                 pc.right_trigger.clone(),
@@ -390,18 +399,8 @@ impl Bindings {
     }
 
     fn prompt_keys(&self) -> Vec<(super::pad::PadControl, Vec<u32>)> {
-        use super::pad::PadControl as C;
         let mut keys = super::pad::darner_keys(&self.buttons, &self.axes);
-        for (control, codes) in &mut keys {
-            let primary = match control {
-                C::LeftTrigger => BTN_RIGHT,
-                C::RightTrigger => BTN_LEFT,
-                C::RightStick => BTN_MIDDLE,
-                _ => continue,
-            };
-            codes.retain(|&c| c != primary);
-            codes.insert(0, primary);
-        }
+        super::pad::mouse_prompts(&mut keys, &self.rebound_mouse, false);
         keys
     }
 
@@ -704,6 +703,32 @@ mod tests {
         assert_eq!(b.sprint, [KEY_LSHIFT, KEY_RSHIFT]);
         assert_eq!(b.axes[5], vec![KEY_W]);
         assert_eq!(b.axes[1], vec![BTN_LEFT], "RT = Mouse1 is kept");
+    }
+
+    #[test]
+    fn prompt_primaries_survive_mouse_defaults_and_stand_ins() {
+        use super::super::{bindings::{parse_ini, virtual_key}, pad::{pc_keys, PadControl as C}};
+        let file = "LT=Mouse4,Z\nRT=E,Mouse5,Mouse1\nRS=Mouse5,H\nLB=Mouse4";
+        let mut custom = parse(file).unwrap();
+        custom.add_fallback();
+        let (pc, notes) = PcControls::from_ini(&parse_ini(file));
+        assert!(notes.is_empty());
+        for keys in [custom.prompt_keys(), pc_keys(&pc), Bindings::pc(&pc).prompt_keys()] {
+            let of = |control| keys.iter().find(|(c, _)| *c == control).unwrap().1
+                .iter().copied().filter_map(virtual_key).collect::<Vec<_>>();
+            assert_eq!(of(C::LeftTrigger), [5, b'Z', 2]);
+            assert_eq!(of(C::RightTrigger), [b'E', 6, 1]);
+            assert_eq!(&of(C::RightStick)[..2], &[6, b'H']);
+            assert_eq!(of(C::LeftShoulder).iter().filter(|&&key| key == 5).count(), 1);
+        }
+        let mut missing = parse("X=Mouse5").unwrap();
+        missing.add_fallback();
+        assert!(missing.prompt_keys().contains(&(C::LeftTrigger, vec![BTN_RIGHT, KEY_LT])));
+        let (pc, _) = PcControls::from_ini(&parse_ini("aim_key=NotAKey\nshoot_key=Mouse5"));
+        let keys = pc_keys(&pc);
+        assert!(keys.contains(&(C::LeftTrigger, vec![BTN_RIGHT, KEY_Z])));
+        assert!(keys.contains(&(C::RightTrigger, vec![BTN_EXTRA, BTN_LEFT])));
+        assert!(keys.contains(&(C::RightShoulder, vec![KEY_Q, BTN_EXTRA])));
     }
 
     #[test]

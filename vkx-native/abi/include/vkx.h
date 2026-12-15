@@ -11,7 +11,7 @@ extern "C" {
 
 /* The ABI version this library implements; nativ64 refuses a library whose major differs. */
 #define VKX_ABI_MAJOR 0
-#define VKX_ABI_MINOR 27
+#define VKX_ABI_MINOR 43
 
 /* (major << 16) | minor. */
 uint32_t vkx_abi_version(void);
@@ -131,6 +131,32 @@ uint64_t vkx_mem_frame_at(uint64_t address);
 #define VKX_WINDOW_HIDDEN 2   /* an SDL3 window that is never shown */
 #define VKX_WINDOW_HEADLESS 3 /* no window, no surface: an offscreen target */
 
+/* 0.29. Optional diagnostics, zero keeps the host defaults. Frames start at first_frame,
+ * relative to the first busy frame if busy_relative. A zero frame_count waits for F7.
+ * Nonempty shader_hashes selects packet-only capture, limited per matching hash. */
+typedef struct VkxDiagnostics {
+    uint32_t fault_history, fault_checkpoints, sync_validation, log_probes;
+    uint32_t first_frame, frame_count, busy_relative, shader_count;
+    uint32_t packet_limit;
+    /* 0.30, formerly reserved. Low 11 bits: graphics state groups. Bit 11 reproduces
+     * the reported late push reset. Bits 12 and 13: no compute batching, indirect sentinel.
+     * 0.32 bits 14..19: dispatch guard, descriptor guard, heap watch, no updateable BLAS
+     * compaction, translated loop guard, translated sampler faults.
+     * 0.35 bit 20: save the last minute of presentation timings during Play.
+     * 0.38 bits 21..24: rebind heaps and push every byte before each dispatch (batched
+     * runs included), replace null table-block push addresses with the zero span, NVIDIA
+     * device diagnostics config, keep each dispatch's push bytes for the device-loss report.
+     * Bit 25: vkd3d-proton paths (descriptor buffers, dxil-spirv control-flow shape, no raw
+     * access chains), implying bits 21 and 22.
+     * 0.41 bit 26 (diagnosis): no memory sharing in the render-target pool; each pooled target and buffer gets its own
+     * memory. A host that does not know it leaves it clear; an older library refuses the start config.
+     * 0.42 bit 27 (diagnosis, with checking): a read of a pooled render target whose bytes another target overwrote
+     * is logged (gpu.rt_registry_info kind=alias_hazard_continue, reader and writer named, 64 distinct pairs) and the
+     * run goes on, instead of stopping at the first one. */
+    uint32_t recording_flags;
+    uint64_t shader_hashes[8];
+} VkxDiagnostics;
+
 typedef struct VkxStartConfig {
     uint32_t struct_size; /* sizeof(VkxStartConfig) */
     uint32_t window_mode; /* VKX_WINDOW_* */
@@ -198,24 +224,62 @@ typedef struct VkxStartConfig {
     const char* output_name;
     /* 0.26. Frame capture into capture_dir (null/empty: off): nothing is taken until F7 on the window, which takes the
      * next two frames' passes (passes.tsv with each draw's pipeline and stage hashes). capture_watch, the syntax of
-     * the shared port's GFX_CAPTURE_WATCH (<width>x<height>:<x>,<y>[:<radius>]), takes every draw into an image of
-     * that size (or a half, quarter, eighth) as its own pass with the patch around that pixel read after it. */
+     * the shared port's GFX_CAPTURE_WATCH (<width>x<height>:<x>,<y>[:<radius>[,<vertical radius>]], radii up to
+     * 256), takes every draw into an image of that size (or a half, quarter, eighth) as its own pass with the patch
+     * around that pixel read after it. A second radius makes the patch a rectangle; older readers ignore it. */
     const char* capture_dir;
     const char* capture_watch;
-    /* 0.27. NVIDIA Reflex low-latency mode (VK_NV_low_latency2): VKX_LOW_LATENCY_ON (0, as before this field),
-     * VKX_LOW_LATENCY_OFF, VKX_LOW_LATENCY_BOOST. On holds each frame's work back so little is queued ahead of the
-     * card, for the shortest input delay; when the card is the limit that leaves it idle between frames at times,
-     * and Off gives those back as frame time at the cost of the queued frame's delay. */
-    uint32_t low_latency;
+    /* 0.27. Device diagnostics, applied before recording starts. A shorter struct or a zeroed
+     * tail keeps checking off and list breadcrumbs. */
+    uint32_t checking;
+    uint32_t breadcrumbs; /* VKX_BREADCRUMBS_* */
+    VkxDiagnostics diagnostics; /* 0.29: read only when the entire tail is present */
+    /* 0.31: zero retains existing defaults. Reflex: 0 on, 1 off, 2 boost.
+     * Software pacing applies only to actual generated bursts. Compute-only applies to
+     * external overrides in both Prepare and Play. */
+    uint32_t reflex, fg_pacing, custom_compute_only;
+    uint32_t rt_pool_lookback; /* 0: unchanged, 1..8: additional earlier phases */
+    /* Optional development profiling. No SDK files are bundled. */
+    const char* nvperf;
+    const char* nvperf_metrics;
+    uint32_t profile_lazy; /* skip speculative restores during profiling, not an offline fill */
+    uint64_t no_batch_shader; /* 0.32: one compute program hash, zero for none */
+    uint32_t fsr; /* FFX seam: 0 off, 3 FSR 3.1, 4 FSR 4; 0.35: 5 XeSS, 6 preset M */
+    float fsr_scale; /* fraction of each dimension to render, 0.33 .. 1 */
+    const char* fsr_library; /* absolute FSR 4 sidecar and model paths, nullable */
+    const char* fsr_assets;
+    uint32_t motion_fg; /* 1 motion, 2 GPUOpen, 3 XeFG (0.35, also with DLSS SR) */
+    uint32_t disable_anti_lag; /* opt out of AMD Anti-Lag 2 on supported devices */
+    /* 0.36. Explicit installation, motion_fg=4 for Radeon DLSS-G 2x. */
+    const char* radeon_fg_dir;
+    /* 0.37. Panel only: 0 keeps the original alpha, 1..101 encode 0..100% transparency. */
+    uint32_t hud_transparency_plus_one;
+    /* 0.39. Swapchain present mode, VKX_VSYNC_*: AUTO lets vkx choose (FIFO with present timing, else MAILBOX),
+     * ON always FIFO (each frame waits for a refresh), OFF never FIFO (MAILBOX, else IMMEDIATE). */
+    uint32_t vsync;
+    /* 0.40. motion_fg=5: ANR. Run serve on an adopted thread with Win64 NGX Vulkan
+     * Init_Ext2, PopulateParameters_Impl, CreateFeature1, EvaluateFeature, ReleaseFeature,
+     * Shutdown1 (in that order). The last argument resolves Win64 Vulkan imports
+     * for the feature only. The callback and exports must outlive the device. */
+    int (*anr_worker)(void (*serve)(void*, const uintptr_t*), void*, void* (*)(const char*));
+    uint32_t anr_generated; /* 1..5 between successive rendered frames */
+    /* 0.43, in former tail padding. With recording bit 26: which pool items lose memory sharing, to bisect the one
+     * whose sharing does harm. Bits 0..3 kind (1 index range in plan order, 2 lifetime meets a phase range,
+     * 3 buffers, 4 images), 4..15 low, 16..27 high (inclusive), 28..31 the tag 0xA. Untagged: every item. */
+    uint32_t rt_pool_isolate;
 } VkxStartConfig;
 
-#define VKX_LOW_LATENCY_ON 0
-#define VKX_LOW_LATENCY_OFF 1
-#define VKX_LOW_LATENCY_BOOST 2
+#define VKX_BREADCRUMBS_LIST 0
+#define VKX_BREADCRUMBS_OFF 1
+#define VKX_BREADCRUMBS_FULL 2
 
 #define VKX_HDR_AUTO 0
 #define VKX_HDR_ON 1
 #define VKX_HDR_OFF 2
+
+#define VKX_VSYNC_AUTO 0
+#define VKX_VSYNC_ON 1
+#define VKX_VSYNC_OFF 2
 
 /* ---------------------------------------------------------------- 0.10: the window's input
  * vkx's window is an SDL3 one; these hand its events to the host without SDL types. */
@@ -322,6 +386,10 @@ typedef struct VkxHudState {
 /* set_level VKX_HUD_* sets the level (as F9 would; -1 leaves it); out (may be null) gets the state. 0, or -1 for a
  * short struct_size. Any thread. */
 int32_t vkx_hud(int32_t set_level, VkxHudState* out);
+/* Copy the host's UTF-8 menu snapshot. Newline separates rows; '>' marks a selected row.
+ * Pass zero bytes to hide. No callbacks into the host from the display thread. */
+void vkx_set_menu_text(const char* text, uint32_t bytes);
+
 
 /* ---------------------------------------------------------------- 0.21: the prebuild
  * The shared port's --prebuild-shipped fill (host/app/shipped_fill.cpp): every compute, vertex, mesh and pixel program
@@ -518,6 +586,9 @@ typedef struct VkxHookSwitches {
      * high|ultra), motion_blur, sharpen (preset|off|on), lod_scale (25..300, percent). An unknown key or value makes
      * vkx_hooks_bind return -2. */
     const char* preset_fields;
+    /* 0.28. Request a separate 4K interface plane and its UI pool at other sizes or during frame generation
+     * (default and absent: 1). Zero keeps the interface in the display buffer. */
+    int32_t interface_plane;
 } VkxHookSwitches;
 void vkx_hooks_default_switches(VkxHookSwitches* out);
 

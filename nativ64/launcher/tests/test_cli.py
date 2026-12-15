@@ -32,6 +32,44 @@ class Cli(TempHome):
 
         return patch("builtins.__import__", importing)
 
+    def test_missing_libraries_use_distro_package_names_only(self):
+        from nativ64_launcher.dependencies import detect
+        def failure(soname):
+            return f"runner: error while loading shared libraries: {soname}: cannot open shared object file: No such file or directory"
+        output = "\n".join(map(failure, ["libvulkan.so.1", "libstdc++.so.6", "libgcc_s.so.1", "libvulkan.so.1"]))
+        for distro, expected in [
+            ({"ID": "cachyos"}, "sudo pacman -S --needed vulkan-icd-loader gcc-libs"),
+            ({"ID": "fedora"}, "sudo dnf install vulkan-loader libstdc++ libgcc"),
+            ({"ID": "mint", "ID_LIKE": "ubuntu debian"}, "sudo apt install libvulkan1 libstdc++6 libgcc-s1"),
+        ]:
+            with self.subTest(distro=distro), patch("platform.freedesktop_os_release", return_value=distro):
+                self.assertEqual(detect(output).command, expected)
+                self.assertFalse(detect(failure("libunknown.so.1")).command)
+        with patch("platform.freedesktop_os_release", side_effect=OSError):
+            missing = detect(output)
+            self.assertFalse(missing.command)
+            self.assertIn("Fedora: vulkan-loader", missing.message)
+        self.assertIsNone(detect(failure("libvulkan.so.1; touch bad")))
+        self.assertIsNone(detect(failure("libSDL3.so.0").replace("No such file or directory", "Permission denied")))
+        self.assertIsNone(detect("libSDL3.so.0: version `SDL3_3.4.0' not found"))
+
+    @patch("platform.freedesktop_os_release", return_value={"ID": "arch"})
+    def test_missing_library_in_probe_check_and_gui_import(self, _):
+        self.with_xdg()
+        core, _ = self.core()
+        error = "liburing.so.2: cannot open shared object file: No such file or directory"
+        self.fake_larp_binary(f"#!/bin/sh\nprintf '%s\\n' 'runner: error while loading shared libraries: {error}' >&2\nexit 127\n")
+        self.assertIn("runtime libraries", core.runner_engines()[1])
+        with patch.object(core, "check", return_value=(127, error)):
+            code, out = self.run_cli("--check", core=core)
+            self.assertEqual(code, 1)
+            self.assertIn("sudo pacman -S --needed liburing", out)
+            self.assertIn("check: exit 127", out)
+        err = io.StringIO()
+        with self.fail_gui_import(ImportError(error.replace("liburing.so.2", "libGL.so.1"))):
+            self.assertEqual(cli.main([], core=core, err=err), 1)
+        self.assertIn("sudo pacman -S --needed libglvnd", err.getvalue())
+
     def test_window_explains_missing_pyside6(self):
         core = Core(self.paths)
         for name in ("PySide6", "PySide6.QtWidgets"):
@@ -60,7 +98,7 @@ class Cli(TempHome):
         r = subprocess.run([sys.executable, str(SCRIPT), "--version"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.5.1")
+        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.6.1")
 
     def test_retired_engine_is_rejected_before_changing_settings(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "--engine", "larp", "--card", "amd"],
@@ -74,7 +112,7 @@ class Cli(TempHome):
         # The script checks the selected binary even when it only prints the environment.
         binary = self.fake_larp_binary()
         store = Core(self.paths).store
-        # larp's environment: on a machine with an NVIDIA card the default engine is vkx.
+        # larp's environment: on a detected NVIDIA card the default engine is vkx.
         store.set_engine("larp")
         store.set_many({}, extra=f"NATIV64_RUN={shlex.quote(str(binary))}")
         r = subprocess.run([sys.executable, str(SCRIPT), "--print-env"], env=self.env, capture_output=True, text=True)

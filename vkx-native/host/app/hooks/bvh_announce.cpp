@@ -361,8 +361,8 @@ bool check_instances_log() {
     return g_check_instances;
 }
 
-void announce_inputs(host::gfx::memory::GpuMemory& gm, const D3D12BuildRaytracingInputs& in, uint64_t dest_va = 0,
-                     uint64_t caller_pc = 0) {
+void announce_inputs(host::gfx::memory::GpuMemory& gm, const D3D12BuildRaytracingInputs& in, uint64_t dest_va,
+                     uint64_t caller_pc, bool rehydrate = false) {
     if (!in.num_descs || !in.descs_ptr)
         return;
     if (in.type == 0u) {
@@ -474,9 +474,12 @@ void announce_inputs(host::gfx::memory::GpuMemory& gm, const D3D12BuildRaytracin
                     } else {
                         static std::atomic<uint32_t> logged_mib{0};
                         if (logged_mib.fetch_add(1, std::memory_order_relaxed) < 16) {
-                            char q[256];
-                            DIAG(gpu_bvh_anomaly, "kind=meshlet_ib_probe_failed text=%s",
-                                 diag::quote(q, sizeof q, why.c_str()));
+                            char q[640];
+                            const char* kind = rehydrate ? "rehydrate" : (in.flags & 0x20u) ? "update" : "build";
+                            DIAG(gpu_bvh_anomaly, "kind=meshlet_ib_probe_failed stage=announce build=%s dest=%#llx "
+                                 "geom=%u flags=%#x prims=%u pc=%#llx text=%s", kind,
+                                 static_cast<unsigned long long>(dest_va), i, in.flags, t.index_count / 3u,
+                                 static_cast<unsigned long long>(caller_pc), diag::quote(q, sizeof q, why.c_str()));
                         }
                     }
                 } else {
@@ -1026,7 +1029,7 @@ GFX_MS_ABI int32_t wrap_rehydrate_batched2x(void* /*builder*/, void* cmd_list, u
         const uint64_t hw_tok = gm.host_write_begin(hdr_write_va, hdr_write_bytes);
         synthesize_rehydrated_bvh_header(d, hdr_cpus[i]);
         gm.host_write_end(hw_tok, /*written=*/false);
-        announce_inputs(gm, d.inputs, d.dest, pc);
+        announce_inputs(gm, d.inputs, d.dest, pc, true);
         remember_bvh_size(d.dest, dest_sz, /*from_build=*/false, 0ull);
         forget_compact_postbuild(d.dest);
     }

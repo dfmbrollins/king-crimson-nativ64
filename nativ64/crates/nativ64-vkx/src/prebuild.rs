@@ -25,7 +25,7 @@
 //! prepare: note <text>
 //! prepare: step pipelines total=<stages asked>
 //! prepare: pipelines <finished>/<asked> made=<built> failed=<n> refused=<n> compiled=<n> there=<n>
-//! prepare: end <done|failed> base=vkx seconds=<n> pipelines_made=<n> pipelines_there=<n> pipelines_failed=<n> pipelines_refused=<n> pipelines_guessed=<n> stages=<n>[ why=<text>]
+//! prepare: end <done|failed> base=vkx seconds=<n> pipelines_made=<n> pipelines_there=<n> pipelines_failed=<n> pipelines_refused=<n> pipelines_guessed=<n> stages=<n> captured_descriptions=<n>[ why=<text>]
 //! prepare: refused <why>
 //! ```
 //!
@@ -43,8 +43,21 @@ pub const FAILED: u8 = 3;
 pub const REFUSED: u8 = 5;
 pub const USAGE: u8 = 64;
 
-/// The game's executable in the game folder: its identity tags the capture.
-pub const EXECUTABLE: &str = "title.exe";
+/// Prepare runs before the package is mounted. Resolve its manifest in the same
+/// folder as shaders.rpf, not the current directory or a build-time filename.
+fn package_tag(game: &Path) -> Option<String> {
+    let root = game.canonicalize().ok()?;
+    let manifest = std::fs::read_dir(&root).ok()?.flatten()
+        .find(|e| e.file_name().eq_ignore_ascii_case("MicrosoftGame.config"))?.path();
+    let xml = std::fs::read_to_string(manifest).ok()?;
+    let name = nativ64::xgame::parse_config(&xml).executable?.replace('\\', "/");
+    if !Path::new(&name).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let exe = root.join(name).canonicalize().ok()?;
+    if !exe.starts_with(&root) || !exe.is_file() { return None; }
+    capture_tag(&exe)
+}
 
 /// The runs' graphics descriptions, beside the store.
 pub fn capture_file(cache_dir: &Path) -> PathBuf {
@@ -134,14 +147,15 @@ pub fn progress_line(s: &PrebuildStatus) -> String {
 pub fn end_words(s: &PrebuildStatus) -> String {
     format!(
         "base=vkx seconds={:.0} pipelines_made={} pipelines_there={} pipelines_failed={} pipelines_refused={} \
-         pipelines_guessed={} stages={}",
+         pipelines_guessed={} stages={} captured_descriptions={}",
         s.seconds,
         s.built.iter().sum::<u32>(),
         s.restored,
         s.failed.iter().sum::<u32>(),
         s.refused.iter().sum::<u32>(),
         s.guessed,
-        s.stages
+        s.stages,
+        s.captured
     )
 }
 
@@ -221,10 +235,8 @@ pub fn run(args: &[String], settings: &crate::settings::Settings) -> u8 {
         window: device::Window::Headless,
         title: "nativ64 prepare".into(),
         pipeline_cache: Some(cache),
-        shader_overrides: settings.shader_overrides.clone(),
-        device_name: settings.device_name.clone(),
         prebuild: true,
-        ..Default::default()
+        ..settings.device_base()
     };
     if let Err(e) = device::start(&config) {
         say(&format!("prepare: refused {e}"));
@@ -232,16 +244,21 @@ pub fn run(args: &[String], settings: &crate::settings::Settings) -> u8 {
     }
     let host = device::info().map_or_else(|| "unknown".to_string(), |i| i.name);
     say(&format!("prepare: host {host}"));
-    let tag = capture_tag(&game.join(EXECUTABLE));
     let capture = capture_file(&dir);
-    match (&tag, capture.is_file()) {
-        (Some(_), true) => say("prepare: note pixel programs get the targets earlier runs drew them to (pipelines.capture)"),
-        _ => say("prepare: note no earlier run's descriptions yet: pixel programs are built for their default targets"),
-    }
+    let tag = if capture.is_file() {
+        let tag = package_tag(&game);
+        if tag.is_none() {
+            say("prepare: note ignoring pipelines.capture: cannot identify the executable in MicrosoftGame.config");
+        }
+        tag
+    } else {
+        say("prepare: note no earlier run's descriptions yet: pixel programs are built for their default targets");
+        None
+    };
     let mut stepped = false;
     let result = device::prebuild_shipped(
         &rpf,
-        tag.as_deref().filter(|_| capture.is_file()).map(|t| (capture.as_path(), t)),
+        tag.as_deref().map(|t| (capture.as_path(), t)),
         threads,
         o.limit,
         |s| {
@@ -280,9 +297,31 @@ pub fn run(args: &[String], settings: &crate::settings::Settings) -> u8 {
     if code == FAILED {
         say(&format!("prepare: failed pipeline {}", s.why()));
     }
-    let binary = std::env::current_exe().unwrap_or_default();
+    let binary = nativ64::self_exe().unwrap_or_default();
     let stamp = stamp_file(&dir);
-    if let Err(e) = std::fs::write(&stamp, stamp_text(&binary, &host, word, &s)) {
+    // Record what actually survived device shutdown. A successful compile alone
+    // doesn't imply that the driver or binary store kept any pipelines.
+    let mut text = stamp_text(&binary, &host, word, &s);
+    if o.limit != 0 { text += "partial=1\n"; }
+    let size = |name| std::fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0);
+    let index = size("pipelines.bin.idx");
+    let data = size("pipelines.bin.dat");
+    if index != 0 || data != 0 {
+        use std::io::Read;
+        let mut header = [0u8; 64];
+        if std::fs::File::open(dir.join("pipelines.bin.idx")).and_then(|mut f| f.read_exact(&mut header)).is_ok() {
+            text += &format!("store=binary\nindex_bytes={index}\ndata_bytes={data}\nstore_header={}\n",
+                             header.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        } else {
+            text += "store=missing\n";
+        }
+    } else if size("vk_pipeline_cache.bin") > 32 {
+        text += "store=driver\n";
+    } else {
+        text += "store=missing\n";
+        say("prepare: note no pipeline store retained, Prepare will be offered again");
+    }
+    if let Err(e) = std::fs::write(&stamp, text) {
         say(&format!("prepare: note the stamp {} was not written: {e}", stamp.display()));
     }
     let why = if code == FAILED { format!(" why={}", s.why()) } else { String::new() };
@@ -332,7 +371,7 @@ mod tests {
         assert_eq!(
             end_words(&s),
             "base=vkx seconds=61 pipelines_made=1190 pipelines_there=30 pipelines_failed=5 pipelines_refused=5 \
-             pipelines_guessed=90 stages=25000"
+             pipelines_guessed=90 stages=25000 captured_descriptions=0"
         );
     }
 
@@ -367,6 +406,12 @@ mod tests {
         b[0x80 + 24 + 56..0x80 + 24 + 60].copy_from_slice(&0x0B06_D000u32.to_le_bytes());
         std::fs::write(&exe, &b).unwrap();
         assert_eq!(capture_tag(&exe).as_deref(), Some("nativ64 6af783d4 0b06d000"));
+        let manifest = dir.join("mICROSOFTgame.Config");
+        std::fs::write(&manifest, r#"<Game><ExecutableList><!-- <Executable Name="old.exe"/> -->
+            <Executable Id="a" Name="x.exe"/><Executable Name="other.exe"/></ExecutableList></Game>"#).unwrap();
+        assert_eq!(package_tag(&dir), capture_tag(&exe));
+        std::fs::write(&manifest, r#"<Game><ExecutableList><Executable Name="../x.exe"/></ExecutableList></Game>"#).unwrap();
+        assert_eq!(package_tag(&dir), None);
         std::fs::write(&exe, b"not a PE").unwrap();
         assert_eq!(capture_tag(&exe), None);
         std::fs::remove_dir_all(&dir).unwrap();

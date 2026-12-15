@@ -178,10 +178,67 @@ def read_stamp(path: Path) -> dict[str, str]:
     return out
 
 
+def vkx_store_present(folder: Path, stamp: dict[str, str]) -> bool:
+    """The active store may grow after Prepare. A missing or truncated file invalidates its stamp."""
+    if stamp.get("end") != "done" or stamp.get("partial") == "1":
+        return False
+    try:
+        def size(name: str) -> int:
+            path = folder / name
+            return path.stat().st_size if path.is_file() else 0
+
+        kind = stamp.get("store")
+        if not kind:  # Previous runners didn't name the backend.
+            kind = "binary" if any((folder / f"pipelines.bin.{suffix}").exists() for suffix in ("idx", "dat")) else "driver"
+        if kind == "driver":
+            return size("vk_pipeline_cache.bin") > 32
+        if kind == "binary":
+            index = size("pipelines.bin.idx")
+            if (index < max(112, int(stamp.get("index_bytes", 0))) or (index - 64) % 48
+                    or size("pipelines.bin.dat") < max(65, int(stamp.get("data_bytes", 0)))):
+                return False
+            # The first 64 bytes identify a matched pair. Switching providers can
+            # replace both files with larger files from a different shader store.
+            if expected := stamp.get("store_header"):
+                for name in ("pipelines.bin.idx", "pipelines.bin.dat"):
+                    with (folder / name).open("rb") as f:
+                        if f.read(64).hex() != expected:
+                            return False
+            return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def other_card(stamp: dict[str, str], card: str | None) -> bool:
     """Whether the stamp was made for another card than `card` (the run's NATIV64_GPU): its
     `host=` does not hold that name. A stamp without `host=` cannot tell: False."""
-    return bool(card) and "host" in stamp and card not in stamp["host"]
+    if not card or "host" not in stamp or card in stamp["host"]:
+        return False
+    # Older larp stamps carry pci.ids' combined model string. Keep checking
+    # the exact recorded launcher selection in shader_state as well.
+    if card.startswith("Radeon RX "):
+        for group in re.findall(r"\[(Radeon RX [^]]+)\]", stamp["host"]):
+            if card.removeprefix("Radeon RX ") in group.removeprefix("Radeon RX ").split("/"):
+                return False
+    return True
+
+
+def same_binary(recorded: str | None, binary: Path, appdir: str | None = None) -> bool:
+    """Whether a stamp's `binary=` names `binary`. The AppImage mounts itself in a new folder at
+    each start ($APPDIR, /tmp/.mount_<name><random>): there the path inside the mount counts."""
+    if recorded == str(binary):
+        return True
+    appdir = os.environ.get("APPDIR") if appdir is None else appdir
+    if not recorded or not appdir:
+        return False
+    try:
+        inner = binary.relative_to(appdir).parts
+    except ValueError:
+        return False
+    rec = Path(recorded).parts
+    n = len(inner)
+    return 0 < n < len(rec) and rec[-n:] == inner and rec[-n - 1].startswith(".mount_")
 
 
 def shader_state(binary: Path, stamp: dict[str, str], card: str | None = None,
@@ -194,7 +251,7 @@ def shader_state(binary: Path, stamp: dict[str, str], card: str | None = None,
         return "never"
     if other_card(stamp, card) or (card and prepared_for is not None and prepared_for != card):
         return "other-card"
-    if (stamp.get("binary") != str(binary) or stamp.get("binary_size") != str(st.st_size)
+    if (not same_binary(stamp.get("binary"), binary) or stamp.get("binary_size") != str(st.st_size)
             or stamp.get("binary_mtime") != str(int(st.st_mtime))):
         return "earlier-build"
     return "ready"
@@ -336,8 +393,13 @@ class Preparer:
         self.settle()
         card = self.card()
         larp = self.engine() != "vkx"  # larp-cache's card record is larp's
-        return shader_state(binary or self.paths.larp_binary, read_stamp(self.stamp), card,
-                            self.prepared_for() if card and larp else None)
+        path = self.stamp
+        stamp = read_stamp(path)
+        state = shader_state(binary or self.paths.larp_binary, stamp, card,
+                             self.prepared_for() if card and larp else None)
+        if not larp and state == "ready" and not vkx_store_present(path.parent, stamp):
+            return "never"
+        return state
 
     def unprepared(self) -> bool:
         return self.readiness() not in {"ready", "missing-binary"}

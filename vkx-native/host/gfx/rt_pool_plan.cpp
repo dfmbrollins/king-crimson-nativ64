@@ -24,6 +24,8 @@ inline bool sub_schedules_conflict(const RtPlanInput& a, const RtPlanInput& b,
     for (const RtPlanSubSchedule& sched : sub_schedules) {
         const bool a_carried = a.first_phase < sched.entry_phase && a.last_phase >= sched.entry_phase;
         const bool b_carried = b.first_phase < sched.entry_phase && b.last_phase >= sched.entry_phase;
+        if (sched.carried_keep_contents && (a_carried || b_carried))
+            return true;
         if (a_carried && overlaps_any_range(b, sched.active_ranges))
             return true;
         if (b_carried && overlaps_any_range(a, sched.active_ranges))
@@ -35,14 +37,15 @@ inline bool sub_schedules_conflict(const RtPlanInput& a, const RtPlanInput& b,
 inline bool async_windows_conflict(const RtPlanInput& a, const RtPlanInput& b,
                                    std::span<const RtPlanAsyncOverlapWindow> async_windows) noexcept {
     for (const RtPlanAsyncOverlapWindow& w : async_windows) {
-        if (w.overlap_last <= w.async_last)
+        const uint32_t first = std::min(w.overlap_first, w.async_first);
+        if (first == w.async_first && w.overlap_last <= w.async_last)
             continue;
-        const uint32_t ov_first = (w.overlap_first == UINT32_MAX) ? w.async_first : w.overlap_first;
+        const uint32_t last = std::max(w.overlap_last, w.async_last);
         const bool a_in_async = intervals_overlap(a.first_phase, a.last_phase, w.async_first, w.async_last);
         const bool b_in_async = intervals_overlap(b.first_phase, b.last_phase, w.async_first, w.async_last);
-        if (a_in_async && intervals_overlap(b.first_phase, b.last_phase, ov_first, w.overlap_last))
+        if (a_in_async && intervals_overlap(b.first_phase, b.last_phase, first, last))
             return true;
-        if (b_in_async && intervals_overlap(a.first_phase, a.last_phase, ov_first, w.overlap_last))
+        if (b_in_async && intervals_overlap(a.first_phase, a.last_phase, first, last))
             return true;
     }
     return false;

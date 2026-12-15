@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -32,6 +33,9 @@ enum class VsyncMode : uint8_t { Auto, On, Off };
 
 // HDR10 output mode: Auto enables HDR10 only when both the Vulkan surface and Wayland monitor report HDR active.
 enum class HdrMode : uint8_t { Auto, On, Off };
+
+// Whether to hint Wayland before SDL video init, given the requested HDR mode and this session's WAYLAND_DISPLAY.
+bool prefer_wayland_for_hdr(HdrMode mode) noexcept;
 
 // NVIDIA Reflex low-latency mode (VK_NV_low_latency2): off/on/boost (DisplayConfig::low_latency defaults to On).
 enum class LowLatencyMode : uint8_t { Off = 0, On = 1, Boost = 2 };
@@ -68,10 +72,7 @@ struct DisplayConfig {
     // Blackwell hardware Flip Metering (VK_NV_present_metering) for DLSS 4 Multi-Frame Generation bursts; opt-in until
     // paired RTX 5080 measurements prove a net win.
     bool present_metering = false;
-    // DLSS FG/MFG without hardware Flip Metering: the present worker spaces a burst's frames itself (the first
-    // generated frame when the card has it, the others and the real frame at even steps of the measured frame
-    // interval). Off: a burst's frames go to the display back to back, as before.
-    bool fg_pacing = true;
+    bool fg_pacing = false; // Software spacing on the present worker, never with hardware metering.
     // Opt-in DLSS-FG pre-HUD color capture (DLSSG.HUDLess); default OFF until paired RTX 5080 measurements prove a win.
     bool dlss_hudless = false;
     // Opt-in DLSS-RR pre-transparency color capture (DLSSD.ColorBeforeTransparency); default OFF until paired RTX 5080
@@ -79,7 +80,7 @@ struct DisplayConfig {
     bool dlss_rr_pretransp = false;
     // Frame dumps (PPM) of presented frames: every `dump_frames_every` frames into `dump_frames_dir` (empty: none).
     std::string dump_frames_dir;
-    uint64_t dump_frames_every = 0; // 0: device default when unset; disables periodic dumps when explicitly set to 0
+    uint64_t dump_frames_every = 0; // 0: no periodic dumps, including when only a directory was supplied
     bool dump_frames_every_set = false;
 };
 
@@ -90,11 +91,17 @@ struct PerfConfig {
     // Opt-in Tier-1 zero-readback PGO specialization on invariant ArgKind::constant root dwords
     // (GFX_PGO_USER_DATA_CONST=1; default OFF until live-measured).
     bool pgo_user_data_const = false;
+    bool profile_lazy = false; // keep the store open but skip speculative restores and cold compute compiles
+    bool defer_cold_compute(bool retained_bytecode) const noexcept {
+        return profile_lazy && retained_bytecode;
+    }
+    uint32_t rt_pool_lookback = 0; // include earlier graphics phases in async overlap windows
     uint32_t detile_fixup_max_cold_views = 32; // per-fixup cap on cold storage VkImageView creations (0: unlimited)
 };
 
 // Native ray tracing's runtime (rt_manager.cpp). VkBackendConfig::enable_native_rt asks for the extensions.
 struct RtConfig {
+    bool no_update_compaction = false; // omit compaction for updateable BLAS, including the initial build
     // Checking-mode structural invariants (RtManager): off by default (zero overhead). Automatically enabled when
     // VkDeviceContext::checking_mode() is active (--checking) or VKX_BVH_CHECK_INSTANCES=1.
     bool check_invariants = false;
@@ -120,6 +127,9 @@ struct FaultHistoryConfig {
     bool checkpoints = false;
     bool stop_premature = false;
     bool compact = false; // compact live/recent rings (e.g. checking mode) without detailed stream tracing
+    // VK_NV_device_diagnostics_config when the device has it: automatic checkpoints, resource tracking, shader debug
+    // info and shader error reporting (ABI 0.38 bit 23). Independent of history/checkpoints.
+    bool nv_diagnostics = false;
     bool detailed() const noexcept { return history || checkpoints || stop_premature; }
     bool enabled() const noexcept { return detailed() || compact; }
 };
@@ -238,9 +248,33 @@ struct DiagConfig {
     // fixup command buffers, disabling barrier narrowing, UAV barrier elision, tight indirect barriers, and
     // barrier-only segment CB elision.
     bool conservative_barriers = false;
+    // Recording-only probes. 0x400 refreshes arguments before their own draw. The
+    // separate late mode reproduces the reported workaround at pipeline selection.
+    uint32_t draw_reemit = 0;
+    bool late_draw_reset = false;
+    bool refresh_draw_arguments() const noexcept { return (draw_reemit & 0x400u) && !late_draw_reset; }
+    bool no_compute_batch = false;
+    // RTX 30/40 probes (ABI 0.38). compute_reemit rebinds the descriptor heaps and pushes every push-data byte before
+    // each compute dispatch, batched and replayed runs included, as draw_reemit does for draws. null_table_zero_span pushes the all-zero span in place of a
+    // table-block address that is 0 (no heap or no root table yet) and logs gpu.null_table_push. push_history keeps
+    // each compute dispatch's push bytes per recording for the device-loss report.
+    bool compute_reemit = false;
+    bool null_table_zero_span = false;
+    bool push_history = false;
+    // vkd3d-proton paths (ABI 0.38 bit 25): translate with dxil-spirv's control-flow shape and no raw access chains;
+    // implies compute_reemit and null_table_zero_span. Compute batching stays its own setting.
+    bool proven_paths = false;
+    // Recording bit 26, a diagnosis: the render-target pool plans no shared memory (rt_plan_no_sharing), so a target
+    // never holds another target's bytes. Costs the pool's aliasing savings.
+    bool rt_pool_no_alias = false;
+    uint32_t rt_pool_isolate = 0; // RtPlanIsolate word: which items rt_pool_no_alias takes (untagged: all)
     // The indirect-argument sentinel (indirect_sentinel.h, GFX_INDIRECT_SENTINEL): checks every ExecuteIndirect record
     // on the card before its consumer runs, clamps a runaway one to zero work and reports it. A diagnostic, off.
     bool indirect_sentinel = false;
+    bool indirect_guard = false;
+    bool descriptor_guard = false;
+    bool heap_watch = false;
+    uint64_t no_batch_shader = 0;
     uint64_t indirect_sentinel_max_groups = 1ull << 22; // a dispatch or mesh record's groups (x * y * z)
     uint64_t indirect_sentinel_max_draw = 1ull << 30;   // a draw record's vertex (index) count x instances
     // Targeted memory watchpoint (GFX_MEM_WATCH=<va>[+<bytes>|<lo>-<hi>], comma-separated up to 4 ranges; empty = off).
@@ -288,7 +322,24 @@ struct FrameCaptureConfig {
     }
     // The watch: a patch around one pixel of every image of this size (or a half, quarter, eighth of it, the pixel
     // scaled with it), read after each pass that binds it, outside the slice and size limits. watch_w 0: none.
-    uint32_t watch_w = 0, watch_h = 0, watch_x = 0, watch_y = 0, watch_radius = 8;
+    // The patch reaches watch_rx image pixels left and right of the pixel and watch_ry above and below.
+    static constexpr uint32_t kMaxWatchRadius = 256;
+    uint32_t watch_w = 0, watch_h = 0, watch_x = 0, watch_y = 0, watch_rx = 8, watch_ry = 8;
+    // GFX_CAPTURE_WATCH and VkxStartConfig::capture_watch: <width>x<height>:<x>,<y>[:<radius>[,<vertical radius>]].
+    // One radius covers both axes; each is capped at kMaxWatchRadius. False, the watch unchanged, on anything else.
+    bool parse_watch(const char* spec) noexcept {
+        unsigned ww = 0, wh = 0, wx = 0, wy = 0, rx = 8, ry = 0;
+        const int got = spec ? std::sscanf(spec, "%ux%u:%u,%u:%u,%u", &ww, &wh, &wx, &wy, &rx, &ry) : 0;
+        if (got < 4 || !ww || !wh || wx >= ww || wy >= wh)
+            return false;
+        watch_w = ww;
+        watch_h = wh;
+        watch_x = wx;
+        watch_y = wy;
+        watch_rx = std::min(rx, kMaxWatchRadius);
+        watch_ry = std::min(got >= 6 ? ry : rx, kMaxWatchRadius);
+        return true;
+    }
     // With the watch: every draw into a watched image is its own pass (so the patch is read after each draw) and
     // its inputs are written as a focus draw's are.
     bool watch_draws = false;

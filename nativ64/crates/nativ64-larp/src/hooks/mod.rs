@@ -60,6 +60,7 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
         skipped("menu_focus", &why);
         skipped("map_input", &why);
         skipped("prompts", &why);
+        if nativ64::gameinput::pad_effects::requested() { skipped("pad-effects", &why); }
         return;
     }
     let series_s = matches!(nativ64::console::current(), nativ64::console::Model::SeriesS);
@@ -72,12 +73,15 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
             Ok(n) => {
                 hle::settings::apply_native_radar();
                 eprintln!("nativ64-larp: hook set native_output: placed (0 detours, 0 replaced, {n} patches), native SDR {}x{}, legacy UI 3840x2160", size.0, size.1);
+                arm_native_size_check(p, size);
             }
             Err(why) => fatal("native_output", Err(why)),
         }
     } else if scale == temporal::Scale::Native {
         if let Err(why) = temporal::install(p, range_source_matches) {
             scale_note = format!("unchanged (native TAA2 patch refused: {why})");
+        } else {
+            arm_native_size_check(p, resolution.unwrap_or((3840, 2160)));
         }
     }
     eprintln!("nativ64-larp: title render scale {scale_note}");
@@ -101,8 +105,21 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
         Ok(n) => eprintln!("nativ64-larp: title fence wait wakes on fence publish ({n} sleep calls redirected)"),
         Err(why) => eprintln!("nativ64-larp: title fence wait unchanged ({why})"),
     }
+    pad_effects(p, range_source_matches);
     let base = p.base() as usize;
     loader::with_patcher(p, || install_remaining(base, range_source_matches, cheat_digest, check_only, resolution, series_s));
+}
+
+/// Native render (the TAA2 scale at 1.0) above 2560x1440 smears (issue #3) and at or below it
+/// does not: larp then logs each title target still made at a stock render size, with the title
+/// code that made it (`larp_gpu::nativesize`).
+fn arm_native_size_check(p: &Patcher, output: (u32, u32)) {
+    if larp_gpu::nativesize::arm(output.0, output.1, p.base() as usize, p.size()) {
+        eprintln!(
+            "nativ64-larp: native render at {}x{}: title targets at a stock render size are logged (larp: native render: ...)",
+            output.0, output.1
+        );
+    }
 }
 
 fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Option<[u8; 32]>, check_only: bool, resolution: Option<(u32, u32)>, series_s: bool) {
@@ -176,6 +193,12 @@ fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Opti
         hle::cheats::switch_on();
         cheats(hash, base, cheat_digest);
         done("cheats", Ok("cheats on (NATIV64_CHEATS=1): the Cheats page is in the F10 menu"), QUIET);
+    } else if weather_requested() {
+        // The script tick a start weather needs, without the Cheats page.
+        cheats(hash, base, cheat_digest);
+        let result = if hle::cheats::script::weather_available() { Ok("start weather armed (NATIV64_WEATHER)") }
+                     else { Err("script tick or weather handlers unavailable".into()) };
+        done("weather", result, QUIET);
     } else {
         skipped("cheats", "cheats off (NATIV64_CHEATS is not 1): no Cheats page, the title's code unchanged");
     }
@@ -191,7 +214,13 @@ fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Opti
     done("video_planes", Ok(""), QUIET);
     heap_events::heap_events(hash, base);
     done("heap_events", Ok(""), QUIET);
-    match input_gate(hle::settings::mouse_requested(), range_source_matches, std::env::var("NATIV64_KBM").as_deref() != Ok("0")) {
+    install_mouse(base, range_source_matches, hle::settings::mouse_requested());
+    install_prompts(base, range_source_matches);
+    RAN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn install_mouse(base: usize, reviewed: bool, requested: bool) {
+    match input_gate(requested, reviewed, std::env::var("NATIV64_KBM").as_deref() != Ok("0")) {
         Err(why) => {
             skipped("mousehook", why);
             skipped("menu_focus", why);
@@ -210,11 +239,115 @@ fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Opti
             }
         }
     }
-    match input_gate(std::env::var("LARP_PROMPTS").as_deref() == Ok("keys"), range_source_matches, true) {
-        Err(why) => skipped("prompts", why),
-        Ok(()) => done("prompts", prompts::install(base, hash), QUIET),
+}
+
+fn prompt_style() -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    match std::env::var("LARP_PROMPTS").as_deref() {
+        Ok("keys") => Some(Style::KeyCaps),
+        Ok("playstation") => Some(Style::PlayStation),
+        _ => None,
     }
-    RAN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn install_prompts(base: usize, reviewed: bool) {
+    let Some(style) = prompt_style() else { return skipped("prompts", "not requested") };
+    match input_gate(true, reviewed, true) {
+        Err(why) => skipped("prompts", why),
+        Ok(()) => done("prompts", prompts::install(base, table_key(), style), QUIET),
+    }
+}
+
+// vkx never loads larp's settings file. Only an explicit request enables the camera.
+fn vkx_mouse_requested() -> bool {
+    std::env::var("LARP_MNK").as_deref() == Ok("1")
+}
+
+pub(crate) fn input_requested() -> bool {
+    vkx_mouse_requested() || prompt_style().is_some() || nativ64::gameinput::pad_effects::requested() || cheats_on()
+}
+
+/// Whether the vkx provider has any of the shared sets to place: input, the game bug fixes or
+/// a start weather.
+pub(crate) fn vkx_sets_requested() -> bool {
+    input_requested() || titlefixes::requested() || weather_requested()
+}
+
+/// `NATIV64_WEATHER` names a weather to start each world with (empty or `live`: none). A value
+/// that is not a weather is logged once and asks for nothing.
+pub fn weather_requested() -> bool {
+    match hle::cheats::script::weather::start_setting(std::env::var("NATIV64_WEATHER").ok().as_deref()) {
+        Ok(start) => start.is_some(),
+        Err(why) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| eprintln!("nativ64-larp: weather: {why}; the game's weather is left alone"));
+            false
+        }
+    }
+}
+
+/// The renderer-independent input hooks run after vkx's own rules.
+pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, reviewed: bool) {
+    let mouse = vkx_mouse_requested();
+    if let Err(why) = check {
+        if cheats_on() { skipped("cheats", &why); }
+        if mouse {
+            for name in ["mousehook", "menu_focus", "map_input"] { skipped(name, &why); }
+        }
+        if nativ64::gameinput::pad_effects::requested() { skipped("pad-effects", &why); }
+        if titlefixes::requested() { eprintln!("nativ64-larp: title fixes not placed ({why})"); }
+        if weather_requested() { skipped("weather", &why); }
+        skipped("prompts", &why);
+        return;
+    }
+    pad_effects(p, reviewed);
+    match titlefixes::install(p, reviewed) {
+        Ok((n, of)) => eprintln!("nativ64-larp: title fixes placed: {n} of {of}"),
+        Err(why) if titlefixes::requested() => eprintln!("nativ64-larp: title fixes not placed ({why})"),
+        Err(_) => {}
+    }
+    let base = p.base() as usize;
+    // Gate on the bytes actually mapped, not a path or just the PE headers.
+    let cheats = cheats_on();
+    let weather = weather_requested();
+    let digest = if (cheats || weather) && reviewed { p.source().and_then(source_sha256) } else { None };
+    loader::with_patcher(p, || {
+        if mouse { install_mouse(base, reviewed, mouse); }
+        install_prompts(base, reviewed);
+        if cheats || weather {
+            if let Some(hash) = digest.filter(|d| *d == REVIEWED_SHA256) {
+                hooks::vkx_cheats(table_key(), base, hash, cheats);
+                if cheats {
+                    let result = if hle::cheats::active() { Ok("single-player cheats on (F8)") }
+                                 else { Err("session or reader hook unavailable".into()) };
+                    done("cheats", result, QUIET);
+                }
+                if weather && !cheats {
+                    let result = if hle::cheats::script::weather_available() { Ok("start weather armed (NATIV64_WEATHER)") }
+                                 else { Err("script tick or weather handlers unavailable".into()) };
+                    done("weather", result, QUIET);
+                } else if weather && !hle::cheats::script::weather_available() {
+                    eprintln!("nativ64-larp: start weather not armed: script tick or weather handlers unavailable");
+                }
+            } else {
+                if cheats { skipped("cheats", "source SHA-256 mismatch"); }
+                if weather { skipped("weather", "source SHA-256 mismatch"); }
+            }
+        }
+    });
+}
+
+/// The title's trigger effects and light bar to a DualSense ([`nativ64::gameinput::pad_effects`]).
+fn pad_effects(p: &mut Patcher, range_source_matches: bool) {
+    if !nativ64::gameinput::pad_effects::requested() { return; }
+    if !range_source_matches {
+        skipped("pad-effects", "source PE SHA-256 does not match 1.0.2.1");
+        return;
+    }
+    match nativ64::gameinput::pad_effects::place(p) {
+        Ok(what) => eprintln!("nativ64-larp: hook set pad-effects: {what}"),
+        Err(why) => skipped("pad-effects", &why),
+    }
 }
 
 // Called only after check_build accepts the mapped image. A request by itself never
@@ -232,13 +365,9 @@ fn world_lod_rva(hash: &str, exact_source: bool) -> Option<usize> {
 }
 
 /// SHA-256 of the file supplied to `Image::load`, not a reopened path or
-/// relocated memory. Use the host OpenSSL implementation, no subprocess.
+/// relocated memory.
 pub fn source_sha256(bytes: &[u8]) -> Option<[u8; 32]> {
-    #[link(name = "crypto")]
-    unsafe extern "C" { fn SHA256(input: *const u8, len: usize, out: *mut u8) -> *mut u8; }
-    let mut digest = [0; 32];
-    let result = unsafe { SHA256(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr()) };
-    (!result.is_null()).then_some(digest)
+    Some(nativ64::sha256::sha256(bytes))
 }
 
 pub const REVIEWED_SHA256: [u8; 32] = [

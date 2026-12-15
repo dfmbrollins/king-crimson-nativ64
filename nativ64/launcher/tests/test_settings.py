@@ -31,7 +31,11 @@ class Table(unittest.TestCase):
             LARP_FG_PACE_MADE LARP_MVFG_OFF NATIV64_WINDOW_TOLD NATIV64_CONSOLE_MODE LARP_DSP_CONVOLVE
             NATIV64_APU_MAP_ONE_ARG NATIV64_XAPU_WORKER NATIV64_THREAD_PRIORITY NATIV64_ALIAS_SPLIT
             NATIV64_REMAP_CREDIT NATIV64_FAILED_ASK VKD3D_PREFIX NATIV64_XMEM_OWN_LARGE
-            NATIV64_VKD3D_DESCRIPTOR_HEAP VKD3D_DISABLE_EXTENSIONS NATIV64_VKX_CHECKING NATIV64_VKX_CAPTURE""".split()))
+            NATIV64_VKD3D_DESCRIPTOR_HEAP VKD3D_DISABLE_EXTENSIONS NATIV64_VKX_CHECKING NATIV64_VKX_FAULT_HISTORY
+            NATIV64_VKX_FAULT_CHECKPOINTS NATIV64_VKX_BREADCRUMBS NATIV64_VKX_PERFORMANCE_HISTORY NATIV64_VKX_CAPTURE
+            NATIV64_VKX_PUSH_HISTORY NATIV64_VKX_NV_DIAGNOSTICS NATIV64_VKX_COMPUTE_REEMIT
+            NATIV64_VKX_NULL_TABLE_GUARD NATIV64_VKX_REEMIT NATIV64_VKX_INDIRECT_GUARD""".split()))
+        self.assertEqual(table.by_id("NATIV64_VKX_PROVEN_PATHS").page, "graphics")
 
     def test_one_entry_adds_a_switch(self):
         data = TABLE.read_text() + '''
@@ -75,13 +79,15 @@ choices = [{ value = "", label = "Off" }, { value = "1", label = "On" }]
             self.assertEqual([c.value for c in s.choices], values, var)
         self.assertTrue(t.by_var("NATIV64_CONTROLS_INI").free)
 
-    def test_rumble_and_dualsense_switches_are_off_by_default(self):
-        # nativ64 gameinput/rumble.rs `enabled`, gameinput/playstation.rs `parse_lightbar`,
-        t = load_table()
-        rumble = t.by_var("NATIV64_RUMBLE")
-        self.assertEqual((rumble.default, [c.value for c in rumble.choices], ), ("", ["", "1"]))
-        light = t.by_var("NATIV64_DS_LIGHTBAR")
-        self.assertEqual((light.default, light.free), ("", True))
+    def test_controller_feedback_defaults(self):
+        table = load_table()
+        for var, value, label in (("NATIV64_RUMBLE", "1", "On"),
+                                  ("NATIV64_DS_TRIGGERS", "1", "Game controlled"),
+                                  ("NATIV64_DS_LIGHTBAR", "title", "Game controlled")):
+            switch = table.by_var(var)
+            self.assertEqual(switch.default, value, var)
+            self.assertEqual(switch.choice_for(value).label, label, var)
+        self.assertTrue(table.by_var("NATIV64_DS_LIGHTBAR").free)
 
     def test_console_is_a_choice_not_an_experiment(self):
         t = load_table()

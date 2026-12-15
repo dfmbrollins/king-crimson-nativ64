@@ -1,5 +1,7 @@
 #include "gfx/native_binding_abi.h"
+#include "gfx/push_span.h"
 #include "gfx/vk_translate_internal.h"
+#include "gfx/descriptor_guard.h"
 
 #include <xlat/heap_trace.h>
 
@@ -170,6 +172,33 @@ void Translator::push_data(uint32_t offset, const void* data, uint32_t bytes) {
     pd.offset = offset;
     pd.data = {data, bytes};
     record_cmd(ctx_.cmd_push_data(), &pd);
+    shadow_push(offset, data, bytes);
+}
+
+void Translator::shadow_push(uint32_t offset, const void* data, uint32_t bytes) noexcept {
+    if (__builtin_expect(!ctx_.config().diag.push_history, 1) || offset >= sizeof push_shadow_)
+        return;
+    const uint32_t n = std::min<uint32_t>(bytes, uint32_t(sizeof push_shadow_) - offset);
+    std::memcpy(push_shadow_ + offset, data, n);
+    for (uint32_t i = offset; i < offset + n; ++i)
+        push_defined_[i / 8] |= uint8_t(1u << (i % 8));
+}
+
+// diag.push_history: what the card holds in push data for the compute dispatch about to be recorded.
+void Translator::note_push_history() {
+    if (__builtin_expect(!ctx_.config().diag.push_history, 1) || !rec_)
+        return;
+    if (rec_->push_history.size() >= Recording::kMaxPushHistory) {
+        ++rec_->push_history_dropped;
+        return;
+    }
+    Recording::PushSnapshot& s = rec_->push_history.emplace_back();
+    s.op = diag_op_idx_;
+    const PipelineProfileInfo pi = pipeline_profile_info(st_.pso);
+    s.pso_hash = pi.pso_hash;
+    s.stage_hash = pi.stage_hash[0];
+    std::memcpy(s.bytes, push_shadow_, sizeof s.bytes);
+    std::memcpy(s.defined, push_defined_, sizeof s.defined);
 }
 
 // RootBinder packs a changed argument and its table addresses into one contiguous span. Consecutive graph
@@ -185,17 +214,7 @@ void Translator::push_compute_span(RootBinder::PushSpan span, bool full) {
     const uint32_t cache_bytes = std::min<uint32_t>(span.bytes, sizeof known_push_ - span.offset);
     const uint32_t comparable = std::min(cache_bytes, known_push_bytes_ - span.offset);
     auto* prior = known_push_ + span.offset;
-    uint32_t begin = 0, end = span.bytes;
-    while (begin + 8u <= comparable && std::memcmp(data + begin, prior + begin, 8) == 0)
-        begin += 8u;
-    if (begin + 4u <= comparable && std::memcmp(data + begin, prior + begin, 4) == 0)
-        begin += 4u;
-    if (end == comparable) {
-        while (end >= begin + 8u && std::memcmp(data + end - 8u, prior + end - 8u, 8) == 0)
-            end -= 8u;
-        if (end >= begin + 4u && std::memcmp(data + end - 4u, prior + end - 4u, 4) == 0)
-            end -= 4u;
-    }
+    const auto [begin, end] = changed_push_range(data, prior, span.bytes, comparable);
     if (begin < end) {
         push_data(span.offset + begin, data + begin, end - begin);
         const uint32_t save_end = std::min(end, cache_bytes);
@@ -286,9 +305,11 @@ void Translator::launch_dispatch_impl(const CmdDraw* c, const DispatchShape& sha
             note_shader_run_dispatch(1);
         if (__builtin_expect(profiling_, 0)) {
             const uint32_t q = profile_span_begin(true);
+            note_push_history();
             record_cmd(vkCmdDispatch, groups[0], groups[1], groups[2]);
             profile_dispatch_end(q, groups);
         } else {
+            note_push_history();
             record_cmd(vkCmdDispatch, groups[0], groups[1], groups[2]);
         }
     }
@@ -304,8 +325,21 @@ void Translator::launch_dispatch_impl(const CmdDraw* c, const DispatchShape& sha
     note_work(true);
 }
 
+bool Translator::exclude_batch_shader() {
+    const auto hash = ctx_.config().diag.no_batch_shader;
+    if (!st_.pso || pipeline_program_hash(st_.pso) != hash)
+        return false;
+    // The direct fast path expects the holdback to be flushed before declining a PSO switch.
+    flush_cs_run_if_active();
+    if (!ctx_.batch_exclusion_seen.exchange(true, std::memory_order_relaxed))
+        DIAG_ALWAYS(gpu_device, "type=compute_batch_excluded program=%016llx", static_cast<unsigned long long>(hash));
+    return true;
+}
+
 bool Translator::try_hold_compute_dispatch(const CmdDraw* c, const DispatchShape& shape) {
     if (__builtin_expect(census::enabled(), 0)) // gate 67: every dispatch alone (its own census variant)
+        return false;
+    if (__builtin_expect(ctx_.config().diag.no_batch_shader != 0, 0) && exclude_batch_shader())
         return false;
     auto reject = [&](VkDeviceContext::ComputeInstancingReject why) noexcept {
         note_cs_reject(why);
@@ -526,6 +560,8 @@ bool Translator::try_hold_indirect_dispatch(const CmdExecuteIndirect* c, uint32_
     if (__builtin_expect(census::enabled(), 0)) // gate 67: every dispatch alone (its own census variant)
         return false;
     constexpr uint32_t kMaxIndirectInstancesPerRun = 256u; // matches indirect_batch_prep.comp local_size_x
+    if (__builtin_expect(ctx_.config().diag.no_batch_shader != 0, 0) && exclude_batch_shader())
+        return false;
     static_assert(kMaxIndirectInstancesPerRun <= batched_cs::kMaxInstancesPerRun);
     if (c->count_address != 0 || c->max_count != 1u || stride < 12u || sentinel_on_)
         return false;
@@ -898,6 +934,51 @@ bool Translator::try_hold_indirect_dispatch(const CmdExecuteIndirect* c, uint32_
     return true;
 }
 
+// These records are from one barrier-free sweep. Prepare a dense copy in one pass per run, not a
+// barrier per dispatch. Folded runs have their own guard. The sentinel never enters holdback.
+// A held dispatch replays the guest's own arguments, so a program split into wave_groups > 1 workgroups per console
+// wave needs the same gx scaling the unbatched ExecuteIndirect path does; without it only the first
+// 1/wave_groups of the grid runs. The guard switch adds its 16-bit axis caps on top.
+bool Translator::prepare_held_indirect(HeldCsDispatch* held, size_t count) {
+    if (!count)
+        return false;
+    if (!ctx_.config().diag.indirect_guard) {
+        uint32_t widest = 1u;
+        for (size_t i = 0; i < count; ++i)
+            widest = std::max(widest, held[i].inst.num_wg[3]);
+        if (widest <= 1u)
+            return false;
+        if (!ctx_.held_indirect_scaled_seen.exchange(true, std::memory_order_relaxed))
+            DIAG_ALWAYS(gpu_device, "type=held_indirect_scaled wave_groups=%u count=%zu", widest, count);
+    }
+    struct Source {
+        uint64_t address;
+        uint32_t scale, pad;
+    };
+    static_assert(sizeof(Source) == 16);
+    Source sources[256];
+    while (count) {
+        const uint32_t n = uint32_t(std::min<size_t>(count, std::size(sources)));
+        for (uint32_t i = 0; i < n; ++i)
+            sources[i] = {held[i].ind_bda, std::max(1u, held[i].inst.num_wg[3]), 0};
+        memory::GpuSpan table{};
+        table.device_address = place_root_table(reinterpret_cast<const uint8_t*>(sources), n * sizeof(Source));
+        CmdExecuteIndirect cmd{};
+        cmd.max_count = n;
+        const auto copy = prep_indirect_args(IndirectSentinel::Kind::Dispatch, &cmd, 0, table, nullptr, 1);
+        for (uint32_t i = 0; i < n; ++i) {
+            held[i].ind_buf = copy.buffer;
+            held[i].ind_off = copy.offset + i * copy.stride;
+        }
+        held += n;
+        count -= n;
+    }
+    // The utility pipeline overwrote push bytes 0..79, not the native heap index at 176.
+    known_push_bytes_ = 0;
+    bind_flags_ |= kBindNoInitial;
+    return true;
+}
+
 void Translator::flush_pending_cs_run(bool stopped_on_twin) {
     static_assert(batched_cs::kMaxInstancesPerRun * sizeof(batched_cs::InstanceRecord) == RootTableArena::kChunkBytes);
     static_assert(batched_cs::kMaxWorkgroupsPerRun * sizeof(batched_cs::WgMapEntry) == RootTableArena::kChunkBytes);
@@ -920,7 +1001,7 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
     if (run_k == 1u && !pending_cs_binder_mutated_) {
         note_cs_reject(stopped_on_twin ? VkDeviceContext::ComputeInstancingReject::Twin
                                        : VkDeviceContext::ComputeInstancingReject::Singleton);
-        const HeldCsDispatch single = pending_cs_run_[0];
+        HeldCsDispatch single = pending_cs_run_[0];
         const DispatchShape single_shape = pending_cs_first_shape_;
         pending_cs_run_.clear();
         pending_cs_total_wg_ = 0;
@@ -943,10 +1024,13 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
                                      owed_prods_[kDomIdxIndirect],
                                  0))
                 settle_owed_dependency(ConsumerInfo{.domains = kDomCompute | kDomIndirect});
+            if (prepare_held_indirect(&single, 1))
+                bind_arguments(true);
             const VkPipeline eff_pipe = select_effective_pipeline(true, pending_cs_generic_pipe_, true);
             record_pool_desc_scan(true, "ExecuteIndirect(Dispatch)");
             bind_guest_pipeline(true, eff_pipe);
             const uint32_t span_q = profile_span_begin(true);
+            note_push_history();
             record_cmd(vkCmdDispatchIndirect, single.ind_buf, single.ind_off);
             ++stats_.dispatches;
             profile_span_end(span_q, Recording::kProfileDispatchIndirect, 1u, true);
@@ -1022,6 +1106,9 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
     if (__builtin_expect(pending_cs_uav_unknown_, 0))
         rec_->segments[seg_idx_].has_unknown_image_write = true;
 
+    // diag.compute_reemit covers batched runs too: fresh heap binds and a full push for the instanced launch.
+    if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+        reemit_compute_state();
     if (!heaps_bound_)
         bind_descriptor_heaps();
     if (bind_flags_ & kBindNoInitial)
@@ -1188,6 +1275,7 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
             pdi.offset = 0u;
             pdi.data = {&prep_push, sizeof(prep_push)};
             record_cmd(ctx_.cmd_push_data(), &pdi);
+            shadow_push(0u, &prep_push, uint32_t(sizeof prep_push));
             record_cmd(vkCmdDispatch, 1u, 1u, 1u);
 
             VkMemoryBarrier2 post_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -1265,9 +1353,11 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
 
         const uint32_t prof_q = profile_span_begin(true);
         if (is_indirect) {
+            note_push_history();
             record_cmd(vkCmdDispatchIndirect, ind_scratch_buf, ind_scratch_off);
             profile_span_end(prof_q, Recording::kProfileDispatchIndirect, 1u, true);
         } else {
+            note_push_history();
             record_cmd(vkCmdDispatch, total_wg, 1, 1);
             if (__builtin_expect(prof_q != UINT32_MAX, 0)) {
                 const uint32_t inst_groups[3] = {total_wg, 1u, 1u};
@@ -1281,11 +1371,17 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
         cs_dispatches_folded_ += uint64_t(run_k - 1u);
     } else {
         // Replay each held dispatch with its snapshotted arguments, descriptor tables, and exact PSO pipeline.
+        if (is_indirect)
+            prepare_held_indirect(pending_cs_run_.data(), pending_cs_run_.size());
         VkPipeline cur_replay_pipe = VK_NULL_HANDLE;
         const bool zero_span_supported = ctx_.native_buffer_caps().supports_zero_span();
         for (uint32_t idx = 0; idx < run_k; ++idx) {
             const HeldCsDispatch& h = pending_cs_run_[idx];
             const VkPipeline target_pipe = h.generic_pipe ? h.generic_pipe : pending_cs_generic_pipe_;
+            if (__builtin_expect(ctx_.config().diag.compute_reemit, 0)) { // each replayed dispatch starts from fresh binds and a full push
+                reemit_compute_state();
+                cur_replay_pipe = VK_NULL_HANDLE;
+            }
             if (target_pipe != cur_replay_pipe) {
                 bind_guest_pipeline(true, target_pipe);
                 cur_replay_pipe = target_pipe;
@@ -1334,19 +1430,23 @@ void Translator::flush_pending_cs_run(bool stopped_on_twin) {
             if (is_indirect) {
                 if (__builtin_expect(profiling_, 0)) {
                     const uint32_t q = profile_span_begin(true);
+                    note_push_history();
                     record_cmd(vkCmdDispatchIndirect, h.ind_buf, h.ind_off);
                     profile_span_end(q, Recording::kProfileDispatchIndirect, 1u, true);
                 } else {
+                    note_push_history();
                     record_cmd(vkCmdDispatchIndirect, h.ind_buf, h.ind_off);
                 }
             } else {
                 const uint32_t gx = h.groups[0] * pending_cs_wave_groups_;
                 if (__builtin_expect(profiling_, 0)) {
                     const uint32_t q = profile_span_begin(true);
+                    note_push_history();
                     record_cmd(vkCmdDispatch, gx, h.groups[1], h.groups[2]);
                     const uint32_t grps[3] = {gx, h.groups[1], h.groups[2]};
                     profile_dispatch_end(q, grps);
                 } else {
+                    note_push_history();
                     record_cmd(vkCmdDispatch, gx, h.groups[1], h.groups[2]);
                 }
             }
@@ -1532,6 +1632,10 @@ void Translator::flush_deferred_family_runs() {
         }
     }
 
+    for (DeferredFamilyRun* r : fallback_runs)
+        prepare_held_indirect(r->dispatches.data(), r->dispatches.size());
+    prepare_held_indirect(tail_dispatches.data(), tail_dispatches.size());
+
     // Phase 1: run ALL indirect_batch_prep.comp dispatches back-to-back BEFORE any heavy resolve shaders launch,
     // followed by ONE single post_mb barrier (zero heavy-shader pipeline drains!).
     if (!folded.empty()) {
@@ -1647,6 +1751,7 @@ void Translator::flush_deferred_family_runs() {
                 pdi.offset = 0u;
                 pdi.data = {&prep_push, sizeof(prep_push)};
                 record_cmd(ctx_.cmd_push_data(), &pdi);
+            shadow_push(0u, &prep_push, uint32_t(sizeof prep_push));
                 record_cmd(vkCmdDispatch, chunk_n, 1u, 1u);
             }
         }
@@ -1679,6 +1784,8 @@ void Translator::flush_deferred_family_runs() {
     for (const FoldedLaunch& fl : folded) {
         const DeferredFamilyRun& r = *fl.run;
         const uint32_t run_k = uint32_t(r.dispatches.size());
+        if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+            reemit_compute_state(); // each folded launch: fresh binds and a full push
         st_.pso = r.first_pso;
         bind_guest_pipeline(true, fl.batched_pipe);
         const uint64_t batch_tables[2] = {fl.inst_table_bda, fl.wg_map_bda};
@@ -1723,6 +1830,7 @@ void Translator::flush_deferred_family_runs() {
             }
         }
         const uint32_t prof_q = profile_span_begin(true);
+        note_push_history();
         record_cmd(vkCmdDispatchIndirect, fl.ind_scratch_buf, fl.ind_scratch_off);
         profile_span_end(prof_q, Recording::kProfileDispatchIndirect, 1u, true);
         if (__builtin_expect(nvperf_ranges_, 0))
@@ -1735,6 +1843,10 @@ void Translator::flush_deferred_family_runs() {
     VkPipeline cur_replay_pipe = VK_NULL_HANDLE;
     auto replay_indirect = [&](const HeldCsDispatch& h) {
         st_.pso = h.pso ? h.pso : saved_pso;
+        if (__builtin_expect(ctx_.config().diag.compute_reemit, 0)) {
+            reemit_compute_state();
+            cur_replay_pipe = VK_NULL_HANDLE;
+        }
         if (h.generic_pipe != cur_replay_pipe) {
             bind_guest_pipeline(true, h.generic_pipe);
             cur_replay_pipe = h.generic_pipe;
@@ -1779,9 +1891,11 @@ void Translator::flush_deferred_family_runs() {
         }
         if (__builtin_expect(profiling_, 0)) {
             const uint32_t q = profile_span_begin(true);
+            note_push_history();
             record_cmd(vkCmdDispatchIndirect, h.ind_buf, h.ind_off);
             profile_span_end(q, Recording::kProfileDispatchIndirect, 1u, true);
         } else {
+            note_push_history();
             record_cmd(vkCmdDispatchIndirect, h.ind_buf, h.ind_off);
         }
         ++stats_.dispatches;
@@ -1907,6 +2021,20 @@ void Translator::sync_native_views(bool compute) {
     }
 }
 
+// RTX 30/40 probe (diag.compute_reemit): treat the command buffer as fresh before a compute dispatch. Rebind both
+// descriptor heaps now, before the push, then push every byte and rebind the pipeline, so nothing the dispatch reads
+// comes from an earlier push or bind. The guest's logical state (st_, binder_) is unchanged.
+void Translator::reemit_compute_state() {
+    bind_descriptor_heaps();
+    bind_flags_ |= kBindNoInitial;
+    bound_compute_ = VK_NULL_HANDLE;
+    known_push_bytes_ = 0;
+    last_pushed_zero_span_addr_ = 0;
+    last_pushed_heap_words_valid_ = false;
+    last_pushed_quad_sample_mask_ = 0;
+    last_pushed_quad_sample_mask_valid_ = false;
+}
+
 void Translator::bind_arguments(bool compute) {
     if (__builtin_expect(compute, 0)) {
         ensure_binder();
@@ -1915,6 +2043,12 @@ void Translator::bind_arguments(bool compute) {
             binder_->set_launch_form(want_table);
     }
     sync_native_views(compute);
+    // bind_changed(full) also discards the push comparison cache. Do this before
+    // unchanged() so the current draw, not the next dispatch, gets the refresh.
+    if (__builtin_expect(!compute && ctx_.config().diag.refresh_draw_arguments(), 0))
+        bind_flags_ |= kBindNoInitial;
+    if (__builtin_expect(compute && ctx_.config().diag.compute_reemit, 0))
+        reemit_compute_state();
     if (__builtin_expect(bind_flags_ == 0 && binder_ && binder_->unchanged(compute), 1))
         return;
     bind_changed(compute);
@@ -1931,6 +2065,11 @@ void Translator::push_native_heap_words() {
             retain(h);
             h->release();
         }
+    }
+    if (ctx_.config().diag.heap_watch) {
+        const auto& heap = binder_->resource_heap();
+        const uint32_t expected = uint32_t(heap.bytes / sizeof(uint32_t));
+        push_data(DescriptorGuard::kExpectedWordsOffset, &expected, sizeof(expected));
     }
     if (!last_pushed_heap_words_valid_ || last_pushed_heap_words_idx_ != native_heap_words_idx_) {
         push_data(native_abi::kHeapWordsIdxPushOffset, &native_heap_words_idx_, sizeof(native_heap_words_idx_));
@@ -1967,6 +2106,8 @@ void Translator::bind_changed(bool compute) {
     const bool zero_span_supported = ctx_.native_buffer_caps().supports_zero_span();
     const uint64_t range_word = full ? ctx_.safe_page().word_address() : 0;
     const uint64_t zero_span_addr = zero_span_supported ? ctx_.safe_page().zero_span_address() : 0;
+    if (__builtin_expect(ctx_.config().diag.null_table_zero_span, 0))
+        binder_->set_null_table_fallback(zero_span_addr);
     RootBinder::PushSpan span = binder_->prepare_push(
         compute,
         [&](uint64_t a) {
@@ -1976,6 +2117,13 @@ void Translator::bind_changed(bool compute) {
         },
         [&](const uint8_t* table, uint32_t n) { return place_root_table(table, n); }, dispatch_block_, dispatch_dirty,
         range_word, full, zero_span_addr, st_.sample_mask);
+    if (__builtin_expect(ctx_.config().diag.null_table_zero_span, 0))
+        if (const uint32_t hits = binder_->take_null_table_hits()) {
+            const PipelineProfileInfo pi = pipeline_profile_info(st_.pso);
+            DIAG(gpu_null_table_push, "blocks=0x%02x compute=%d pso=0x%016llx stage=0x%016llx zero_span=0x%llx", hits,
+                 int(compute), static_cast<unsigned long long>(pi.pso_hash),
+                 static_cast<unsigned long long>(pi.stage_hash[0]), static_cast<unsigned long long>(zero_span_addr));
+        }
     if (!zero_span_supported && span.bytes) {
         // Unsupported push layout (< 152 B): clamp to the legacy 128-byte push block.
         const uint32_t max_pd = ctx_.native_buffer_caps().max_push_data_size;
@@ -2320,6 +2468,11 @@ void Translator::flush_pending_multi_mesh() {
 
     if (!heaps_bound_)
         bind_descriptor_heaps();
+    // Mesh holdback bypasses bind_arguments(false). Refresh before the folded draw, or before
+    // each physical draw if we replay the run individually. Leave the reported late reset alone.
+    const bool refresh = ctx_.config().diag.refresh_draw_arguments();
+    if (refresh)
+        bind_flags_ |= kBindNoInitial;
     if (bind_flags_ & kBindNoInitial)
         last_pushed_heap_words_valid_ = false;
 
@@ -2414,7 +2567,7 @@ void Translator::flush_pending_multi_mesh() {
         bind_guest_pipeline(false, generic_pipe);
         for (uint32_t i = 0; i < run_k; ++i) {
             const HeldMsDraw& h = pending_ms_run_[i];
-            const bool full = (bind_flags_ & kBindNoInitial) != 0;
+            const bool full = refresh || (bind_flags_ & kBindNoInitial) != 0;
             alignas(8) uint8_t push_buf[kPushDataBytes]{};
             std::memcpy(push_buf + 0, &h.rec.res_base, 8);
             std::memcpy(push_buf + 8, &h.rec.smp_base, 8);

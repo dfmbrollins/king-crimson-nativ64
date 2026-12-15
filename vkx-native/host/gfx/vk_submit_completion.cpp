@@ -648,7 +648,12 @@ std::vector<std::pair<uint64_t, uint64_t>> VkDeviceContext::report_device_fault(
             VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
             info.pAddressInfos = addrs.data();
             info.pVendorInfos = vinfos.data();
-            counts.vendorBinarySize = 0; // only address and vendor records requested
+            // The vendor binary (NVIDIA: a GPU crash dump for Nsight Graphics) only with the RTX 30/40 probe.
+            std::vector<uint8_t> vendor_binary(fault_vendor_binary_ ? size_t(counts.vendorBinarySize) : 0);
+            if (vendor_binary.empty())
+                counts.vendorBinarySize = 0; // only address and vendor records requested
+            else
+                info.pVendorBinaryData = vendor_binary.data();
             // VK_INCOMPLETE: more records than the first call counted; what was written is still the fault's.
             if (const VkResult r = procs_.get_device_fault_info(device_, &counts, &info);
                 r == VK_SUCCESS || r == VK_INCOMPLETE) {
@@ -696,6 +701,21 @@ std::vector<std::pair<uint64_t, uint64_t>> VkDeviceContext::report_device_fault(
                     if (gdesc.find("no console region") == std::string::npos)
                         std::fprintf(out, "      gpu_memory(guest): %s\n", gdesc.c_str());
                 }
+                if (!vendor_binary.empty()) {
+                    const size_t n = std::min<size_t>(vendor_binary.size(), size_t(counts.vendorBinarySize));
+                    const os::Fd fd = diag::create_file("gpu", "device-fault-vendor.bin");
+                    bool written = false;
+                    if (fd != os::kNoFd) {
+                        if (FILE* f = os::stream_of(fd, "wb")) {
+                            written = std::fwrite(vendor_binary.data(), 1, n, f) == n;
+                            written = std::fclose(f) == 0 && written;
+                        } else
+                            os::close(fd);
+                    }
+                    std::fprintf(out, "  vendor binary: %zu bytes%s\n", n,
+                                 written ? " in gpu/device-fault-vendor.bin" : " (not saved)");
+                } else if (fault_vendor_binary_)
+                    std::fputs("  vendor binary: none reported\n", out);
                 for (uint32_t vi = 0; vi < counts.vendorInfoCount; ++vi) {
                     const auto& v = vinfos[vi];
                     std::fprintf(out, "    vendor_fault[%u]: code=0x%llx data=0x%llx %s\n", vi,
@@ -751,6 +771,8 @@ void VkDeviceContext::dump_in_flight_diagnostic(FILE* out, bool lost, const char
             }
         }
         uint64_t lost_faults = 0;
+        if (lost && guard_slot_)
+            safe_page_.report_descriptor_guards(true);
         const auto rf = safe_page_.snapshot_faults(&lost_faults);
         if (lost)
             safe_page_.report_faults_from(rf, lost_faults, false);

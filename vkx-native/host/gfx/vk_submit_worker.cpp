@@ -1097,7 +1097,7 @@ void VkDeviceContext::process_submit_op(SubmitOp& op) {
             ImageReaper::SubmitBusyGuard reaper_guard(image_reaper_);
             replaced_existing = gpu_memory_.gpu_pages_mapped(
                 op.alias_va, op.map_frames.empty() ? nullptr : op.map_frames.data(), op.map_pages,
-                op.map_frames.empty() ? op.map_unmap_seq : 0, &changed_mapped_runs);
+                op.map_frames.empty() ? op.map_unmap_seq : 0, &changed_mapped_runs, op.submit_seq);
             // Reclaim completed ArenaHeap retirements during long MapTiles bursts (e.g. loading/streaming churn
             // without intervening Execute ops) so pending_free spans return to VRAM slabs instead of spilling.
             if (gpu_memory_.arena_heap().stats().pending_free_bytes >= (32ull << 20))

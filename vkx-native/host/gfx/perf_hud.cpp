@@ -278,7 +278,8 @@ int PerfHud::text(int x, int baseline, HudFont font, std::string_view s, HudColo
     return width;
 }
 
-std::span<const PerfHudQuad> PerfHud::build(PerfHudLevel level, uint32_t width, uint32_t height, PerfHudCorner corner) {
+std::span<const PerfHudQuad> PerfHud::build(PerfHudLevel level, uint32_t width, uint32_t height, PerfHudCorner corner,
+                                            uint32_t transparency) {
     if (level == PerfHudLevel::Off)
         return {};
     atlas_ = &hud_atlas_for_rows(height);
@@ -301,10 +302,52 @@ std::span<const PerfHudQuad> PerfHud::build(PerfHudLevel level, uint32_t width, 
     quads_.resize(static_quads_);
     if (quads_.empty())
         return {};
+    // The first five quads are the panel and border. Set absolute alpha even
+    // when reusing the cached layout. Keep labels, plot and notices unmodified.
+    const uint32_t opacity = 100 - std::min(transparency, 100u);
+    quads_[0].a = uint8_t((255 * opacity + 50) / 100);
+    for (size_t i = 1; i < 5; ++i)
+        quads_[i].a = uint8_t((kHair.a * std::min(opacity, 90u) + 45) / 90);
     if (graph_w_)
         graph();
     if (frame_right_)
         frame_number();
+    return quads_;
+}
+
+std::span<const PerfHudQuad> PerfHud::menu(std::string_view lines, uint32_t width, uint32_t height) {
+    quads_.clear();
+    built_level_ = PerfHudLevel::Off;
+    if (lines.empty() || width < 320 || height < 240) return {};
+    atlas_ = &hud_atlas_for_rows(height);
+    const int pad = px(15), row = px(22);
+    const int count = 1 + int(std::count(lines.begin(), lines.end(), '\n'));
+    if (count > 32 || row * count + 2 * pad > int(height)) return {};
+    const int w = std::min(px(610), int(width) - 2 * pad), h = row * count + 2 * pad;
+    const int x = (int(width) - w) / 2, y = (int(height) - h) / 2;
+    rect(x, y, w, h, HudColour{9, 11, 15, 245});
+    for (int i = 0; i < count; ++i) {
+        const auto end = lines.find('\n');
+        auto line = lines.substr(0, end);
+        if (end != std::string_view::npos) lines.remove_prefix(end + 1);
+        const int top = y + pad + i * row;
+        const bool selected = line.starts_with('>');
+        if (selected) {
+            line.remove_prefix(1);
+            rect(x + pad / 2, top, w - pad, row, HudColour{26, 76, 122, 255});
+            rect(x + pad / 2, top, px(3), row, kAccent);
+        }
+        if (line.empty()) continue;
+        const auto font = selected || !i ? HudFont::Value : HudFont::Label;
+        // Fit complete glyphs even at small window sizes.
+        int pen = 0;
+        for (size_t pos = 0; pos < line.size();) {
+            const size_t start = pos;
+            pen += atlas_->glyph(font, next_code_point(line, pos)).advance_64;
+            if (pen > (w - 2 * pad) * 64) { line = line.substr(0, start); break; }
+        }
+        text(x + pad, top + px(16), font, line, !i ? kAccent : i == count - 1 ? kLabel : kText);
+    }
     return quads_;
 }
 
@@ -544,7 +587,9 @@ void PerfHud::layout(PerfHudLevel level, uint32_t width, uint32_t height) {
             }
             if (st.frame_gen > 1) {
                 std::snprintf(buf, sizeof buf, "%u\xc3\x97", st.frame_gen);
-                line("Frame Gen", buf, short_number(s.rendered_fps) + " FPS rendered");
+                std::string how = st.frame_gen_name;
+                how += (how.empty() ? "" : " \xc2\xb7 ") + short_number(s.rendered_fps) + " FPS rendered";
+                line("Frame Gen", buf, how);
             }
         }
         if (st.vram_used || st.ram_used) {

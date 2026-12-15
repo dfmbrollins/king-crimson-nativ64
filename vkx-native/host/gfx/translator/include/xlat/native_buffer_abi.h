@@ -296,7 +296,7 @@ inline constexpr uint32_t effective_texel_buffer_alignment(uint32_t texel_bytes,
 
 namespace xlat::batched_cs {
 
-// Opt-in unbarriered same-PSO compute dispatch instancing ABI (GFX_INSTANCE_COMPUTE_RUNS=1, default OFF).
+// Unbarriered same-PSO compute dispatch instancing ABI. The runtime selects it for eligible batches.
 // Replaces push bytes 16..31 (normally args[0..3]) with {u64 inst_table_bda, u64 wg_map_bda} while keeping
 // push bytes 0..15 (res_base, smp_base), 120..127 (range_word / safe_addr), and 128..135 (zero_span_addr) intact.
 inline constexpr uint32_t kPushInstTableOffset = 16;

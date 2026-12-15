@@ -1,3 +1,4 @@
+#include "gfx/radeon_fg.h"
 #include "diag/diag.h"
 
 #include <algorithm>
@@ -6,8 +7,12 @@
 #include <string>
 #include <utility>
 
+#include "gfx/anr_ui_probe.h"
 #include "gfx/gfx_auditor.h"
 #include "gfx/vk_backend.h"
+#include "gfx/motion_fg.h"
+#include "gfx/amd_fg.h"
+#include "gfx/xe_fg.h"
 #include "gfx/vk_dlss_internal.h"
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_internal.h"
@@ -33,6 +38,10 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             payload->source_ref->release();
             payload->source_ref = nullptr;
         }
+        if (payload->interface_ref) {
+            payload->interface_ref->release();
+            payload->interface_ref = nullptr;
+        }
     };
     auto fail_produce = [&](int32_t hr) {
         release_produce_state();
@@ -46,6 +55,12 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
 
     const PresentRequest& req = payload->req;
     Image* src = req.source;
+    if (__builtin_expect(checking_mode(), 0)) {
+        // Frame generation presents later than the title's frame ends; another pooled target may have taken the
+        // bytes by then, which no title pass's read shows.
+        check_present_pool_read(src, "PresentX picture");
+        check_present_pool_read(payload->interface_ref, "PresentX interface plane");
+    }
     const uint64_t cur_frame = payload->frame;
     const uint64_t present_frame = cur_frame + 1;
     const uint64_t busy_base = payload->busy_base;
@@ -276,6 +291,128 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         dlss_fg_note_present_subrect(this, fg_sub_w, fg_sub_h);
     }
 
+    // The interface plane (interface_plane_draw.h), placed once and laid over every picture this present makes, real
+    // and generated, before anything reads the picture back. Both planes cover the whole screen on the console: the
+    // interface goes where the picture is, its aspect kept. Nothing until the title has drawn into it.
+    Image* const iface_img = payload->interface_ref;
+    InterfacePlane iface{};
+    bool iface_on = false;
+    if (iface_img) {
+        InterfacePlaneDraw& ipd = present_->interface_plane_draw;
+        const D3D12Rect& ir = req.interface_src_rect;
+        int32_t is[4] = {std::clamp<int32_t>(ir.left, 0, int32_t(iface_img->width)),
+                         std::clamp<int32_t>(ir.top, 0, int32_t(iface_img->height)),
+                         std::clamp<int32_t>(ir.right, 0, int32_t(iface_img->width)),
+                         std::clamp<int32_t>(ir.bottom, 0, int32_t(iface_img->height))};
+        if (is[2] <= is[0] || is[3] <= is[1]) {
+            is[0] = is[1] = 0;
+            is[2] = int32_t(iface_img->width);
+            is[3] = int32_t(iface_img->height);
+        }
+        const float* d = req.interface_dst_rect;
+        const bool iface_full = d[0] == 0.0f && d[1] == 0.0f && d[2] == 1.0f && d[3] == 1.0f;
+        PresentRect a = iface_full ? fit_aspect_rect(is[2] - is[0], is[3] - is[1], dst_r.x0, dst_r.y0, dst_r.x1, dst_r.y1)
+                                   : PresentRect{int32_t(d[0] * float(tw)), int32_t(d[1] * float(th)),
+                                                 int32_t(d[2] * float(tw)), int32_t(d[3] * float(th))};
+        a.x0 = std::clamp(a.x0, 0, int32_t(tw)), a.x1 = std::clamp(a.x1, 0, int32_t(tw));
+        a.y0 = std::clamp(a.y0, 0, int32_t(th)), a.y1 = std::clamp(a.y1, 0, int32_t(th));
+        iface.view = ipd.source_view(*this, *iface_img, a.x1 > a.x0 && a.y1 > a.y0);
+        if (iface.view) {
+            iface.image = iface_img->image;
+            iface.width = iface_img->width;
+            iface.height = iface_img->height;
+            iface.uv[0] = float(is[0]) / float(iface_img->width);
+            iface.uv[1] = float(is[1]) / float(iface_img->height);
+            iface.uv[2] = float(is[2]) / float(iface_img->width);
+            iface.uv[3] = float(is[3]) / float(iface_img->height);
+            iface.area = {{a.x0, a.y0}, {uint32_t(a.x1 - a.x0), uint32_t(a.y1 - a.y0)}};
+            iface_on = true;
+            ipd.note(iface_img->width, iface_img->height, uint32_t(iface_img->format), req.interface_color_space, is,
+                     iface.area, tw, th);
+        }
+    }
+    // A retained title image is not immutable. Snapshot once at G1, on q0 in
+    // the same command buffer as the picture blit, before provider evaluation.
+    // Reuse the storage across bursts only after the previous shader reads.
+    std::shared_ptr<FgImage> frozen_ui;
+    std::shared_ptr<AnrUiProbe> ui_probe;
+    enum class Snapshot { Copied, NoPlane, NoView, NoTransferSrc, Multisample, Allocation };
+    auto freeze_interface = [&](VkCommandBuffer cmd) {
+        if (!iface_img) return Snapshot::NoPlane;
+        if (!iface_on) return Snapshot::NoView;
+        if (!(iface_img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return Snapshot::NoTransferSrc;
+        if (iface_img->samples != 1) return Snapshot::Multisample;
+        auto& snapshot = present_->interface_snapshot;
+        const VkFormat format = unorm_view_format(iface_img->format);
+        if (!snapshot || snapshot->width != iface.width || snapshot->height != iface.height ||
+            snapshot->format != format) {
+            FgImage next{};
+            if (!create_fg_image_detached(next, iface.width, iface.height, format,
+                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                              (config_.anr_worker ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
+                                          VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_COLOR_BIT, false,
+                                          /*discard_on_first_use=*/true)) return Snapshot::Allocation;
+            snapshot = make_fg_image_ref(next);
+        }
+        const VkImageMemoryBarrier2 pre[] = {
+            layout_barrier(iface.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT),
+            layout_barrier(snapshot->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT)};
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = 2;
+        dep.pImageMemoryBarriers = pre;
+        vkCmdPipelineBarrier2(cmd, &dep);
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.extent = {iface.width, iface.height, 1};
+        vkCmdCopyImage(cmd, iface.image, VK_IMAGE_LAYOUT_GENERAL, snapshot->image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        const VkImageMemoryBarrier2 post[] = {
+            layout_barrier(iface.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT),
+            layout_barrier(snapshot->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)};
+        dep.pImageMemoryBarriers = post;
+        vkCmdPipelineBarrier2(cmd, &dep);
+        frozen_ui = snapshot;
+        return Snapshot::Copied;
+    };
+    // The ring slot's colour view, made on first use (the slot's other handles go with it, destroy_ring_slot).
+    auto attachment_view = [&](PresentRingSlot& slot) {
+        if (slot.attachment_view == VK_NULL_HANDLE) {
+            VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+            usage.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &usage};
+            vi.image = slot.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = slot.format;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(device_, &vi, nullptr, &slot.attachment_view) != VK_SUCCESS)
+                slot.attachment_view = VK_NULL_HANDLE;
+        }
+        return slot.attachment_view;
+    };
+    // Leaves the slot's image in TRANSFER_DST_OPTIMAL.
+    auto draw_interface = [&](VkCommandBuffer cmd, PresentRingSlot& slot, VkImageLayout from,
+                              VkPipelineStageFlags2 from_stage, VkAccessFlags2 from_access) {
+        InterfacePlane plane = iface;
+        if (frozen_ui) {
+            plane.image = frozen_ui->image;
+            plane.view = frozen_ui->view;
+        }
+        present_->interface_plane_draw.record(
+            *this, cmd,
+            perf_hud_target(slot.image, active_ring_format, ring_cs, tw, th, display_hdr_state().paper_white_nits),
+            attachment_view(slot), from, from_stage, from_access, plane);
+    };
+    const bool present_reads_aliased = (src && src->rt_pool_shared_memory) || (iface_on && iface_img->rt_pool_shared_memory);
+
     // Opt-in Stage 5C DLSS Frame Generation / Multi-Frame Generation on gfx_submit (strict console FIFO order on q0).
     // Loads the immutable `FgBundle` published by Close() once and pins it whole on `Retire::callbacks` until q0
     // completes; NGX writes generated frames directly into `PresentRingSlot`.
@@ -288,8 +425,46 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
     DlssFgEvalParams fg_eval{};
     std::shared_ptr<const FgBundle> fg_bundle = dlss_fg_active_ ? load_fg_bundle() : std::shared_ptr<const FgBundle>{};
     const FgImage* fg_bb = (fg_bundle && fg_bundle->backbuffer) ? fg_bundle->backbuffer.get() : nullptr;
+    const bool cropped = fg_bundle && fg_bundle->cropped_output;
+    const uint32_t color_w = cropped ? fg_sub_w : tw, color_h = cropped ? fg_sub_h : th;
+    const bool pad_inputs = fg_need_border_clear && !cropped;
     std::shared_ptr<FgImage> fg_depth_ref, fg_mv_ref, fg_hudless_ref;
 
+    std::shared_ptr<void> amd_lease;
+    float fg_delta_ms = 0, fg_meters = 1;
+    auto interpolate = [&](VkCommandBuffer cb, std::string& error) {
+        if (cropped) {
+            // Inputs and output have the same local origin. The interface plane
+            // is never in these images; draw it on the ring after placement.
+            auto local = fg_eval;
+            local.output_interpolated = fg_bundle->cropped_output->as_dlss_resource();
+            const bool ok = fg_bundle->radeon ? fg_bundle->radeon->record(cb, local, error)
+                                              : dlss_->ngx_dlss.evaluate_fg(cb, fg_bundle->fg_handle.get(), local, &error);
+            if (!ok) return false;
+            if (!fg_eval.reset) {
+                // Both providers end with an all-commands memory dependency.
+                // The caller orders this transfer before overlay and readback.
+                VkImageCopy copy{};
+                copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.dstOffset = {int32_t(fg_sub_x), int32_t(fg_sub_y), 0};
+                copy.extent = {fg_sub_w, fg_sub_h, 1};
+                vkCmdCopyImage(cb, local.output_interpolated.image, VK_IMAGE_LAYOUT_GENERAL,
+                               fg_eval.output_interpolated.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+            }
+            return true;
+        }
+        if (fg_bundle->radeon) return fg_bundle->radeon->record(cb, fg_eval, error);
+        if (fg_bundle->intel) return fg_bundle->intel->record(cb, fg_eval, error);
+        if (fg_bundle->amd) {
+            amd_lease = fg_bundle->amd->record(cb, fg_eval, fg_delta_ms, fg_meters, error);
+            return bool(amd_lease);
+        }
+        if (!fg_bundle->motion)
+            return dlss_->ngx_dlss.evaluate_fg(cb, fg_bundle->fg_handle.get(), fg_eval, &error);
+        const DlssImageResource history[]{fg_bundle->history[0]->as_dlss_resource(),
+                                          fg_bundle->history[1]->as_dlss_resource()};
+        return fg_bundle->motion->record(cb, fg_eval, history, error);
+    };
     auto blit_src_to_fg_backbuffer = [&](VkCommandBuffer bcmd, bool& src_transitioned) {
         src_transitioned = !src->initialized.load(std::memory_order_acquire);
         VkImageMemoryBarrier2 b_pre[2];
@@ -300,14 +475,14 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         b_pre[1] = layout_barrier(fg_bb->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
                                   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                  fg_need_border_clear ? VK_PIPELINE_STAGE_2_CLEAR_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT,
+                                  pad_inputs ? VK_PIPELINE_STAGE_2_CLEAR_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT,
                                   VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkDependencyInfo bdep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         bdep.imageMemoryBarrierCount = 2;
         bdep.pImageMemoryBarriers = b_pre;
         vkCmdPipelineBarrier2(bcmd, &bdep);
 
-        if (fg_need_border_clear) {
+        if (pad_inputs) {
             const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
             const VkImageSubresourceRange crange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vkCmdClearColorImage(bcmd, fg_bb->image, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &crange);
@@ -322,8 +497,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         sblit.srcOffsets[0] = {clamped_src_rect.left, clamped_src_rect.top, 0};
         sblit.srcOffsets[1] = {clamped_src_rect.right, clamped_src_rect.bottom, 1};
         sblit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        sblit.dstOffsets[0] = {dst_r.x0, dst_r.y0, 0};
-        sblit.dstOffsets[1] = {dst_r.x1, dst_r.y1, 1};
+        sblit.dstOffsets[0] = {cropped ? 0 : dst_r.x0, cropped ? 0 : dst_r.y0, 0};
+        sblit.dstOffsets[1] = {cropped ? int32_t(fg_sub_w) : dst_r.x1, cropped ? int32_t(fg_sub_h) : dst_r.y1, 1};
         VkBlitImageInfo2 sbl{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
         sbl.srcImage = src->image;
         sbl.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -344,7 +519,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
     };
 
     if (dlss_fg_active_) {
-        if (fg_bundle && fg_bundle->fg_handle && fg_bundle->fg_generation != dlss_->active_fg_generation) {
+        if (fg_bundle && fg_bundle->ready() && fg_bundle->fg_generation != dlss_->active_fg_generation) {
             dlss_->active_fg_generation = fg_bundle->fg_generation;
             dlss_->fg_create_params = fg_bundle->fg_params;
             dlss_->fg_needs_reset.store(true, std::memory_order_release);
@@ -381,9 +556,9 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             fg_skip_reason = "no_meta";
         } else if (!direct_fg_supported) {
             fg_skip_reason = "unsupported_format";
-        } else if (!fg_bundle || !fg_bundle->fg_handle) {
+        } else if (!fg_bundle || !fg_bundle->ready()) {
             fg_skip_reason = "no_bundle";
-        } else if (!fg_bb || fg_bb->image == VK_NULL_HANDLE || fg_bb->width != tw || fg_bb->height != th ||
+        } else if (!fg_bb || fg_bb->image == VK_NULL_HANDLE || fg_bb->width != color_w || fg_bb->height != color_h ||
                    fg_bb->format != want_fg_format) {
             fg_skip_reason = "bb_mismatch";
         } else if (fg_sub_w == 0 || fg_sub_h == 0 || fg_bundle->fg_params.width != fg_sub_w ||
@@ -400,7 +575,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             fg_skip_reason = "user_off"; // King Crimson: frame generation switched off in the menu (1x presents)
         } else {
             fg_have_frame = true;
-            fg_use_hudless = config_.display.dlss_hudless && hudless_was_valid && !fg_need_border_clear &&
+            iface.generating = true;
+            fg_use_hudless = config_.display.dlss_hudless && hudless_was_valid && !pad_inputs &&
                              fg_hudless_ref && fg_hudless_ref->image != VK_NULL_HANDLE;
         }
 
@@ -429,7 +605,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                 hudless_rect.left == clamped_src_rect.left && hudless_rect.top == clamped_src_rect.top &&
                 hudless_rect.right == clamped_src_rect.right && hudless_rect.bottom == clamped_src_rect.bottom;
             fg_eval.backbuffer = fg_bb->as_dlss_resource();
-            if (fg_need_border_clear) {
+            if (pad_inputs) {
                 // Letterbox/pillarbox active region: align DLSS-FG backbuffer and interpolated output subrects with
                 // the depth and motion-vector subrects (dlss_fg_programming_guide.md "Subrect Handling").
                 fg_eval.backbuffer_subrect_x = fg_sub_x;
@@ -441,24 +617,31 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                 fg_eval.output_interp_subrect_w = fg_sub_w;
                 fg_eval.output_interp_subrect_h = fg_sub_h;
             }
-            if (fg_use_hudless && hudless_rect_ok && fg_hudless_ref->width == tw && fg_hudless_ref->height == th &&
-                fg_hudless_ref->format == fg_bb->format) {
+            // With a separate interface the current picture *is* the clean
+            // plate. A second tone map can differ enough for NGX to classify
+            // the entire moving scene as UI and copy the real frame instead.
+            const bool separate_ui = iface_on && (config_.anr_worker || !config_.motion_fg);
+            if (separate_ui) {
+                fg_eval.hudless = fg_eval.backbuffer;
+                fg_hudless_ref.reset();
+            } else if (fg_use_hudless && hudless_rect_ok && hudless_w == color_w && hudless_h == color_h &&
+                       fg_hudless_ref->format == fg_bb->format) {
                 fg_eval.hudless = fg_hudless_ref->as_dlss_resource();
             } else {
                 if (config_.display.dlss_hudless) {
                     const char* drop_reason = "not_captured";
                     if (!hudless_was_valid || !fg_hudless_ref || fg_hudless_ref->image == VK_NULL_HANDLE)
                         drop_reason = "not_captured";
-                    else if (fg_need_border_clear)
+                    else if (pad_inputs)
                         drop_reason = "letterbox_border";
                     else if (!hudless_rect_ok)
                         drop_reason = "src_rect_mismatch";
-                    else if (fg_hudless_ref->width != tw || fg_hudless_ref->height != th)
+                    else if (fg_hudless_ref->width != color_w || fg_hudless_ref->height != color_h)
                         drop_reason = "extent_mismatch";
                     else if (fg_hudless_ref->format != fg_bb->format)
                         drop_reason = "format_mismatch";
                     DIAG(gpu_dlss_fg_hudless_dropped, "reason=%s frame=%llu hudless=%ux%u target=%ux%u", drop_reason,
-                         static_cast<unsigned long long>(cur_frame), hudless_w, hudless_h, tw, th);
+                         static_cast<unsigned long long>(cur_frame), hudless_w, hudless_h, color_w, color_h);
                 }
                 fg_hudless_ref.reset();
             }
@@ -473,10 +656,12 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             fg_eval.backbuffer_frame_id = dlss_->fg_backbuffer_frame_id;
             fg_eval.jitter_offset_x = meta.jitter_x;
             fg_eval.jitter_offset_y = meta.jitter_y;
+            fg_delta_ms = meta.delta_ms;
+            fg_meters = meta.meters;
             fg_eval.mv_scale_x = meta.mv_scale_x;
             fg_eval.mv_scale_y = meta.mv_scale_y;
             if (__builtin_expect(dlss_hook_checker_.enabled(), 0)) {
-                if (config_.display.dlss_hudless) {
+                if (config_.display.dlss_hudless && !separate_ui) {
                     dlss_hook_checker_.check_freshness(DlssHookKind::FgHudless, hudless_was_valid, hudless_seen_any,
                                                        hudless_capture_frame, cur_frame);
                 }
@@ -491,9 +676,9 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                 fg_in.mv_h = fg_eval.motion_vectors.height;
                 fg_in.output_res_w = fg_eval.backbuffer.width;
                 fg_in.output_res_h = fg_eval.backbuffer.height;
-                if (fg_use_hudless && hudless_w > 0 && hudless_h > 0) {
-                    fg_in.fg_hudless_w = hudless_w;
-                    fg_in.fg_hudless_h = hudless_h;
+                if (fg_eval.hudless.valid()) {
+                    fg_in.fg_hudless_w = fg_eval.hudless.width;
+                    fg_in.fg_hudless_h = fg_eval.hudless.height;
                 }
                 fg_in.jitter_x = meta.jitter_x;
                 fg_in.jitter_y = meta.jitter_y;
@@ -596,10 +781,9 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             fg_eval.camera_motion_included = true;
             fg_eval.reset = fg_reset;
             fg_eval.mv_jittered = meta.mv_jittered;
-            // When letterboxing/pillarboxing via backbuffer subrects, NGX DLSS-G's internal subrect border-fill copy
-            // leaves `backbuffer` in VK_IMAGE_LAYOUT_GENERAL rather than SHADER_READ_ONLY_OPTIMAL; keeping all FG
-            // images in GENERAL with explicit ALL_COMMANDS memory barriers avoids a post-barrier oldLayout mismatch.
-            fg_eval.manage_barriers = !fg_need_border_clear;
+            // Cropped NGX images use normal whole-image transitions. Providers
+            // using padded inputs keep the presenter's explicit dependencies.
+            fg_eval.manage_barriers = !pad_inputs;
 
             if (fg_reset) {
                 fg_reset_seed_only = true;
@@ -636,13 +820,35 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                         gbr.write(gcmd, s);
 
                     bool src_transitioned_in_fg = false;
-                    if (g == 1)
+                    Snapshot snapshot_state = Snapshot::NoPlane;
+                    if (g == 1) {
+                        snapshot_state = freeze_interface(gcmd);
                         blit_src_to_fg_backbuffer(gcmd, src_transitioned_in_fg);
+                        // The normal title plane spans the fitted picture. Avoid
+                        // comparing unrelated pixels on custom source/dest crops.
+                        if (config_.anr_worker && frozen_ui && readback_4bpp_ok &&
+                            frozen_ui->format == VK_FORMAT_R8G8B8A8_UNORM &&
+                            dlss_fg_multi_frame_count_ <= AnrUiProbe::max_generated &&
+                            iface.uv[0] == 0 && iface.uv[1] == 0 && iface.uv[2] == 1 && iface.uv[3] == 1 &&
+                            iface.area.offset.x == int32_t(fg_sub_x) && iface.area.offset.y == int32_t(fg_sub_y) &&
+                            iface.area.extent.width == fg_sub_w && iface.area.extent.height == fg_sub_h &&
+                            now_monotonic_ns() >= frame_dump_->anr_ui_next_ns &&
+                            !frame_dump_->anr_ui.in_use.load(std::memory_order_acquire)) {
+                            frame_dump_->anr_ui_next_ns = now_monotonic_ns() + 1'000'000'000ull;
+                            if (ensure_dump_slot(frame_dump_->anr_ui, AnrUiProbe::bytes)) {
+                                ui_probe = std::make_shared<AnrUiProbe>(frame_dump_->anr_ui);
+                                ui_probe->sample(gcmd, AnrUiProbe::Source, iface.image, VK_IMAGE_LAYOUT_GENERAL,
+                                                 0, 0, iface.width, iface.height);
+                                ui_probe->sample(gcmd, AnrUiProbe::Snapshot, frozen_ui->image, VK_IMAGE_LAYOUT_GENERAL,
+                                                 0, 0, iface.width, iface.height);
+                                ui_probe->sample(gcmd, AnrUiProbe::Input, fg_bb->image, VK_IMAGE_LAYOUT_GENERAL,
+                                                 0, 0, color_w, color_h);
+                            }
+                        }
+                    }
 
-                    // Direct-to-ring FG: transition `gring` straight to GENERAL and let NGX write `output_interpolated`
-                    // directly into the output-ring image (zero intermediate `fg_interp_outputs_` image or extra blit).
-                    // When letterboxing/pillarboxing via output_interp_subrect, clear `gring` to black first so border
-                    // bars outside the active subrect never contain uninitialized pixels.
+                    // Full-size outputs go directly to the ring. Clear padded
+                    // slots before writing or copying their active rectangle.
                     if (fg_need_border_clear) {
                         cmd_image_barrier(
                             gcmd, layout_barrier(gring.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -674,10 +880,14 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
                     }
                     std::string fg_err;
-                    if (!dlss_->ngx_dlss.evaluate_fg(gcmd, fg_bundle->fg_handle.get(), fg_eval, &fg_err)) {
+                    if (!interpolate(gcmd, fg_err)) {
                         char quoted[768];
                         DIAG(gpu_dlss_failed, "type=evaluate_fg index=%u count=%u text=%s", g,
                              dlss_fg_multi_frame_count_, diag::quote(quoted, sizeof quoted, fg_err.c_str()));
+                        if (g == 1) { // the snapshot copy was never submitted
+                            frozen_ui.reset();
+                            ui_probe.reset();
+                        }
                         gbr.cancel();
                         vkEndCommandBuffer(gcmd);
                         stamp_present_cb(gcmd, 0);
@@ -706,6 +916,17 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                                                         frame_dump_->dump_cursor, rb_bytes, gen_dump_slot);
                     }
                     VkImageLayout glast = VK_IMAGE_LAYOUT_GENERAL;
+                    if (ui_probe) {
+                        ui_probe->sample(gcmd, AnrUiProbe::before(g), gring.image, glast,
+                                         fg_sub_x, fg_sub_y, fg_sub_w, fg_sub_h);
+                        ui_probe->sample(gcmd, AnrUiProbe::plane(g), frozen_ui->image, VK_IMAGE_LAYOUT_GENERAL,
+                                         0, 0, iface.width, iface.height);
+                    }
+                    if (iface_on) { // the interface over the generated picture, before any dump reads it
+                        draw_interface(gcmd, gring, glast, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                       VK_ACCESS_2_MEMORY_WRITE_BIT);
+                        glast = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    }
                     if (gen_copy_dst != VK_NULL_HANDLE) {
                         cmd_image_barrier(
                             gcmd, layout_barrier(gring.image, VK_IMAGE_ASPECT_COLOR_BIT, glast,
@@ -746,6 +967,11 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                                     : (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
                                 VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0));
                     }
+                    if (ui_probe)
+                        ui_probe->sample(gcmd, AnrUiProbe::after(g), gring.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                         fg_sub_x, fg_sub_y, fg_sub_w, fg_sub_h);
+                    if (g == 1 && iface_on && present_->test_reuse_interface)
+                        present_->test_reuse_interface(gcmd);
                     if (const uint32_t s = gbr.stamp(GpuRun::None, 0, 0); s != UINT32_MAX)
                         gbr.write(gcmd, s);
                     vkEndCommandBuffer(gcmd);
@@ -764,10 +990,9 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                         });
                         {
                             const uint64_t present_pass_mask[4]{};
-                            const bool src_aliased = src && src->rt_pool_shared_memory;
                             record_peer_batch_meta_locked(0, g_vk_serial, present_pass_mask,
-                                                          /*has_unknown_pass=*/src_aliased,
-                                                          /*may_read_images=*/src_aliased,
+                                                          /*has_unknown_pass=*/present_reads_aliased,
+                                                          /*may_read_images=*/present_reads_aliased,
                                                           /*may_access_buffers=*/false);
                         }
                         present_->last_q0_serial = std::max(present_->last_q0_serial, g_vk_serial);
@@ -791,20 +1016,46 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                             src->retain();
                             gentry.release_objects.push_back(src);
                         }
+                        if (iface_on && (g == 1 || !frozen_ui)) { // G1 copies the title image
+                            iface_img->retain();
+                            gentry.release_objects.push_back(iface_img);
+                        }
                         // Pin the whole FG bundle + captures until this q0 submission completes.
                         gentry.callbacks.push_back(
-                            [b = fg_bundle, d = fg_depth_ref, m = fg_mv_ref, hl = fg_hudless_ref] {});
+                            [b = fg_bundle, d = fg_depth_ref, m = fg_mv_ref, hl = fg_hudless_ref, fg = amd_lease, ui = frozen_ui] {});
+                        // Pin probe storage even if a later slot or the real present fails.
+                        if (ui_probe) gentry.callbacks.push_back([ui_probe] {});
                         if (gen_dump_slot != UINT32_MAX) {
                             const bool bgra = active_ring_format == VK_FORMAT_B8G8R8A8_UNORM ||
                                               active_ring_format == VK_FORMAT_B8G8R8A8_SRGB;
                             gentry.callbacks.push_back(
-                                [this, dslot = gen_dump_slot, cur_frame, tw, th, bgra, g, dir = dump_dir] {
-                                    enqueue_async_dump({dslot, cur_frame, tw, th, bgra, true, false, dir, g});
+                                [this, dslot = gen_dump_slot, cur_frame, tw, th, bgra, g, dir = dump_dir,
+                                 fmt = active_ring_format] {
+                                    enqueue_async_dump({dslot, cur_frame, tw, th, bgra, true, false, dir, g,
+                                                        false, false, fmt});
                                 });
                         }
                         commit.finish_and_unlock(std::move(gentry));
                     }
 
+                    if (g == 1 && config_.anr_worker) {
+                        const unsigned bit = 1u << unsigned(snapshot_state);
+                        if (!(frame_dump_->anr_snapshot_reported & bit)) {
+                            frame_dump_->anr_snapshot_reported |= bit;
+                            constexpr const char* reasons[] = {"copied", "no_plane", "no_view", "no_transfer_src",
+                                                               "multisample", "allocation"};
+                            DIAG_ALWAYS(gpu_present_info,
+                                        "what=anr_ui_snapshot state=%s reason=%s frame=%llu size=%ux%u format=%u "
+                                        "usage=0x%x samples=%u picture=%ux%u pos=%u,%u guide=%s probe=%u",
+                                        frozen_ui ? "used" : "skipped", reasons[unsigned(snapshot_state)],
+                                        static_cast<unsigned long long>(cur_frame), iface_img ? iface_img->width : 0,
+                                        iface_img ? iface_img->height : 0, iface_img ? unsigned(iface_img->format) : 0,
+                                        iface_img ? iface_img->usage : 0, iface_img ? iface_img->samples : 0,
+                                        color_w, color_h, fg_sub_x, fg_sub_y,
+                                        fg_eval.hudless.image == fg_eval.backbuffer.image ? "same_scene" :
+                                        fg_eval.hudless.valid() ? "capture" : "backbuffer_fallback", unsigned(bool(ui_probe)));
+                        }
+                    }
                     DisplayItem gitem{};
                     gitem.ring_slot = g_ring_idx;
                     gitem.width = tw;
@@ -817,6 +1068,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                     gitem.color_space = req.color_space;
                     gitem.is_generated = true;
                     gitem.fg_gen_index = g;
+                    if (g == 1 && config_.display.fg_pacing)
+                        gitem.fg_produced_ns = now_monotonic_ns();
                     gitem.fg_burst_size = 1u + dlss_fg_multi_frame_count_;
                     gitem.sync_readback = gen_sync_rb;
                     gitem.staging_offset = gen_staging_off;
@@ -882,8 +1135,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
 
     bool src_transitioned_in_main = false;
     bool ring_seeded_general = false;
-    if (fg_reset_seed_only && fg_bundle && fg_bundle->fg_handle && fg_bb && fg_bb->image != VK_NULL_HANDLE &&
-        fg_bb->width == tw && fg_bb->height == th && ring.has_storage && ring.view != VK_NULL_HANDLE) {
+    if (fg_reset_seed_only && fg_bundle && fg_bundle->ready() && fg_bb && fg_bb->image != VK_NULL_HANDLE &&
+        fg_bb->width == color_w && fg_bb->height == color_h && ring.has_storage && ring.view != VK_NULL_HANDLE) {
         blit_src_to_fg_backbuffer(cmd, src_transitioned_in_main);
 
         // Use the real frame's ring image as throwaway `output_interpolated` during reset-seed evaluation, then
@@ -903,7 +1156,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                                  0, nullptr, 0, nullptr);
         }
         std::string seed_err;
-        if (dlss_->ngx_dlss.evaluate_fg(cmd, fg_bundle->fg_handle.get(), fg_eval, &seed_err)) {
+        if (interpolate(cmd, seed_err)) {
             if (!fg_eval.manage_barriers) {
                 VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -923,7 +1176,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
     }
 
     const bool use_fg_backbuffer =
-        fg_backbuffer_ready && fg_bb && fg_bb->image != VK_NULL_HANDLE && fg_bb->width == tw && fg_bb->height == th;
+        fg_backbuffer_ready && fg_bb && fg_bb->image != VK_NULL_HANDLE && fg_bb->width == color_w && fg_bb->height == color_h;
     VkImage real_src_image = use_fg_backbuffer ? fg_bb->image : src->image;
     VkImageAspectFlags real_src_aspects = use_fg_backbuffer ? VK_IMAGE_ASPECT_COLOR_BIT : src->aspects;
     const VkFormat real_src_format = use_fg_backbuffer ? fg_bb->format : src->format;
@@ -937,12 +1190,13 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
 
     const int32_t src_x0 = use_fg_backbuffer ? 0 : clamped_src_rect.left;
     const int32_t src_y0 = use_fg_backbuffer ? 0 : clamped_src_rect.top;
-    const int32_t src_x1 = use_fg_backbuffer ? int32_t(tw) : clamped_src_rect.right;
-    const int32_t src_y1 = use_fg_backbuffer ? int32_t(th) : clamped_src_rect.bottom;
-    const int32_t dst_x0 = use_fg_backbuffer ? 0 : dst_r.x0;
-    const int32_t dst_y0 = use_fg_backbuffer ? 0 : dst_r.y0;
-    const int32_t dst_x1 = use_fg_backbuffer ? int32_t(tw) : dst_r.x1;
-    const int32_t dst_y1 = use_fg_backbuffer ? int32_t(th) : dst_r.y1;
+    const int32_t src_x1 = use_fg_backbuffer ? int32_t(color_w) : clamped_src_rect.right;
+    const int32_t src_y1 = use_fg_backbuffer ? int32_t(color_h) : clamped_src_rect.bottom;
+    const bool already_placed = use_fg_backbuffer && !cropped;
+    const int32_t dst_x0 = already_placed ? 0 : dst_r.x0;
+    const int32_t dst_y0 = already_placed ? 0 : dst_r.y0;
+    const int32_t dst_x1 = already_placed ? int32_t(tw) : dst_r.x1;
+    const int32_t dst_y1 = already_placed ? int32_t(th) : dst_r.y1;
     const int32_t src_w = src_x1 - src_x0;
     const int32_t src_h = src_y1 - src_y0;
     const int32_t dst_w = dst_x1 - dst_x0;
@@ -967,8 +1221,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             config_.on_present_viewport(content_w, content_h, vx0, vy0, vw, vh);
         }
     }
-    const bool need_border_clear = !use_fg_backbuffer && surface_ && full_dst &&
-                                   (dst_x0 > 0 || dst_y0 > 0 || dst_x1 < int32_t(tw) || dst_y1 < int32_t(th));
+    const bool need_border_clear = !already_placed && fg_need_border_clear &&
+                                   ((surface_ && full_dst) || (use_fg_backbuffer && cropped));
     const bool use_direct_copy = (real_src_format == active_ring_format) && src_w > 0 && src_h > 0 && src_w == dst_w &&
                                  src_h == dst_h && src_x0 >= 0 && src_y0 >= 0 && uint32_t(src_x1) <= real_src_w &&
                                  uint32_t(src_y1) <= real_src_h && dst_x0 >= 0 && dst_y0 >= 0 &&
@@ -1062,6 +1316,13 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         bl.filter = (src_w == dst_w && src_h == dst_h) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
         vkCmdBlitImage2(cmd, &bl);
     }
+    if (iface_on) { // the interface over the picture, before any readback of it
+        if (ui_probe)
+            ui_probe->sample(cmd, AnrUiProbe::RealPlane, frozen_ui->image, VK_IMAGE_LAYOUT_GENERAL,
+                             0, 0, iface.width, iface.height);
+        draw_interface(cmd, ring, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
     if (present_overlay)
         present_overlay(cmd, ring.image, active_ring_format, tw, th, real_ring_idx);
 
@@ -1107,6 +1368,9 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                             VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                             VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                             VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0));
+    if (ui_probe)
+        ui_probe->sample(cmd, AnrUiProbe::Real, ring.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         fg_sub_x, fg_sub_y, fg_sub_w, fg_sub_h);
     if (stamp_metrics && profile_.metrics.pool) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, profile_.metrics.pool, 0);
         vkCmdCopyQueryPoolResults(cmd, profile_.metrics.pool, 0, 1, profile_.metrics.readback_buf, 0, sizeof(uint64_t),
@@ -1131,9 +1395,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             [&] { post_ring_write(cmd, vk_serial, ll_present_id, /*ll_oob=*/false, pbr.post_tsc(), ticket); });
         {
             const uint64_t present_pass_mask[4]{};
-            const bool src_aliased = src && src->rt_pool_shared_memory;
-            record_peer_batch_meta_locked(0, vk_serial, present_pass_mask, /*has_unknown_pass=*/src_aliased,
-                                          /*may_read_images=*/src_aliased, /*may_access_buffers=*/false);
+            record_peer_batch_meta_locked(0, vk_serial, present_pass_mask, /*has_unknown_pass=*/present_reads_aliased,
+                                          /*may_read_images=*/present_reads_aliased, /*may_access_buffers=*/false);
         }
         present_->last_q0_serial = vk_serial;
         for (uint32_t q = 1; q < kMaxQueues; ++q)
@@ -1158,8 +1421,18 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         entry.brackets = pbr.finish();
         src->retain(); // the blit reads it until this q0 submission completes
         entry.release_objects.push_back(src);
-        if (use_fg_backbuffer || ring_seeded_general) {
-            entry.callbacks.push_back([b = fg_bundle, d = fg_depth_ref, m = fg_mv_ref, hl = fg_hudless_ref] {});
+        if (iface_on && !frozen_ui) { // no generated frames or no copy support
+            iface_img->retain();
+            entry.release_objects.push_back(iface_img);
+        }
+        if (use_fg_backbuffer || ring_seeded_general || frozen_ui) {
+            entry.callbacks.push_back([b = fg_bundle, d = fg_depth_ref, m = fg_mv_ref, hl = fg_hudless_ref,
+                                       fg = amd_lease, ui = frozen_ui] {});
+        }
+        if (ui_probe) {
+            entry.callbacks.push_back([ui_probe, cur_frame, fg_gen_emitted, active_ring_format] {
+                ui_probe->report(cur_frame, fg_gen_emitted, active_ring_format);
+            });
         }
         nvperf_.on_present(present_frame, busy_base);
         if (float_health_slot != UINT32_MAX && !did_sync_readback) {
@@ -1202,7 +1475,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         commit.finish_and_unlock(std::move(entry));
     }
 
-    // Retire now owns `src`; drop enqueue's reference before handing off to gfx_present.
+    // Retire now owns `src` (and the interface plane); drop enqueue's references before handing off to gfx_present.
     release_produce_state();
 
     DisplayItem item{};
@@ -1215,6 +1488,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
     item.write_q0_serial = vk_serial;
     item.frame = cur_frame;
     item.ll_present_id = ll_present_id;
+    item.anti_lag_id = payload->anti_lag_id;
     item.color_space = req.color_space;
     item.is_generated = false;
     item.fg_gen_index = 0;

@@ -9,6 +9,7 @@ import io
 import json
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -48,7 +49,7 @@ PROFILE_CARDS = {**REPORT_PROFILES,
                  **{name: card for name, (card, *_) in PLAY_PROFILES.items()}}
 CARDS = {"NVIDIA": ("nvidia", "NVIDIA"), "AMD": ("amd", "AMD")}
 # The first is where vkx's list starts.
-VKX_PROFILES = ["vkx 1440p DLSS", "vkx 1080p DLSS", "vkx 4K DLSS", "vkx 1440p DLSS 5", "vkx diagnostics"]
+VKX_DLSS_PROFILES = ["vkx 1440p DLSS", "vkx 4K DLSS", "vkx 4K DLSS Quality", "vkx 1440p DLAA", "vkx 1440p DLSS 5"]
 LARP_EXTRAS = ["LARP_KEEP_ALL=1",
                "LARP_NULL_RETURNED_SLOTS=1", "LARP_HOLD_RELEASED_S=60", "LARP_HOLD_HEAPS_S=600",
                "LARP_QUAD_VARIANT_STRICT=1"]
@@ -62,7 +63,50 @@ def larp_profiles():
 class TheFile(unittest.TestCase):
     def test_the_profiles_in_this_order(self):
         self.assertEqual(list(larp_profiles()), PROFILES_IN_ORDER)
-        self.assertEqual([n for n, p in load_profiles().items() if p.engine == "vkx"], VKX_PROFILES)
+        names = [n for n, p in load_profiles().items() if p.engine == "vkx"]
+        self.assertEqual(names[0], "vkx 1440p DLSS")
+        self.assertNotIn("vkx RTX 30/40 Compatibility (experimental)", names)
+        self.assertIn("vkx RTX 30/40 diagnostics", names)
+        self.assertIn("vkx RTX 30/40 shader diagnostics", names)
+        # Safe Vulkan Paths are fixed on for these cards and include what this profile turned on.
+        self.assertNotIn("vkx RTX 30/40 state diagnostics", names)
+
+    def test_rtx_diagnostics_record_push_state_without_changing_it(self):
+        presets = Presets(Path("/dev/null"), engine="vkx")
+        first = presets.profile("vkx RTX 30/40 diagnostics", {})["values"]
+        self.assertEqual((first["NATIV64_VKX_PUSH_HISTORY"], first["NATIV64_VKX_NV_DIAGNOSTICS"]), ("on", "on"))
+        self.assertEqual((first.get("NATIV64_VKX_COMPUTE_REEMIT", "off"), first.get("NATIV64_VKX_NULL_TABLE_GUARD", "off")),
+                         ("off", "off"))
+
+    def test_vkx_profiles_cover_native_upscale_and_generation_without_stacking(self):
+        presets = Presets(Path("/dev/null"), engine="vkx")
+        coverage = {"amd": set(), "nvidia": set()}
+        for name, profile in presets.profiles().items():
+            if profile.changes_only or "diagnostics" in name:
+                continue
+            snap = presets.profile(name, {})
+            v = snap["values"]
+            self.assertFalse(snap["extra"], name)
+            self.assertEqual(v["LARP_FRAME_RATE"], "60", name)
+            self.assertEqual(v["NATIV64_XAPU_WORKER"], "1", name)
+            self.assertNotIn("NATIV64_VKX_INTERFACE_PLANE", v, name)
+            sr = v.get("LARP_UPSCALER", "off")
+            dlss = v.get("NATIV64_VKX_DLSS_FG", "off")
+            motion = v.get("NATIV64_VKX_MOTION_FG", "off")
+            self.assertTrue(dlss == "off" or (motion == "off" and sr == "dlss" and v["card"] == "nvidia"), name)
+            self.assertFalse(sr == "off" and motion != "off", name)
+            self.assertEqual("LARP_UPSCALER_SCALE" in v, sr != "off", name)
+            kind = "fg" if motion != "off" or dlss != "off" else "native" if sr == "off" else "upscale"
+            coverage[v["card"]].add((v["LARP_RESOLUTION"], kind))
+            for k in ("CHECKING", "FAULT_HISTORY", "FAULT_CHECKPOINTS", "INDIRECT_SENTINEL", "LOOP_GUARD",
+                      "REEMIT", "DESCRIPTOR_GUARD", "SAMPLER_FAULTS", "PERFORMANCE_HISTORY", "BREADCRUMBS"):
+                self.assertNotIn("NATIV64_VKX_" + k, v, name)
+        for card, options in coverage.items():
+            for resolution in ("1920x1080", "2560x1440", "3840x2160"):
+                self.assertIn((resolution, "native"), options, card)
+                self.assertIn((resolution, "upscale"), options, card)
+                if resolution != "1920x1080":
+                    self.assertIn((resolution, "fg"), options, card)
 
     def test_every_id_and_value_is_the_tables(self):
         self.assertEqual(check_profiles(load_table(), load_profiles()), [])
@@ -77,7 +121,6 @@ class TheFile(unittest.TestCase):
                     self.assertNotEqual(value, table.by_id(sid).default, f"{p.name}: {sid}")
 
     def test_each_names_its_card(self):
-        # The card is a larp setting; vkx's profiles run on the NVIDIA card.
         for p in larp_profiles().values():
             card = PROFILE_CARDS[p.name]
             self.assertEqual(p.values[CARD], CARDS[card][0], p.name)
@@ -88,7 +131,7 @@ class TheFile(unittest.TestCase):
 
     def test_vkx_play_profiles_cap_at_60_with_dlss_and_ray_reconstruction(self):
         table, profiles = load_table(), load_profiles()
-        for name in VKX_PROFILES:
+        for name in VKX_DLSS_PROFILES + ["vkx diagnostics"]:
             values, at = {}, profiles[name]
             while at is not None:  # its own values over its bases'
                 values = {**at.values, **values}
@@ -96,7 +139,7 @@ class TheFile(unittest.TestCase):
             self.assertEqual(values["LARP_FRAME_RATE"], "60", name)
             self.assertEqual(values["LARP_UPSCALER"], "dlss", name)
             self.assertEqual(values["NATIV64_VKX_DLSS_RR"], "on", name)
-            self.assertNotIn("card", values, name)
+            self.assertEqual(values["card"], "nvidia", name)
             for sid in values:
                 self.assertTrue(table.by_id(sid).applies("vkx"), (name, sid))
 
@@ -229,8 +272,6 @@ class InTheList(TempHome):
                     expected["LARP_NATIVE_RENDER"] = "1"
                 if provider:
                     expected.update(LARP_UPSCALER=provider, LARP_UPSCALER_SCALE=scale)
-                if card == "NVIDIA":
-                    expected["NVPRESENT_ENABLE_SMOOTH_MOTION"] = "1"
                 self.assertEqual(profiles[name]["values"], expected)
                 self.assertEqual(profiles[name]["extra"].split(),
                                  LARP_EXTRAS + (NATIVE_EXTRAS if name.endswith(" native") else []), name)
@@ -324,7 +365,7 @@ class InTheList(TempHome):
                 self.assertEqual(env.get("LARP_NATIVE_RENDER"), "1" if name.endswith(" native") else None)
                 self.assertNotIn("LARP_SHARPENING", env)
                 self.assertEqual(env["LARP_FRAME_RATE"], "60")
-                self.assertEqual(env.get("NVPRESENT_ENABLE_SMOOTH_MOTION"), "1" if card == "NVIDIA" else None)
+                self.assertNotIn("NVPRESENT_ENABLE_SMOOTH_MOTION", env)
                 self.assertEqual(env.get("NATIV64_WINDOW"), "fullscreen")
                 self.assertNotIn("NATIV64_WINDOW_SIZE", env)
 
@@ -443,7 +484,7 @@ class Window(TempHome):
         self.s.preset.setCurrentIndex(self.s.preset.findData(name))
 
     def test_built_ins_are_marked_and_cannot_be_deleted(self):
-        self.assertEqual(self.items(), [*(f"{n} (built-in)" for n in PROFILES_IN_ORDER), "Mine"])
+        self.assertEqual(self.items(), [*(f"{n} (built-in)" for n in PROFILES_IN_ORDER if n.startswith("NVIDIA")), "Mine"])
         self.pick("NVIDIA 1080p DLSS")
         self.assertTrue(self.s.load_btn.isEnabled())
         self.assertFalse(self.s.del_btn.isEnabled())
@@ -452,6 +493,8 @@ class Window(TempHome):
         self.assertTrue(self.s.del_btn.isEnabled())
 
     def test_loading_a_built_in_shows_in_the_differences(self):
+        self.c.store.set(CARD, "amd")
+        self.s.refresh()
         self.pick("AMD 1080p FSR")
         self.s.load_btn.click()
         self.assertEqual(self.s.combos[CARD].currentData(), "amd")

@@ -440,14 +440,17 @@ void GpuMemory::Impl::try_place_ae_locked() {
         assert_m9_placed(ae_regions[i], ae_regions[i]->base, ae_regions[i]->base + ae_regions[i]->size,
                          ae_regions[i]->cls.pool);
     PlacedAllocFailure fail{};
-    PlacedBuffer* pb = allocate_placed_locked(va, total, "ranges A-E", /*use_sysmem=*/false, &fail,
+    PlacedBuffer* pb = allocate_placed_locked(va, total, "ranges A-E", small_bar_host, &fail,
                                               /*want_twin_map=*/true);
     if (!pb) {
-        stop("FrameArena (ranges A-E, %llu MiB at 0x%llx) ReBAR placement failed (%s, VkResult %d): "
-             "small-BAR and sysmem fallbacks were retired",
-             static_cast<unsigned long long>(total >> 20), static_cast<unsigned long long>(va), fail.reason,
+        stop("FrameArena (ranges A-E, %llu MiB at 0x%llx) %s placement failed (%s, VkResult %d)",
+             static_cast<unsigned long long>(total >> 20), static_cast<unsigned long long>(va),
+             small_bar_host ? "RAM twin" : "ReBAR", fail.reason,
              static_cast<int>(fail.vk_result));
     }
+    if (small_bar_host)
+        DIAG_ALWAYS(mem_frame_arena_layout, "region=range_ae mode=sysmem_twin mib=%llu type=%u reason=small_bar",
+                    static_cast<unsigned long long>(total >> 20), placed_wb_sysmem_type);
     const bool range_bc_contiguous = ae_regions[1] && !ae_regions[1]->dead && ae_regions[1]->size && ae_regions[2] &&
                                      !ae_regions[2]->dead && ae_regions[2]->size &&
                                      ae_regions[1]->base + ae_regions[1]->size == ae_regions[2]->base;
@@ -518,7 +521,7 @@ void GpuMemory::Impl::try_place_ae_locked() {
         obj.buffer = pb->buffer;
         obj.buffer_offset = 0;
         obj.device_address = pb->device_address;
-        obj.storage_class = StorageClass::MappedCard;
+        obj.storage_class = pb->is_sysmem ? StorageClass::HostHeap : StorageClass::MappedCard;
         obj.kind = StorageKind::FrameArena;
         obj.row = Row::Shared;
         directory.replace_frame_entries(obj);

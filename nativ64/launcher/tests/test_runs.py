@@ -107,6 +107,22 @@ class Play(TempHome):
         self.assertTrue(self.ended(core, rec))
         self.assertTrue(rec.log.read_text().endswith("exit 137\n"))
 
+    def test_early_vulkan_progress_and_thread_fallback(self):
+        from nativ64_launcher.hangwatch import LogCounter, thread_states
+        log = self.root / "vkx-progress.log"
+        log.write_bytes(b"I gpu.device name=test\nI gfx.boot_compute_drain stage=begin\nI metrics.fra")
+        state = LogCounter(log)
+        state.poll()
+        self.assertTrue(state.begun)
+        self.assertEqual(state.count, 1)
+        with log.open("ab") as f:
+            f.write(b"mes n=1 fps=60.00\naudio: 5.0 seconds\n")
+        state.poll()
+        self.assertEqual(state.count, 2)
+        state.poll()
+        self.assertEqual(state.count, 2)
+        self.assertIn(f"\n{os.getpid()} ".encode(), thread_states(os.getpid()))
+
     def test_hang_watcher_writes_stacks_then_ends(self):
         core, name = self.core(watch_args=["--interval", "0.1", "--still", "0.5", "--dump", "echo", "stacks of {pid}"])
         core.store.set_many({"hang-watch": "on"}, extra="FAKE_MODE=hang")

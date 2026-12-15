@@ -6,6 +6,8 @@
 // presentation.
 
 #include <vulkan/vulkan.h>
+#include "gfx/vk_anti_lag.h"
+#include "gfx/present_capture.h"
 
 #include <algorithm>
 #include <array>
@@ -264,6 +266,8 @@ class VkDeviceContext {
     VkExtent2D target_extent() const noexcept;
     const std::string& gpu_name() const noexcept { return gpu_name_; }
     // Opt-in native Vulkan NGX DLSS Super Resolution & Frame Generation lifecycle & queries (100% off when unset).
+    const std::shared_ptr<class RadeonFgRuntime>& radeon_fg_runtime() const noexcept { return radeon_fg_; }
+    NgxDlss& ngx_for_fg_test();
     bool dlss_sr_active() const noexcept { return dlss_sr_active_; }
     DlssSrMode dlss_sr_mode() const noexcept { return config_.dlss_sr_mode; }
     bool dlss_rr_enabled() const noexcept { return config_.dlss_rr; }
@@ -359,6 +363,8 @@ class VkDeviceContext {
     void reap_dlss_destroy(uint64_t completed_ticket);
     // Checking-mode render-target & DLSS-input numerical sanity sentinel (zero overhead when `--no-checking`).
     IndirectSentinel& indirect_sentinel() noexcept { return indirect_sentinel_; }
+    std::atomic<bool> batch_exclusion_seen{false};
+    std::atomic<bool> held_indirect_scaled_seen{false};
     RenderSanitySentinel& render_sanity_sentinel() noexcept { return render_sanity_sentinel_; }
     const RenderSanitySentinel& render_sanity_sentinel() const noexcept { return render_sanity_sentinel_; }
     // Checking-mode per-frame DLSS hook freshness & parameter sanity invariants (zero overhead when `--no-checking`).
@@ -551,6 +557,7 @@ class VkDeviceContext {
     void query_planned_image_memory_requirements(const D3D12ResourceDesc& desc, RtPlannedMemoryReqs& out);
     void query_planned_buffer_memory_requirements(uint64_t bytes, RtPlannedMemoryReqs& out) const;
     const char* vk_device_name() const noexcept { return phys_props_.deviceName; }
+    uint32_t vk_vendor_id() const noexcept { return phys_props_.vendorID; }
     uint32_t display_width() const noexcept;
     uint32_t display_height() const noexcept;
     PlacedVramCensus& placed_census() noexcept { return placed_census_; }
@@ -558,7 +565,8 @@ class VkDeviceContext {
     ImageView* get_view(Image* img, const ViewKey& key, std::string& why);
     // Lazily creates ImageView::view on first RTV/DSV/DLSS attachment use (SRV/UAV views encode directly from
     // VkImageViewCreateInfo under VK_EXT_descriptor_heap and never create a VkImageView).
-    VkImageView ensure_image_view(ImageView* v);
+    // Optional views can supply why to report creation failure instead of stopping the run.
+    VkImageView ensure_image_view(ImageView* v, std::string* why = nullptr);
     StableTable<ImageView>& views() noexcept { return views_; }
     // The view's index in the bindless heap as a sampled (storage = false) or storage image, made on first use.
     // Stops loudly when the view's usage does not allow the kind.
@@ -566,6 +574,7 @@ class VkDeviceContext {
     // Encodes a sampled image descriptor (or null descriptor when `key == nullptr`) into `out_bytes`.
     void encode_sampled_view_bytes(const Image* img, const ViewKey* key, std::vector<uint8_t>& out_bytes) const;
     DescriptorHeapStore& descriptor_heaps() noexcept { return heaps_; }
+    AntiLag& anti_lag() noexcept { return anti_lag_; }
     LowLatencyNv& low_latency() noexcept { return low_latency_; }
     RootTableArena& root_tables() noexcept { return root_tables_; }
     SafePage& safe_page() noexcept { return safe_page_; }
@@ -924,8 +933,13 @@ class VkDeviceContext {
         return f == VK_FORMAT_D16_UNORM_S8_UINT && !caps_.d16s8 ? VK_FORMAT_D24_UNORM_S8_UINT : f;
     }
     bool d16s8_standin() const noexcept { return !caps_.d16s8; }
-    // Packed 16-bit color RT/UAV stand-in format (R8G8B8A8_UNORM when the device lacks render/storage support).
+    // Packed 16-bit color RT/UAV stand-in format (R8G8B8A8_UNORM when the device lacks render/storage support);
+    // VK_FORMAT_A8_UNORM stays A8 where the card has kA8RenderTargetFeatures for it, else R8_UNORM.
     VkFormat render_format(VkFormat f) const;
+    // The VkFormat an image of `desc` is held in on this card (prepare_image): its DXGI format's, a render target's as
+    // its pipelines draw it (map_dxgi_render_target_format), widened by render_format for render targets and
+    // unordered access.
+    VkFormat held_image_format(const D3D12ResourceDesc& desc) const;
     bool format_supports_blend(VkFormat f) const;
 
     // ---- recordings (any recording thread; per-thread frame-recycled VkCommandPools)
@@ -1253,6 +1267,14 @@ class VkDeviceContext {
     bool is_gpu_quiescent_locked() const noexcept;
     void drain_faults_if_quiescent();
     void refresh_window_hdr_state() noexcept;
+    // gfx.window_state (present_diag.h): the window as created, then each change of what reaches the screen.
+    void log_window_created(bool visible, int32_t pixel_w, int32_t pixel_h, VkExtent2D latched, uint64_t wait_ns,
+                            bool still_pending);
+    void log_window_change(const char* event, bool hidden);
+    // gpu.present_picture (present_diag.h), on gfx_present: the sample buffer made on first use, a slot's sample read
+    // once its display slot's last submission has finished.
+    bool ensure_picture_sampler() noexcept;
+    void read_picture_sample(uint32_t display_slot) noexcept;
     bool create_swapchain(uint32_t w, uint32_t h);
     void destroy_swapchain();
     bool create_offscreen_target(uint32_t w, uint32_t h);
@@ -1309,7 +1331,6 @@ class VkDeviceContext {
     void destroy_present_ring();
     void produce_present_on_submit_worker(const std::shared_ptr<PresentPayload>& payload);
     void display_present_on_worker(DisplayItem& item);
-    void fg_pace_before_present(const DisplayItem& item);
     void wait_submit_seq(uint64_t target_seq);
     void wait_image_active_writers(Image* img);
     static constexpr uint8_t kPendUav = 1u << 0;
@@ -1477,6 +1498,10 @@ class VkDeviceContext {
                                                  std::vector<memory::FrameFixedSpan>& out_fixed_spans) const;
     static bool resolve_slot2_desc_image_cb(void* ctx, uint32_t raw_idx, uint64_t& out_gva,
                                             uint64_t& out_bytes) noexcept;
+    // Checking: vkx's own read of a pooled image when it presents (the PresentX picture and interface plane, read on
+    // the submit worker after the title's work of that frame and any later work already submitted). A peer target's
+    // write since the image's own last write is reported like a title read's (rt_pool_checking.cpp). True: reported.
+    bool check_present_pool_read(const Image* img, const char* what);
     void replay_pool_access_events(const Recording::Segment& seg, uint32_t vk_q, uint32_t* out_ring_mask = nullptr,
                                    std::vector<memory::FrameFixedSpan>* out_fixed_spans = nullptr, size_t ev_begin = 0,
                                    size_t ev_end = SIZE_MAX, uint32_t* seg_suffix_vsharp_checked_io = nullptr,
@@ -1508,6 +1533,7 @@ class VkDeviceContext {
     uint32_t device_local_memory_type_mask_ = 0;
 
     VkPipelineLayout program_layout_ = VK_NULL_HANDLE;
+    AntiLag anti_lag_;
     LowLatencyNv low_latency_;
     FeatureUseCounters feature_use_;
     std::mutex stale_mutex_;
@@ -1597,7 +1623,9 @@ class VkDeviceContext {
                                                              const VkDebugUtilsMessengerCallbackDataEXT*, void*);
 
     static constexpr uint32_t kHeapMappingCount = 11;
-    static constexpr uint32_t kHeapMappingCountMax = kHeapMappingCount + native_abi::kSet3BindingCount;
+    static constexpr uint32_t kHeapMappingCountMax = kHeapMappingCount + native_abi::kSet3BindingCount + 1;
+    uint32_t guard_slot_ = 0;
+    bool create_guarded_module(const std::vector<uint32_t>& code, VkShaderModule& module, std::string& why);
     uint32_t heap_mappings(VkDescriptorSetAndBindingMappingEXT (&maps)[kHeapMappingCountMax],
                            bool native_v1 = false) const;
     // Pipelines made for a native-v1 program (native_binding_abi.h): every stage maps set 3 (a graphics pipeline's
@@ -1638,6 +1666,9 @@ class VkDeviceContext {
     struct DlssState;
     static PimplPtr<DlssState> make_dlss_state();
     PimplPtr<DlssState> dlss_;
+    std::shared_ptr<struct FsrDevice> fsr_;
+    std::shared_ptr<class RadeonFgRuntime> radeon_fg_;
+    std::atomic<uint32_t> recorded_sr_{0}; // 0 pending, otherwise the successful FFX provider
     bool dlss_sr_active_ = false;
     bool dlss_rr_available_ = false;
     bool dlss_nr_active_ = false;
@@ -1716,7 +1747,8 @@ class VkDeviceContext {
     uint32_t rt_local_shadow_worklist_cap_ = 0;
     bool rt_local_shadow_unpack_fail_logged_ = false;
     bool create_fg_image_detached(FgImage& out, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
-                                  VkImageAspectFlags view_aspect, VkImageAspectFlags barrier_aspect, bool read_write);
+                                  VkImageAspectFlags view_aspect, VkImageAspectFlags barrier_aspect, bool read_write,
+                                  bool discard_on_first_use = false);
     std::shared_ptr<FgImage> make_fg_image_ref(FgImage img);
     std::shared_ptr<const FgBundle> load_fg_bundle() const;
     bool ensure_fg_image_ref(std::shared_ptr<FgImage>& ref, uint32_t w, uint32_t h, VkFormat fmt,
@@ -1922,6 +1954,8 @@ class VkDeviceContext {
     std::atomic<uint64_t> enqueued_serial_{0}; // global monotonic enqueue ticket (submitted_serial())
     std::atomic<bool> device_lost_{false};
     std::atomic_flag reporting_device_loss_{};
+    bool nv_diagnostics_enabled_ = false; // VK_NV_device_diagnostics_config on (config_.fault.nv_diagnostics)
+    bool fault_vendor_binary_ = false;    // VK_EXT_device_fault vendor binary requested (NVIDIA crash dump)
     mutable std::mutex fault_sync_mutex_; // leaf mutex serializing quiescent fault drain against new submits
     std::atomic<bool> drained_since_poll_{false};
     std::atomic<uint32_t> active_run_now_{0}; // in-flight synchronous run_now() submissions
@@ -2076,6 +2110,7 @@ class VkDeviceContext {
     void install_flush_phase_listener();
     GpuTimeline gpu_timeline_;
     vk_detail::FrameProfileState profile_;
+    PresentCapture present_capture_;
     bool is_profiled_frame(uint64_t frame) const noexcept;
     bool is_profiled_list_close_frame(uint64_t frame) const noexcept;
     void finish_present_metrics(bool shown, bool stamp, uint64_t serial, uint64_t frame = 0);

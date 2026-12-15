@@ -4,7 +4,7 @@
 // keyed by its first 16 hex digits like larp's prepare. Each translation is checked by the SPIR-V validator for
 // Vulkan 1.4 with scalar block layout.
 //
-//   vkx_census GAME_DIR OUT.tsv [--profile portable|nvidia] [--jobs N] [--payloads]
+//   vkx_census GAME_DIR OUT.tsv [--profile portable|nvidia] [--device-log LOG] [--jobs N] [--payloads]
 //              [--override-list HASHES.tsv] [--no-translate] [--only HASHES.tsv] [--desc-dir DIR] [--dump DIR]
 //
 // --override-list names the program hashes a shader override pack replaces (tools/override_hashes.py over a pack
@@ -19,6 +19,8 @@
 // The game files are read only (mapped read-only).
 #include <algorithm>
 #include <cctype>
+#include <fstream>
+#include <charconv>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -275,14 +277,50 @@ static void mem_scan(const std::vector<uint32_t>& w, uint32_t out[3]) {
     }
 }
 
+// Consume a single device's measured values, not assumptions about a GPU family.
+static bool read_probe(const std::string& path, xo::DeviceProfile& profile) {
+    std::ifstream in(path);
+    std::string line;
+    bool found = false;
+    while (std::getline(in, line)) {
+        const auto start = line.find("type=translation_probes ");
+        if (start == std::string::npos)
+            continue;
+        auto field = [&](const char* key, auto& dest, uint32_t max = 1) {
+            const std::string pattern = std::string(" ") + key + "=";
+            const auto at = line.find(pattern, start);
+            if (at == std::string::npos)
+                return false;
+            const char* end = line.data() + line.size();
+            uint32_t value = 0;
+            const auto [pos, ec] = std::from_chars(line.data() + at + pattern.size(), end, value);
+            if (ec != std::errc{} || (pos != end && *pos != ' ') || value > max || (found && dest != value))
+                return false;
+            dest = value;
+            return true;
+        };
+        if (!field("flushes_denormals", profile.flushes_denormals) ||
+            !field("mesh_preferred", profile.mesh_preferred_workgroup, 1024) ||
+            !field("max_push_data", profile.max_push_data, UINT32_MAX) ||
+            !field("contracts_const_mul", profile.contracts_const_mul) || !field("f2i_saturates", profile.f2i_saturates) ||
+            !field("log2_edges_exact", profile.log2_edges_exact) || !field("minmax_orders_zero", profile.minmax_orders_zero) ||
+            !field("raw_access_chains", profile.raw_access_chains) || !field("subgroup_partitioned", profile.subgroup_partitioned) ||
+            !field("vulkan_memory_model", profile.vulkan_memory_model))
+            return false;
+        found = true;
+    }
+    return found && !in.bad();
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: vkx_census GAME_DIR OUT.tsv [--profile portable|nvidia] [--jobs N] [--payloads]\n");
+        std::fprintf(stderr, "usage: vkx_census GAME_DIR OUT.tsv [--profile portable|nvidia] [--device-log LOG] [--jobs N] [--payloads]\n");
         return 2;
     }
     const fs::path game = argv[1];
     const std::string out_path = argv[2];
     const xo::DeviceProfile* profile = &xo::nvidia_profile();
+    std::string probe;
     unsigned jobs = 8;
     bool all_payloads = false;
     bool translate = true;
@@ -302,7 +340,10 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--profile" && i + 1 < argc)
             profile = std::string(argv[++i]) == "portable" ? &xo::portable_profile() : &xo::nvidia_profile();
-        else if (a == "--jobs" && i + 1 < argc)
+        else if (a == "--device-log") {
+            if (++i == argc || !argv[i][0]) return 2;
+            probe = argv[i];
+        } else if (a == "--jobs" && i + 1 < argc)
             jobs = unsigned(std::max(1, std::atoi(argv[++i])));
         else if (a == "--payloads")
             all_payloads = true;
@@ -327,6 +368,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    auto measured = *profile;
+    if (!probe.empty()) {
+        if (!read_probe(probe, measured)) {
+            std::fprintf(stderr, "census: need a single consistent translation_probes log with mesh_preferred\n");
+            return 2;
+        }
+        profile = &measured;
+        std::fprintf(stderr, "census: measured flushes_denormals=%d mesh_preferred=%u\n",
+                     int(profile->flushes_denormals), profile->mesh_preferred_workgroup);
+    }
     // The files larp's prepare finds shaders in: shaders.rpf, the executable and the package DLLs.
     std::vector<fs::path> files;
     for (const auto& e : fs::directory_iterator(game)) {

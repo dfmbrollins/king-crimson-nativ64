@@ -8,6 +8,6 @@ pub(super) static IDS: LazyLock<Vec<String>> = LazyLock::new(|| {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .collect();
-    tracing::info!(?ids, "store: offline durable licences");
+    tracing::info!(count = ids.len(), "store: offline durable licences");
     ids
 });

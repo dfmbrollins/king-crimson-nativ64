@@ -88,6 +88,7 @@ uint64_t mix_caps(uint64_t key, std::span<const uint8_t> bytes, const TargetCaps
         {c.vulkan_memory_model, 0x564b4d454d4d4431ull},
 
         {c.minmax_orders_zero, 0x4d4d5a45524f3332ull},
+        {c.no_flat_break_scopes, 0x4e4f464c41544231ull},
     };
     for (const auto& [is_on, salt] : on)
         if (is_on)

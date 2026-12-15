@@ -414,7 +414,7 @@ void emit_structured_cfg_impl(SpvEmitCtx& ctx, StageShell& shell, const Cfg& cfg
                     chosen_d = cur_flat;
                 } else {
                     const uint32_t block_flat_d = 1u + cur_flat; // +1 for the single-iter OpLoopMerge itself
-                    if (!top.has_outer_exit && block_flat_d < cur_norm) {
+                    if (!ctx.opts.caps.no_flat_break_scopes && !top.has_outer_exit && block_flat_d < cur_norm) {
                         flat_ob[top.idx] = 1;
                         chosen_d = block_flat_d;
                     }

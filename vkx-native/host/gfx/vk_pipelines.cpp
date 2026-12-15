@@ -15,6 +15,7 @@
 
 #include "diag/diag.h"
 #include "gfx/desc/pipeline_desc.h"
+#include "gfx/descriptor_guard.h"
 #include "gfx/memory/heavy_compile_lock.h"
 #include "gfx/root_binding.h"
 #include "gfx/vk_backend.h"
@@ -496,6 +497,16 @@ uint32_t VkDeviceContext::heap_mappings(VkDescriptorSetAndBindingMappingEXT (&ma
             heaps_.storage_buffer_offset() + heaps_.tlas_slots_ssbo_index() * heaps_.buffer_stride();
         tlas3.sourceData.constantOffset.heapArrayStride = heaps_.buffer_stride();
     }
+    if (guard_slot_) {
+        auto& m = maps[count++];
+        m = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT};
+        m.descriptorSet = DescriptorGuard::kSet;
+        m.bindingCount = 1;
+        m.resourceMask = VK_SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT_EXT;
+        m.source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT;
+        m.sourceData.constantOffset.heapOffset = heaps_.storage_buffer_offset() + guard_slot_ * heaps_.buffer_stride();
+        m.sourceData.constantOffset.heapArrayStride = heaps_.buffer_stride();
+    }
     return count;
 }
 
@@ -618,6 +629,27 @@ bool spirv_uses_sampled_image_read(const std::vector<uint32_t>& spirv) noexcept 
 
 } // namespace
 
+bool VkDeviceContext::create_guarded_module(const std::vector<uint32_t>& code, VkShaderModule& module,
+                                            std::string& why) {
+    std::vector<uint32_t> replacement;
+    if (guard_slot_) {
+        DescriptorGuard guard{{heaps_.image_capacity(), heaps_.sampler_capacity(), heaps_.storage_buffer_capacity(),
+                               heaps_.uniform_texel_capacity(), heaps_.storage_texel_capacity(), heaps_.uniform_buffer_capacity()},
+                              config_.diag.descriptor_guard, config_.diag.heap_watch};
+        if (!instrument_descriptors(code, guard, replacement, why))
+            return false;
+    }
+    const auto& words = replacement.empty() ? code : replacement;
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = words.size() * sizeof(uint32_t);
+    smi.pCode = words.data();
+    if (words.empty() || vkCreateShaderModule(device_, &smi, nullptr, &module) != VK_SUCCESS) {
+        why = "vkCreateShaderModule failed";
+        return false;
+    }
+    return true;
+}
+
 VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslation& t, std::string& why,
                                                          VkPipelineCache cache, std::string_view name, bool* in_cache,
                                                          std::vector<PipelineBinaryBlob>* capture_out) {
@@ -625,14 +657,9 @@ VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslatio
         why = "compute shader uses retired descriptor bindings";
         return VK_NULL_HANDLE;
     }
-    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smi.codeSize = t.spirv.size() * 4;
-    smi.pCode = t.spirv.data();
     VkShaderModule mod = VK_NULL_HANDLE;
-    if (t.spirv.empty() || vkCreateShaderModule(device_, &smi, nullptr, &mod) != VK_SUCCESS) {
-        why = "vkCreateShaderModule failed";
+    if (!create_guarded_module(t.spirv, mod, why))
         return VK_NULL_HANDLE;
-    }
     if (debug_labels_.on() && !name.empty()) {
         debug_labels_.name(device_, VK_OBJECT_TYPE_SHADER_MODULE, reinterpret_cast<uint64_t>(mod), "%.*s",
                            int(name.size()), name.data());
@@ -859,11 +886,7 @@ VkPipeline VkDeviceContext::create_or_restore_heap_graphics_pipeline(
                 return VK_NULL_HANDLE;
             }
             largest = std::max(largest, s.spirv->size());
-            VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            smi.codeSize = s.spirv->size() * 4;
-            smi.pCode = s.spirv->data();
-            if (vkCreateShaderModule(device_, &smi, nullptr, &mods[i]) != VK_SUCCESS) {
-                why = "vkCreateShaderModule failed";
+            if (!create_guarded_module(*s.spirv, mods[i], why)) {
                 destroy();
                 return VK_NULL_HANDLE;
             }
@@ -1155,11 +1178,7 @@ VkPipeline VkDeviceContext::create_gpl_pre_raster_impl(const GplPreRasterDesc& d
     for (uint32_t i = 0; i < d.stage_count; ++i) {
         const HeapGraphicsPipeline::Stage& s = d.stages[i];
         largest = std::max(largest, s.spirv->size());
-        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smi.codeSize = s.spirv->size() * 4;
-        smi.pCode = s.spirv->data();
-        if (s.spirv->empty() || vkCreateShaderModule(device_, &smi, nullptr, &mods[i]) != VK_SUCCESS) {
-            why = "vkCreateShaderModule failed";
+        if (!create_guarded_module(*s.spirv, mods[i], why)) {
             destroy();
             return VK_NULL_HANDLE;
         }
@@ -1380,11 +1399,7 @@ VkPipeline VkDeviceContext::create_gpl_fragment_shader_impl(const GplFragmentSha
     if (d.has_stage) {
         const HeapGraphicsPipeline::Stage& s = d.stage;
         words = s.spirv->size();
-        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smi.codeSize = words * 4;
-        smi.pCode = s.spirv->data();
-        if (s.spirv->empty() || vkCreateShaderModule(device_, &smi, nullptr, &mod) != VK_SUCCESS) {
-            why = "vkCreateShaderModule failed";
+        if (!create_guarded_module(*s.spirv, mod, why)) {
             return VK_NULL_HANDLE;
         }
         if (s.specialisation)

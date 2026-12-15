@@ -1,81 +1,74 @@
-# nativ64 for Linux, release build
+# nativ64 for Linux
 
-A native Linux port of an Xbox Series title. It runs the title's own code as a Linux process,
-with no Wine or Proton, from game files you supply. This folder holds no game files.
+**Version 1.6.1** runs an Xbox Series title directly on Linux. You supply the unpacked
+game files. You don't need Wine, Proton, a VM or a source build.
+
+**vkx is the default renderer on AMD Radeon and NVIDIA GeForce**. The launcher
+keeps any engine you already chose. **GeForce RTX 30 and 40 series support is alpha.**
+Please send [diagnostic logs](#reporting-a-problem), even if your run succeeds.
 
 ## Requirements
 
-- The tarball needs glibc 2.44 or newer. `ldd --version` shows your version.
-- Python 3.11 or newer for the launcher.
-- PySide6 for the launcher window. Install it with the command for your distribution:
-  - Arch/CachyOS: `sudo pacman -S pyside6`
-  - Fedora: `sudo dnf install python3-pyside6`
-  - Debian/Ubuntu: `sudo apt install python3-pyside6.qtwidgets`
-  - Other distributions: `python3 -m pip install --user PySide6`
+Use an x86-64-v3 CPU, a current graphics driver, Wayland or Xorg, and PipeWire or PulseAudio.
+For vkx, check for Vulkan 1.4 and `VK_EXT_descriptor_heap`. Use Mesa RADV on Radeon.
+We recommend 16 GB of VRAM and 32 GB of system RAM.
 
-`./run.sh --self-check` reports whether PySide6 is present. The command line works without it.
+- **AppImage:** includes glibc, Python, PySide6, Qt and the Vulkan loader. Use FUSE 3 or
+  launch with `--appimage-extract-and-run`.
+- **Tarball:** needs glibc 2.44 or newer, a current Vulkan loader, Python 3.11 or newer and
+  PySide6 for the launcher window. `ldd --version` shows your glibc version. The command
+  line works without PySide6.
+
+If the window won't open, run `./run.sh --self-check` from the unpacked folder. With the
+AppImage, use `./nativ64-linux-1.6.1-x86_64.AppImage --self-check` instead. This checks
+dependencies and lists detected graphics cards without reading game files.
 
 ## Quick start
 
-You do not need `build.sh`. From this unpacked folder:
+1. Open the AppImage or run `./run.sh` in the unpacked folder. On **Play**, click
+   **Choose game folder…** and select the folder containing `MicrosoftGame.config`.
+2. Select **vkx** and your **Graphics card**. Choose a profile and click **Load**.
+   Start with `vkx AMD 1080p` on Radeon, `vkx 1440p DLSS` on RTX 50, or `vkx 1080p native`
+   on RTX 30/40. If vkx doesn't work on your system, select **larp** and load a larp profile.
+3. Open **Prepare** in the sidebar and click **Prepare** to build the shader cache. This is
+   optional for normal play. Repeat after changing cards, drivers or shader sources.
+4. Return to **Play** and click **Play**. The first launch can take several minutes while
+   shaders and pipelines build.
 
-1. Create `~/.config/nativ64-launcher/` if needed and write `config.toml` there:
+The [profile guide](GUIDE.md#choosing-settings-for-your-hardware) compares native rendering,
+upscaling and experimental frame generation. vkx translates the game's shaders on every
+card. The release includes the upscaling and generation
+runtimes except for the [DLSS 5 neural rendering file](GUIDE.md#dlss-5-neural-rendering-drop-in).
 
-   ```toml
-   game_dir = "/path/to/the/game"   # the folder containing MicrosoftGame.config
-   ```
+## Controls and settings
 
-   This is the only file you need to edit.
-2. Run `./run.sh` to open the launcher. **Everything else is set here** — no environment
-   variables and no other file to edit. It opens on **Play**; Settings are sidebar pages.
-   - On **Play**, choose the **Engine** and a profile for your card and screen, then **Load**.
-     The default engine is **vkx** on NVIDIA and **larp** on AMD. The launcher starts on NVIDIA
-     even on an AMD-only machine: set **Graphics card** to **AMD** (Settings) and load an AMD
-     profile first.
-   - **Prepare** (Settings > Advanced) builds the shader cache — optional, less first-run stutter.
-   - **Saves** (Settings > Advanced) imports saves from a Wine prefix.
-   - Graphics card, upscaler, render scale, frame cap and the add-ons are under **Settings**.
-   - Press **Play**.
+**Menu and HUD scaling** now defaults to **On: fit to screen** in every vkx profile.
+This was called **4K interface** in 1.5.5. To get larger menus at 1080p or 1440p, choose
+**Off: unscaled** under **Settings > Graphics > vkx** and restart the game.
+You don't need to rebuild the shader cache. See [Menu and HUD scaling](GUIDE.md#menu-and-hud-scaling).
 
-   Optionally run `./run.sh --self-check` first: it checks the package without reading game
-   files and lists the cards it found. One vendor is enough. Leave `card_nvidia` and `card_amd`
-   unset unless you have several cards from the same vendor.
-
-A cold start can take several minutes while shaders and pipelines build, and the title takes
-no input until that is done. Under vkx a corner indicator shows shaders building and F9 steps
-the performance overlay; under larp F9 shows the performance panel and F10 opens larp's
-settings menu. See GUIDE.md's [Two engines](GUIDE.md#two-engines).
-
-The launcher keeps settings in `~/.config/nativ64-launcher/`, run logs and caches in
-`~/.local/state/nativ64-launcher/` and saves in `~/.local/share/nativ64/`.
-
-The edition's offline add-ons are on by default: on first start `run.sh` seeds
-`~/.config/nativ64-launcher/owned-addons.txt` with the edition's store IDs, and the offline
-store reports them owned. To play without them, choose **Base game only** under
-**Settings > Advanced > Add-ons > Offline add-ons**.
+- **F9** cycles the vkx performance overlay. **Shift+F7** records up to 30 seconds of frame
+  timings. Open **History > Performance** to review or export the recording.
+- Direct mouse camera defaults to On in vkx. Press **F10** to release the mouse. In larp,
+  F10 opens the settings menu. Controller detection and feedback are under **Settings > Controls**.
+- **Saves** imports saves from a Wine prefix. Preview the destination before replacing a save.
+- **Owned products** starts empty. Enter only IDs for add-ons you own. The list stays local.
+- **Help > Check for updates** checks stable releases by default. Installation is manual.
+  Settings, saves and caches live [outside the installation](GUIDE.md#settings-caches-and-updates).
 
 ## Reporting a problem
 
-For crash or freeze reports, load `NVIDIA diagnostics` or `AMD diagnostics` first.
-See [Reporting a problem](GUIDE.md#reporting-a-problem).
-`./run.sh --zip-logs` packs the newest run's logs for a bug report. `./run.sh --help` lists
-every option.
+**RTX 30/40:** select **vkx** and **NVIDIA** on Play, load `vkx RTX 30/40 diagnostics`,
+run **Prepare**, then **Play**. Keep your shader cache. Try the same save or scene.
+Use `vkx RTX 30/40 shader diagnostics` only for a follow-up and run Prepare again first.
 
-## What is in here
+For other vkx reports, load `vkx AMD diagnostics` on Radeon or `vkx diagnostics` on NVIDIA.
+For larp, use `AMD diagnostics` or `NVIDIA diagnostics`.
 
-- `nativ64/target/larp/release/nativ64-run`: the loader with the larp and vkx renderers, and
-  `nativ64/target/larp-diag/` the same with larp's diagnostics
-- `lib/vkd3d/`: vkd3d-proton builds; `lib/dxil-spirv/`, `lib/dxc/`: dxil-spirv and the DirectX
-  Shader Compiler library; `lib/deps/`: the C++ runtime it was built with, used only when the
-  system's is older (`NATIV64_SYSTEM_LIBS=0` or `1` forces one or the other)
-- `lib/fsr4/`: the FSR 4 (experimental) sidecar, models and shaders. AMD FSR presets use
-  it by default and fall back to FSR 3.1. Choose FSR 3.1 directly to skip the sidecar.
-- `nativ64/target/shader-replace/`: larp's replacement shaders, compiled
-- `lib/vkx-shaders/`: the donated renderer's custom shader pack (vkx **Shaders = Custom**)
-- `lib/dlss-nr/`: drop-in folder for your own `nvngx_dlssnr.dll` (DLSS 5 neural rendering; not
-  bundled — NVIDIA's binary, no redistribution licence). See GUIDE.md.
-- `nativ64/launcher/`: the launcher; `scripts/run-title.sh`: what it starts
-- `owned-addons.txt`: the edition's add-on store IDs, seeded into the launcher's config by `run.sh`
-- `LICENSE`, `LICENSES.md`, `licenses/`: the licences. NGX has separate NVIDIA terms.
+Before starting another run, click **Zip logs for a report** on Play. Review the ZIP before
+attaching it to an issue. Include the GPU model, driver, RAM, ReBAR status, time played and
+what happened. The launcher doesn't upload logs. Return to a normal play profile afterwards.
 
-See `GUIDE.md` for display, input and save settings. The sources and build scripts are in the repository.
+See the [full guide](GUIDE.md), [known issues](GUIDE.md#known-issues),
+[release notes](RELEASE-NOTES.md) and [licences](LICENSES.md). Run `./run.sh --help` for
+command-line options.

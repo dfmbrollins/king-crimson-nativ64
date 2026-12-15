@@ -91,6 +91,8 @@ struct ProvideCacheKeyHash { // the device's facts are fixed for the process: th
             h ^= 0x5241574143434831ull;
         if (k.facts.subgroup_partitioned)
             h ^= 0x5347504152544e31ull;
+        if (k.facts.no_flat_break_scopes)
+            h ^= 0x4e4f464c41544231ull;
         if (k.facts.batched_compute_dispatch)
             h ^= 0x4241544348435331ull;
         if (k.facts.vulkan_memory_model)

@@ -8,7 +8,9 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
 
 pub mod device;
+pub mod effects;
 pub mod memory;
+pub mod minimap;
 pub mod patches;
 pub mod prebuild;
 pub mod settings;
@@ -16,6 +18,7 @@ pub mod trust;
 pub mod storage;
 pub mod watchdog;
 pub mod window;
+pub mod xefg;
 
 pub use memory::lookup;
 
@@ -97,6 +100,10 @@ pub fn abi_version() -> (u32, u32) {
     // SAFETY: no arguments, no state.
     let v = unsafe { vkx_abi_version() };
     (v >> 16, v & 0xffff)
+}
+
+pub fn has_amd_fg() -> bool {
+    abi_version().1 >= 34 && build_info().split_whitespace().any(|token| token == "amd-fg")
 }
 
 /// The library's build description.
@@ -268,7 +275,10 @@ mod tests {
     fn version_and_lifecycle() {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(abi_version().0, ABI_MAJOR);
-        assert!(abi_version().1 >= 6);
+        assert!(abi_version().1 >= 29);
+        assert_eq!(size_of::<patches::Switches>(), 104);
+        assert_eq!(std::mem::offset_of!(patches::Switches, interface_plane), 96);
+        assert_eq!(patches::Switches::default().interface_plane, 1);
         assert!(build_info().starts_with("vkx-native "), "{}", build_info());
         init(&HOST).unwrap();
         shutdown();

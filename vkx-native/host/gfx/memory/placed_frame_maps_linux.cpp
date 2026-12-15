@@ -13,15 +13,15 @@ namespace host::gfx::memory {
 
 std::string GpuMemory::check_discrete_requirements(const char* device_name, bool has_placed_ext, uint64_t rebar_bytes,
                                                    uint64_t device_local_bytes, bool has_external_memory_fd,
-                                                   bool /*has_external_memory_host*/) {
+                                                   bool /*has_external_memory_host*/, bool small_bar_host) {
     const char* name = device_name ? device_name : "<unknown>";
     if (!has_placed_ext) {
         return std::string("discrete GPU '") + name +
                "' does not expose VK_EXT_map_memory_placed (memoryMapPlaced + memoryUnmapReserve): "
-               "required for FrameArena and HostHeap";
+               "required for FrameArena and HostHeap (on AMD: Mesa 26.2 or newer)";
     }
     const uint64_t min_full_bar = std::min<uint64_t>(device_local_bytes, 1ull << 30);
-    if (rebar_bytes == 0 || rebar_bytes < min_full_bar) {
+    if (rebar_bytes == 0 || (rebar_bytes < min_full_bar && (!small_bar_host || rebar_bytes < (128ull << 20)))) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
                       "discrete GPU '%s' does not expose full Resizable BAR (rebar=%llu MiB, device_local=%llu MiB): "
@@ -69,7 +69,7 @@ void GpuMemory::Impl::remap_memfd_range(RegionState* rs, uint64_t lo, uint64_t h
 // A whole pool in the card's CPU-visible memory, mapped at the game's address. The pool takes the place of its copy
 // on the card, so the share kept for other memory does not bound it: only what the card can show the CPU does.
 bool GpuMemory::Impl::can_place_pool(uint64_t size) const {
-    return !disable_pool_placement_for_test && !unified_memory && has_placed && rebar_type != UINT32_MAX &&
+    return !small_bar_host && !disable_pool_placement_for_test && !unified_memory && has_placed && rebar_type != UINT32_MAX &&
            rebar_heap != UINT32_MAX && mem_props.memoryHeaps[rebar_heap].size >= size + (64ull << 20) + bar_used;
 }
 
@@ -162,7 +162,7 @@ PlacedBuffer* GpuMemory::Impl::allocate_placed_locked(uint64_t va, uint64_t size
     };
     const uint32_t target_type = use_sysmem ? placed_wb_sysmem_type : rebar_type;
     if (unified_memory || !has_placed || target_type == UINT32_MAX || !size || (va & (kSub - 1)) ||
-        (size & (kSub - 1)) || (want_twin_map && (use_sysmem || !get_memory_fd))) {
+        (size & (kSub - 1)) || (want_twin_map && ((use_sysmem && !small_bar_host) || !get_memory_fd))) {
         set_fail("placed_unavailable_or_misaligned", VK_ERROR_FEATURE_NOT_PRESENT);
         return nullptr;
     }

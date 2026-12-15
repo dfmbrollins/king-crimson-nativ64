@@ -54,6 +54,19 @@ uint32_t preset_overrides_base_key(std::string_view preset) noexcept {
     return 0xBEEFBABEu; // medium (Xbox Series X baseline)
 }
 
+bool interface_plane_wanted(uint32_t display_width, uint32_t display_height, bool generating) noexcept {
+    return display_width > 0u && display_height > 0u &&
+           (generating || display_width != kInterfacePlaneWidth || display_height != kInterfacePlaneHeight);
+}
+
+uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, bool plane) noexcept {
+    auto tiled = [](uint64_t w, uint64_t h) { return ((w + 127u) / 128u) * ((h + 127u) / 128u) * 65536u; };
+    const uint64_t bytes = (plane ? 2u * tiled(kInterfacePlaneWidth, kInterfacePlaneHeight) : 0u) +
+                           2u * tiled(display_width, display_height);
+    constexpr uint64_t kAlign = 2u << 20;
+    return static_cast<uint32_t>((bytes + kAlign - 1u) / kAlign * kAlign);
+}
+
 bool preset_overrides_needed(const PresetOverrideConfig& cfg) noexcept {
     return (cfg.display_width > 0 && cfg.display_height > 0) || cfg.fps_limit > 0 || cfg.preset == "very_high" ||
            cfg.preset == "ultra" || is_set(cfg.gi_quality) || is_set(cfg.shadow_quality) || is_set(cfg.rt_shadows) ||
@@ -120,7 +133,13 @@ void preset_overrides_apply_to_struct(uint8_t* fw_settings, const PresetOverride
     if (cfg.display_width > 0 && cfg.display_height > 0) {
         write_field<uint32_t>(fw_settings, kResolutionWidth, cfg.display_width);
         write_field<uint32_t>(fw_settings, kResolutionHeight, cfg.display_height);
-        write_field<uint8_t>(fw_settings, kUiOverlay, 0);
+        // hooks_finish has already checked the mode and both pool-size writes.
+        const bool plane = cfg.interface_plane;
+        write_field<uint8_t>(fw_settings, kUiOverlay, plane ? 1 : 0);
+        if (plane) {
+            write_field<uint32_t>(fw_settings, kUiOverlayWidth, kInterfacePlaneWidth);
+            write_field<uint32_t>(fw_settings, kUiOverlayHeight, kInterfacePlaneHeight);
+        }
     }
 
     if (cfg.fps_limit > 0) {

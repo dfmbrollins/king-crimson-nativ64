@@ -58,6 +58,28 @@ pub static ALIASES: &[Export] = &[
 
 win32! {
     module "api-ms-win-core-processthreads" => "kernel32";
+    Native fn IsProcessorFeaturePresent(feature: u32) -> i32 {
+        // WinNT PF_* values. Do not report Windows services such as FASTFAIL
+        // based on CPU capability. AVX requires OS support for the register state.
+        let present = match feature {
+            2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 => true,
+            13 => is_x86_feature_detected!("sse3"),
+            14 => is_x86_feature_detected!("cmpxchg16b"),
+            17 => is_x86_feature_detected!("xsave"),
+            28 => is_x86_feature_detected!("rdrand"),
+            32 => std::arch::x86_64::__cpuid(0x80000001).edx & (1 << 27) != 0,
+            36 => is_x86_feature_detected!("ssse3"),
+            37 => is_x86_feature_detected!("sse4.1"),
+            38 => is_x86_feature_detected!("sse4.2"),
+            39 => is_x86_feature_detected!("avx"),
+            40 => is_x86_feature_detected!("avx2"),
+            41 => is_x86_feature_detected!("avx512f"),
+            42 => std::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 9) != 0,
+            60 => is_x86_feature_detected!("bmi2"),
+            _ => false,
+        };
+        i32::from(present)
+    }
     Native fn GetCurrentProcessId() -> u32 {
         libc::getpid() as u32
     }
@@ -240,6 +262,16 @@ win32! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn win64_processor_features() {
+        unsafe {
+            assert_eq!(super::IsProcessorFeaturePresent(10), 1);
+            assert_eq!(super::IsProcessorFeaturePresent(23), 0);
+            assert_eq!(super::IsProcessorFeaturePresent(40), i32::from(is_x86_feature_detected!("avx2")));
+            assert_eq!(super::IsProcessorFeaturePresent(u32::MAX), 0);
+        }
+    }
+
     use super::*;
     use crate::api_ms_win_core_errorhandling::GetLastError;
 

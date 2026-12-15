@@ -485,8 +485,68 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     Registry::new(console, true)
 });
 
+unsafe fn ansi_name(ptr: *const u8) -> Option<Vec<u16>> {
+    if ptr.is_null() { return None; }
+    let bytes = std::ffi::CStr::from_ptr(ptr.cast()).to_bytes();
+    Some(bytes.iter().map(|&b| u16::from(b)).chain([0]).collect())
+}
+
+fn child_of(key: usize) -> Result<Option<&'static str>, i32> {
+    let place = REGISTRY.place(key).ok_or(ERROR_INVALID_HANDLE)?;
+    if REGISTRY.console.is_some() && place.root & 0xffff_ffff == HKEY_LOCAL_MACHINE {
+        Ok(OEM_KEY.get(place.path.len()).copied())
+    } else { Ok(None) }
+}
+
 win32! {
     module "api-ms-win-core-registry" => "advapi32";
+    Native fn RegOpenKeyExA(key: usize, sub: *const u8, options: u32, sam: u32, result: *mut usize) -> i32 {
+        let w = ansi_name(sub);
+        RegOpenKeyExW(key, w.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()), options, sam, result)
+    }
+    Native fn RegGetValueA(key: usize, sub: *const u8, name: *const u8, flags: u32,
+                           ty: *mut u32, data: *mut c_void, size: *mut u32) -> i32 {
+        let sub = ansi_name(sub); let name = ansi_name(name);
+        RegGetValueW(key,sub.as_ref().map_or(std::ptr::null(), |s|s.as_ptr()),
+                     name.as_ref().map_or(std::ptr::null(), |s|s.as_ptr()),flags,ty,data,size)
+    }
+    Native fn RegEnumKeyExA(key: usize, index: u32, name: *mut u8, len: *mut u32, reserved: usize,
+                           class: *mut u8, class_len: *mut u32, time: *mut u64) -> i32 {
+        if reserved != 0 || name.is_null() || len.is_null() || (!class.is_null() && class_len.is_null()) {
+            return ERROR_INVALID_PARAMETER;
+        }
+        let child = match child_of(key) {
+            Err(e) => return e, Ok(Some(s)) if index == 0 => s, _ => return 259,
+        };
+        if *len <= child.len() as u32 { return ERROR_MORE_DATA; }
+        std::ptr::copy_nonoverlapping(child.as_ptr(),name,child.len());
+        *name.add(child.len()) = 0;
+        *len = child.len() as u32;
+        if !class_len.is_null() {
+            if !class.is_null() && *class_len != 0 { *class = 0; }
+            *class_len = 0;
+        }
+        if !time.is_null() { time.write_unaligned(0); }
+        ERROR_SUCCESS
+    }
+    Native fn RegQueryInfoKeyA(key: usize, class: *mut u8, class_len: *mut u32, reserved: usize,
+                           subkeys: *mut u32, longest: *mut u32, longest_class: *mut u32,
+                           values: *mut u32, value_len: *mut u32, data_len: *mut u32,
+                           security: *mut u32, time: *mut u64) -> i32 {
+        if reserved != 0 || (!class.is_null() && class_len.is_null()) { return ERROR_INVALID_PARAMETER; }
+        let child = match child_of(key) { Ok(c) => c, Err(e) => return e };
+        let Some(place) = REGISTRY.place(key) else { return ERROR_INVALID_HANDLE; };
+        let has_value = REGISTRY.dword(&place,CONSOLE_MODE_NAME).is_some();
+        if !class.is_null() && *class_len != 0 { *class = 0; }
+        for (ptr,v) in [(class_len,0), (subkeys,u32::from(child.is_some())),
+            (longest,child.map_or(0, |s|s.len() as u32)), (longest_class,0), (values,u32::from(has_value)),
+            (value_len,if has_value { CONSOLE_MODE_NAME.len() as u32 } else { 0 }),
+            (data_len,if has_value { 4 } else { 0 }), (security,0)] {
+            if !ptr.is_null() { ptr.write_unaligned(v); }
+        }
+        if !time.is_null() { time.write_unaligned(0); }
+        ERROR_SUCCESS
+    }
     Native fn RegOpenKeyW(key: usize, subkey: *const u16, result: *mut usize) -> i32 {
         REGISTRY.open_key(key, subkey, result)
     }
@@ -532,6 +592,21 @@ mod tests {
 
     fn switched(word: &str) -> Registry {
         Registry::new(parse_console_mode(Some(word)).unwrap(), false)
+    }
+
+    #[test]
+    fn ansi_queries_see_only_guest_keys() {
+        let mut key=0; let mut count=99;
+        unsafe {
+            assert_eq!(RegOpenKeyExA(HKCU,null(),0,0,&mut key),0);
+            assert_eq!(key,HKCU);
+            assert_eq!(RegQueryInfoKeyA(key,null_mut(),null_mut(),0,&mut count,null_mut(),null_mut(),
+                null_mut(),null_mut(),null_mut(),null_mut(),null_mut()),0);
+            assert_eq!(count,0);
+            let mut name = [0u8;32]; let mut len=32;
+            assert_eq!(RegEnumKeyExA(key,0,name.as_mut_ptr(),&mut len,0,null_mut(),null_mut(),null_mut()),259);
+            assert_eq!(RegGetValueA(key,null(),c"Missing".as_ptr().cast(),0,null_mut(),null_mut(),null_mut()),2);
+        }
     }
 
     #[test]

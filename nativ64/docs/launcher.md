@@ -1,7 +1,7 @@
 # Launcher
 
 The launcher is a small window for picking the title's settings and starting a play run,
-so you do not have to change a setting in game and restart. It runs larp over vkd3d-proton.
+so you do not have to change a setting in game and restart. It runs vkx or larp.
 
 ## Starting it
 
@@ -26,7 +26,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.5.1`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.6.1`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The window has a sidebar on the left. Under Game are Play and Settings. Under
@@ -92,10 +92,11 @@ passed to larp in the built-in profiles. External source locations use `larp-nat
 
 ## Mouse camera and prompts
 
-Turn on **Direct mouse camera** to add captured mouse movement to camera look.
-The controller's right stick still works. **Use larp setting** leaves `LARP_MNK` unchanged.
-**On** sets it to `1`. **Off** sets it to `0` and overrides the saved setting. Restart
-after changing it. F10 releases the mouse. Click to capture it again.
+**Settings > Controls > Direct mouse camera** is on by default for vkx. Restart the game
+after changing it. Mouse movement goes straight to the camera instead of moving
+a simulated right stick. The controller's right stick still works. F10 releases the mouse.
+Click to capture it again. **On** sets `LARP_MNK=1` and **Off** sets `LARP_MNK=0`.
+An explicit Off stays off. The larp default still follows its own settings file.
 
 The same switch gives menus and the pause map a pointer. Click a menu item to pick it and
 scroll to move through a list. On the map, drag to pan and scroll to zoom around the
@@ -106,11 +107,26 @@ With the default direct bindings, hold Shift and move to sprint. In a bindings f
 See [Direct mouse and keyboard prompts](library.md#direct-mouse-and-keyboard-prompts)
 for the button each mode sends. A PC bindings file still takes precedence.
 
-Choose **Button prompts > Keyboard** (`LARP_PROMPTS=keys`) to show the bound keys on
-static pad icons. Stock (`xbox`) keeps the Xbox icons. This choice is independent of
-the camera. The labels do not change with the action or the last device used.
+Under **Button prompts**, choose **Keyboard** for the keys bound at startup or **PlayStation**
+for PlayStation symbols. **Stock** keeps the Xbox icons. Both engines use this setting for
+static icons only. Switching controllers does not change the icons.
+
+## Owned products
+
+Select **Owned products** on the left to enter Store product IDs for add-ons you own.
+Use one per line or separate them with commas, then click **Save product IDs**. The list
+starts empty and stays on this computer. It does not install content or contact the store.
+Turn off **Use my owned add-ons** to play the base game without removing the list.
 
 ## Controllers
+
+**Gamepad rumble** defaults to **On**. On a DualSense or DualSense Edge, **DualSense adaptive
+triggers** and **DualSense light bar** default to **Game controlled**. Change each separately
+under Settings > Controls. A fixed light bar colour overrides game colours. Game-controlled
+lighting resets to dim blue on a normal exit.
+
+The triggers and light bar need write access to the selected pad's `hidraw` device.
+They work independently of rumble and button prompts.
 
 Click **Detect controllers** on Play or under Settings > Controls. The list shows each
 pad's name, vendor and product IDs, and input backend. It marks the pad Automatic would try first. Choose a pad to save it for Play.
@@ -156,17 +172,15 @@ gamepad layout. To use SDL directly with a physical Steam Controller instead, se
 Choose the engine on the Play page, above the profile list. It can't change while a run is up.
 
 - **larp** draws Direct3D 12 through vkd3d-proton.
-- **vkx (experimental)** is the shared port's Vulkan renderer, and the default. It needs an NVIDIA card and a
-  runner built with vkx. Without either, the launcher greys the choice out and shows why next
-  to it, for example "needs an NVIDIA graphics card". It asks the runner with
-  `nativ64-run --check --engines` once at start. For the card it uses the same detection as
-  Graphics card, and a `card_nvidia` name in `config.toml` counts too.
+- **vkx** draws directly through Vulkan. The launcher offers it on AMD and NVIDIA
+  when the runner lists vkx in `nativ64-run --check --engines`. A card name in `card_amd` or
+  `card_nvidia` in `config.toml` also counts if detection misses the card. The driver still
+  needs to support vkx's Vulkan extensions, including `VK_EXT_descriptor_heap`.
 
-The launcher remembers the engine you pick across launches. It is not part of any profile. Until
-you pick one, vkx is used where it can run and larp everywhere else, with no note. Launchers
-before 1.5.0 saved no choice for larp, so an upgrade on an NVIDIA card starts on vkx. If you
-picked vkx and it can't run, for example after the NVIDIA card was removed, that session uses
-larp. A line on the Play page says so, and the saved choice stays.
+The launcher defaults to **vkx** for every detected or configured AMD or NVIDIA card.
+Choose **larp** on Play to use it instead. The launcher remembers your choice across
+launches and profile changes. If no supported card is found or the runner lacks vkx,
+the launcher uses larp for that session without overwriting your choice.
 
 Closing the game's window ends the game. The game gets two seconds to quit by itself, then
 nativ64 ends it.
@@ -176,16 +190,17 @@ settings. A value of the other engine stays saved and comes back when you switch
 gets only its engine's variables. The launcher sets `NATIV64_D3D12` from the choice and ignores
 an assignment of it in the extra line, with a warning. History shows old runs as recorded.
 
-Each engine has its own profile list. The list shows the current engine's profiles, and
-switching the engine selects the profile you last used with it, or its first profile the first
-time. Save, Load, Rename, Delete, Export and Import all work within the current engine's list.
+Choose **Graphics card** before loading a profile. Play and Settings list profiles for the
+current engine and card vendor. A saved preset that restores Automatic appears under the vendor
+Automatic selects. Switching cards changes
+the list without loading a profile. On Radeon, vkx suggests `vkx AMD 1080p` the first time.
 An exported profile file names its engine, and the launcher refuses to import another engine's
 profile.
 The first launcher that knows engines copies `settings.json` and `presets.json` to
 `backup-before-engines/` in the config folder, then keeps `presets.json` as larp's list. vkx's
 list is `presets-vkx.json`.
 
-### vkx (experimental)
+### vkx
 
 The launcher owns a vkx run's settings. vkx reads none of its own `GFX_*` variables. The runner
 turns the launcher's settings into vkx's device setup and its rule switches.
@@ -193,23 +208,25 @@ turns the launcher's settings into vkx's device setup and its rule switches.
 | Setting | Under vkx |
 | --- | --- |
 | Upscaler: DLSS, with Upscaler scale | DLSS super resolution. Scale 1 is DLAA, 2/3 quality, 0.58 balanced, 0.5 performance, 1/3 ultra performance; another scale takes the nearest mode; no scale is quality |
-| Upscaler: FSR 4 (experimental), FSR 3.1 | None. The game's own upscaler runs |
+| Upscaler: FSR 4 (experimental), FSR 3.1 | FidelityFX on Vulkan. Scale 0.33 to 1, default Quality. FSR 4 (experimental) falls back to 3.1 when unavailable. |
 | DLSS preset | The same render preset |
 | DLSS model folders | The same NGX model folders |
 | Output resolution | vkx's display size. A wide size also turns on its ultrawide layout, with the HUD centred in 16:9 |
+| Menu and HUD scaling (`NATIV64_VKX_INTERFACE_PLANE`) | **Off: unscaled** can make the 4K interface look too large at 1080p or 1440p. Choose **On: fit to screen** and restart to scale menus, the map and HUD without changing the game resolution. At 3840x2160, On separates the interface during frame generation. Without frame generation, both choices look the same at 4K. |
 | Frame-rate cap | The game's frame-rate limit, paced through Reflex. Above 30 it also turns on the shared port's high frame-rate fixes: the game clock keeps its carried milliseconds, and motion, AI, rope, water and lighting steps follow time |
 | Window, Window size, Screen | Fullscreen, or the window's size. A named screen means full screen on it |
 | DSP sound level, DSP sound computed | The same. vkx runs use larp's XMA decoder and DSP convolutions for nativ64's sound, as larp runs do |
 | Processors | The same, since nativ64 applies them |
 
-vkx always runs on the NVIDIA card. The launcher passes its name in `NATIV64_GPU`, and vkx
-takes the Vulkan device of that name. Graphics card is larp's setting and is hidden under vkx.
+On Play, **Graphics card** selects the Vulkan device for both Prepare and Play. With AMD selected,
+vkx offers native rendering, FSR 3.1, FSR 4 (experimental) and installed XeSS or Radeon DLSS providers.
+It hides the NVIDIA NGX controls, Smooth Motion and NVIDIA checkpoints. Switching cards without loading a profile preserves your NVIDIA settings.
 Native render, Upscaler sharpening, Radar placement, Radar scale, larp's frame generation, larp's
-title hooks (cheats, speedometer, frame-rate fixes, water steps, GI cadence, fence wake, cache
-flush, title fixes, mouse camera, button prompts), the vkd3d-proton settings, captures and larp's
-diagnostics are larp's only. The launcher has no Reflex setting; vkx keeps Reflex on.
+title hooks (speedometer, frame-rate fixes, water steps, GI cadence, fence wake, cache
+flush, title fixes), the vkd3d-proton settings, captures and larp's
+diagnostics are larp's only. vkx uses Reflex only on NVIDIA.
 
-Graphics > vkx (experimental) holds vkx's own settings: the game's graphics preset, DLSS frame
+Graphics > vkx holds vkx's own settings: the game's graphics preset, DLSS frame
 generation, DLSS ray reconstruction (it needs Upscaler set to DLSS), and DLSS neural rendering
 with its file. "DLSS sees smoke and glass separately" hands DLSS the picture from before the
 game draws smoke, dust and glass, with a mask of what they changed. It is off by default while
@@ -217,10 +234,74 @@ it is being compared; it needs Upscaler set to DLSS. Graphics > vkx game setting
 the game's own settings on top of the preset: global illumination, shadows, ray-traced shadows,
 reflections, hair, tessellation, volumetric lighting, ray-tracing detail, texture streaming,
 terrain, trees, grass, water, particles, population density, AI, physics, motion blur,
-sharpening and level of detail. Developer > vkx (experimental) holds vkx's GPU memory checking.
+sharpening and level of detail.
+
+In **Settings > Graphics > Effects**, turn off **Vignette** to remove the dark edges and screen
+colour gradient, **Depth of field** to remove focus blur, or **Heat haze** to remove hot-air
+distortion. Each defaults to On. Restart the game to apply changes. No Prepare is needed.
+
+Under **Settings > Graphics > vkx**:
+
+- **Shaders** is Translated: vkx translates the game's shaders. On GeForce RTX 50-series cards you can
+  type the full path of a custom shader folder instead. No custom shaders ship with nativ64.
+- **Custom shader stages** applies only with a custom shader folder. With one selected,
+  **Mixed (compute only)** keeps custom compute shaders and translates the graphics stages
+  together. Run Prepare after switching.
+- **Safe Vulkan Paths** sends work to the GPU the way vkd3d-proton does where vkx can: state
+  resent before compute shaders and draws, no NVIDIA-only loads, simpler shader control flow and
+  no oversized indirect dispatches. It is
+  always on for GeForce RTX 30 and 40 series and off elsewhere by default. It costs about 10%
+  of the frame rate. Run Prepare again after changing it.
+- **NVIDIA Reflex** defaults to On. Off can increase input lag. On + Boost requests higher GPU clocks.
+- **Space generated frames** is an experiment for uneven motion with DLSS frame generation.
+  It spreads generated and real frames over a measured frame interval. It defaults to Off and
+  has no effect when the game produces only real frames.
+
+- **Graphics state refresh** (Developer) defaults to Auto, which follows Safe Vulkan Paths:
+  Compatibility with them, Off without. Full refreshes shader parameters before the current draw.
+- **Indirect dispatch validation** skips and logs indirect draws and dispatches with excessive
+  work counts. It prevents some batching. Leave it off unless troubleshooting.
+- **Guard indirect dispatches** (Developer) defaults to Auto, which follows Safe Vulkan Paths.
+  It skips compute work if a group count exceeds 65,535 on any
+  axis. It keeps batching available. For a comparison with validation, turn validation off first.
+- **Guard descriptor indices** redirects out-of-range indices to slot zero. **Check heap reads**
+  compares offsets and buffer lengths when custom shaders read the descriptor heap. The log
+  records the first mismatch and a count for each category. Either option can trigger a rebuild.
+- **Skip compaction for dynamic geometry** can increase video memory use. It leaves static
+  geometry alone.
+- With **Translated** shaders, **Stop on long shader loops** and **Stop on unwritten samplers**
+  identify the program and instruction in the log. They can interrupt play. Leave them off
+  unless you are troubleshooting.
+
+To exclude one compute shader from batching, set `NATIV64_VKX_NO_BATCH_SHADER` in Extra variables
+to the 16-digit hexadecimal program hash. Keep batching enabled and turn indirect validation off.
+Look for `type=compute_batch_excluded` in the log to confirm the renderer reached that program.
+A module's `code_hash` identifies its compiled shader input, not the program hash for this setting.
+
+For distorted sound, enable **Sound and game > Audio clipping diagnostics** and restart.
+Every five seconds the log reports the peak before the final clamp, how many samples
+exceeded full scale and how many 10 ms periods were affected. No sound is recorded.
+
+For missing geometry pages, enable **Developer > GPU resource history** before playing.
+A failed meshlet read then includes the last bind and clear sequences for the page.
+Both diagnostics are off by default and included in the vkx diagnostic profiles.
+
+Under Developer, **GPU resource history** and **GPU checkpoints** help locate a crash. Both pause
+compute batching while on, so leave them off when measuring performance.
+
+Under Developer > vkx, **GPU breadcrumbs** (`NATIV64_VKX_BREADCRUMBS`) controls what
+vkx records for a GPU hang. List, the default, marks segment ends. Choose Full to see which operation
+the GPU last reached, or Off to disable breadcrumbs. Full can slow the game down. **GPU memory checking**
+(`NATIV64_VKX_CHECKING`) turns on write guards and checks for bad render data. Leave it off for play.
+The render checks log warnings or errors when they find a problem.
 
 HDR (Graphics > vkx) is Auto by default: the game draws HDR when the system has HDR turned on for its screen.
 On asks for HDR whenever the driver offers it, Off keeps SDR. The game's own HDR option still applies.
+
+VSync (Graphics > vkx) is Auto by default: vkx paces frames itself and waits for the refresh only when the
+compositor reports present timing. On always waits for the display's refresh. Try it when frame times look uneven
+on a screen without VRR, or when 60 fps doesn't divide the refresh rate. It adds a little input lag. Off never waits
+for the refresh. VRR, where the screen has it, usually works better than On.
 Each defaults to what vkx does without it.
 
 The camera hook that applies the field of view also turns on with an ultrawide output size,
@@ -228,7 +309,9 @@ DLSS ray reconstruction or DLSS frame generation, as the shared port does.
 
 Display > Window and overlays has vkx's performance overlay, drawn over the game in the corner
 set by Overlay corner. F9 in the game steps it through Off, FPS, Frame timing and Full, the same
-key as larp's performance panel. Performance overlay picks the level a run starts at. Full shows
+key as larp's performance panel. Performance overlay picks the level a run starts at.
+**Perf HUD background transparency** ranges from 0% (opaque) to 100% (no background or
+border). The default is 10%. Text and graphs stay visible at every setting. Full shows
 card memory by use, draw calls, dispatches and the shaders built. Its game, render and GPU time
 split and its streaming rate stay blank under vkx, which keeps no frame ledger and does not do
 the package reads. While vkx builds shaders, a line in that corner reads "Building shaders: N in
@@ -248,12 +331,13 @@ launcher asks the runner where it found the file and shows it as the setting's f
 (Found: ...). With neural rendering on and no file found, the Play page says where it looked. nativ64 loads only a
 build whose SHA-256 it knows. It refuses any other file and logs that file's hash.
 
-Shaders picks where vkx's shaders come from. Custom, the default, uses the pre-built shaders, one
-`.spv` and `.desc` pair per program, from `lib/vkx-shaders/` of the runner's package, then
-`~/.local/share/nativ64/vkx-shaders/`. A program with no pre-built shader goes through vkx's own
-translator, and so do the two car-glass shaders, which come out without their reflection in the
-custom set. Translated sends every program through the translator. You can also type a folder's
-full path. The run log names the folder in use.
+vkx translates every shader by default, and nativ64 ships no custom shaders. On a GeForce
+RTX 50-series card you can type the full path of a custom shader folder in Shaders: one `.spv`
+and `.desc` pair per program. A program with no file in the folder goes through vkx's own
+translator, and so do the two car-glass shaders. The run log names the folder in use. Other
+cards use Translated for Play and Prepare, even if a saved profile or Extra variables name a
+folder. A generic device filter such as `NVIDIA` also uses Translated. Switching cards keeps
+your saved shader folder.
 
 `--check` on a vkx runner prints the values in effect as `vkx setting:` lines, with a
 `vkx note:` line for each setting that has no counterpart.
@@ -332,8 +416,9 @@ For frame generation on Linux, select DLSS or FSR, choose MVFG under Frame gener
 and pick a multiplier. At 2x, larp generates one picture between game frames. At 6x it
 generates five. The game still handles input at its own rate. MVFG needs camera data and
 motion vectors from the upscaler. Neither NVIDIA DLSS Frame Generation nor AMD FSR Frame
-Generation is available in this build. NVIDIA Smooth Motion is a separate driver setting
-in Window and overlays.
+Generation is available in this build. NVIDIA Smooth Motion is a separate driver setting,
+an On/Off switch in Graphics. It limits the game to 30 fps and the driver adds a frame
+between rendered frames.
 
 With MVFG active, you can turn off the copy larp makes before the HUD is drawn. MVFG
 uses the picture with the HUD either way. Generated frame timing normally starts when
@@ -349,12 +434,21 @@ The built-in profiles leave the performance overlay off. Press F9 in the game wi
 or hide it. F10 opens larp's settings menu. The arrows, Enter, Escape and Tab drive it.
 The gamepad does not.
 
-The Cheats setting (Sound and game, off by default) adds a Cheats page at the end of that
+**Settings > Sound and game > Cheats** is off by default. Turn it on and restart to use
+single-player cheats. In vkx, press F8, move with the arrows, press Enter to select a row
+and Escape to go back. F10 still releases the mouse. In larp, use the last page of the F10
 menu. It restores health, moves the wanted level up or down, changes the weather, moves the
 clock forward, spawns five vehicles and adds $10,000 or $1,000,000. Each row runs once when
 you press Enter on it. With Cheats off there is no such page and the game's code stays as it is.
 The menu does not mark the save as cheated. The money rows add real cash to the player's
 inventory, and a save keeps it.
+
+**Settings > Sound and game > Starting weather** holds one weather from the start of each
+game you load: Sunny, Clear, Cloudy, Overcast, Rain or Fog. The default, Live, leaves the
+weather to the game's forecast. The weather is set a few seconds after the world appears,
+through the game's own weather call, and stays until something hands it back. Missions can
+still change it. With Cheats on, the Cheats page has a **Weather** row: Left and Right choose,
+Enter sets it, and Live hands the weather back to the forecast. Both work in vkx and larp.
 
 With Cheats on, **Vehicle speed** adds a speedometer to both sizes of larp's F9 panel.
 Choose km/h or mph in Gameplay; the default is Off. A dash means there is no checked
@@ -372,15 +466,16 @@ cannot contain a space or colon. Set `XDG_STATE_HOME` to another directory if ne
 
 ## Graphics card
 
-Settings > Graphics card selects the vendor for both Prepare and Play under larp. vkx always
-uses the NVIDIA card. With no saved choice,
-only AMD and NVIDIA count. An Intel iGPU does not change an AMD default. A recognized AMD iGPU
-next to an NVIDIA card does not count as a second vendor. With two discrete vendors or no
-supported cards the default stays NVIDIA. An AMD iGPU on its own still selects AMD.
+**Graphics card** selects the vendor for both engines. Run Prepare after switching cards.
+With no saved choice, only AMD and NVIDIA count. An Intel iGPU does not change an AMD default.
+An AMD iGPU on its own selects AMD. If the launcher also finds a discrete NVIDIA card, it
+prefers NVIDIA. With both discrete vendors it defaults to NVIDIA. With no detected cards it
+uses NVIDIA unless you configured only an AMD name.
 
-For each vendor the launcher looks up the DRM device in `pci.ids`. It takes the bracketed model
-name up to the first slash, such as `GeForce RTX 4080` or `Radeon RX 7900 XT`. Without a model
-it uses `NVIDIA` or `AMD`. Settings shows the name that Prepare and Play get in `NATIV64_GPU`.
+The launcher uses the NVIDIA driver name or the Radeon RX model listed by libdrm for
+the device ID and revision. If those names are unavailable, it uses the first bracketed
+model in `pci.ids`, then the vendor name. Settings shows the filter that Prepare and Play
+get in `NATIV64_GPU`.
 
 To override a name, set `card_nvidia` or `card_amd` in `config.toml`. A nonblank config value
 wins over `NATIV64_CARD_NVIDIA` or `NATIV64_CARD_AMD` in the environment. A nonblank
@@ -453,7 +548,7 @@ The three AMD FSR profiles select FSR 4 (experimental) and fall back to FSR 3.1 
 | 3840x2160 | NVIDIA 4K, AMD 4K | NVIDIA 4K DLSS, AMD 4K FSR | Quality, 2560x1440 |
 
 All eighteen open fullscreen with a 60 fps cap and the same audio settings. AMD selects Mesa
-and its shader cache. NVIDIA selects the NVIDIA driver cache and enables Smooth Motion.
+and its shader cache. NVIDIA selects the NVIDIA driver cache. Smooth Motion stays off.
 Sharpening, the DLSS model and frame generation keep their defaults. None of the eighteen
 has been played. The DLSS and FSR scale choices come from a CPU-bound 1080p run on the
 RTX 5090. At about 50 fps, the GPU needed only 2 ms per frame.
@@ -473,8 +568,12 @@ from 1 to 31.
 **Fixes from the shared port** on the Sound and game page: frame-rate fixes, water steps at
 30 Hz, GI probe budgets that follow frame time, a render thread that wakes on the GPU's
 signal and a skipped per-frame cache flush are on unless you turn them off. **Game bug fixes**
-(17 fixes for bugs the console version also has) is off in a fresh launcher and on in every
-built-in profile. Each profile writes all six out, so loading one turns them back on.
+(19 fixes for bugs the console version also has) is off in a fresh launcher and on in every
+larp built-in profile. Each larp profile writes all six out, so loading one turns them back on.
+In vkx, Game bug fixes is the only one of the six, and it stays off until you turn it on. Six of
+the fixes are for weather that stands still for days of the game's clock, or turns over at
+once, after a mission hands it back to the forecast, and for weather values that jumped to the
+next weather instead of blending.
 
 The four `native` profiles also hold up to 6 GB of released textures
 (`LARP_HOLD_RELEASED_MB=6144`, default 2 GB). In a 1440p native run with texture flashing,
@@ -493,23 +592,97 @@ from and how sure it is. A test checks every name and value against the settings
 
 ### vkx profiles
 
-vkx has its own list, and it starts at vkx 1440p DLSS. vkx runs on the NVIDIA card only, so
-its profiles name no card.
+On Radeon, select **vkx** on Play. Choose `vkx AMD 1080p`, `vkx AMD 1440p`
+or `vkx AMD 4K`, click **Load**, then **Prepare**. These profiles select AMD, use Translated
+shaders at native resolution, and cap the frame rate at 60. Compute batching stays on, as on
+every card. Start at 1080p. We tested the Radeon path on an RX 9070 XT
+with Mesa RADV 26.3.2. For detailed logs, use `vkx AMD diagnostics` at 1440p.
 
-| Profile | Output | DLSS render size |
+With vkx, choose **FSR 3.1** or **FSR 4 (experimental)** under **Graphics > Upscaler**.
+Both work with Translated shaders. FSR 4 (experimental) falls back to FSR 3.1 if the model files or required
+driver features are missing. Leave **Upscaler render scale** at Default for Quality.
+
+**Intel XeSS** appears when the runner recognizes `libxess.dll` in `lib/xess/` or
+`$XDG_DATA_HOME/nativ64/xess/`. If XeSS cannot process a frame, vkx falls back to
+FSR 3.1. The performance overlay shows the selected upscaler as pending until the first
+frame uses it. After that it shows the upscaler that processed the frame.
+
+Under **Frame interpolation**, **Motion 2x** uses depth and motion vectors.
+**AMD FSR 2x** adds optical flow and requires a build with GPUOpen frame generation.
+**Intel XeFG 2x** needs both `libxess_fg.dll` and `xefg-vulkan.bin` in `lib/xefg/`
+or `$XDG_DATA_HOME/nativ64/xefg/`. The runner checks both files. If `XDG_DATA_HOME`
+is unset, the default is `~/.local/share`.
+
+**ANR FG (beta)** adds 2x through 6x interpolation on Radeon RX 5000 or newer and
+GeForce RTX 30, 40 and 50 cards. It is off by default. RTX 30 and 40 support remains
+alpha. Leave Safe Vulkan Paths on. ANR FG V.B20 from Apex Neural Rendering is part of
+the package, in `lib/anr-fg/` beside the runner, so there is nothing to download.
+Choose vkx, select FSR, XeSS, Radeon preset M or DLSS upscaling, then pick
+**ANR FG 2x (beta)** under **Frame interpolation**. At 2x, vkx adds one frame per
+rendered frame. At 6x it adds five. If the option is missing, check the selected card
+and upscaler.
+
+ANR runs without OptiScaler, Wine or a Radeon DLSS-G layer. It replaces DLSS-G for
+that run. The frame-rate cap applies to rendered frames. **Space generated frames**
+is off by default for ANR and DLSS-G. Try it if frames arrive in bursts. It can add
+latency. The runner checks the DLL and every data file against
+V.B20 and refuses anything else. To try another copy of V.B20, set `NATIV64_VKX_ANR_DIR`
+to the absolute path of its `dlssg` folder before opening the launcher.
+
+On Radeon, **DLSS preset M** and **DLSS-G 2x** require separate native components.
+The launcher looks for `lib/d4r/` and `lib/radeon-fg/` beside the runner, each with a
+`SHA256SUMS` file. Only use installations you trust. The launcher loads the Radeon
+frame generation layer for Play only. A missing component hides its option.
+
+Motion, AMD FSR, XeFG and Radeon DLSS-G use software pacing. XeFG also accepts DLSS upscaling.
+Choosing XeFG switches off DLSS frame generation for that run. When vkx generates frames,
+the launcher disables NVIDIA Smooth Motion without changing your saved choice. If controls
+feel delayed, turn off both generators and check the rendered frame rate in History.
+On supported Radeon drivers, AMD Anti-Lag 2 defaults to On when interpolation is off.
+
+For a 3:2 display, choose a matching output under **Resolution**. **Minimap zoom** changes the
+map inside the radar in 10% steps. Level 5 keeps the original zoom. Restart after changing either.
+
+Press **Shift+F7** in vkx to start or stop recording frame times. Recording stops after 30 seconds.
+Open **History > Performance** to compare rendered and total presented FPS, check for stutters
+or export the intervals as CSV or JSON. These times measure submissions to the display queue, not monitor
+scanout. **F7** alone still captures two frames of rendering details when Frame capture is on.
+
+**Developer > Performance history** saves the last minute of presentation timings.
+The recorder checkpoints about once a second. After 16 saved runs, move older histories
+out of the performance folder to resume automatic recording. Manual recording still works.
+Simulation-to-GPU timing does not measure the whole delay from input to the screen.
+
+In **Help**, choose **Check for updates** to check stable releases. Select **Include
+prereleases** to see those too. Downloads and installation are manual. On **Play**,
+**Preview issue report** shows the report before you copy it. Opening the issue form sends
+no log data. Review the log archive before attaching it yourself.
+
+The vkx play profiles decode Opus audio on a worker thread. **Sound and game > Audio buffer**
+defaults to 40 ms. Try 60 ms if sound crackles, or 30 ms to reduce audio delay.
+
+Choose a native profile for 1080p, 1440p or 4K to compare image quality and input response
+without an external upscaler. On Radeon the native profiles are `vkx AMD 1080p`,
+`vkx AMD 1440p` and `vkx AMD 4K`. The launcher shows built-ins for your selected GPU
+and filters out profiles that need unavailable XeSS, XeFG, GPUOpen or Radeon DLSS components.
+
+| Goal | GeForce | Radeon |
 | --- | --- | --- |
-| vkx 1440p DLSS | 2560x1440 | Quality, 1707x960 |
-| vkx 1080p DLSS | 1920x1080 | DLAA, 1920x1080 |
-| vkx 4K DLSS | 3840x2160 | Performance, 1920x1080 |
-| vkx 1440p DLSS 5 | 2560x1440 | DLAA, 2560x1440, with DLSS 5 neural rendering |
-| vkx diagnostics | 2560x1440 | Quality, 1707x960 |
+| Lower GPU load at 1080p | vkx 1080p DLSS | vkx AMD 1080p FSR 3.1 |
+| 1440p Quality | vkx 1440p DLSS | vkx AMD 1440p FSR 4 (experimental) or XeSS |
+| 4K from a 1080p scene | vkx 4K DLSS | vkx AMD 4K FSR 4 (experimental) |
+| 4K from a 1440p scene | vkx 4K DLSS Quality | vkx AMD 4K XeSS |
 
-All five turn on ray reconstruction and "DLSS sees smoke and glass separately", and cap the
-frame rate at 60. Without a cap the game holds 30. The graphics preset stays at Medium and the
-window keeps its default. Only vkx 1440p DLSS 5 has been played, at 35 to 43 fps on an RTX 5090.
-DLAA with ray reconstruction at 1440p ran at 38 to 40 fps, so the 1440p and 4K profiles render
-smaller scenes. vkx 1440p DLSS 5 needs the Neural rendering file. None of them turns on DLSS
-frame generation: in the two runs with it at 4x, it made no frames.
+Start without frame generation. If controls feel responsive, try a matching **FG 2x** profile.
+NVIDIA frame generation requires RTX 40 or 50 series. The 4K 3x profile requires RTX 50.
+RTX 30 cards can use the DLSS + XeFG or FSR 3.1 + FG profiles instead. Radeon also offers
+XeSS + XeFG and experimental DLSS M + DLSS-G. Only one generator runs at a time.
+
+The cap is 60 rendered frames per second, not a guaranteed frame rate. Profiles use Medium
+except **vkx 4K DLSS Quality**, which uses High. **Menu and HUD scaling** defaults to On
+for both AMD and NVIDIA at every resolution. Older saved presets can still select Off.
+**vkx 1440p DLAA** runs at native scale with ray reconstruction. **vkx 1440p DLSS 5** also
+needs the neural rendering file.
 
 DLSS needs NVIDIA's DLSS libraries: `libnvidia-ngx-dlss.so` for upscaling, `libnvidia-ngx-dlssd.so` for ray
 reconstruction and `libnvidia-ngx-dlssg.so` for frame generation. The NVIDIA driver does not include them. They
@@ -517,12 +690,38 @@ come with NVIDIA's DLSS SDK (github.com/NVIDIA/DLSS, folder `lib/Linux_x86_64/re
 `/usr/share/nvidia/ngx`, or to a folder of your own and type that folder into **DLSS model search path**.
 Without them vkx turns DLSS off for the run, says so in the log, and the game's own upscaler runs.
 
-vkx diagnostics plays as vkx 1440p DLSS and adds the hang watcher and the frame-timing overlay.
-Use it to report a problem under vkx.
+**GeForce RTX 30 and 40 series support is alpha in 1.5.6.** We reached gameplay on an
+RTX 3060, but that test was not stable throughout. We need more reports from both generations.
+Use the normal GeForce play profiles. With the automatic settings,
+vkx uses Translated shaders, Safe Vulkan Paths and SDR. Safe Vulkan Paths stays on for these
+cards and includes the graphics state refresh and the indirect dispatch guard. No special play profile is needed.
+
+Keep Resizable BAR enabled if available. On GeForce RTX 30 and 40 series, vkx can use
+system RAM for bulk uploads when the driver exposes only a small BAR. That can cost
+performance and memory. Cards with full ReBAR keep the normal VRAM path. You do not need
+to delete your shader cache.
+
+For general troubleshooting use **vkx diagnostics** on NVIDIA or **vkx AMD diagnostics**
+on Radeon. Both collect full breadcrumbs, resource and frame history, hardware probes,
+memory checks and hang reports. The NVIDIA profile also enables GPU checkpoints.
+
+Select **vkx** and **NVIDIA** to see both RTX 30/40 diagnostics profiles, even on a 50-series
+card. For crashes, freezes, black screens or missing graphics, use **vkx RTX 30/40 diagnostics**
+first. Reproduce the problem once and zip the logs on Play. This profile uses native 1080p
+SDR without frame generation. It records full GPU breadcrumbs, NVIDIA checkpoints,
+resource history, hardware probes and frame history. It also enables memory checks, indirect
+validation, hang detection and optional F7 capture. No manual Extra variables are needed.
+
+Use **vkx RTX 30/40 shader diagnostics** only if the first log is inconclusive or someone
+asks for a shader trace. Run Prepare first, then repeat the same scene.
+It adds descriptor, loop and sampler checks and requests Vulkan synchronization validation
+where available. These checks can change the symptom, recompile shaders and use much more
+RAM. If memory is tight, try Full breadcrumbs alone with your normal play settings.
+Return to a play profile after collecting logs.
 
 ### Reporting a problem
 
-To report a crash or freeze, load `NVIDIA diagnostics` or `AMD diagnostics`
+Under larp, load `NVIDIA diagnostics` or `AMD diagnostics`
 for your card and reproduce the problem. Both use the matching 1440p play settings.
 They select the `prefix-diag2` build, turn on captures, write-watch history, the hang watcher
 and extra logging.
@@ -565,10 +764,10 @@ last lines of output.
 Settings > Advanced. It leaves you on the
 same page and puts the output in the Play log.
 
-The hang watcher waits until loading has begun. If the log then shows no progress for
-20 seconds while the title is up, it writes every thread's stack (with `gdb`) to
-`stacks-1.txt`, and later `stacks-2.txt`, in the run folder. Its own messages go to
-`watch.log`.
+The hang watcher starts checking for progress at vkx device startup or when larp starts
+loading. After 20 seconds without progress, it records thread states and asks `gdb` for
+stacks. If the system denies debugger access, the thread states are still useful. Look for
+`stacks-1.txt` and `stacks-2.txt` in the run folder. The watcher's messages go to `watch.log`.
 
 ## Prepare page
 
@@ -588,13 +787,17 @@ full cache only checks and ends in a few seconds. Run it again after a driver up
 clearing the cache folder (`~/.cache/nativ64/vkx-pipelines` unless
 `NATIV64_VKX_PIPELINE_CACHE` names another).
 
-The first prepare has to guess what each pixel shader draws to. It made about two thirds of
-what a played run stores; the rest still compiles while the game loads. Each vkx run keeps the
-pipelines the game built in `pipelines.capture` in the same folder, and the next prepare
-builds every pixel shader the way the game drew it.
+Each vkx run records graphics pipeline descriptions in `pipelines.capture` beside the cache.
+Run Prepare again after playing to reuse them. Prepare reads the executable name from
+`MicrosoftGame.config` and checks that the capture matches. The log shows `captured_descriptions`
+and `pipelines_guessed`. Stages the game hasn't used yet still need default settings.
 
-The stamp is `prepare-stamp.txt` in the same folder. **Delete shader cache and prepare again**
-is larp's and is hidden under vkx.
+The stamp is `prepare-stamp.txt` in the same folder. Under vkx, **Delete shader cache and
+prepare again** deletes the compiled pipelines (`pipelines.bin.*`, including older builds'
+copies), `vk_pipeline_cache.bin`, `samplers.bin`, the stamp and both drivers' shader caches,
+then starts a Prepare. It keeps `pipelines.capture` and the lists of pipelines the game used, so
+the Prepare rebuilds everything a run has seen. The confirmation lists each entry and its size.
+It refuses while a run or a prepare holds the cache.
 
 ### Under larp
 
@@ -653,7 +856,7 @@ folders in the file manager.
 ## Saves page
 
 The folder shown here is the one Play uses. If you set `XDG_DATA_HOME` in the extra
-environment line, the list, **Open save folder**, backup, restore and import all use
+environment line, the list, **Open save folder**, backup, restore, import and export use
 that location. The usual folder is `~/.local/share/nativ64/`.
 
 **Back up now** copies the current saves to a dated folder under `backups/`.
@@ -671,28 +874,51 @@ when you reopen it, it shows the safety backup path only if that backup is still
 there and passes the same check as Restore. Otherwise it reports no usable backup
 at the recorded location.
 
-### Import from larp (Wine/Windows)
+### Import from larp, Victory or VictoryX
 
-Close the game in both larp and nativ64. Click **Import from larp (Wine/Windows)…**.
-The launcher checks known prefixes and lists the readable container count and last save
-time for each source. For versioned saves, that time comes from the committed manifest.
-If you see more than one source, choose one. **Scan more drives** checks other locations.
-With **Choose folder…**, you can pick a Wine prefix, a larp install, `data`, a title ID
-folder or `saves` itself. The converter opens the source files for reading. A link in
-a chosen source can lead outside that folder. Keep the source, native saves and
-backup storage separate. Do not move folders, change links or change mounts during import.
+Close the game in every build. Open **Saves** and click **Import saves…**.
+The launcher checks known locations first, then searches your home folder and mounted
+drives. The progress bar shows the scan is running. Below it you can see which folder
+the launcher is checking, how many it has checked and how many save sets it has found.
 
-Click **Preview import**. Check the destination path beside each slot. Existing slots
-stay as they are unless you select **Overwrite existing containers**. Import won't use
-a source file that is also a file in the native title folder, even under another mount name.
+Results appear as the launcher finds them, newest first. Each row shows the build,
+location, number of readable saves and last save time. A folder without a build name
+shows all compatible builds. For versioned saves, the time comes from the last complete
+manifest. You don't need a save ID.
 
-Leave the config ID box empty for a normal import. A source folder named `default` then goes
-to the ID the game itself uses, `00000000-0000-0000-0000-00007952987a` (its TitleId in a zero
-GUID), where the game finds it. To pick another, enter it with its exact case: `~none` for no
-ID, `default` for that literal ID, or `default=ID` for a different provider. A folder that
-differs only in case needs an explicit choice too.
-For several configurations, enter one choice per line. Preview again before you import.
-If a manifest exceeds 16 MiB, the launcher refuses the import instead of using an older save.
+1. Select a source as soon as it appears. You can preview it while the scan continues.
+   **Cancel** stops the scan and keeps the results. **Scan again** starts a fresh search.
+   To check a specific location, click **Choose folder…**. You can pick a Wine prefix,
+   a Proton app folder, a build folder, `data`, the game's numbered folder or `saves`.
+   If the prefix has several users or builds, pick the right source from the list.
+2. Click **Preview import**. Check what will be added, replaced or kept. By default,
+   the launcher keeps matching saves. To replace them, check **Replace matching saves
+   after backing up** and preview again.
+3. Click **Import**. The launcher stops any remaining scan, backs up your current saves
+   and leaves the source alone.
+   To undo the import, select the `before-import` backup and click **Restore chosen backup…**.
+
+The launcher checks Steam libraries, Proton, Wine, Bottles, Lutris and Heroic. It includes
+Flatpak Steam and Bottles, `WINEPREFIX` and `STEAM_COMPAT_DATA_PATH`. It looks under
+each user's `AppData/Local`, beside the game, in `LOCALAPPDATA` and in both Linux cache
+locations, `XDG_CACHE_HOME` and `~/.cache`. It checks these folders:
+
+| Build | Data folder | Custom location |
+| --- | --- | --- |
+| larp, including larp-xmem | `larp/data` | `LARP_DATA_DIR` |
+| Victory | `victory/data` | `VICTORY_DATA_DIR` or `VICTORY_HOME/data` |
+| VictoryX | `VictoryX/game/data` or the standalone runtime's `VictoryX/data` | `VICTORYX_DATA_DIR` |
+
+The drive scan also looks for exported folders. Inside `.cache` it checks only
+these builds' save locations.
+
+The launcher uses `MicrosoftGame.config` to match the game and its default save folder.
+It reads other configuration names from the source. A link in a chosen source can lead
+outside that folder. Keep source, native saves and backups separate. Don't move folders,
+change links or change mounts during import. The launcher rejects files that also belong
+to the native game folder. It stops on a manifest over 16 MiB rather than using an older save.
+
+### If an import stops
 
 Import switches the entire `<exe stem>.gamesave` folder in one rename. It keeps the old
 folder in a dated backup alongside copies of the other saves. If another program has a
@@ -714,16 +940,54 @@ is not a backup you can select in Restore.
 
 Play in this launcher shares the save lock. A game started another way does not.
 
-From the command line:
+### Export saves
+
+Both engines in this launcher share the same saves. You don't need to export to switch
+between them. To copy saves elsewhere, close the game and click **Export saves…**.
+
+- larp, Victory and VictoryX use the same versioned containers. To export to a Wine
+  or Proton prefix with one user, select the build and choose the prefix. This picks
+  the data folder under `AppData/Local`. For VictoryX it uses `VictoryX/game/data`.
+  To export to a standalone runtime or a custom location, pick the data folder itself.
+  The launcher creates `<TITLEID>/saves` there, regardless of the build selected.
+  You can bring that copy back with **Import saves…**.
+- To keep the native files, choose **Save native containers as a ZIP…**. The ZIP holds
+  this game's `.sav` files and `manifest.json` with the game ID, relative paths, sizes,
+  modification times and SHA-256 checksums. It excludes backups and logs. A ZIP is for
+  storage or tools that read native saves. It isn't a Victory sharing ZIP or a Restore backup.
+
+Export never replaces an existing `saves` folder or ZIP. Pick a fresh destination outside
+the native save folder. If several Wine users share a prefix, choose the correct user's
+data folder or a new folder instead. Only save containers transfer. Separate local
+storage and loose files from other builds aren't included.
+
+### Save commands
+
+Use `--game-dir DIR` if the launcher doesn't know where the game is.
 
 ```sh
-nativ64-launcher [--game-dir DIR] --import-saves [--scan-deep]
-nativ64-launcher [--game-dir DIR] --import-saves SRC [--dry-run] [--overwrite] [--config ID]...
+nativ64-launcher --import-saves [--scan-deep]
+nativ64-launcher --import-saves SRC --dry-run [--overwrite]
+nativ64-launcher --import-saves SRC [--overwrite]
+nativ64-launcher --export-saves DIR [--save-family larp|victory|victoryx]
+nativ64-launcher --export-zip FILE.zip
+nativ64-launcher --backup-saves
+nativ64-launcher --list-backups
+nativ64-launcher --restore-saves NAME
 ```
 
-The first command lists sources. The second imports from the folder you name. Use
-`--dry-run` to see the paths without writing. Repeat `--config` for additional IDs.
-If the launcher reports an outdated converter, rebuild the [larp runner](#graphics-engine).
+The first command lists known sources. Add `--scan-deep` to include the drive scan
+that the window runs automatically. Preview with `--dry-run`, then omit it to import.
+Use `--overwrite` on both commands to replace matching saves. Restore takes a name
+from `--list-backups`. It backs up current saves first and does not prompt.
+
+For a prefix, `--export-saves` defaults to larp. Use `--save-family victory` or
+`--save-family victoryx` to write to the other build's folder instead.
+
+Only use `--config ID` if two native providers differ only in case and you need to
+pick the exact spelling. Repeat it for more providers. For older setups, `--config ~none`
+maps the source's `default` folder to a provider without an ID. If the launcher reports
+an outdated converter, rebuild the [larp runner](#graphics-engine).
 
 ## Files page
 

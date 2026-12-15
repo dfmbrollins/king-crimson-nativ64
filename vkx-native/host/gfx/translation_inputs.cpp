@@ -47,6 +47,15 @@ TranslationContext make_translation_context(XsDevice* dev, std::vector<RecordedL
     // on their existing paths.
     if (dev->ctx->native_buffer_caps().supports_zero_span())
         tc.native_buffer_caps.max_push_data_size = dev->ctx->native_buffer_caps().max_push_data_size;
+    // vkd3d-proton paths (diag.proven_paths): plain SPIR-V loads in place of VK_NV_raw_access_chains and no loop break
+    // scopes. Buffers stay on device addresses: the translator's descriptor forms for stock programs (cbv_ubo,
+    // buf_ssbo and the native-slot witness table at set 2 binding 10) use retired bindings, which pipeline creation
+    // refuses (vk_pipelines.cpp spirv_uses_retired_bindings); only native-v1 overrides read heap buffers. Both fields
+    // are part of the translation key, so these translations never mix with the default ones.
+    if (dev->ctx->config().diag.proven_paths) {
+        tc.raw_access_chains = false;
+        tc.no_flat_break_scopes = true;
+    }
     tc.device_enables = [dev](std::string_view name) { return dev->ctx->enables(name); };
     return tc;
 }

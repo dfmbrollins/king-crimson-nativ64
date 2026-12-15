@@ -218,6 +218,30 @@ unsafe fn logical_processor_information(buffer: *mut u8, length: *mut u32) -> i3
 
 win32! {
     module "api-ms-win-core-sysinfo" => "kernel32";
+    Native fn GetNativeSystemInfo(out: *mut u8) {
+        // Both guest and host are x86-64, with no WOW64 translation.
+        GetSystemInfo(out);
+    }
+    Native fn GetSystemInfo(out: *mut u8) {
+        if out.is_null() { return; }
+        // SYSTEM_INFO, x64. Keep count and affinity consistent with the guest topology.
+        let mask = reported_cores().into_iter().fold(0u64, |mask, core| mask | core);
+        let cpu = std::arch::x86_64::__cpuid(1).eax;
+        let family = (cpu >> 8) & 15;
+        let level = if family == 15 { family + ((cpu >> 20) & 255) } else { family };
+        let model = ((cpu >> 4) & 15) | ((cpu >> 12) & 240);
+        std::ptr::write_bytes(out, 0, 48);
+        out.cast::<u16>().write_unaligned(9); // PROCESSOR_ARCHITECTURE_AMD64
+        out.add(4).cast::<u32>().write_unaligned(4096);
+        out.add(8).cast::<u64>().write_unaligned(0x10000);
+        out.add(16).cast::<u64>().write_unaligned(0x7fff_fffe_ffff);
+        out.add(24).cast::<u64>().write_unaligned(mask);
+        out.add(32).cast::<u32>().write_unaligned(mask.count_ones());
+        out.add(36).cast::<u32>().write_unaligned(8664);
+        out.add(40).cast::<u32>().write_unaligned(65536);
+        out.add(44).cast::<u16>().write_unaligned(level as u16);
+        out.add(46).cast::<u16>().write_unaligned(((model << 8) | (cpu & 15)) as u16);
+    }
     Native fn GetLogicalProcessorInformation(buffer: *mut u8, length: *mut u32) -> i32 {
         logical_processor_information(buffer, length)
     }
@@ -378,6 +402,18 @@ mod tests {
         assert_eq!(console_cores(host, true)[4], 1 << 24 | 1 << 25);
         assert_eq!(console_cores(0b101, true), vec![0b101]);
         assert_eq!(console_cores(0b101, false), vec![0b1, 0b100]);
+    }
+
+    #[test]
+    fn system_info_agrees_with_topology() {
+        let mut info = [0xffu8; 49];
+        unsafe { GetSystemInfo(info.as_mut_ptr()) };
+        let mask = u64::from_le_bytes(info[24..32].try_into().unwrap());
+        assert_eq!(mask, reported_cores().into_iter().fold(0, |m, c| m | c));
+        assert_eq!(&info[..4], &[9, 0, 0, 0]);
+        assert_eq!(&info[32..36], &mask.count_ones().to_le_bytes());
+        assert_eq!(&info[40..44], &65536u32.to_le_bytes());
+        assert_eq!(info[48], 0xff);
     }
 
     #[test]

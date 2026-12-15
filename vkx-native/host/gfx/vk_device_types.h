@@ -24,6 +24,7 @@
 #include "gfx/vk_recording.h"
 #include "gfx/vk_resources.h"
 
+namespace host::gfx { class MotionFg; class AmdFg; class XeFg; class RadeonFg; }
 namespace host::gfx::vk_detail {
 
 inline constexpr uint32_t kMaxQueues = kVkMaxQueues;
@@ -194,6 +195,8 @@ struct PresentRingSlot {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE; // non-null when created with STORAGE_BIT for direct-to-ring DLSS-FG
+    // A colour view the interface plane is drawn through (interface_plane_draw.h), made on first use by gfx_submit.
+    VkImageView attachment_view = VK_NULL_HANDLE;
     uint32_t width = 0;
     uint32_t height = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
@@ -224,6 +227,13 @@ struct FgBundle {
     std::shared_ptr<FgImage> backbuffer;
     std::shared_ptr<FgImage> depth_copy;
     std::shared_ptr<FgImage> mv_copy;
+    std::shared_ptr<MotionFg> motion;
+    std::shared_ptr<AmdFg> amd;
+    std::shared_ptr<XeFg> intel;
+    std::shared_ptr<RadeonFg> radeon;
+    std::shared_ptr<FgImage> cropped_output; // only padded NGX/ANR frames, local origin (0,0)
+    std::shared_ptr<FgImage> history[2];
+    bool ready() const { return bool(radeon) || bool(intel) || bool(amd) || bool(motion) || bool(fg_handle); }
     std::shared_ptr<void> fg_handle; // NVSDK_NGX_Handle* with deleter calling release_fg_handle
     uint64_t fg_generation = 0;      // monotonic per created fg_handle (avoids raw-pointer ABA on reset)
     DlssFgCreateParams fg_params{};
@@ -263,6 +273,7 @@ struct FgCapturedMeta {
     float jitter_x = 0.0f, jitter_y = 0.0f;
     float mv_scale_x = 1.0f, mv_scale_y = 1.0f;
     float camera_near = 0.1f, camera_far = 10000.0f, camera_fov_y = 1.0471976f;
+    float delta_ms = 0, meters = 1;
     bool has_camera_fov_aspect = false;
     float camera_fov_deg = 0.0f;
     float camera_aspect = 0.0f;
@@ -284,6 +295,8 @@ struct PresentPayload {
     VkDeviceContext* owner = nullptr; // non-null while reserved_slots need releasing on destruction
     PresentRequest req{};
     Image* source_ref = nullptr; // retained on enqueue, released by produce or ~PresentPayload
+    Image* interface_ref = nullptr; // req.interface_plane, the same
+    uint64_t anti_lag_id = 0;
     uint64_t frame = 0;          // 0-based frame index assigned at enqueue (1-based present_frame = frame + 1)
     uint64_t busy_base = UINT64_MAX;
     uint64_t last_exec_ticket = 0;
@@ -309,8 +322,9 @@ struct DisplayItem {
     uint32_t ring_slot = UINT32_MAX, width = 0, height = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkColorSpaceKHR ring_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    uint64_t write_q0_serial = 0, frame = 0, ll_present_id = 0;
+    uint64_t write_q0_serial = 0, frame = 0, ll_present_id = 0, anti_lag_id = 0;
     uint32_t color_space = 0, fg_gen_index = 0, fg_burst_size = 0;
+    uint64_t fg_produced_ns = 0; // producer timestamp of the first generated frame
     bool is_generated = false, fg_have_frame = false, fg_reset_or_skipped = false, stamp_metrics = false;
     bool sync_readback = false, check_health = false, dump_numbered = false, dump_latest = false;
     uint64_t staging_offset = 0, staging_bytes = 0, float_health_bytes = 0;

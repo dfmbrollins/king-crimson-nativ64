@@ -40,6 +40,22 @@ def _number(path: Path, base: int = 16) -> int | None:
         return None
 
 
+def _amd_models(path: Path | None) -> dict[tuple[int, int], str]:
+    """libdrm distinguishes cards which share the same pci.ids device entry."""
+    if path is None:
+        return {}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {}
+    models = {}
+    for line in lines:
+        match = re.fullmatch(r"\s*([0-9a-fA-F]{4}),\s*([0-9a-fA-F]{1,2}),\s*(?:AMD )?(Radeon RX [^,]+)", line)
+        if match:
+            models[int(match[1], 16), int(match[2], 16)] = match[3].strip()
+    return models
+
+
 @dataclass(frozen=True)
 class Device:
     vendor: str
@@ -85,11 +101,12 @@ class DetectedCards:
 
     def amd_addresses(self, name: str) -> list[str]:
         matches = [d for d in self.devices if d.vendor == "amd" and d.render
-                   and (name == LABELS["amd"] or name in d.pci_name)]
+                   and (name == LABELS["amd"] or name in d.model or name in d.pci_name)]
         return [d.address for d in _preferred(matches)]
 
 
-def detect_cards(drm: Path, ids_file: Path) -> DetectedCards:
+def detect_cards(drm: Path, ids_file: Path, *, nvidia_gpus: Path | None = None,
+                 amd_ids: Path | None = None) -> DetectedCards:
     """One snapshot for the vendor default, Vulkan name filters and AMD PCI selection."""
     try:
         nodes = sorted(drm.iterdir(), key=lambda p: (not p.name.startswith("renderD"), p.name))
@@ -99,6 +116,7 @@ def detect_cards(drm: Path, ids_file: Path) -> DetectedCards:
         ids = ids_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
         ids = ""
+    models = _amd_models(amd_ids)
     devices = {}
     for node in nodes:
         if not re.fullmatch(r"(?:card|renderD)[0-9]+", node.name):
@@ -110,13 +128,27 @@ def detect_cards(drm: Path, ids_file: Path) -> DetectedCards:
         if vid not in VENDORS:
             continue
         vendor = VENDORS[vid]
-        brand, description = _pci_names(ids, vid, _number(dev / "device"))
+        device_id = _number(dev / "device")
+        brand, description = _pci_names(ids, vid, device_id)
         match = re.search(r"\[([^]]+)\]", description)
         model = match[1].partition("/")[0].strip() if match else ""
+        # A distribution's pci.ids may predate the card. Match the driver's name by PCI address.
+        if vendor == "nvidia" and nvidia_gpus is not None:
+            try:
+                info = (nvidia_gpus / dev.name / "information").read_text(errors="replace")
+            except OSError:
+                info = ""
+            for line in info.splitlines():
+                if line.startswith("Model:"):
+                    model = line.partition(":")[2].strip().removeprefix("NVIDIA ") or model
+                    break
         # Use the PCI device's APU designation, not boot_vga (the firmware's display
         # choice) or a VRAM cutoff (APUs can reserve several GiB of system memory).
         integrated = False
         if vendor == "amd":
+            revision = _number(dev / "revision")
+            if device_id is not None and revision is not None:
+                model = models.get((device_id, revision), model)
             try:
                 label = (dev / "label").read_text().strip()  # optional firmware PCI label
             except (OSError, UnicodeError):

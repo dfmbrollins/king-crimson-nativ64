@@ -645,6 +645,10 @@ struct Description {
 // fact into the module; none changes what a program computes, and all are off for the portable module (kVersion 60
 // output byte-identical). A capability is part of Output::key.
 struct TargetCaps {
+    // Not a device capability but an encoding policy kept with them so it is part of the key: emit chained multi-exit
+    // blocks as nested selections only, never as single-iteration OpLoopMerge break scopes (spv_emit_cfg.cpp pre-pass
+    // B). That is the shape dxil-spirv emits; the break scopes were added for Blackwell (SM120) barrier pressure.
+    bool no_flat_break_scopes = false;
     // VK_NV_raw_access_chains: one vector OpRawAccessChainNV + OpLoad/OpStore for an aligned multi-dword buf_ssbo
     // access in place of a dword loop.
     bool raw_access_chains = false;
@@ -860,7 +864,7 @@ struct Input {
     // dynamic args (HLSL-style NaN suppression without OpIsNan), FOutMod to plain OpFMul, and FMad to single-rounded
     // OpFmaKHR when device_fma. Keeps exact FFloor/FCeil subnormal guards and FLog2 pow2 table intact.
     bool fast_fp_ftz = false;
-    // Opt-in unbarriered same-PSO compute dispatch instancing variant (OFF by default; GFX_INSTANCE_COMPUTE_RUNS=1).
+    // Unbarriered same-PSO compute dispatch instancing variant. The runtime selects it for eligible batches.
     // Compute stage with Launch::registers only: push bytes 16..31 carry {u64 inst_table_bda, u64 wg_map_bda},
     // WorkgroupId.x indexes wg_map[w] -> {u16 inst_idx, u16 wg_x, u16 wg_y, u16 wg_z}, and root args load from
     // inst_table[inst_idx].args[0..11] (128 B/instance) with table_blocks disabled so per-instance descriptor tables

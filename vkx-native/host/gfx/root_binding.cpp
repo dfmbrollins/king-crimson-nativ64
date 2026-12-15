@@ -464,6 +464,16 @@ bool RootBinder::prepare_point(bool compute, FnRef<uint64_t(uint64_t)> resolve,
             p.push.table_addr[4] = d, p.blocks_dirty = true;
         p.dirty = true;
     }
+    if (__builtin_expect(null_table_addr_ != 0, 0)) {
+        // RTX 30/40 probe: a table-block address of 0 (no resource heap, or no root table) becomes the all-zero span,
+        // so a program reading that block reads zeros instead of address 0.
+        for (uint32_t t = 0; t < 5; ++t)
+            if (p.push.table_addr[t] == 0) {
+                p.push.table_addr[t] = null_table_addr_;
+                p.blocks_dirty = true;
+                null_table_hits_ |= 1u << t;
+            }
+    }
     const bool switched = last_pushed_ != int(compute);
     out_blocks_changed = p.blocks_dirty || switched;
     p.blocks_dirty = false;

@@ -106,6 +106,7 @@ void Translator::forget_bound_state() {
     last_pushed_quad_sample_mask_ = 0;
     last_pushed_quad_sample_mask_valid_ = false;
     applied_shading_rate_ = ~0u;
+    forget_push_shadow(); // callers forget state after classic-descriptor work, which invalidates push data
 }
 
 void Translator::inv_reset_segment_cold() {
@@ -254,12 +255,7 @@ void Translator::for_each_compute_buffer_uav_impl(void (*fn)(uint64_t, uint64_t,
         for (uint32_t s = 0; s < run.count; ++s) {
             uint32_t w[8] = {};
             std::memcpy(w, memory::descriptor_read_ptr(reinterpret_cast<const void*>(at + uint64_t(s) * 32u), 32), 32);
-            if (native_abi::slot_is_image(w))
-                continue; // image UAV descriptor, not a buffer descriptor
-            const uint32_t w3lo = w[3] & 0xFFFFu;
-            const bool is_buf_desc = ((w[1] & 0xFFFFu) != 0 || w3lo == 0x4facu || w3lo == 0x6facu || w3lo == 0x4204u ||
-                                      w3lo == 0x5204u || w3lo == 0xb204u);
-            if (!is_buf_desc)
+            if (!native_abi::diagnostic_buffer_slot(w))
                 continue;
             const uint64_t raw_dva = uint64_t(w[0]) | (uint64_t(w[1] & 0xFFFFu) << 32);
             const uint64_t dva = static_cast<uint64_t>(static_cast<int64_t>(raw_dva << 16) >> 16);

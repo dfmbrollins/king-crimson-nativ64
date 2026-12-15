@@ -896,6 +896,12 @@ class Translator final : public NativeRootViewResolver {
             init_binder();
     }
     void push_data(uint32_t offset, const void* data, uint32_t bytes);
+    // diag.push_history: the bytes pushed in this command buffer, and a bit per byte that is defined on the card.
+    alignas(8) uint8_t push_shadow_[Recording::PushSnapshot::kBytes] = {};
+    uint8_t push_defined_[Recording::PushSnapshot::kBytes / 8] = {};
+    void shadow_push(uint32_t offset, const void* data, uint32_t bytes) noexcept;
+    void forget_push_shadow() noexcept { std::memset(push_defined_, 0, sizeof push_defined_); }
+    void note_push_history();
     uint32_t active_queries_ = 0;
     struct OpenQuery {
         VkQueryPool pool = VK_NULL_HANDLE;
@@ -1117,6 +1123,8 @@ class Translator final : public NativeRootViewResolver {
         uint64_t ind_off = 0;
         uint64_t ind_bda = 0;
     };
+    bool prepare_held_indirect(HeldCsDispatch* held, size_t count); // true: held args now point at a prepared copy
+    bool exclude_batch_shader();
     std::vector<HeldCsDispatch> pending_cs_run_;
     // Barrier-free multi-bucket holdback for multi-PSO uber-kernel families (`batched_family_id != 0`).
     // Interleaved non-family compute indirect dispatches in the same barrier-free sweep do not flush these buckets;
@@ -1558,6 +1566,7 @@ class Translator final : public NativeRootViewResolver {
     RootBinder* binder_ = nullptr;
     __attribute__((noinline)) DrawTopology check_topology(const CmdDraw* c);
     void bind_arguments(bool compute);
+    void reemit_compute_state();
     void push_native_heap_words();
     void
     sync_native_views(bool compute); // the binder's root-view form from the bound pipeline (first in bind_arguments)

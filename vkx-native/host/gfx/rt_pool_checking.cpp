@@ -871,6 +871,51 @@ void VkDeviceContext::collect_frame_arena_descriptor_accesses(
     }
 }
 
+bool VkDeviceContext::check_present_pool_read(const Image* img, const char* what) {
+    if (!img || !img->rt_pool_shared_memory || !checking_mode())
+        return false;
+    PoolCheckingState st{};
+    {
+        std::lock_guard<std::mutex> lock(alias_.mutex);
+        auto it = alias_.pool_checking_state.find(img);
+        if (it == alias_.pool_checking_state.end() || !it->second.overwritten_by_peer)
+            return false;
+        st = it->second;
+    }
+    RtHazardTargetInfo rinfo{};
+    rt_registry().describe_target_for_hazard(img, rinfo);
+    const bool declared = rt_registry().are_declared_aliases(rinfo.guest_obj, st.writer_guest_obj);
+    char key[1024];
+    std::snprintf(key, sizeof key, "decl=%u present=%s reader=(%s) writer_pass=0x%x writer_op=%s writer=(%s)",
+                  declared ? 1u : 0u, what, rinfo.label.c_str(), unsigned(st.writer_pass_id), st.writer_op,
+                  st.writer_label.c_str());
+    const bool first = rt_registry().record_pool_alias_hazard(declared, -1, key);
+    char q_reader[256], q_writer[256], q_what[96], q_wop[128];
+    diag::quote(q_what, sizeof q_what, what);
+    diag::quote(q_reader, sizeof q_reader, rinfo.label.c_str());
+    diag::quote(q_writer, sizeof q_writer, st.writer_label.c_str());
+    diag::quote(q_wop, sizeof q_wop, st.writer_op ? st.writer_op : "?");
+    if (!config_.continue_past_alias) {
+        char msg[1024];
+        std::snprintf(msg, sizeof msg,
+                      "RT-pool image presented after an overlapping peer overwrote it: %s reader=(%s); overwritten by "
+                      "writer=(%s) at pass=0x%x q=%u op=%s",
+                      what, rinfo.label.c_str(), st.writer_label.c_str(), unsigned(st.writer_pass_id), st.writer_vk_q,
+                      st.writer_op ? st.writer_op : "?");
+        DIAG(gpu_rt_pool_alias_hazard,
+             "declared_alias=%u in_lifetime=-1 pass=0xffff queue=0 op=%s pso=\"\" param=65535 slot_off=0x0 reader=%s "
+             "writer_pass=0x%x writer_queue=%u writer_op=%s writer=%s",
+             declared ? 1u : 0u, q_what, q_reader, unsigned(st.writer_pass_id), st.writer_vk_q, q_wop, q_writer);
+        stop_loudly(msg, 0);
+    } else if (first) {
+        DIAG(gpu_rt_registry_info,
+             "kind=alias_hazard_continue declared_alias=%u in_lifetime=-1 pass=0xffff queue=0 op=%s pso=\"\" "
+             "param=65535 slot_off=0x0 reader=%s writer_pass=0x%x writer_queue=%u writer_op=%s writer=%s",
+             declared ? 1u : 0u, q_what, q_reader, unsigned(st.writer_pass_id), st.writer_vk_q, q_wop, q_writer);
+    }
+    return true;
+}
+
 void VkDeviceContext::replay_pool_access_events(const Recording::Segment& seg, uint32_t vk_q, uint32_t* out_ring_mask,
                                                 std::vector<memory::FrameFixedSpan>* out_fixed_spans, size_t ev_begin,
                                                 size_t ev_end, uint32_t* seg_suffix_vsharp_checked_io,

@@ -38,6 +38,7 @@ fn config(scenario: &str) -> Config {
         "retail native 1440p" | "retail stock 1440p" | "retail stale temporal" => Config {
             resolution: Some((2560, 1440)), range_allocator: true, ..build
         },
+        "retail native 4K" | "retail stock 4K" => Config { resolution: Some((3840, 2160)), range_allocator: true, ..build },
         "2560x1440" => Config { resolution: Some((2560, 1440)), ..build },
         s if s.starts_with("retail wide ") => {
             let (w,h) = s.split_whitespace().nth(2).unwrap().split_once('x').unwrap();
@@ -167,16 +168,21 @@ fn native_render_request_leaves_an_unreviewed_image_untouched() {
 #[ignore = "requires reviewed source PE"]
 fn ordinary_output_changes_only_the_taa2_scale_when_requested() {
     let path = std::env::var("NATIV64_TITLE_EXE").unwrap_or_default();
-    for (name, title_scale, log_scale) in [("retail native 1440p", "1", "1.0"),
-                                          ("retail stock 1440p", "0", "0.667"),
-                                          ("retail stale temporal", "1", "unchanged")] {
+    // Issue #3: only native render above 2560x1440 (here 4K) arms larp's stock-size target check.
+    for (name, size, title_scale, log_scale, checked) in [("retail native 1440p", "2560x1440", "1", "1.0", false),
+                                          ("retail stock 1440p", "2560x1440", "0", "0.667", false),
+                                          ("retail stale temporal", "2560x1440", "1", "unchanged", false),
+                                          ("retail native 4K", "3840x2160", "1", "1.0", true),
+                                          ("retail stock 4K", "3840x2160", "0", "0.667", false)] {
         let out = common::in_child(CHILD_TEST, name, &[("NATIV64_TITLE_EXE", &path),
-            ("LARP_RESOLUTION", "2560x1440"), ("LARP_UPSCALER", "0"), ("LARP_NATIVE_RENDER", title_scale)]);
+            ("LARP_RESOLUTION", size), ("LARP_UPSCALER", "0"), ("LARP_NATIVE_RENDER", title_scale)]);
         assert!(out.status.success(), "{name}: {}", said(&out));
         let stderr = String::from_utf8_lossy(&out.stderr);
         let lines: Vec<_> = stderr.lines().filter_map(|s| s.strip_prefix("nativ64-larp: title render scale ")).collect();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with(log_scale), "{name}: {}", lines[0]);
+        let armed = format!("nativ64-larp: native render at {size}: title targets at a stock render size are logged");
+        assert_eq!(stderr.contains(&armed), checked, "{name}");
     }
 }
 
@@ -231,13 +237,14 @@ fn input_requests_do_not_activate_on_an_unreviewed_source() {
         ("0", "xbox", "1", "not requested", "not requested"),
         ("1", "xbox", "1", "SHA-256", "not requested"),
         ("0", "keys", "1", "not requested", "SHA-256"),
+        ("0", "playstation", "1", "not requested", "SHA-256"),
         ("1", "keys", "1", "SHA-256", "SHA-256"),
         ("1", "xbox", "0", "NATIV64_KBM=0", "not requested"),
     ] {
-        let out = common::in_child(CHILD_TEST, "input gates", &[("LARP_MNK", mouse), ("LARP_PROMPTS", prompts), ("NATIV64_KBM", kbm)]);
+        let out = common::in_child(CHILD_TEST, "input gates", &[("LARP_MNK", mouse), ("LARP_PROMPTS", prompts), ("NATIV64_KBM", kbm), ("NATIV64_DS_TRIGGERS", "1")]);
         assert!(out.status.success(), "{}", said(&out));
         let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
-        for (name, why) in [("mousehook", why_mouse), ("menu_focus",why_mouse),("map_input",why_mouse),("prompts", why_prompts)] {
+        for (name, why) in [("mousehook", why_mouse), ("menu_focus",why_mouse),("map_input",why_mouse),("prompts", why_prompts), ("pad-effects", "SHA-256")] {
             let set = lines.iter().find(|l| l.name == name).unwrap();
             assert!(set.placed.is_none() && set.line.contains(why), "{}", set.line);
         }
@@ -252,6 +259,7 @@ fn input_sites_are_independent_and_reject_stale_mapped_values() {
         ("retail input off", "0", "xbox", false, false),
         ("retail input mouse", "1", "xbox", true, false),
         ("retail input keys", "0", "keys", false, true),
+        ("retail input symbols", "0", "playstation", false, true),
         ("retail input both", "1", "keys", true, true),
         ("retail stale camera", "1", "keys", false, true),
         ("retail stale menu entry", "1", "keys", true, true),
@@ -269,6 +277,38 @@ fn input_sites_are_independent_and_reject_stale_mapped_values() {
             let line = lines.iter().find(|l| l.name == set).unwrap();
             assert_eq!(line.placed, placed, "{name}: {}", line.line);
             if name.contains("stale") && placed.is_none() && !(name.ends_with("camera") && set!="mousehook") { assert!(line.line.contains("not the code")); }
+        }
+    }
+}
+
+#[test]
+fn vkx_mouse_requires_an_explicit_request_and_reviewed_source() {
+    for (mode, reason) in [("0", ""), ("1", "SHA-256")] {
+        let out = common::in_child(CHILD_TEST, "vkx mouse fixture", &[("LARP_MNK", mode)]);
+        assert!(out.status.success(), "{}", said(&out));
+        let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+        if mode == "0" {
+            assert!(lines.is_empty());
+        } else {
+            for name in ["mousehook", "menu_focus", "map_input"] {
+                assert!(lines.iter().any(|l| l.name == name && l.placed.is_none() && l.line.contains(reason)), "{lines:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "reads the title's executable, no title code runs"]
+fn vkx_mouse_alone_places_checked_camera_menu_and_map() {
+    let path = std::env::var("NATIV64_TITLE_EXE").unwrap();
+    for scenario in ["vkx mouse retail", "vkx mouse veto", "vkx mouse stale"] {
+        let kbm = if scenario.ends_with("veto") { "0" } else { "1" };
+        let out = common::in_child(CHILD_TEST, scenario, &[("NATIV64_TITLE_EXE", &path), ("NATIV64_KBM", kbm), ("LARP_MNK", "1")]);
+        assert!(out.status.success(), "{}", said(&out));
+        let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+        for (name, counts) in [("mousehook", [1,0,0]), ("menu_focus", [7,0,0]), ("map_input", [6,0,0])] {
+            let expected = scenario.ends_with("retail").then_some(counts);
+            assert!(lines.iter().any(|l| l.name == name && l.placed == expected), "{lines:?}");
         }
     }
 }
@@ -303,6 +343,25 @@ fn opt_in_with_an_incomplete_binder_only_observes_the_pick() {
 #[test]
 fn package_in_a_child_process() {
     let Some(scenario) = common::scenario() else { return };
+    if scenario.starts_with("vkx mouse ") {
+        let fixture = common::title_shaped();
+        let source = (!scenario.ends_with("fixture")).then(|| title_exe().unwrap());
+        let provider = nativ64_larp::vkx_provider(source.as_deref().unwrap_or(&fixture));
+        if std::env::var("LARP_MNK").as_deref() == Ok("0") {
+            assert!(provider.is_none());
+            return;
+        }
+        let provider = provider.expect("direct camera alone must request the vkx input provider");
+        let ready = scenario.ends_with("retail");
+        let img = common::load(&fixture, Provider::new(move |p| {
+            common::seed_input(p, scenario.ends_with("stale"), false);
+            if let Some(bytes) = &source { common::seed_ui(p, bytes, ""); }
+            (provider.0)(p);
+        }));
+        assert_eq!(nativ64::gameinput::mnk::enabled(), ready);
+        assert_eq!(img.bytes_at(common::CAMERA_RVA, 1).unwrap() == [0xe9], ready);
+        return;
+    }
     // Resolve the new port mode from the same saved Resolution choice as ordinary modes.
     if scenario == "retail wide 2560x1080 series-s" {
         std::fs::write(nativ64_larp::hooks::settings_file(), "resolution = 2560x1080\n").unwrap();
@@ -361,7 +420,7 @@ fn package_in_a_child_process() {
     if scenario == "retail stale temporal" { temporal.expect[0] ^= 1; }
     if !seeded.iter().any(|site| site.rva == temporal.rva) {
         seeded.push(temporal.clone());
-        if scenario == "retail native 1440p" {
+        if matches!(scenario.as_str(), "retail native 1440p" | "retail native 4K") {
             sites.push(temporal);
         }
     }
@@ -387,7 +446,7 @@ fn package_in_a_child_process() {
     let stale_camera = scenario == "retail stale camera";
     let stale_slot = scenario == "retail stale slot";
     let camera_ok = config.range_allocator && std::env::var("NATIV64_KBM").as_deref()!=Ok("0") && !stale_camera && std::env::var("LARP_MNK").as_deref() == Ok("1");
-    let prompt_ok = config.range_allocator && !stale_slot && std::env::var("LARP_PROMPTS").as_deref() == Ok("keys");
+    let prompt_ok = config.range_allocator && !stale_slot && matches!(std::env::var("LARP_PROMPTS").as_deref(), Ok("keys" | "playstation"));
     let menu_ok=camera_ok && !scenario.starts_with("retail stale menu");
     let map_ok=camera_ok && !scenario.starts_with("retail stale map");
     let damage=scenario.clone();
@@ -403,6 +462,10 @@ fn package_in_a_child_process() {
     );
     let wide = config.resolution.filter(|(w,h)| w * 9 > h * 16);
     if wide.is_some() { assert!(!larp_gpu::hud_layout::virtual_hud()); }
+    // Native render (the TAA2 patch, or a wide output's profile) above 2560x1440 arms the stock-size target check.
+    let native = wide.is_some() || matches!(scenario.as_str(), "retail native 1440p" | "retail native 4K");
+    let armed = native.then(|| config.resolution.unwrap_or((3840, 2160))).filter(|&(w, h)| w > 2560 || h > 1440);
+    assert_eq!(larp_gpu::nativesize::armed(), armed, "{scenario}");
     assert_eq!(larp_core::NATIVE_OUTPUT.get().copied(), wide);
     assert_eq!(larp_gpu::selected_present_size(), config.resolution);
     assert_eq!(larp_gpu::hud_layout::selected_edges(), wide.is_some());

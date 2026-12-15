@@ -35,7 +35,11 @@ static LATE: Mutex<Vec<(Option<(usize, TlsInfo)>, Module)>> = Mutex::new(Vec::ne
 /// A module loaded while the title runs, once its `DllMain(DLL_PROCESS_ATTACH)` returned: the
 /// threads attached after this get its TLS and its thread notifications.
 pub(crate) fn add_late(tls: Option<(usize, TlsInfo)>, module: Module) {
-    LATE.lock().unwrap_or_else(|e| e.into_inner()).push((tls, module));
+    let mut late = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    late.push((tls, module));
+    // Publish the new pool before an attaching thread can observe this module
+    // and submit a callback to a worker with the old static TLS array.
+    nativ64::process::guest_modules_changed();
 }
 
 /// What a thread attached now gets: the installed images (none before `run_main`), the late

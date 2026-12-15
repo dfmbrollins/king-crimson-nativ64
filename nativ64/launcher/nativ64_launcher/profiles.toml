@@ -15,6 +15,7 @@
 #            { profile = "<name>" }  another built-in profile
 #            { preset = "<name>" }   the user's preset of that name, if there is one
 #                                    (else the table's defaults)
+#   rtx_series  optional: limit a vkx built-in to the listed GeForce generations in the GUI
 #   extra    optional: the extra line, as a list of words written as in the extra line
 #            ("VAR=value", or "-u VAR"); joined with spaces, after the base's extra line
 #   [profile.values]
@@ -115,8 +116,6 @@ NATIV64_GI_CADENCE = ""  # GI probe budgets follow frame time: On
 NATIV64_FENCE_WAIT = ""  # Render thread wakes on GPU signal: On
 NATIV64_CLWB = ""  # Per-frame cache flush: Skip
 NATIV64_TITLE_FIXES = "1"  # Game bug fixes: On
-# The NVIDIA driver supplies Smooth Motion. AMD uses the common settings without it.
-NVPRESENT_ENABLE_SMOOTH_MOTION = "1"
 # Output size; the title controls its own render scale.
 LARP_RESOLUTION = "1920x1080"
 # A custom size forces a floating window, even in fullscreen mode.
@@ -339,79 +338,429 @@ card = "amd"
 LARP_UPSCALER = "fsr4"
 LARP_UPSCALER_SCALE = "0.6666667"
 
-# vkx's profiles. vkx runs on the NVIDIA card only, so they name no card. Evidence: the vkx
-# play runs of 2026-12-10 on the RTX 5090 (run folders TR5CDX ... QzR1xw), frame rates from their
-# metrics.frames lines past the first 30 seconds. The first is the one vkx's list starts at.
+# vkx. Normal profiles leave graphics refresh and HDR on Auto.
+# All vkx profiles inherit menu and HUD scaling. The cap counts real frames.
 
 [[profile]]
 name = "vkx 1440p DLSS"
 engine = "vkx"
-played = false
-about = "DLSS Quality with ray reconstruction scales a 1707x960 scene to 2560x1440, capped at 60 fps. Not yet played; at native scale the same settings ran at about 40 fps."
+about = "DLSS Quality and ray reconstruction at 1440p. Start here for a balance of detail and frame rate without generated frames."
+base = { profile = "vkx 1440p native" }
 
 [profile.values]
-# Without a cap the game holds 30 fps (runs TR5CDX, y7niYQ: 29.95). 60 is the cap of every vkx
-# play run since, and turns on vkx's timing rules for frame rates above 30.
-LARP_FRAME_RATE = "60"
-LARP_RESOLUTION = "2560x1440"
-# DLSS with ray reconstruction and the picture from before smoke and glass: the settings of the
-# 1440p runs jTfCiw, GQu8LT and QlanRm onward. Ray reconstruction needs DLSS super resolution.
+# Quality renders at two thirds of the output. Separate transparent effects for RR.
 LARP_UPSCALER = "dlss"
+LARP_UPSCALER_SCALE = "0.6666667"
 NATIV64_VKX_DLSS_RR = "on"
 NATIV64_VKX_DLSS_RR_PRETRANSP = "on"
-# Quality, not DLAA: DLAA with ray reconstruction at 2560x1440 ran at a median 38 to 40 fps
-# (jTfCiw, GQu8LT), under the 60 cap. Quality renders 1707x960 (tests/vkx_dlss.rs).
-LARP_UPSCALER_SCALE = "0.6666667"
+
+[[profile]]
+name = "vkx 1080p native"
+engine = "vkx"
+about = "Native 1920x1080, Medium, no external upscaler or frame generation. A low-overhead baseline for GeForce cards."
+
+[profile.values]
+card = "nvidia"
+# Keep audio decoding off the game thread. The 60 fps cap enables the high-frame-rate timing rules.
+NATIV64_XAPU_WORKER = "1"
+LARP_FRAME_RATE = "60"
+LARP_RESOLUTION = "1920x1080"
+
+[[profile]]
+name = "vkx 1440p native"
+engine = "vkx"
+about = "Native 2560x1440 without upscaling or frame generation. Use this to compare image quality and input response."
+base = { profile = "vkx 1080p native" }
+
+[profile.values]
+# Native display mode renders at the selected resolution.
+LARP_RESOLUTION = "2560x1440"
+
+[[profile]]
+name = "vkx 4K native"
+engine = "vkx"
+about = "Full 3840x2160 rendering and interface. The most demanding native option. Try 4K DLSS if the frame rate is too low."
+base = { profile = "vkx 1080p native" }
+
+[profile.values]
+# Keep native rendering and change only the output size.
+LARP_RESOLUTION = "3840x2160"
 
 [[profile]]
 name = "vkx 1080p DLSS"
 engine = "vkx"
-played = false
-about = "DLSS at native scale (DLAA) with ray reconstruction for 1920x1080 output, capped at 60 fps. Not yet played; the same settings ran at 1440p."
-base = { profile = "vkx 1440p DLSS" }
+about = "DLSS Quality at 1080p. Renders at 720p without ray reconstruction or generated frames to reduce GPU load."
+base = { profile = "vkx 1080p native" }
 
 [profile.values]
-# Same play settings, smaller output.
-LARP_RESOLUTION = "1920x1080"
-# DLAA: a 1920x1080 render is less work than the 2560x1440 DLAA renders those runs drew.
-LARP_UPSCALER_SCALE = "1"
+# Start with super resolution alone on lower-power cards.
+LARP_UPSCALER = "dlss"
+LARP_UPSCALER_SCALE = "0.6666667"
+
+[[profile]]
+name = "vkx 1440p DLSS Balanced"
+engine = "vkx"
+about = "Lower render scale and no ray reconstruction. Try this before adding frame generation if 1440p Quality feels slow."
+base = { profile = "vkx 1440p native" }
+
+[profile.values]
+# Request DLSS Balanced, without the extra RR pass.
+LARP_UPSCALER = "dlss"
+LARP_UPSCALER_SCALE = "0.58"
 
 [[profile]]
 name = "vkx 4K DLSS"
 engine = "vkx"
-played = false
-about = "DLSS Performance with ray reconstruction scales a 1920x1080 scene to 3840x2160, capped at 60 fps. Not yet played."
+about = "DLSS Performance with ray reconstruction. Renders at 1920x1080 for a 4K display."
 base = { profile = "vkx 1440p DLSS" }
 
 [profile.values]
-# Same play settings, larger output.
+# Keep the internal pixel count close to native 1080p.
 LARP_RESOLUTION = "3840x2160"
-# Performance renders half of each dimension, 1920x1080. Quality's 2560x1440 render is the size
-# that ran at about 40 fps with DLAA at 1440p, before the larger output.
 LARP_UPSCALER_SCALE = "0.5"
+
+[[profile]]
+name = "vkx 4K DLSS Quality"
+engine = "vkx"
+about = "Renders at 1440p and reconstructs to 4K with High settings. More detail and a higher GPU cost than 4K DLSS Performance."
+base = { profile = "vkx 4K DLSS" }
+
+[profile.values]
+# Higher render resolution and detail for cards with headroom.
+LARP_UPSCALER_SCALE = "0.6666667"
+NATIV64_VKX_PRESET = "high"
+
+[[profile]]
+name = "vkx 1440p DLAA"
+engine = "vkx"
+about = "Native 1440p with DLAA and ray reconstruction. No frame generation or neural rendering file required."
+base = { profile = "vkx 1440p DLSS" }
+
+[profile.values]
+# A scale of one selects DLAA.
+LARP_UPSCALER_SCALE = "1"
 
 [[profile]]
 name = "vkx 1440p DLSS 5"
 engine = "vkx"
+rtx_series = [50]
 played = true
-about = "DLSS 5 neural rendering on top of DLSS at native scale (DLAA) with ray reconstruction, 2560x1440, capped at 60 fps. Needs the Neural rendering file. Played at about 35 to 43 fps."
+about = "DLAA, ray reconstruction and neural rendering at 1440p. Requires nvngx_dlssnr.dll. The RTX 5090 ran at about 35 to 43 fps in our test."
+base = { profile = "vkx 1440p DLAA" }
+
+[profile.values]
+# The 5090 neural-rendering comparison used native scale and no frame generation.
+NATIV64_VKX_DLSS_NR = "on"
+
+[[profile]]
+name = "vkx 1440p DLSS + FG 2x"
+engine = "vkx"
+about = "DLSS Quality with NVIDIA 2x frame generation. For RTX 40 and 50 series. Turn off generation if input feels delayed."
 base = { profile = "vkx 1440p DLSS" }
 
 [profile.values]
-# The settings of runs 02a0m1 through QzR1xw: neural rendering went live at 2560x1440 with no
-# error, a median 35 to 43 fps.
-LARP_UPSCALER_SCALE = "1"
-NATIV64_VKX_DLSS_NR = "on"
+# Generate one intermediate frame per rendered frame.
+NATIV64_VKX_DLSS_FG = "2x"
+
+[[profile]]
+name = "vkx 4K DLSS + FG 2x"
+engine = "vkx"
+about = "DLSS Performance and NVIDIA 2x frame generation at 4K. Keeps the 4K interface separate from generated frames."
+base = { profile = "vkx 4K DLSS" }
+
+[profile.values]
+# Use one generator only. The launcher suppresses driver Smooth Motion.
+NATIV64_VKX_DLSS_FG = "2x"
+
+[[profile]]
+name = "vkx 4K DLSS + FG 3x"
+engine = "vkx"
+about = "RTX 50 series, high-refresh displays. DLSS Performance at 4K with two generated frames per rendered frame. Try 2x first."
+base = { profile = "vkx 4K DLSS" }
+
+[profile.values]
+# Multi-frame generation is only offered on GeForce RTX 50 series.
+NATIV64_VKX_DLSS_FG = "3x"
+
+[[profile]]
+name = "vkx 4K DLSS + ANR 2x"
+engine = "vkx"
+rtx_series = [30, 40, 50]
+played = false
+about = "DLSS Performance at 4K with ANR frame generation 2x (beta). For RTX 30, 40 and 50 series cards."
+base = { profile = "vkx 4K DLSS" }
+
+[profile.values]
+# ANR FG V.B20, bundled in lib/anr-fg (vkx ABI 0.40); it needs an upscaler.
+NATIV64_VKX_MOTION_FG = "anr"
+
+[[profile]]
+name = "vkx 4K DLSS + ANR 4x"
+engine = "vkx"
+rtx_series = [30, 40, 50]
+played = false
+about = "DLSS Performance at 4K with ANR frame generation 4x (beta). For RTX 30, 40 and 50 series cards. Best with a display of 144 Hz or more."
+base = { profile = "vkx 4K DLSS" }
+
+[profile.values]
+# ANR FG V.B20, bundled in lib/anr-fg (vkx ABI 0.40); it needs an upscaler.
+NATIV64_VKX_MOTION_FG = "anr4"
+
+[[profile]]
+name = "vkx 1440p DLSS + XeFG 2x"
+engine = "vkx"
+about = "DLSS Balanced with Intel 2x frame generation. An alternative for RTX 30 cards without NVIDIA frame generation."
+base = { profile = "vkx 1440p DLSS Balanced" }
+
+[profile.values]
+# Intel interpolation can use DLSS without NVIDIA generation.
+NATIV64_VKX_MOTION_FG = "xefg"
+
+[[profile]]
+name = "vkx 1080p FSR 3.1 + FG 2x"
+engine = "vkx"
+about = "FSR 3.1 Quality with AMD 2x frame generation at 1080p. Works without NVIDIA DLSS libraries."
+base = { profile = "vkx 1080p native" }
+
+[profile.values]
+# GPUOpen interpolation uses the FidelityFX path on either vendor.
+LARP_UPSCALER = "fsr"
+LARP_UPSCALER_SCALE = "0.6666667"
+NATIV64_VKX_MOTION_FG = "amd"
+
+[[profile]]
+name = "vkx AMD 1080p"
+engine = "vkx"
+about = "Native 1920x1080, Medium, no external upscaler or generated frames. Start here on Radeon."
+
+[profile.values]
+card = "amd"
+# Use the common timing and audio baseline.
+NATIV64_XAPU_WORKER = "1"
+LARP_FRAME_RATE = "60"
+LARP_RESOLUTION = "1920x1080"
+
+[[profile]]
+name = "vkx AMD 1440p"
+engine = "vkx"
+about = "Native 2560x1440 with AMD Anti-Lag 2 on supported drivers. No upscaling or generated frames."
+base = { profile = "vkx AMD 1080p" }
+
+[profile.values]
+# Native 1440p comparison.
+LARP_RESOLUTION = "2560x1440"
+
+[[profile]]
+name = "vkx AMD 4K"
+engine = "vkx"
+about = "Native 3840x2160 rendering with a 4K interface. Try 4K FSR 4 (experimental) for a lower GPU load."
+base = { profile = "vkx AMD 1080p" }
+
+[profile.values]
+# Keep native rendering and change only the output size.
+LARP_RESOLUTION = "3840x2160"
+
+[[profile]]
+name = "vkx AMD 1080p FSR 3.1"
+engine = "vkx"
+about = "FSR 3.1 Quality at 1080p. A lower-cost option without the FSR 4 (experimental) model or frame generation."
+base = { profile = "vkx AMD 1080p" }
+
+[profile.values]
+# Quality keeps a 720p input at 1080p output.
+LARP_UPSCALER = "fsr"
+LARP_UPSCALER_SCALE = "0.6666667"
+
+[[profile]]
+name = "vkx AMD 1440p FSR 4 (experimental)"
+engine = "vkx"
+about = "FSR 4 (experimental) Quality at 1440p. Uses FSR 3.1 if the FSR 4 (experimental) model cannot run on this card."
+base = { profile = "vkx AMD 1440p" }
+
+[profile.values]
+# Request Quality, with the normal FSR 3.1 fallback.
+LARP_UPSCALER = "fsr4"
+LARP_UPSCALER_SCALE = "0.6666667"
+
+[[profile]]
+name = "vkx AMD 4K FSR 4 (experimental)"
+engine = "vkx"
+about = "FSR 4 (experimental) Performance at 4K, with a 1080p scene and a 4K interface. Falls back to FSR 3.1."
+base = { profile = "vkx AMD 4K" }
+
+[profile.values]
+# Halve each rendering dimension for 4K.
+LARP_UPSCALER = "fsr4"
+LARP_UPSCALER_SCALE = "0.5"
+
+[[profile]]
+name = "vkx AMD 1440p XeSS"
+engine = "vkx"
+about = "Intel XeSS Quality at 1440p. Compare with FSR 4 (experimental) using the same render scale."
+base = { profile = "vkx AMD 1440p" }
+
+[profile.values]
+# The Intel worker accepts a Quality scale of two thirds.
+LARP_UPSCALER = "xess"
+LARP_UPSCALER_SCALE = "0.6666667"
+
+[[profile]]
+name = "vkx AMD 4K XeSS"
+engine = "vkx"
+about = "Intel XeSS Quality from 2560x1440 to 4K. Try 4K FSR 4 (experimental) Performance for a higher frame rate."
+base = { profile = "vkx AMD 4K" }
+
+[profile.values]
+# This input and output pair was verified on the RX 9070 XT.
+LARP_UPSCALER = "xess"
+LARP_UPSCALER_SCALE = "0.6666667"
+
+[[profile]]
+name = "vkx AMD 1440p DLSS M"
+engine = "vkx"
+about = "Experimental Radeon DLSS preset M at Quality scale, without generation. Requires the local preset M runtime and models."
+base = { profile = "vkx AMD 1440p" }
+
+[profile.values]
+# Preset M is the Radeon provider, not NVIDIA NGX.
+LARP_UPSCALER = "d4r"
+LARP_UPSCALER_SCALE = "0.6666667"
+
+[[profile]]
+name = "vkx AMD 1440p FSR 4 (experimental) + FG 2x"
+engine = "vkx"
+about = "FSR 4 (experimental) Quality with AMD 2x frame generation. Compare against 1440p FSR 4 (experimental) without generation to judge latency."
+base = { profile = "vkx AMD 1440p FSR 4 (experimental)" }
+
+[profile.values]
+# One GPUOpen optical-flow midpoint per pair of real frames.
+NATIV64_VKX_MOTION_FG = "amd"
+
+[[profile]]
+name = "vkx AMD 4K FSR 4 (experimental) + FG 2x"
+engine = "vkx"
+about = "FSR 4 (experimental) Performance and AMD 2x frame generation at 4K. The interface stays at output resolution."
+base = { profile = "vkx AMD 4K FSR 4 (experimental)" }
+
+[profile.values]
+# Keep the 1080p input and 4K interface from the non-generated profile.
+NATIV64_VKX_MOTION_FG = "amd"
+
+[[profile]]
+name = "vkx AMD 4K FSR 4 (experimental) + ANR 2x"
+engine = "vkx"
+played = false
+about = "FSR 4 (experimental) Performance at 4K with ANR frame generation 2x (beta)."
+base = { profile = "vkx AMD 4K FSR 4 (experimental)" }
+
+[profile.values]
+# ANR FG V.B20, bundled in lib/anr-fg (vkx ABI 0.40); it needs an upscaler.
+NATIV64_VKX_MOTION_FG = "anr"
+
+[[profile]]
+name = "vkx AMD 4K FSR 4 (experimental) + ANR 4x"
+engine = "vkx"
+played = false
+about = "FSR 4 (experimental) Performance at 4K with ANR frame generation 4x (beta). Best with a display of 144 Hz or more."
+base = { profile = "vkx AMD 4K FSR 4 (experimental)" }
+
+[profile.values]
+# ANR FG V.B20, bundled in lib/anr-fg (vkx ABI 0.40); it needs an upscaler.
+NATIV64_VKX_MOTION_FG = "anr4"
+
+[[profile]]
+name = "vkx AMD 1440p XeSS + XeFG 2x"
+engine = "vkx"
+about = "Intel XeSS Quality with Intel 2x interpolation. Requires both Intel runtimes."
+base = { profile = "vkx AMD 1440p XeSS" }
+
+[profile.values]
+# XeFG and XeSS run on the same Vulkan device.
+NATIV64_VKX_MOTION_FG = "xefg"
+
+[[profile]]
+name = "vkx AMD 1440p DLSS M + DLSS-G 2x"
+engine = "vkx"
+about = "Experimental Radeon DLSS preset M with Radeon DLSS-G 2x. Requires both local runtimes."
+base = { profile = "vkx AMD 1440p DLSS M" }
+
+[profile.values]
+# The launcher only loads the Radeon interpolation layer for Play.
+NATIV64_VKX_MOTION_FG = "radeon"
 
 [[profile]]
 name = "vkx diagnostics"
 engine = "vkx"
-played = false
-about = "Use this to report a crash or freeze under vkx. It plays as vkx 1440p DLSS, shows the frame timing and writes thread stacks if the game stops. Send the run's title.log or use nativ64-launcher --zip-logs to pack the latest run's logs."
+about = "GeForce 1440p DLSS with resource history, full breadcrumbs, checkpoints, frame history and hang detection. For reporting only."
 base = { profile = "vkx 1440p DLSS" }
+extra = ["NATIV64_VKX_PROBES=on"]
 
 [profile.values]
-# Thread stacks after 20 seconds without progress, as the larp diagnostics profiles.
+# Keep diagnostics out of normal play profiles.
 hang-watch = "on"
-# The frame-rate and timing overlay, so a screenshot of a problem shows it. F9 steps it.
 NATIV64_VKX_HUD = "frame"
+NATIV64_VKX_BREADCRUMBS = "full"
+NATIV64_VKX_CHECKING = "on"
+NATIV64_VKX_FAULT_HISTORY = "on"
+NATIV64_VKX_FAULT_CHECKPOINTS = "on"
+NATIV64_VKX_PERFORMANCE_HISTORY = "on"
+NATIV64_AUDIO_DIAGNOSTICS = "1"
+
+# Expose both diagnostics on every NVIDIA selection for side-by-side comparisons.
+[[profile]]
+name = "vkx RTX 30/40 diagnostics"
+engine = "vkx"
+about = "Use first for crashes, freezes, black screens or missing graphics. Reproduce once at 1080p SDR, then zip the logs on Play. Full breadcrumbs and checkpoints use extra memory."
+base = { profile = "vkx 1080p native" }
+extra = ["NATIV64_VKX_PROBES=on"]
+
+[profile.values]
+# Keep the known-good menu timing and avoid upscaling, generation and HDR variables.
+NATIV64_VKX_HDR = "off"
+NATIV64_VKX_REEMIT = "reported"
+# Record operation boundaries, resource lifetimes, progress and indirect producers.
+NATIV64_VKX_INDIRECT_GUARD = "on"
+NATIV64_VKX_INDIRECT_SENTINEL = "on"
+NATIV64_VKX_CHECKING = "on"
+NATIV64_VKX_FAULT_HISTORY = "on"
+NATIV64_VKX_FAULT_CHECKPOINTS = "on"
+NATIV64_VKX_BREADCRUMBS = "full"
+# Capture stalls and frame history. F7 is available, not automatically triggered.
+hang-watch = "on"
+NATIV64_VKX_PERFORMANCE_HISTORY = "on"
+# Runtime evidence only: the constants each compute shader saw, and NVIDIA's own crash dump.
+NATIV64_VKX_PUSH_HISTORY = "on"
+NATIV64_VKX_NV_DIAGNOSTICS = "on"
+NATIV64_AUDIO_DIAGNOSTICS = "1"
+NATIV64_VKX_HUD = "full"
+NATIV64_VKX_CAPTURE = "on"
+
+[[profile]]
+name = "vkx RTX 30/40 shader diagnostics"
+engine = "vkx"
+about = "Use only if the first log is inconclusive or requested. Run Prepare first, then repeat the same scene. Shader checks and synchronization validation can change the result and use much more RAM."
+base = { profile = "vkx RTX 30/40 diagnostics" }
+extra = ["NATIV64_VKX_SYNC_VALIDATION=on"]
+
+[profile.values]
+# These change the translated program. Keep the first diagnostic pass cache-compatible.
+NATIV64_VKX_DESCRIPTOR_GUARD = "on"
+NATIV64_VKX_LOOP_GUARD = "on"
+NATIV64_VKX_SAMPLER_FAULTS = "on"
+
+[[profile]]
+name = "vkx AMD diagnostics"
+engine = "vkx"
+about = "Native Radeon 1440p with memory checks, full breadcrumbs, resource and frame history, and hang detection. For reporting only."
+base = { profile = "vkx AMD 1440p" }
+extra = ["NATIV64_VKX_PROBES=on"]
+
+[profile.values]
+# No NVIDIA-only checkpoints on Radeon.
+hang-watch = "on"
+NATIV64_VKX_HUD = "frame"
+NATIV64_VKX_BREADCRUMBS = "full"
+NATIV64_VKX_CHECKING = "on"
+NATIV64_VKX_FAULT_HISTORY = "on"
+NATIV64_VKX_PERFORMANCE_HISTORY = "on"
+NATIV64_AUDIO_DIAGNOSTICS = "1"

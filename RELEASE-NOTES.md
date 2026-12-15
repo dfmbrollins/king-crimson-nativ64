@@ -1,5 +1,196 @@
 # Release notes
 
+## 1.6.1
+
+- vkx: the game no longer closes when you put on a diving suit while carrying a bag.
+- Frame generation now works on Radeon desktops that list the BGRA8 screen format first. On those
+  desktops vkx skipped every generated frame in SDR, so FSR, XeFG, DLSS-G, Motion and ANR frame
+  generation added nothing. vkx now picks RGBA8 when the desktop offers it. HDR is unchanged.
+
+## 1.6.0
+
+### Rendering
+
+- **vkx always translates the game's shaders.** The custom shader pack is no longer included. On
+  GeForce RTX 50 series you can still type the full path of your own shader folder under **Shaders**.
+- **Compute batching is always on, on every card.** The square shadows that batching caused with
+  translated shaders are fixed, so the switch is gone. Radeon profiles now batch too. Tell us if you
+  see square shadows or other new artifacts on Radeon.
+- **Safe Vulkan Paths** is a new option under **Settings > Graphics > vkx**. It sends work to the GPU
+  the way vkd3d-proton does where vkx can. It is always on for GeForce RTX 30 and 40 series and
+  costs about 10% performance. Run **Prepare** again after changing it. The `vkx RTX 30/40 state
+  diagnostics` profile is gone because Safe Vulkan Paths covers it.
+- **VSync** is a new option under **Settings > Graphics > vkx**. Auto keeps vkx's own pacing. Try
+  **On** if frame times look uneven at a steady 60 fps on a screen without VRR.
+- vkx is no longer labelled experimental.
+- **ANR FG 2x to 6x (beta)** is a new choice under **Settings > Graphics > vkx > Frame
+  interpolation** on Radeon RX 5000 series and newer and on GeForce RTX 30, 40 and 50 series. It is
+  Apex Neural Rendering's frame generation, included in the package, so there is nothing to
+  download. It needs an upscaler (FSR, XeSS, Radeon preset M or DLSS) and replaces DLSS frame
+  generation for that run.
+- Four built-in profiles use ANR: `vkx 4K DLSS + ANR 2x` and `vkx 4K DLSS + ANR 4x` for
+  GeForce RTX 30, 40 and 50 series, and `vkx AMD 4K FSR 4 (experimental) + ANR 2x` and `vkx AMD 4K FSR 4 (experimental) + ANR 4x`.
+  ANR works with HDR and with **Menu and HUD scaling**, and its generated frames stay aligned when
+  the picture is pillarboxed. The frame-rate cap counts rendered frames. **Space generated frames**
+  is off by default; try it if frames arrive in bursts.
+- The performance overlay's **Frame Gen** row names the generator, for example
+  "2x ANR FG · 47 FPS rendered".
+- On Radeon cards, a small garbled block at the bottom centre of the screen is gone. It showed while
+  the HUD was faded out. The fix uses about 250 MB more video memory at 4K.
+
+### Saves
+
+- **Import saves** starts a scan as soon as it opens. It checks the usual larp, Victory and VictoryX
+  folders, Wine and Proton prefixes, then your drives. A progress bar shows where it is looking,
+  and each save set appears in the list as soon as it is found. You can preview a set before the
+  scan ends. Cancel keeps what was found.
+- **Export saves** writes your saves for larp, Victory or VictoryX, into a folder, a prefix or a ZIP.
+  These engines use the same save format, so the export is a copy in their folder layout.
+- The command line can back up, list and restore your saves (`--backup-saves`, `--list-backups`,
+  `--restore-saves`).
+
+### Weather
+
+- **Settings > Sound and game > Starting weather** holds Sunny, Clear, Cloudy, Overcast, Rain or Fog
+  from the start of each game you load. Live, the default, leaves the weather to the game's
+  forecast. Forced rain now rains rather than only clouding over.
+- With Cheats on, the cheats menu has a **Weather** row. Live hands the weather back to the game.
+- The weather fixes under **Game bug fixes** now apply in vkx as well as larp. They stop the
+  weather from standing still for days or turning over at once after a mission hands it back.
+  The idea and the game calls come from the PengVIn mod menu and from larp-weather-fix.
+
+### Launcher
+
+- On Radeon, AMD Anti-Lag 2 shows as Off while vkx frame generation runs. Turning frame generation
+  off restores your saved choice.
+- **Smooth Motion** moved out of the Frame generation box to an On/Off switch under
+  **Settings > Graphics**. It limits the game to 30 fps, and NVIDIA's driver adds a frame between
+  rendered frames.
+- **Delete shader cache and prepare again** now works under vkx too. It clears the compiled
+  pipelines and the driver caches, then rebuilds every pipeline your runs have recorded.
+
+**GeForce RTX 30 and 40 series support is still alpha.** Logs from `vkx RTX 30/40 diagnostics`
+help, including successful runs.
+
+## 1.5.6
+
+**Menus, the map and the HUD now fit your screen by default in vkx.** This fixes the oversized interface at 1080p and 1440p on both AMD and NVIDIA. The game world still renders at your chosen resolution.
+
+- Renamed **4K interface** to **Menu and HUD scaling** under **Settings > Graphics > vkx (experimental)**. You don't need a 4K screen to use it.
+- **On: fit to screen** is the default for all vkx profiles. Choose **Off: unscaled** if you prefer the larger interface at lower resolutions. Restart the game to apply changes. No shader cache rebuild is needed for this setting.
+- At 3840×2160, On keeps the interface separate during frame generation. Without frame generation, both choices look the same at 4K.
+
+If a saved preset from 1.5.5 turns scaling off, choose On and save the preset again. The larp renderer is unchanged.
+
+**RTX 30 and 40 series support is still alpha.** Please keep sending logs from `vkx RTX 30/40 diagnostics`, including successful runs. Load the profile, run **Prepare**, then **Play**. Click **Zip logs for a report** before starting another run. Review the ZIP before attaching it to an issue with your GPU, driver, RAM, ReBAR status and how far you got.
+
+## 1.5.5
+
+**We need logs from GeForce RTX 30 and 40 series users, especially runs with the `vkx RTX 30/40 diagnostics` profile.** This is a full 1.5.5 release. Support for these two GPU generations is **alpha**. An RTX 3060 reached gameplay, but it did not stay stable. We need reports from more cards, including laptops and full-ReBAR systems.
+
+1. On **Play**, select **vkx** and **NVIDIA**. Choose **vkx RTX 30/40 diagnostics** and click **Load**. Please use that profile for the report, not the general `vkx diagnostics` profile.
+2. Run **Prepare**, then **Play**. Try the same save or scene that gave you trouble. Don't clear your shader cache.
+3. After the run, before starting another, click **Zip logs for a report** on Play. Review the ZIP before sharing it. Attach it to the relevant issue or open a new one. Include your GPU model, driver version, system RAM, whether ReBAR is enabled, how long you played and what happened. **Successful runs help too.**
+
+Use `vkx RTX 30/40 shader diagnostics` only for a follow-up if the first log is inconclusive. Run Prepare again for that profile. The extra checks can change the result and use much more memory. If the first profile runs out of RAM, try your usual play settings with **Settings → Developer → GPU breadcrumbs → Full** instead. Return to a normal play profile afterward.
+
+### Rendering and performance
+
+- **vkx is now the default on AMD and NVIDIA.** The launcher keeps an explicit engine choice. You can still select **larp** on Play.
+- RTX 30/40 cards use the normal GeForce play profiles. vkx automatically selects Translated shaders, refreshes graphics state and uses SDR with HDR set to Auto. Three targeted shader fixes cover vehicle lighting, wind and water. Cards with a small BAR can use system RAM for bulk uploads when supported. Full ReBAR keeps the normal VRAM path.
+- Custom and Mixed shaders are available on GeForce RTX 50 series. Compute batching defaults to Auto and stays off with Translated shaders to avoid square shadows.
+- **New vkx profiles** cover native rendering, upscaling and frame generation at 1080p, 1440p and 4K. The launcher filters profiles by graphics card and available runtimes. Only 4K profiles enable the separate 4K interface by default.
+- Added FSR 3.1, FSR 4 (experimental), Intel XeSS and Radeon DLSS preset M to vkx. Added Motion 2x, AMD FSR frame generation, Intel XeFG and Radeon DLSS-G. Frame generation and the Radeon DLSS paths are experimental. The launcher avoids stacking generation with Smooth Motion. AMD Anti-Lag 2 is enabled by default on supported drivers when interpolation is off.
+- Improved shader preparation, reuse of graphics memory and Wayland game hints. Fixed overlapping local shadow tiles and improved missing reflection hit distances for ray reconstruction. Added native 3:2 display modes and controls for vignette, depth of field, heat haze and minimap zoom.
+- Fixed an illegal-instruction crash on CPUs without CLWB, including the path used for CPU-accessible graphics memory.
+
+### Controls and launcher
+
+- Direct mouse camera defaults to On in vkx. F10 releases the mouse. Controller detection, keyboard bindings and mouse button prompts have been updated. Rumble defaults to On. DualSense triggers and lighting default to Game controlled. Bluetooth light-bar behavior is still under investigation.
+- **F8** opens the optional single-player Cheats menu in vkx. Enable it under **Settings → Sound and game** before starting. Some actions, including money changes, can persist in saves.
+- **Owned products** lets you enter Store product IDs for add-ons you own. No IDs are included. The list starts empty, stays local and does not install content.
+- F9 cycles the performance overlay. You can adjust its background transparency. The overlay distinguishes a pending upscaler from one that has actually run. **Shift+F7** records a performance sample. Review or export it in History. F7 remains the separate frame capture key when enabled.
+- Added manual update checks, issue report previews and clearer dependency instructions. No automatic log uploads. vkx play profiles decode Opus on a worker thread and use a 40 ms audio buffer by default.
+- For intermittent distortion, enable **Sound and game → Audio clipping diagnostics**. For a streaming geometry stop, enable **Developer → GPU resource history**. Both are off during normal play.
+
+### Thanks
+
+- **Nyutt** for PRs #11 and #12, the local shadow atlas fix and half-resolution reflection hit-distance recovery.
+- **Rollins** for the frame generation fixes.
+- **byte** for the initial progress on GeForce RTX 30 and 40 series.
+
+Thanks to everyone who tested builds, sent logs and helped narrow down problems across different hardware.
+
+## 1.5.5-rc1
+
+This is a test build. The launcher now selects vkx on all detected NVIDIA cards unless you
+already picked an engine. Other systems default to larp. You can change engines on Play.
+
+- **Square shadows:** Auto turns compute batching off for Translated shaders. With Custom
+  shaders, try **Compute batching > Disabled** or load **vkx Square shadows (disable batching)**.
+  This profile keeps your other choices. Compare the same scene after restarting.
+- **Black menus:** Try **vkx RTX 30/40 Compatibility (experimental)**. It uses 1080p SDR,
+  refreshes graphics state and checks indirect work counts. We have not verified it on a 4090.
+  If vkx won't start or the picture stays black, switch to larp.
+- **Diagnostics:** The vkx diagnostics profile now records resource history and checkpoints.
+  These checks can affect timing. Switch back to a normal play profile afterwards.
+- **Smooth Motion:** Built-in play profiles leave it off. Saved settings keep your choice.
+- **larp:** Fixed streaming memory accounting and unnecessary GPU startup on CPU-only fence
+  waits. Limited queued pipeline writes by size and reduced repeated work during texture streaming.
+
+## 1.5.4
+
+- Fixed a vkx startup allocation failure reported in #9 on an RTX 5070 Ti with 16 GB of system
+  RAM. vkx now sizes the streaming pool to fit the game's memory budget, even when the graphics
+  card has room for a larger pool. No settings change is needed.
+- The allocation that failed in #9 now passes in a test using the reported memory limits. We
+  still recommend 32 GB of system RAM for gameplay.
+- Fixed **Prepare** on NVIDIA laptops where **Play** found the GPU but larp could not match its
+  name in the PCI database. If you added `NATIV64_GPU="RTX 4070"` to **Extra variables** for
+  this problem, you can remove it.
+
+The reporter for #4 confirmed that 1.5.3 restored the full Settings menu on an RTX 5080.
+The RTX 30- and 40-series black screen in #6 is separate. Use **larp** if you encounter it.
+
+## 1.5.3
+
+- Both engines can show PlayStation button prompts. Under **Settings > Controls**, you can also
+  let the game control the adaptive triggers and light bar on a DualSense or DualSense Edge.
+  Each option is independent and off by default. The effects need write access to the selected
+  controller's `hidraw` device. Thanks to deadkid15 for the controller changes in PR #5.
+- On GPUs that support native A8 render targets, vkx now writes alpha correctly when drawing
+  the Settings menu. This addresses missing menu content reported in #4.
+- vkx now releases pending swapchain images before requesting another one when the window is
+  hidden. This fixes a timeout when minimizing or hiding the window. The log now records window
+  state, skipped frames and a brightness sample to help diagnose black screens.
+- Both engines now handle a startup crash on CPUs that cannot execute the game's `CLWB`
+  cache write-back instructions.
+
+### Still open
+
+- The fullscreen black screen and native 4K ghosting in #3 are still under investigation.
+  For ghosting above 2560x1440, try a 4K DLSS or FSR preset instead of native rendering.
+  The larp log now identifies render targets that still use a lower resolution.
+- For a black screen with vkx on RTX 30- or 40-series cards, select **larp** on Play.
+  This release does not fix #6.
+
+## 1.5.2
+
+- **Engine selection.** The launcher now defaults to vkx only on detected GeForce RTX 50-series
+  cards. Other cards and unknown models start on larp. Saved choices still win. If you chose vkx
+  on an RTX 30 or 40 and see a black screen, switch to larp on Play. This release changes the
+  default, not the underlying rendering problem.
+- **vkx diagnostics.** Load this profile to record individual GPU operations, check GPU memory,
+  show frame timing and collect thread stacks on a hang. Switch back to a play profile afterwards.
+- **4K interface, PR #7.** At other output sizes, vkx scales the menus and HUD from a separate
+  3840x2160 image. Turn off **4K interface** in Graphics to restore the previous behaviour.
+- **Wayland HDR, PR #8.** With HDR set to On, vkx prefers a native Wayland window on Wayland
+  desktops. Auto and Off keep SDL's default. Thanks to craftycorvid for both changes.
+- **Linux packages.** The AppImage includes glibc, Python, PySide6 and the Vulkan loader.
+  The tarball now bundles generic x86-64 runtime libraries. The runner no longer needs
+  libcrypto for hashing. Source builds no longer require libblake3 or SPIRV-Tools for vkx.
+- This build runs the base game only. It does not install or read offline add-on IDs.
+
 ## 1.5.1
 
 - **Game-folder picker.** Play gains a **Choose game folder…** button: pick the folder with
@@ -51,14 +242,6 @@ it, place your own copy — the unmodified 310.9.16.0 build from a game you own 
 loads only that known build (it checks the SHA-256) and refuses any other file. Turn on
 **Neural rendering** under Graphics > vkx, or load `vkx 1440p DLSS 5`. Without the file the
 launcher says so and the other DLSS features still work.
-
-### Offline add-ons
-
-The edition's offline add-ons are on by default. On first start `run.sh` seeds
-`~/.config/nativ64-launcher/owned-addons.txt` with the edition's store IDs, and the offline
-store reports them owned. To play without them, choose **Base game only** under
-**Settings > Advanced > Add-ons > Offline add-ons**. The switch appears only when the IDs file
-exists.
 
 ### Launcher
 

@@ -479,6 +479,9 @@ struct alignas(8) TranslationFacts {
     // Device-capability-gated Vulkan shader extension lowerings.
     bool raw_access_chains = false;
     bool subgroup_partitioned = false;
+    // vkd3d-proton paths (VkBackendConfig diag.proven_paths): nested selections in place of single-iteration loop
+    // break scopes, as dxil-spirv emits (xlat TargetCaps::no_flat_break_scopes).
+    bool no_flat_break_scopes = false;
     // Opt-in unbarriered same-PSO compute dispatch instancing variant (GFX_INSTANCE_COMPUTE_RUNS=1).
     bool batched_compute_dispatch = false;
     // Device-capability-gated VMM/CSD + opt-in wide fast-math (GFX_XLAT_FAST_MATH=0|1|2).

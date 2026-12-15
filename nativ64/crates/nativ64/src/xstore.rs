@@ -725,14 +725,12 @@ extern "win64" fn unregister_license_lost(_: This, _: Handle, _: u64, _: bool) -
     true
 }
 
-// private build only: begin
 #[cfg(feature = "owner-durables")]
 mod owner;
 #[cfg(feature = "owner-durables")]
 pub fn init_durables() {
     std::sync::LazyLock::force(&owner::IDS);
 }
-// private build only: end
 
 /// Acquire a durable licence by store id, without contacting the store.
 extern "win64" fn license_for_durables_async(
@@ -745,11 +743,9 @@ extern "win64" fn license_for_durables_async(
     let id = text(store_id).unwrap_or_default();
     #[cfg(not(feature = "owner-durables"))]
     let owned = false;
-    // private build only: begin
     #[cfg(feature = "owner-durables")]
     let owned = owner::IDS.contains(&id);
-    // private build only: end
-    tracing::debug!(store_id = %id, owned, "store: durable query");
+    tracing::debug!(owned, "store: durable query");
     licence(owned, block)
 }
 extern "win64" fn license_for_durables_result(
@@ -1232,7 +1228,5 @@ mod tests {
     }
 }
 
-// private build only: begin
 #[cfg(test)]
 mod owner_tests;
-// private build only: end

@@ -56,12 +56,17 @@ void VkDeviceContext::perf_hud_stats(PerfHudStats& out, bool detail) {
         const uint64_t refresh_ns = present_->display_refresh_ns.load(std::memory_order_relaxed);
         d.refresh_hz = refresh_ns ? 1e9f / float(refresh_ns) : 0.0f;
         d.frame_gen = dlss_fg_active_ ? 1 + dlss_fg_multi_frame_count_ : 1;
+        std::snprintf(d.frame_gen_name, sizeof d.frame_gen_name, "%s",
+                      frame_gen_hud_label(config_.anr_worker != nullptr, !config_.radeon_fg_dir.empty(),
+                                          config_.intel_fg, config_.amd_fg, config_.motion_fg));
         d.render_w = d.render_h = 0;
         d.upscaler[0] = 0;
         if (dlss_sr_active_) {
             d.render_w = dlss_sr_render_w_.load(std::memory_order_acquire);
             d.render_h = dlss_sr_render_h_.load(std::memory_order_acquire);
-            std::snprintf(d.upscaler, sizeof d.upscaler, "%s", upscaler_name(config_.dlss_sr_mode));
+            const char* label = config_.fsr ? sr_hud_label(config_.fsr, recorded_sr_.load(std::memory_order_relaxed))
+                                            : upscaler_name(config_.dlss_sr_mode);
+            std::snprintf(d.upscaler, sizeof d.upscaler, "%s", label);
         }
         // The driver's count of this process on the card's main heap, against the budget it gives; without the
         // budget extension, what the host itself has allocated there.
@@ -86,6 +91,7 @@ void VkDeviceContext::perf_hud_stats(PerfHudStats& out, bool detail) {
     }
     const PerfHudStats& d = c.detail;
     out.hdr = d.hdr, out.vrr = d.vrr, out.refresh_hz = d.refresh_hz, out.frame_gen = d.frame_gen;
+    std::memcpy(out.frame_gen_name, d.frame_gen_name, sizeof out.frame_gen_name);
     out.render_w = d.render_w, out.render_h = d.render_h;
     std::memcpy(out.upscaler, d.upscaler, sizeof out.upscaler);
     out.vram_used = d.vram_used, out.vram_budget = d.vram_budget;

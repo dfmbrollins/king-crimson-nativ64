@@ -174,6 +174,16 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The shared cheat actions need a menu, not a settings file or an initialized
+/// larp renderer. The path only locates bookmarks if that page is requested.
+pub(crate) fn init_vkx_menu(send: fn(&str)) {
+    *state() = Some(State {
+        path: crate::hooks::settings_file(), file: file::File::parse(""),
+        book: None, last_position: None, opts: Vec::new(), menu: menu::cheats_only(send),
+        manager: None, live: false, lod_scale: None, applied: false,
+    });
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {

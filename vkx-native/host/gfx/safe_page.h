@@ -39,6 +39,10 @@ class SafePage {
     static constexpr uint64_t kTotalBytes = kZeroSpanOffset + kZeroSpanBytes;
     static constexpr uint64_t kDiagHeaderOffset = 8192;
     static constexpr uint64_t kFaultBytes = sizeof(FaultBufferHeader) + kFaultCapacity * sizeof(AddressFault);
+    // Independent of the translator fault ring; descriptor guards must not crowd out loop trips.
+    static constexpr uint64_t kGuardOffset = (kFaultBytes + 255) & ~uint64_t(255);
+    static constexpr uint64_t kGuardBytes = 256;
+    void report_descriptor_guards(bool force);
 
     bool init(VkDevice device, memory::CardMemory& card, std::string& why);
     void shutdown();
@@ -89,6 +93,7 @@ class SafePage {
     VkBuffer fault_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory fault_memory_ = VK_NULL_HANDLE;
     uint8_t* fault_map_ = nullptr;
+    std::atomic<uint32_t> guard_seen_[8]{};
     uint64_t fault_address_ = 0;
 
     mutable std::mutex fault_mutex_;

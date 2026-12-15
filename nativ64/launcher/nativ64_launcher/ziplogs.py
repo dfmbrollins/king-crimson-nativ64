@@ -11,6 +11,7 @@ lies there (through a link) is left out, and links are not followed."""
 from __future__ import annotations
 
 import os
+import re
 import zipfile
 from pathlib import Path
 
@@ -64,6 +65,10 @@ def members(run: Path, paths: Paths) -> list[tuple[str, Path]]:
 def masked(data: bytes, home: Path) -> bytes:
     """`data` with the home folder and the user's name masked; other bytes as they were."""
     text = data.decode("utf-8", "surrogateescape")
+    # Older launchers logged the offline list in run.env, including the diff.
+    text = re.sub(r"(LARP_OWNED_DURABLES=)[A-Za-z0-9,]+", r"\1<local list>", text)
+    text = re.sub(r'(store: offline durable licences.*?ids=)\[[^\n]*?\]', r'\1<local list>', text)
+    text = re.sub(r'(store: durable query.*?store_id=)[A-Za-z0-9]+', r'\1<local>', text)
     return mask_user(text, home).encode("utf-8", "surrogateescape")
 
 

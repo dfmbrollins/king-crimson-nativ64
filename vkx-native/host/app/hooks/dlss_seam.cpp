@@ -238,12 +238,13 @@ uint64_t dlss_rt_pool_frames_for_render(uint32_t render_w, uint32_t render_h) no
     const uint64_t pixels = uint64_t(render_w) * uint64_t(render_h);
     // Stock Series X RT pool (0x2c60 = 710.0 MiB) comfortably holds Object 7 at <=1080p render (Performance /
     // UltraPerformance) with zero extra VRAM. Quality (2560x1440 render + 4K FSR3 outputs) commits 718.5 MiB
-    // (0x2ce80000), and DLAA (3840x2160 render) needs ~1.1-1.3 GiB.
+    // (0x2ce80000). Native 4K HDR with a separate interface can require
+    // 1,692.375 MiB. Allow 27 chunks for that commit and one spare chunk.
     if (pixels <= 1920ull * 1080ull)
         return kStockSeriesXRtPoolFrames; // 710.0 MiB (stock)
     if (pixels <= 2560ull * 1440ull)
         return 0x3800ull; // 896.0 MiB (holds native 1440p PS5 Pro 835 MiB & recording_max 714 MiB; 0 physical RAM)
-    return 0x5400ull;     // 1344.0 MiB (+634 MiB headroom for 4K DLAA)
+    return 28 * kRtPoolChunkFrames; // 1792 MiB of synthetic page IDs, not physical memory
 }
 
 uint64_t __attribute__((ms_abi)) dlss_alloc_rt_pool_frames() {
@@ -261,7 +262,7 @@ uint64_t __attribute__((ms_abi)) dlss_alloc_rt_pool_frames() {
     // Host-planned RT pool owns all pooled VkImages and VkBuffers directly, and graphics.rt-pool-noop-map-page turns
     // memPagePool_MapGraphicsPage (0x142474660) into a no-op ret. grcRtPool_CommitGroup only reads
     // mem_graphics_physical_frames[i] to compare frame IDs while building its alias lists, so unique synthetic IDs
-    // save 710-1,344 MiB of physical memfd frames (0 host_XMemAllocatePhysicalPages calls, 0 title_budget charge).
+    // avoid allocating physical memfd frames (0 host_XMemAllocatePhysicalPages calls, 0 title_budget charge).
     std::vector<uint64_t> frames(target_frames);
     for (uint64_t i = 0; i < target_frames; ++i)
         frames[i] = kSyntheticRtPoolFrameTag | i;
@@ -638,6 +639,8 @@ uint32_t __attribute__((ms_abi)) dlss_ffx_dispatch(void** context, FfxApiHeader*
     eval.inverted_depth = (owned->create_flags & kFfxUpscaleFlagDepthInverted) != 0;
     eval.auto_exposure = (owned->create_flags & kFfxUpscaleFlagAutoExposure) != 0;
     eval.enable_sharpening = d->enable_sharpening != 0;
+    eval.infinite_depth = (owned->create_flags & kFfxUpscaleFlagDepthInfinite) != 0;
+    eval.view_space_to_meters = d->view_space_to_meters;
     // Capture this rendered frame's exact grcViewport matrices from the render thread's TLS->current_viewport
     // (bound by CRenderPhasePostFX_Draw 0x1404adbcb across PostFX_Draw -> gfxFsrUpscaler_Dispatch -> ffxDispatch).
     if (auto reader = hooks.read_current_viewport_camera ? hooks.read_current_viewport_camera
@@ -725,9 +728,11 @@ uint64_t dlss_seam_query_rt_pool_target_frames(uint32_t output_w, uint32_t outpu
     uint32_t opt_rw = output_w;
     uint32_t opt_rh = output_h;
     float opt_sharp = 0.0f;
-    uint64_t min_for_render = kStockSeriesXRtPoolFrames;
-    if (query_optimal_render(hooks, output_w, output_h, opt_rw, opt_rh, opt_sharp))
-        min_for_render = dlss_rt_pool_frames_for_render(opt_rw, opt_rh);
+    // The title reads this capacity at boot. Hooks can bind before there is a
+    // device to query, so budget for Native rather than assuming a low render size.
+    const bool known = query_optimal_render(hooks, output_w, output_h, opt_rw, opt_rh, opt_sharp) && opt_rw && opt_rh;
+    const uint64_t min_for_render = known ? dlss_rt_pool_frames_for_render(opt_rw, opt_rh)
+                                          : dlss_rt_pool_frames_for_render(output_w, output_h);
     uint64_t target = kDefaultVirtualRtPoolFrames;
     if (const uint64_t mb = g_rt_pool_mb.load(std::memory_order_relaxed); mb != 0)
         target = mb * 16ull; // 1 MiB = 16 x 64 KiB physical pages

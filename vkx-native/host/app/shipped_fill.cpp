@@ -22,6 +22,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <queue>
 #include <thread>
 
 namespace host::app {
@@ -536,17 +537,74 @@ ShippedFillWaves schedule_shipped_stages_waves(const ShippedList& L, const std::
             return size_t(k.spirv_id ^ (uint64_t(k.kind) * 0x9e3779b97f4a7c15ull));
         }
     };
-    std::unordered_set<GroupKey, GroupKeyHash> seen_leaders;
-    seen_leaders.reserve(items.size());
+    std::unordered_map<GroupKey, size_t, GroupKeyHash> leaders;
+    leaders.reserve(items.size());
     ShippedFillWaves waves;
     waves.wave1.reserve(items.size());
     for (const Entry& e : items) {
-        if (e.spirv_id == 0 || seen_leaders.insert({e.kind, e.spirv_id}).second)
-            waves.wave1.push_back(e.stage);
-        else
-            waves.wave2.push_back(e.stage);
+        if (e.spirv_id) {
+            auto [it, first] = leaders.emplace(GroupKey{e.kind, e.spirv_id}, waves.wave1.size());
+            if (!first) {
+                waves.followers[it->second].push_back(waves.wave2.size());
+                waves.wave2.push_back(e.stage);
+                continue;
+            }
+        }
+        waves.wave1.push_back(e.stage);
     }
     return waves;
+}
+
+static void run_fill_workers(unsigned threads, size_t count, const auto& work) {
+    if (!count)
+        return;
+    const size_t n = std::min<size_t>(std::max(1u, threads), count);
+    std::vector<std::thread> pool;
+    pool.reserve(n - 1);
+    for (size_t t = 1; t < n; ++t)
+        pool.emplace_back(work);
+    work();
+    for (auto& t : pool)
+        t.join();
+}
+
+void run_shipped_waves(const ShippedFillWaves& waves, unsigned threads, const std::function<void(uint32_t)>& build) {
+    // One slow compile needn't stall unrelated groups. Dispatch every leader first, then take the
+    // highest-weight ready follower. Even a failed leader releases its group: each stage still probes
+    // the store and builds its own missing variants under the usual driver admission rules.
+    std::atomic<size_t> next{0};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::priority_queue<size_t, std::vector<size_t>, std::greater<>> ready;
+    size_t pending = waves.followers.size();
+    run_fill_workers(threads, waves.wave1.size() + waves.wave2.size(), [&] {
+        for (size_t k; (k = next.fetch_add(1)) < waves.wave1.size();) {
+            build(waves.wave1[k]);
+            if (waves.wave2.empty())
+                continue;
+            if (const auto it = waves.followers.find(k); it != waves.followers.end()) {
+                {
+                    std::lock_guard lock(mu);
+                    for (size_t f : it->second)
+                        ready.push(f);
+                    --pending;
+                }
+                cv.notify_all();
+            }
+        }
+        if (waves.wave2.empty())
+            return;
+        for (;;) {
+            std::unique_lock lock(mu);
+            cv.wait(lock, [&] { return !ready.empty() || !pending; });
+            if (ready.empty())
+                return;
+            const size_t f = ready.top();
+            ready.pop();
+            lock.unlock();
+            build(waves.wave2[f]);
+        }
+    });
 }
 
 const char* fill_status_name(FillStatus s) {
@@ -964,36 +1022,23 @@ FillResult fill_shipped(void* dev, const std::filesystem::path& rpf, const Shipp
                 o.progress(finished.load(), which.size(),
                            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     });
-    auto run_batch = [&](const std::vector<uint32_t>& batch) {
-        if (batch.empty())
-            return;
-        std::atomic<size_t> next{0};
-        auto work = [&] {
-            for (size_t k; (k = next.fetch_add(1)) < batch.size();)
-                build_one(batch[k]);
-        };
-        const unsigned nthreads = std::min<unsigned>(std::max(1u, o.threads), unsigned(batch.size()));
-        std::vector<std::thread> pool;
-        pool.reserve(nthreads > 1 ? nthreads - 1 : 0);
-        for (unsigned t = 1; t < nthreads; ++t)
-            pool.emplace_back(work);
-        work();
-        for (std::thread& t : pool)
-            t.join();
-    };
     if (direct_fs_prebuild) {
-        // Unified dispatch queue across compute, vertex, mesh, and pixel stages (no Phase-1->Phase-2 barrier):
-        // Wave 1 compiles one leader per (kind, spirv_id) in override-size LPT order, then Wave 2 followers hit warm
-        // store entries without parking workers on ContentBuild::cv.
+        // Offline GPL stages don't need a partner. Only stages sharing a SPIR-V payload wait on their leader.
         const auto hint_fn =
             o.override_hint ? o.override_hint : std::function<gfx::OverrideScheduleHint(uint64_t)>([](uint64_t h) {
                 return gfx::runtime_config().vk.diag.override_schedule_hint(h);
             });
         const ShippedFillWaves waves = schedule_shipped_stages_waves(L, which, o.captured, hint_fn, prebuild_qsm);
-        run_batch(waves.wave1);
-        run_batch(waves.wave2);
+        run_shipped_waves(waves, o.threads, build_one);
     } else {
         // Non-direct fallback (live/test device or non-GPL): compute, vertex and mesh first, then pixel programs.
+        auto run_batch = [&](const std::vector<uint32_t>& batch) {
+            std::atomic<size_t> next{0};
+            run_fill_workers(o.threads, batch.size(), [&] {
+                for (size_t k; (k = next.fetch_add(1)) < batch.size();)
+                    build_one(batch[k]);
+            });
+        };
         const ShippedFillSchedule sched = schedule_shipped_stages_lpt(L, which);
         run_batch(sched.pre_and_compute);
         run_batch(sched.pixel);

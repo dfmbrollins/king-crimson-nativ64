@@ -8,7 +8,7 @@ class VkDeviceContext;
 
 namespace vkx {
 // The level (VKX_HUD_*) and corner (VKX_HUD_TOP_LEFT..) the HUD starts at, and whether the compile notice shows.
-void hud_configure(uint32_t level, uint32_t corner, bool compile_notice);
+void hud_configure(uint32_t level, uint32_t corner, bool compile_notice, uint32_t transparency = 10);
 // F9 on vkx's window: off, the frame rate, frame timing, everything, off.
 void hud_next_level();
 // King Crimson: F9 shows / hides the performance overlay; F10's settings menu takes the window's input while open

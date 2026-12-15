@@ -101,6 +101,7 @@ check_tools() {
     command -v cmake >/dev/null || need cmake cmake cmake cmake
     command -v glslang >/dev/null || command -v glslangValidator >/dev/null || need "glslang (glslangValidator)" glslang glslang glslang-tools
     command -v clang >/dev/null || need "clang (the vkx renderer)" clang clang clang
+    command -v spirv-val >/dev/null || need "spirv-val (frame generation)" spirv-tools spirv-tools spirv-tools
     command -v glslc >/dev/null || need "glslc (vkx's GLSL)" shaderc glslc glslc
     if command -v pkg-config >/dev/null; then
         pkg-config --exists sdl3 || need "SDL3 (vkx's window)" sdl3 sdl3-devel libsdl3-dev
@@ -384,7 +385,10 @@ dxc() {
 # can point inside a checkout (LARP_FSR_SDK normally ends in Kits/FidelityFX).
 sdk_files() {
     local dest=$1 local_src=$2 url=$3 tag=$4 rev=$5; shift 5
-    [[ -f $dest/.revision && $(<"$dest/.revision") == "$rev" ]] && return
+    if [[ -f $dest/.revision && $(<"$dest/.revision") == "$rev" ]]; then
+        if [[ $dest == "$BUILD/dlss" && -d $dest/lib/Linux_x86_64/rel ]] ||
+           [[ $dest == "$BUILD/fsr" && -d $dest/Kits/FidelityFX/framegeneration/fsr3/internal ]]; then return 0; fi
+    fi
     local work repo
     work=$(mktemp -d "$BUILD/sdk.XXXXXX")
     if [[ -n $local_src ]]; then
@@ -408,7 +412,7 @@ upscaler_sdks() {
     sdk_files "$BUILD/dlss" "${LARP_DLSS_SDK:-}" https://github.com/NVIDIA/DLSS.git \
         v310.9.16 "$DLSS_REV" include lib/Linux_x86_64/libnvsdk_ngx.a lib/Linux_x86_64/rel LICENSE.txt
     sdk_files "$BUILD/fsr" "${LARP_FSR_SDK:-}" https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git \
-        v2.4.0 "$FSR_REV" Kits/FidelityFX/{api,backend/vk,upscalers,docs/license.md} 3rdpartynotice.md
+        v2.4.0 "$FSR_REV" Kits/FidelityFX/{api,backend/vk,upscalers,framegeneration/fsr3/include,framegeneration/fsr3/internal,docs/license.md} 3rdpartynotice.md
     export LARP_DLSS_SDK="$BUILD/dlss" LARP_FSR_SDK="$BUILD/fsr/Kits/FidelityFX"
     export DXC="$DXC_PROGRAM"
     "$DXC" --version >/dev/null || die "the FSR shader compiler failed to start"
@@ -451,27 +455,13 @@ fsr4() {
 
 vkx() {
     local bld="$BUILD/vkx-native"
-    say "vkx: libvkx.a (clang, NGX from the DLSS SDK)"
+    say "vkx: libvkx.a (clang, NGX and GPUOpen frame generation)"
+    local revision
+    revision=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || tr -d '[:space:]' <"$ROOT/VERSION")
     cmake -S "$ROOT/vkx-native" -B "$bld" -G Ninja \
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release \
-        -DVKX_DLSS_SDK_DIR="$BUILD/dlss"
+        -DVKX_SOURCE_REVISION="$revision" -DVKX_DLSS_SDK_DIR="$BUILD/dlss" -DVKX_AMD_FG_SDK="$LARP_FSR_SDK" -DVKX_FG_DXC="$DXC_PROGRAM"
     cmake --build "$bld" --target vkx --parallel "$JOBS"
-}
-
-# The custom shader pack (the donated renderer's built shaders). Without it vkx translates every
-# program itself; with it the glass and the rest draw as played. A build-time path, never game files.
-vkx_shaders() {
-    local src=${NATIV64_VKX_SHADERS:-} dest="$STAGE/lib/vkx-shaders" n
-    if [[ -z $src ]]; then
-        say "No custom shader pack (NATIV64_VKX_SHADERS): vkx translates every program itself."
-        return
-    fi
-    n=$(find -L "$src" -maxdepth 1 -name '*.spv' | wc -l)
-    ((n > 0)) || die "NATIV64_VKX_SHADERS=$src has no .spv files"
-    mkdir -p "$dest"
-    find -L "$src" -maxdepth 1 -type f \( -name '*.spv' -o -name '*.desc' -o -name '*.meta' \) \
-        -exec cp -t "$dest/" -- {} +
-    say "custom shaders: $n programs staged in lib/vkx-shaders"
 }
 
 # 7. nativ64-run
@@ -520,7 +510,7 @@ larp() {
     for tree in larp larp-diag; do
         [[ $tree == larp-diag && $WITH_DIAG == 0 ]] && continue
         features=larp,vkx,owner-durables
-        [[ $tree == larp-diag ]] && features=larp-diagnostics
+        [[ $tree == larp-diag ]] && features=larp-diagnostics,owner-durables
         say "nativ64-run ($features): cargo build -j $JOBS"
         (cd "$ROOT/nativ64" && cargo --config "$config" build --locked --release -j "$JOBS" \
             -p nativ64-loader --bin nativ64-run --features "$features" --target-dir "$TARGET/$tree")
@@ -555,9 +545,30 @@ stage_rest() {
     find "$n/launcher.new" -name __pycache__ -type d -prune -exec rm -rf {} +
     rm -rf "$n/launcher"
     mv "$n/launcher.new" "$n/launcher"
+    # Release builds supply the canonical HTTPS project for user-initiated support and update links.
+    if [[ -n ${NATIV64_RELEASE_PROJECT:-} ]]; then
+        [[ $NATIV64_RELEASE_PROJECT =~ ^https://[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$ ]] || die "invalid release project URL"
+        printf '%s\n' "$NATIV64_RELEASE_PROJECT" >"$n/launcher/nativ64_launcher/release-site.txt"
+    fi
+    # Optional pre-staged provider installation. Keep every provider beside the
+    # actual runner so --check, Play and AppImage discovery use the same path.
+    # Do not keep providers from a previous build when making a source-only installation.
+    rm -rf -- "${n:?}/target/larp/release/lib/"{xess,xefg,d4r,radeon-fg,anr-fg}
+    if [[ -n ${NATIV64_PROVIDER_STAGE:-} ]]; then
+        local provider folder
+        for provider in xess xefg d4r radeon-fg anr-fg; do
+            folder="$NATIV64_PROVIDER_STAGE/$provider"
+            [[ -f $folder/SHA256SUMS && ! -L $folder ]] || die "missing $provider manifest"
+            [[ -z $(find "$folder" ! -type f ! -type d -print -quit) ]] || die "invalid $provider files"
+            (cd "$folder" && sha256sum --quiet -c SHA256SUMS) || die "$provider checksum failure"
+            mkdir -p "$n/target/larp/release/lib"
+            cp -a "$folder" "$n/target/larp/release/lib/"
+        done
+        [[ -d ${NATIV64_PROVIDER_NOTICES:-} ]] || die "provider license folder missing"
+        cp -a "$NATIV64_PROVIDER_NOTICES/." "$STAGE/licenses/"
+    fi
     install -m 755 "$ROOT/packaging/run.sh" "$STAGE/run.sh"
-    # The overlay supplies it; a pre-add-ons checkout staged for comparison has none.
-    cp "$ROOT/owned-addons.txt" "$STAGE/owned-addons.txt" 2>/dev/null || true
+    rm -f "${STAGE:?}/owned-addons.txt"
     install -m 755 "$ROOT/scripts/run-title.sh" "$STAGE/scripts/run-title.sh"
     cp "$ROOT/packaging/README.md" "$STAGE/README.md"
     cp "$ROOT/README.md" "$STAGE/GUIDE.md"
@@ -604,7 +615,6 @@ main() {
     fsr4
     vkx
     larp
-    vkx_shaders
     stage_rest
     say "staged in build/stage; start it with ./run.sh (./run.sh --self-check checks it without game files)"
 }

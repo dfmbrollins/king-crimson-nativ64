@@ -106,6 +106,15 @@ fn the_title_binds_its_graphics_and_xmem_imports_to_vkx() {
         u64::from_le_bytes(at.try_into().unwrap()),
         3440 | (1440 << 32)
     );
+    // The budget assert and both UI pool sizes are placed as one rule. At 3440x1440 each size is 106 MiB.
+    let budget = placed.iter().find(|p| p.name == "graphics.native-display-buffer-budget").unwrap();
+    assert_eq!(budget.writes, 3);
+    assert_eq!(image.bytes_at(budget.sites[0], 3).unwrap(), &[0x90; 3]);
+    assert_eq!(budget.sites[1] - 1, budget.match_rva - 0x1cf);
+    assert_eq!(budget.sites[2], budget.sites[1] + 5);
+    for &site in &budget.sites[1..] {
+        assert_eq!(image.bytes_at(site, 4).unwrap(), &(106u32 << 20).to_le_bytes());
+    }
     // The slot 2 heap takes the demand-backed size (3840 MiB; Switches::all has demand_slot2 on).
     let heap = placed
         .iter()
@@ -176,6 +185,8 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
         for (k, _) in std::env::vars() {
             if k.starts_with("LARP_")
                 || k.starts_with("NATIV64_VKX_")
+                || k.starts_with("NATIV64_DS_")
+                || k == "NATIV64_PAD"
                 || k == "NATIV64_GPU"
                 || k == "NATIV64_WINDOW"
             {
@@ -198,7 +209,36 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
     };
     let run = |backend: &str| run_with(backend, &[]);
     let (vkx, vkx_err) = run("vkx");
-    let (larp, _) = run("larp");
+    assert!(!vkx_err.contains("vkx effects:"));
+    let (opts, log) = run_with("vkx", &[
+        ("NATIV64_VKX_VIGNETTE", "off"), ("NATIV64_VKX_DEPTH_OF_FIELD", "off"),
+        ("NATIV64_VKX_HEAT_HAZE", "off"), ("NATIV64_VKX_REFLEX", "off"),
+        ("NATIV64_VKX_DLSS_FG", "2x"), ("NATIV64_VKX_FG_PACING", "on"),
+        ("NATIV64_VKX_PROFILE_LAZY", "on"), ("NATIV64_VKX_RT_POOL_LOOKBACK", "2"),
+        ("NATIV64_VKX_INDIRECT_GUARD", "on"), ("NATIV64_VKX_DESCRIPTOR_GUARD", "on"),
+        ("NATIV64_VKX_HEAP_WATCH", "on"), ("NATIV64_VKX_NO_UPDATE_COMPACTION", "on"),
+        ("NATIV64_VKX_NO_BATCH_SHADER", "1234567890abcdef"),
+    ]);
+    assert!(log.contains("vkx effects: disabled vignette=true depth_of_field=true heat_haze=true"), "{log}");
+    assert!(opts.contains("reflex off software FG pacing true"));
+    assert!(opts.contains("profiling lazy=true counters_requested=false"));
+    assert!(opts.contains("indirect_guard=true descriptor_guard=true heap_watch=true no_update_compaction=true"));
+    assert!(opts.contains("no_batch_shader=1234567890abcdef"));
+    assert!(opts.contains("render target overlap lookback 2 phases"));
+    assert!(opts.contains("vkx refusal:  none"));
+    let (larp, larp_err) = run("larp");
+    for (backend, stock) in [("larp", &larp_err), ("vkx", &vkx_err)] {
+        assert!(!stock.contains("hook set pad-effects:"), "{stock}");
+        for (style, expected) in [("keys", "keyboard key caps"), ("playstation", "PlayStation symbols")] {
+            let (_, log) = run_with(backend, &[("LARP_PROMPTS", style), ("NATIV64_DS_TRIGGERS", "1"),
+                                              ("NATIV64_DS_LIGHTBAR", "title")]);
+            assert!(log.lines().any(|l| l.contains("hook set prompts:") && l.contains(expected)), "{log}");
+            assert!(log.contains("hook set pad-effects: DualSense triggers and light bar"), "{log}");
+        }
+        let (_, log) = run_with(backend, &[("NATIV64_DS_LIGHTBAR", "title")]);
+        assert!(log.contains("hook set pad-effects: DualSense light bar"), "{log}");
+        assert!(!log.contains("adaptive triggers on"), "{log}");
+    }
     let unresolved = |text: &str| -> Vec<String> {
         text.lines()
             .filter(|l| l.trim_start().starts_with("unresolved: "))
@@ -238,7 +278,7 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
         "vkx setting:  rules: display off ultrawide 0 preset medium checking 0 reflex 1 viewport 0 dlss_sr 0 rr_capture 0 hudless 0 pretransp 0\n",
         "vkx setting:  frame rate the game's (timing rules off), fov the game's scale 100%\n",
         "vkx setting:  game settings: the preset's\n",
-        "vkx setting:  overlay off at top-left (F9 steps it: off, fps, frame, full), building-shaders line on\n",
+        "vkx setting:  overlay off at top-left (F9 steps it: off, fps, frame, full), building-shaders line on, background transparency 10%\n",
     ] {
         assert!(vkx.contains(line), "{line}{vkx}");
     }
@@ -268,6 +308,7 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
             ("NATIV64_VKX_LOD_SCALE", "150"),
             ("NATIV64_VKX_HUD", "frame"),
             ("NATIV64_VKX_HUD_CORNER", "top-right"),
+            ("NATIV64_VKX_HUD_TRANSPARENCY", "75"),
         ],
     );
     eprintln!("{set}");
@@ -280,7 +321,7 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
         "vkx setting:  rules: display 3440x1440 ultrawide 1 preset ultra checking 0 reflex 1 viewport 1 dlss_sr 1 rr_capture 0 hudless 1 pretransp 0\n",
         "vkx setting:  frame rate 60 fps (timing rules on), fov the game's scale 115%\n",
         "vkx setting:  game settings: motion_blur off, lod_scale 150\n",
-        "vkx setting:  overlay frame at top-right (F9 steps it: off, fps, frame, full), building-shaders line on\n",
+        "vkx setting:  overlay frame at top-right (F9 steps it: off, fps, frame, full), building-shaders line on, background transparency 75%\n",
         "vkx note:     LARP_HUD_PLACEMENT=screen edges: no counterpart under vkx; the HUD stays centred\n",
     ] {
         assert!(set.contains(line), "{line}{set}");

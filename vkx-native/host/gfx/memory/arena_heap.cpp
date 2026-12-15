@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <compare>
 #include <cstring>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -24,6 +25,19 @@ namespace {
 
 inline uint64_t align_up(uint64_t v, uint64_t a) noexcept {
     return (v + a - 1) & ~(a - 1);
+}
+
+// Step-down slabs share the class with full-size slabs. Compare fill fractions, not bytes, so
+// e.g. a 3/4 MiB slab wins over an 8/32 MiB one. Pooled slabs are at most 64 MiB.
+std::strong_ordering slab_priority(const ArenaHeap::Block& a, const ArenaHeap::Block& b) noexcept {
+    if (a.is_sysmem != b.is_sysmem)
+        return b.is_sysmem <=> a.is_sysmem;
+    const bool occupied_a = a.used || a.pending_free_count, occupied_b = b.used || b.pending_free_count;
+    if (occupied_a != occupied_b)
+        return occupied_a <=> occupied_b;
+    if (auto density = (a.used * b.capacity) <=> (b.used * a.capacity); density != 0)
+        return density;
+    return b.capacity <=> a.capacity;
 }
 
 inline void update_peak(std::atomic<uint64_t>& peak, uint64_t val) noexcept {
@@ -470,8 +484,7 @@ void ArenaHeap::return_span_locked(Block* b, uint64_t offset, uint64_t bytes) {
 
 std::shared_ptr<ArenaHeap::Block> ArenaHeap::create_block_unlocked(uint8_t sc, uint64_t capacity, bool dedicated,
                                                                    AllocPolicy policy, VkResult* out_primary_result,
-                                                                   VkResult sysmem_reason_result,
-                                                                   bool allow_oom_drain) {
+                                                                   VkResult sysmem_reason_result) {
     if (out_primary_result)
         *out_primary_result = VK_SUCCESS;
     if (!cfg_.device || !cfg_.card || cfg_.mem_type == UINT32_MAX || !capacity)
@@ -487,7 +500,7 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::create_block_unlocked(uint8_t sc, u
 
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(cfg_.device, buf, &req);
-    const bool sysmem_only = (policy == AllocPolicy::SysmemOnly);
+    const bool sysmem_only = cfg_.host_only || policy == AllocPolicy::SysmemOnly;
     const uint32_t initial_mem_type = sysmem_only ? cfg_.fallback_mem_type : cfg_.mem_type;
     if (initial_mem_type == UINT32_MAX || !(req.memoryTypeBits & (1u << initial_mem_type))) {
         vkDestroyBuffer(cfg_.device, buf, nullptr);
@@ -504,17 +517,21 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::create_block_unlocked(uint8_t sc, u
     VkDeviceMemory mem = VK_NULL_HANDLE;
     bool block_coherent = sysmem_only ? cfg_.fallback_host_coherent : cfg_.host_coherent;
     bool block_sysmem = sysmem_only;
-    VkResult alloc_r = cfg_.card->allocate(sysmem_only ? MemClass::SysMem : MemClass::Pages, ai, &mem);
+    // A pressure snapshot alone doesn't account for image refills racing us or driver padding in req.size.
+    VkResult alloc_r = !sysmem_only && policy == AllocPolicy::OptionalVram
+                           ? cfg_.card->allocate_optional(MemClass::Pages, ai, &mem)
+                           : cfg_.card->allocate(sysmem_only ? MemClass::SysMem : MemClass::Pages, ai, &mem);
     if (sysmem_only) {
         if (alloc_r == VK_SUCCESS) {
-            DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=arena_heap_rebar_oom vk_result=%d", capacity,
-                 int(sysmem_reason_result));
+            if (!cfg_.host_only)
+                DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=arena_heap_rebar_oom vk_result=%d", capacity,
+                     int(sysmem_reason_result));
         } else {
             vkDestroyBuffer(cfg_.device, buf, nullptr);
             return nullptr;
         }
     } else if (alloc_r != VK_SUCCESS) {
-        if (allow_oom_drain && policy != AllocPolicy::VramOnlyNoDrain) {
+        if (policy == AllocPolicy::PooledVram || policy == AllocPolicy::VramThenSysmem) {
             // Reclaim any warm empty slabs synchronously before retrying device-local ReBAR on OOM.
             std::vector<std::shared_ptr<Block>> oom_dropped;
             {
@@ -615,9 +632,30 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::allocate_block_unlocked(uint8_t sc,
     ++active_offlock_allocs_;
     mu_.unlock();
     std::shared_ptr<Block> blk;
+    const uint64_t minimum = capacity;
     try {
-        blk = create_block_unlocked(sc, capacity, dedicated, policy, out_primary_result, sysmem_reason_result,
-                                    /*allow_oom_drain=*/true);
+        if (policy == AllocPolicy::PooledVram) {
+            capacity = std::max(slab_bytes_for(sc), minimum);
+            if (capacity > minimum && cfg_.card->pressure_level_hint() >= 2) {
+                // Leave CardMemory's trigger margin intact where possible. Unlike an optional pre-grow,
+                // this placement must still try its minimum pooled allocation even with no room to spare.
+                const auto ps = cfg_.card->pressure_state();
+                if (ps.valid) {
+                    const uint64_t margin = std::min<uint64_t>(256ull << 20, ps.budget / 8);
+                    const uint64_t room = ps.under_pressure || ps.available_bytes <= margin
+                                              ? 0
+                                              : ps.available_bytes - margin;
+                    const uint64_t preferred = std::min(room & ~(kPageBytes - 1), capacity);
+                    // Other allocators can spend the same headroom between sampling and vkAllocateMemory.
+                    // Reserve the larger size atomically; on denial only the minimum may drain and retry.
+                    if (preferred > minimum)
+                        blk = create_block_unlocked(sc, preferred, false, AllocPolicy::OptionalVram);
+                    capacity = minimum;
+                }
+            }
+        }
+        if (!blk)
+            blk = create_block_unlocked(sc, capacity, dedicated, policy, out_primary_result, sysmem_reason_result);
     } catch (...) {
         mu_.lock();
         if (--active_offlock_allocs_ == 0)
@@ -628,6 +666,8 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::allocate_block_unlocked(uint8_t sc,
     if (!blk) {
         if (--active_offlock_allocs_ == 0)
             alloc_cv_.notify_all();
+        if (initialized_ && policy == AllocPolicy::PooledVram && minimum < capacity)
+            return allocate_block_unlocked(sc, minimum, false, AllocPolicy::VramOnlyNoDrain, out_primary_result);
         return nullptr;
     }
     if (!initialized_) {
@@ -646,7 +686,7 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::allocate_block_unlocked(uint8_t sc,
 }
 
 void ArenaHeap::maybe_request_pregrow_locked(uint8_t sc) {
-    if (sc >= kSizeClasses || !initialized_ || pregrow_stop_.load(std::memory_order_acquire))
+    if (cfg_.host_only || sc >= kSizeClasses || !initialized_ || pregrow_stop_.load(std::memory_order_acquire))
         return;
     if (!cfg_.card || cfg_.card->under_pressure_hint() || cfg_.card->pressure_level_hint() != 0)
         return;
@@ -772,8 +812,7 @@ void ArenaHeap::pregrow_worker_loop() {
                     const bool ok_headroom = !ps.valid || (!ps.under_pressure && !ps.near_pressure);
                     if (ok_headroom && !pregrow_stop_.load(std::memory_order_acquire) &&
                         empty_gen_.load(std::memory_order_acquire) == gen) {
-                        blk = create_block_unlocked(sc, cap, /*dedicated=*/false, AllocPolicy::VramOnlyNoDrain, nullptr,
-                                                    VK_ERROR_OUT_OF_DEVICE_MEMORY, /*allow_oom_drain=*/false);
+                        blk = create_block_unlocked(sc, cap, /*dedicated=*/false, AllocPolicy::OptionalVram);
                     }
                 }
                 bool kept = false;
@@ -959,37 +998,24 @@ bool ArenaHeap::alloc_span_locked(uint64_t bytes, std::shared_ptr<Block>& out_bl
     }
 
     const uint8_t sc = size_class_for(alloc_bytes);
-    auto& vec = class_blocks_[sc];
-
-    // Prefer device-local blocks over sysmem fallback blocks, then highest-occupancy fitting non-empty block.
     std::shared_ptr<Block> best_blk;
     uint64_t best_hole_size = UINT64_MAX;
     uint64_t best_off = 0;
-    uint64_t best_used = 0;
-    bool best_non_empty = false;
-    bool best_sysmem = true;
-
-    for (const auto& blk : vec) {
+    auto consider = [&](const std::shared_ptr<Block>& blk) {
         if (blk->largest_free < alloc_bytes)
-            continue;
+            return;
+        const auto rank = best_blk ? slab_priority(*blk, *best_blk) : std::strong_ordering::greater;
+        if (rank < 0)
+            return;
         auto sit = blk->by_size.lower_bound({alloc_bytes, 0});
-        if (sit == blk->by_size.end())
-            continue;
-        const bool non_empty = (blk->used > 0 || blk->pending_free_count > 0);
-        const bool better =
-            (!best_blk) || (!blk->is_sysmem && best_sysmem) ||
-            (blk->is_sysmem == best_sysmem &&
-             ((non_empty && !best_non_empty) || (non_empty == best_non_empty && blk->used > best_used) ||
-              (non_empty == best_non_empty && blk->used == best_used && sit->first < best_hole_size)));
-        if (better) {
-            best_blk = blk;
-            best_hole_size = sit->first;
-            best_off = sit->second;
-            best_used = blk->used;
-            best_non_empty = non_empty;
-            best_sysmem = blk->is_sysmem;
-        }
-    }
+        if (sit == blk->by_size.end() || (rank == 0 && sit->first >= best_hole_size))
+            return;
+        best_blk = blk;
+        best_hole_size = sit->first;
+        best_off = sit->second;
+    };
+    for (const auto& blk : class_blocks_[sc])
+        consider(blk);
 
     if (!best_blk && cfg_.card && cfg_.card->pressure_level_hint() >= 1) {
         // Under tight or critical VRAM pressure, reuse free holes in existing occupied device-local slabs of a
@@ -1000,42 +1026,22 @@ bool ArenaHeap::alloc_span_locked(uint64_t bytes, std::shared_ptr<Block>& out_bl
                                    : static_cast<uint8_t>(std::min<size_t>(kSizeClasses, static_cast<size_t>(sc) + 2));
         for (uint8_t sc2 = static_cast<uint8_t>(sc + 1); sc2 < max_sc && !best_blk; ++sc2) {
             for (const auto& blk : class_blocks_[sc2]) {
-                if (blk->is_sysmem || blk->largest_free < alloc_bytes)
-                    continue;
-                if (blk->used == 0 && blk->pending_free_count == 0)
-                    continue;
-                auto sit = blk->by_size.lower_bound({alloc_bytes, 0});
-                if (sit == blk->by_size.end())
-                    continue;
-                const bool better =
-                    (!best_blk) || (blk->used > best_used) || (blk->used == best_used && sit->first < best_hole_size);
-                if (better) {
-                    best_blk = blk;
-                    best_hole_size = sit->first;
-                    best_off = sit->second;
-                    best_used = blk->used;
-                    best_non_empty = true;
-                    best_sysmem = false;
-                }
+                if (!blk->is_sysmem && (blk->used || blk->pending_free_count))
+                    consider(blk);
             }
         }
     }
 
     if (!best_blk) {
-        const uint64_t slab_cap = std::max(slab_bytes_for(sc), alloc_bytes);
         VkResult rebar_r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        // Try a full device-local ReBAR slab first; on VRAM OOM step down to at most one smaller *pooled* VRAM slab
-        // (>= 4 MiB, added to class_blocks_[sc]) rather than spawning per-chunk 64 KiB dedicated VkDeviceMemory blocks
-        // that hammer vkAllocateMemory and exhaust maxMemoryAllocationCount. If VRAM is genuinely full, allocate a
-        // capped HOST_VISIBLE sysmem slab (<= 16 MiB unless the chunk is larger) into class_blocks_[sc] so a burst of
-        // small streaming chunks sub-allocates in O(1).
-        best_blk = allocate_block_unlocked(sc, slab_cap, /*dedicated=*/false, AllocPolicy::VramOnly, &rebar_r);
+        // Keep both the last ReBAR attempt and the sysmem fallback pooled: per-chunk VkDeviceMemory
+        // allocations for a burst of 64 KiB chunks can exhaust maxMemoryAllocationCount.
         constexpr uint64_t kMinVramFallbackSlabBytes = 4ull << 20;
-        const uint64_t step_vram_cap = std::max(alloc_bytes, kMinVramFallbackSlabBytes);
-        if (!best_blk && initialized_ && step_vram_cap < slab_cap)
-            best_blk =
-                allocate_block_unlocked(sc, step_vram_cap, /*dedicated=*/false, AllocPolicy::VramOnlyNoDrain, &rebar_r);
+        if (!cfg_.host_only)
+            best_blk = allocate_block_unlocked(sc, std::max(alloc_bytes, kMinVramFallbackSlabBytes), /*dedicated=*/false,
+                                               AllocPolicy::PooledVram, &rebar_r);
         if (!best_blk && initialized_) {
+            const uint64_t slab_cap = std::max(slab_bytes_for(sc), alloc_bytes);
             constexpr uint64_t kSysmemFallbackSlabBytes = 16ull << 20;
             const uint64_t sysmem_cap = std::min(slab_cap, std::max(alloc_bytes, kSysmemFallbackSlabBytes));
             best_blk =

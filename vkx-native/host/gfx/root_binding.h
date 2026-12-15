@@ -244,6 +244,10 @@ class RootBinder {
     // Marks the command buffer's push data overwritten (e.g. after a batched compute dispatch wrote inst_table_bda /
     // wg_map_bda into push bytes 16..31) so the next draw or unbatched dispatch re-pushes its ParameterBlock.
     void invalidate_pushed() noexcept { last_pushed_ = -1; }
+    // RTX 30/40 probe (diag.null_table_zero_span): push `addr` in place of a table-block address of 0 (0: off).
+    void set_null_table_fallback(uint64_t addr) noexcept { null_table_addr_ = addr; }
+    // A bit per table block (0..4) replaced since the last call.
+    uint32_t take_null_table_hits() noexcept { return std::exchange(null_table_hits_, 0u); }
     // Read-only pointer to the current contiguous 152-byte push block for `compute` (valid after prepare_push).
     const void* push_block_data(bool compute) const noexcept { return &point_[compute].push; }
     // The bound CBV/SRV/UAV heap: after a block is prepared, every table handle lies inside it.
@@ -438,6 +442,8 @@ class RootBinder {
     HeapBinding res_, smp_;
     uint64_t res_base_ = 0, smp_base_ = 0;
     int last_pushed_ = -1; // the bind point whose block push data holds
+    uint64_t null_table_addr_ = 0; // set_null_table_fallback
+    uint32_t null_table_hits_ = 0;
     uint64_t const_gen_[2] = {1, 1};
     static constexpr uint32_t kPlanCacheCap = 8;
     Plan plan_cache_[kPlanCacheCap]{};

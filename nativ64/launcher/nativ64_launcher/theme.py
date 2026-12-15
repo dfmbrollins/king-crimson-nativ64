@@ -534,6 +534,12 @@ def icon(kind: str, color: str, size: int = 36) -> QtGui.QIcon:
         p.drawEllipse(box)
         p.drawLine(mid, QtCore.QPointF(mid.x(), box.top() + m))
         p.drawLine(mid, QtCore.QPointF(mid.x() + m * 1.1, mid.y() + m * 0.6))
+    elif kind == "package":
+        p.drawRoundedRect(box, m / 2, m / 2)
+        p.drawLine(QtCore.QPointF(box.left(), box.top() + m * 1.2),
+                   QtCore.QPointF(box.right(), box.top() + m * 1.2))
+        p.drawLine(QtCore.QPointF(mid.x() - m * 0.6, mid.y() + m * 0.5),
+                   QtCore.QPointF(mid.x() + m * 0.6, mid.y() + m * 0.5))
     elif kind == "save":
         p.drawRoundedRect(box, m / 2, m / 2)
         p.drawRect(QtCore.QRectF(box.left() + m, box.top(), box.width() - 2 * m, box.height() * 0.32))

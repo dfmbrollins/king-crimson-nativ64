@@ -39,7 +39,7 @@ pub struct File {
     fd: AtomicI32,
     eof: AtomicBool,
     err: AtomicBool,
-    /// Pushed-back byte (`ungetc`), or -1.
+    /// Pushed-back byte, or a UTF-16 unit tagged with bit 16. Empty is -1.
     unget: AtomicI32,
 }
 
@@ -50,6 +50,13 @@ impl File {
             eof: AtomicBool::new(false),
             err: AtomicBool::new(false),
             unget: AtomicI32::new(-1),
+        }
+    }
+    fn pushed_bytes(&self) -> i64 {
+        match self.unget.load(Ordering::Relaxed) {
+            -1 => 0,
+            0..=255 => 1,
+            _ => 2,
         }
     }
     fn fd(&self) -> i32 {
@@ -263,6 +270,25 @@ unsafe fn sscanf_impl<T: Unit>(
     scanf::scan(&inp, &f, T::WIDE, opts, &mut va)
 }
 
+unsafe fn shared_open(path: &str, mode: &[u8], share: i32) -> *mut File {
+    if !matches!(share, 0x10 | 0x20 | 0x30 | 0x40 | 0x80) || path.is_empty() {
+        set_errno(EINVAL); return std::ptr::null_mut();
+    }
+    let write = mode.first() != Some(&b'r') || mode.contains(&b'+');
+    let saved = crate::paths::map_write_path(path);
+    let file = if write {
+        let Some(dest) = saved else { set_errno(libc::EACCES); return std::ptr::null_mut(); };
+        dest
+    } else {
+        saved.filter(|p| p.exists()).unwrap_or_else(|| crate::paths::map_read_path(path))
+    };
+    if !crate::paths::is_under_any(&file, &[crate::paths::write_dir()])
+        && (write || !crate::paths::is_under_any(&file, &crate::paths::package_dirs())) {
+        set_errno(libc::EACCES); return std::ptr::null_mut();
+    }
+    open_file(file.as_os_str().as_encoded_bytes(), mode)
+}
+
 unsafe fn open_file(path: &[u8], mode: &[u8]) -> *mut File {
     let plus = mode.contains(&b'+');
     let flags = match mode.first() {
@@ -303,8 +329,8 @@ unsafe fn seek(f: *mut File, off: i64, origin: i32) -> i32 {
     }
     let f = &*f;
     let mut off = off;
-    if origin == 1 && f.unget.load(Ordering::Relaxed) >= 0 {
-        off -= 1;
+    if origin == 1 {
+        off = off.saturating_sub(f.pushed_bytes());
     }
     f.unget.store(-1, Ordering::Relaxed);
     f.eof.store(false, Ordering::Relaxed);
@@ -327,7 +353,7 @@ unsafe fn tell(f: *mut File) -> i64 {
         set_errno(os_errno());
         return -1;
     }
-    p - i64::from(f.unget.load(Ordering::Relaxed) >= 0)
+    p - f.pushed_bytes()
 }
 
 unsafe fn read_bytes(f: &File, buf: &mut [u8]) -> usize {
@@ -337,6 +363,15 @@ unsafe fn read_bytes(f: &File, buf: &mut [u8]) -> usize {
         if u >= 0 {
             buf[0] = u as u8;
             at = 1;
+            if u > 255 {
+                let high = (u >> 8) as u8;
+                if buf.len() == 1 {
+                    f.unget.store(i32::from(high), Ordering::Relaxed);
+                } else {
+                    buf[1] = high;
+                    at = 2;
+                }
+            }
         }
     }
     match read_full(f.fd(), &mut buf[at..]) {
@@ -413,6 +448,20 @@ win32! {
             _ => std::ptr::null_mut(),
         }
     }
+    // Use the guest write overlay instead of allowing an SDK's paths to
+    // resolve against the Linux working directory. Share flags match CreateFileW.
+    Native fn _fsopen(path: *const u8, mode: *const u8, share: i32) -> *mut File {
+        if path.is_null() || mode.is_null() { invalid(); return std::ptr::null_mut(); }
+        let p = std::ffi::CStr::from_ptr(path.cast()).to_string_lossy();
+        let m = std::ffi::CStr::from_ptr(mode.cast()).to_bytes();
+        shared_open(&p, m, share)
+    }
+    Native fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> *mut File {
+        let (Some(p),Some(m)) = (crate::handles::name_w(path),crate::handles::name_w(mode)) else {
+            invalid(); return std::ptr::null_mut();
+        };
+        shared_open(&p, m.as_bytes(), share)
+    }
     Native fn fopen(path: *const u8, mode: *const u8) -> *mut File {
         if path.is_null() || mode.is_null() {
             invalid();
@@ -460,6 +509,36 @@ win32! {
             return invalid();
         }
         0
+    }
+    Native fn feof(f: *mut File) -> i32 {
+        if f.is_null() { invalid(); return 0; }
+        i32::from((*f).eof.load(Ordering::Relaxed))
+    }
+    Native fn fputs(s: *const u8, f: *mut File) -> i32 {
+        if s.is_null() || f.is_null() { return invalid(); }
+        let len = libc::strlen(s.cast());
+        if fwrite(s, 1, len, f) == len { 0 } else { EOF }
+    }
+    // UCRT binary wide streams use UTF-16LE units, including unpaired surrogates.
+    Native fn fgetwc(f: *mut File) -> u16 {
+        if f.is_null() { invalid(); return u16::MAX; }
+        let mut unit = [0; 2];
+        if read_bytes(&*f, &mut unit) == 2 { u16::from_le_bytes(unit) } else { u16::MAX }
+    }
+    Native fn fputwc(c: u16, f: *mut File) -> u16 {
+        if f.is_null() { invalid(); return u16::MAX; }
+        if write_all((*f).fd(), &c.to_le_bytes()) { return c; }
+        (*f).err.store(true, Ordering::Relaxed);
+        u16::MAX
+    }
+    Native fn ungetwc(c: u16, f: *mut File) -> u16 {
+        if f.is_null() { invalid(); return u16::MAX; }
+        let f = &*f;
+        if c == u16::MAX || f.unget.compare_exchange(-1, 0x10000 | i32::from(c), Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return u16::MAX;
+        }
+        f.eof.store(false, Ordering::Relaxed);
+        c
     }
     Native fn fgetc(f: *mut File) -> i32 {
         if f.is_null() {
@@ -1119,6 +1198,38 @@ mod tests {
             assert_eq!(fclose(f), 0);
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn binary_wide_stream_pushback_and_offsets() {
+        unsafe {
+            let fd = libc::memfd_create(c"stdio-test".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0);
+            let f = Box::into_raw(Box::new(File::new(fd)));
+            assert_eq!(fputwc(0xd83e, f), 0xd83e);
+            assert_eq!(fputwc(0x0041, f), 0x0041);
+            assert_eq!(fputs(c"xy".as_ptr().cast(), f), 0);
+            assert_eq!(ftell(f), 6);
+            rewind(f);
+            assert_eq!(fgetwc(f), 0xd83e);
+            assert_eq!(ungetwc(0x1234, f), 0x1234);
+            assert_eq!(ungetwc(0x5678, f), u16::MAX);
+            assert_eq!(ftell(f), 0);
+            assert_eq!(fgetc(f), 0x34);
+            assert_eq!(ftell(f), 1);
+            assert_eq!(fgetc(f), 0x12);
+            assert_eq!(fgetwc(f), 0x0041);
+            assert_eq!(ungetwc(0x42, f), 0x42);
+            assert_eq!(fseek(f, 0, 1), 0);
+            assert_eq!(fgetwc(f), 0x0041);
+            assert_eq!(fgetwc(f), 0x7978);
+            assert_eq!(fgetwc(f), u16::MAX);
+            assert_ne!(feof(f), 0);
+            assert_eq!(ungetwc(0x43, f), 0x43);
+            assert_eq!(feof(f), 0);
+            assert_eq!(fgetwc(f), 0x43);
+            assert_eq!(fclose(f), 0);
+        }
     }
 
     #[test]

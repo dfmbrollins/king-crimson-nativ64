@@ -22,6 +22,29 @@
 
 namespace host::gfx {
 
+// The shared FFX path runs no provider during startup screens. Only the
+// submitter knows whether a provider actually recorded or fell back to 3.1.
+constexpr const char* sr_hud_label(uint32_t requested, uint32_t recorded) {
+    switch (recorded ? recorded : requested) {
+    case 3: return recorded ? "FSR 3.1" : "FSR 3.1 pending";
+    case 4: return recorded ? "FSR 4" : "FSR 4 pending";
+    case 5: return recorded ? "XeSS" : "XeSS pending";
+    case 6: return recorded ? "Preset M" : "Preset M pending";
+    default: return "";
+    }
+}
+
+// Which frame generator makes the extra pictures, for the HUD's Frame Gen row. The checks follow the start
+// configuration's precedence: ANR and Radeon DLSS-G ride the motion path, XeFG and AMD FSR are its variants.
+constexpr const char* frame_gen_hud_label(bool anr, bool radeon_dlssg, bool xefg, bool amd_fsr, bool motion) {
+    if (anr) return "ANR FG";
+    if (radeon_dlssg) return "Radeon DLSS-G";
+    if (xefg) return "Intel XeFG";
+    if (amd_fsr) return "AMD FSR FG";
+    if (motion) return "Motion";
+    return "DLSS-G";
+}
+
 enum class PerfHudLevel : uint8_t { Off, Fps, Frame, Full };
 // "off", "fps", "frame", "full" (a setting's value) and back; an unknown name is Off.
 PerfHudLevel perf_hud_level(std::string_view name);
@@ -63,6 +86,7 @@ struct PerfHudStats {
     uint32_t render_w = 0, render_h = 0; // the game's own resolution, where it differs from the output
     char upscaler[24] = "";              // "DLSS Quality"
     uint32_t frame_gen = 1;              // presented pictures per rendered frame when frame generation is on
+    char frame_gen_name[24] = "";        // "ANR FG", "DLSS-G": the generator (frame_gen_hud_label)
     // Memory, bytes.
     uint64_t vram_used = 0, vram_budget = 0; // the driver's count of this process on the card, and its budget
     // What the host holds on the card, by what it is for. They need not add up to vram_used: the driver counts what
@@ -103,7 +127,8 @@ class PerfHud {
     // The HUD for a width x height picture, back to front; empty when the level is Off or the picture cannot hold it.
     // The quads index atlas(): the one for this picture's height. Valid until the next call.
     std::span<const PerfHudQuad> build(PerfHudLevel level, uint32_t width, uint32_t height,
-                                       PerfHudCorner corner = PerfHudCorner::TopLeft);
+                                       PerfHudCorner corner = PerfHudCorner::TopLeft, uint32_t transparency = 10);
+    std::span<const PerfHudQuad> menu(std::string_view lines, uint32_t width, uint32_t height);
     const HudAtlas& atlas() const { return *atlas_; }
     // One line on its own small panel in `corner`, `offset` pixels further in from the corner's edge (below a panel
     // at the top, above one at the bottom); empty when the picture cannot hold it. The quads index atlas() and are

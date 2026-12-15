@@ -15,7 +15,9 @@
 #include <utility>
 #include <vector>
 
+#include "gfx/interface_plane_draw.h"
 #include "gfx/perf_hud_draw.h"
+#include "gfx/present_diag.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_present_timing.h"
 #include "gfx/vk_swapchain_maint.h"
@@ -31,6 +33,7 @@ struct VkDeviceContext::PresentState {
     bool swapchain_colorspace_ext = false;
     bool hdr_metadata_ext = false;
     std::atomic<bool> surface_supports_hdr10{false};
+    int surface_hdr10_said = -1; // the last surface_supports_hdr10 said (gpu.present_info what=surface), -1: none yet
     bool swapchain_want_hdr10 = false;
     std::atomic<bool> display_hdr_enabled{false};
     std::atomic<float> display_sdr_white_nits{203.0f};
@@ -50,6 +53,10 @@ struct VkDeviceContext::PresentState {
     VkDeviceContext::PresentHudSource hud;   // guarded by config_mutex
     std::atomic<bool> hud_ever_used{false};  // set once when a non-empty HUD source is registered
     PerfHudDraw perf_hud_draw;               // owned by gfx_submit
+    InterfacePlaneDraw interface_plane_draw; // owned by gfx_submit
+    // Only q0 writes or samples this image. Each burst holds it until its
+    // final reader retires; the display queue sees only finished ring images.
+    std::shared_ptr<Recording::FgImage> interface_snapshot;
     std::mutex retired_hud_images_mutex;
     // Bare VkImage handles whose memory/views were retired asynchronously while HUD views may still reference the old
     // handle values; destroyed once perf_hud_draw.drop_views() runs on an idle q0 or at shutdown (prevents handle ABA).
@@ -71,14 +78,8 @@ struct VkDeviceContext::PresentState {
     uint32_t display_cursor = 0;
     std::deque<std::pair<uint64_t, uint32_t>> pending_hidden_releases;
     bool fg_burst_metered = false;
-    // DLSS FG software pacing (display.fg_pacing), owned by gfx_present: the burst being shown, when the card had its
-    // first generated frame, and the smoothed time from one burst's first generated frame to the next's.
-    uint64_t fg_pace_frame = UINT64_MAX;
-    uint64_t fg_pace_t0_ns = 0;
-    uint64_t fg_pace_interval_ns = 0;
-    uint64_t fg_pace_waits = 0;
-    uint64_t fg_pace_waited_ns = 0;
-    bool fg_pace_logged = false;
+    GeneratedFrameClock fg_clock; // gfx_present only
+    bool fg_pacing_logged = false;
     mutable std::mutex enqueue_mutex;
     std::mutex queue_mutex;
     std::condition_variable queue_cv;
@@ -89,6 +90,24 @@ struct VkDeviceContext::PresentState {
     std::thread worker_thread;
     std::atomic<uint32_t> worker_tid{0};
     mutable std::mutex config_mutex;
+
+    // Run-log diagnostics (present_diag.h), owned by gfx_present: skipped presents and the picture sample.
+    PresentSkipLog skip_log;
+    struct PictureSampler {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* map = nullptr;
+        bool unavailable = false; // the buffer could not be made: no samples this run
+        uint64_t accepted = 0;    // real frames that reached the display stage
+        int last_lit = -1;        // the last sample's verdict (-1: none yet)
+        struct Pending {
+            bool on = false;
+            uint64_t frame = 0;
+            VkFormat format = VK_FORMAT_UNDEFINED;
+            uint32_t width = 0, height = 0;
+            PresentSkip skipping = PresentSkip::none;
+        } pending[kDisplaySlots];
+    } picture;
 
     const char* surface_maint_ext = nullptr;
     SwapchainMaintenance swapchain_maint;
@@ -107,6 +126,9 @@ struct VkDeviceContext::PresentState {
     uint32_t id_map_cursor = 0;
 
     // Test hooks & readback state.
+    // Tests: reuse the source immediately after the first generated draw,
+    // before recording the other slots of the same present (gfx_submit only).
+    std::function<void(VkCommandBuffer)> test_reuse_interface;
     std::function<void()> test_after_acquire;
     VkResult test_present_result = VK_SUCCESS;
     std::function<void()> test_submit_hook;                                         // guarded by config_mutex

@@ -1,10 +1,11 @@
 //! Runs synchronously inside a title VM handler, before forwarding. Nothing
 //! here installs title TLS or retains a script pointer across calls.
 mod moves;
+pub(crate) mod weather;
 use super::*;
 use larp_game::cheats::script::{DISPLACED, HANDLERS, Native};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 #[repr(C)]
 struct Context {
@@ -20,6 +21,19 @@ struct Cells<const N: usize>([u64; N]);
 
 struct Bindings { base: usize, mask: u32 }
 static BINDINGS: OnceLock<Bindings> = OnceLock::new();
+/// The image's base once both weather handlers matched ([`weather`]).
+static WEATHER: OnceLock<usize> = OnceLock::new();
+/// The weather to start each world with (`NATIV64_WEATHER`), read at install.
+static START_WEATHER: OnceLock<Option<usize>> = OnceLock::new();
+/// A weather picked on the Cheats page, for the world it was picked in.
+static WEATHER_PICK: Mutex<Option<(u64, weather::Weather)>> = Mutex::new(None);
+/// The rain held while the player's Rain is forced, across loads ([`weather::RainHold`]).
+static RAIN: Mutex<weather::RainHold> = Mutex::new(weather::RainHold { held: None, report: None });
+/// Script ticks of a world, with its player, before the start weather is set: the world has
+/// finished loading and its first scripts have run.
+const START_AFTER: u32 = 150;
+/// Script ticks after the start weather when the log says whether the world kept it.
+const CHECK_AFTER: u32 = 1800;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 impl Bindings {
@@ -98,11 +112,43 @@ pub(crate) unsafe fn install(base: usize) {
         .fold(0, |mask, b| mask | (1 << b.native as usize));
     let bindings = Bindings { base, mask };
     if ![Native::Ped, Native::Frame, Native::Thread].into_iter().all(|n| bindings.has(n)) { return; }
+    bind_weather(base);
     let addr = base + HANDLERS[Native::Ped as usize].entry;
     match unsafe { crate::loader::detour(addr, DISPLACED, &[], hook as *const () as usize, &ORIGINAL) } {
         Ok(()) => { let _ = BINDINGS.set(bindings); }
         Err(e) => tracing::warn!("cheats: script-context hook not placed: {e}"),
     }
+}
+
+/// Binds the weather handlers if both are the expected ones, and reads `NATIV64_WEATHER`.
+fn bind_weather(base: usize) {
+    let start = match weather::start_setting(std::env::var("NATIV64_WEATHER").ok().as_deref()) {
+        Ok(start) => start,
+        Err(why) => { eprintln!("nativ64-larp: weather: {why}; the game's weather is left alone"); None }
+    };
+    let _ = START_WEATHER.set(start);
+    let missing: Vec<&str> = [&weather::SET_WEATHER_TYPE, &weather::CLEAR_WEATHER_TYPE_PERSIST].into_iter()
+        .filter(|n| !n.matches(|r, bytes| unsafe { holds(base, r, bytes) })).map(|n| n.name).collect();
+    if missing.is_empty() {
+        let _ = WEATHER.set(base);
+        match start {
+            Some(i) => eprintln!("nativ64-larp: weather: each world starts with {} (NATIV64_WEATHER)", weather::CHOICES[i].0),
+            None => eprintln!("nativ64-larp: weather: the Cheats page can pick it; the game's own until then"),
+        }
+    } else {
+        eprintln!("nativ64-larp: weather: not available, the title's {} is not the expected code", missing.join(" and "));
+    }
+}
+
+/// Whether a weather can be picked in this process.
+pub(crate) fn weather_available() -> bool { WEATHER.get().is_some() && BINDINGS.get().is_some() }
+
+/// A weather picked on the Cheats page, set at the script tick of the same world.
+pub(crate) fn request_weather(pick: weather::Weather) -> Result<(), Refusal> {
+    if !weather_available() { return Err(Refusal::Unavailable); }
+    let generation = world().ready()?;
+    *WEATHER_PICK.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, pick));
+    Ok(())
 }
 
 #[derive(Default)]
@@ -173,6 +219,17 @@ pub(super) const fn queue() -> Queue { VecDeque::new() }
 
 #[derive(Default)]
 struct Script { generation: Option<u64>, election: Election, moves: moves::Moves }
+
+/// The start weather's progress in one session (a load), not one player: a new player of the
+/// same session (a death, a switch) keeps whatever weather the game or the player set.
+struct WeatherTicks { session: u64, ticks: u32, started: bool, checked: bool }
+static WEATHER_TICKS: Mutex<WeatherTicks> =
+    Mutex::new(WeatherTicks { session: 0, ticks: 0, started: false, checked: false });
+/// Sessions started (the session hook's loads).
+static SESSIONS: AtomicU64 = AtomicU64::new(0);
+
+/// A session starts loading (the session hook): the next world gets the start weather again.
+pub(crate) fn session_started() { SESSIONS.fetch_add(1, Ordering::AcqRel); }
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
 
 /// Publish after releasing both dispatch locks; the menu never sees title storage.
@@ -206,6 +263,7 @@ impl Script {
             return (dropped || cancelled).then(|| Publication::Done(generation, note("Pick cancelled: script context changed.")));
         }
         if !self.election.admits(frame, id) { return None; }
+        if let Some(&base) = WEATHER.get() && let Some(done) = self.weather(base, generation) { return Some(done); }
         let pick = if self.moves.active() { None } else {
             let (epoch, pick) = world().script.pop_front()?;
             if epoch != generation { return None; }
@@ -223,6 +281,61 @@ impl Script {
         };
         if h.player() != Some(expected) { return Some(changed()); }
         outcome.unwrap_or_else(|reason| Some(note(reason))).map(|o| Publication::Done(generation, o))
+    }
+}
+
+impl Script {
+    /// On the script tick: the Cheats page's weather pick for this world, else the start weather
+    /// once the world has run [`START_AFTER`] ticks.
+    fn weather(&self, base: usize, generation: u64) -> Option<Publication> {
+        let picked = {
+            let mut p = WEATHER_PICK.lock().unwrap_or_else(|e| e.into_inner());
+            match p.take() { Some((g, pick)) if g == generation => Some(pick), _ => None }
+        };
+        let mut rain = RAIN.lock().unwrap_or_else(|e| e.into_inner());
+        rain.tick(base);
+        let mut ticks = WEATHER_TICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let session = SESSIONS.load(Ordering::Acquire);
+        if ticks.session != session { *ticks = WeatherTicks { session, ticks: 0, started: false, checked: false }; }
+        if let Some(pick) = picked {
+            ticks.started = true; // the player's pick stands over the start weather
+            // SAFETY: the script tick, both handlers matched at install.
+            let done = unsafe { weather::apply(base, pick) };
+            eprintln!("nativ64-larp: weather: picked {}: {done:?}", pick.label());
+            rain.picked(base, pick, &done);
+            return Some(Publication::Done(generation, note(&done.text())));
+        }
+        let start = START_WEATHER.get().copied().flatten()?;
+        if ticks.started {
+            // Once, a while after the start weather: whether the world's scripts kept it.
+            if !ticks.checked {
+                ticks.ticks += 1;
+                if ticks.ticks >= START_AFTER + CHECK_AFTER {
+                    ticks.checked = true;
+                    let now = weather::forced(base);
+                    let hash = now.and_then(|i| weather::known(base).and_then(|k| k.types.get(i).copied()));
+                    eprintln!("nativ64-larp: weather: {CHECK_AFTER} ticks later the forced type is {}",
+                              match (now, hash) {
+                                  (Some(i), Some(h)) => format!("index {i} ({h:#010x})"),
+                                  (Some(i), None) => format!("index {i}"),
+                                  (None, _) => "none: the schedule's weather runs".into(),
+                              });
+                }
+            }
+            return None;
+        }
+        ticks.ticks += 1;
+        if ticks.ticks < START_AFTER { return None; }
+        ticks.started = true;
+        match weather::known(base) {
+            Some(k) => eprintln!("nativ64-larp: weather: the game has {}", weather::describe(&k)),
+            None => eprintln!("nativ64-larp: weather: the game's weather list is not readable"),
+        }
+        // SAFETY: as above.
+        let done = unsafe { weather::apply(base, weather::Weather::Forced(start)) };
+        eprintln!("nativ64-larp: weather: start of the world: {done:?}");
+        rain.picked(base, weather::Weather::Forced(start), &done);
+        None
     }
 }
 

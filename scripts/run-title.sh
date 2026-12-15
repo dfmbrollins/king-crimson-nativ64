@@ -23,7 +23,7 @@ exe=${NATIV64_TITLE_EXE:-}
 if [[ -z $exe ]]; then
     config=$(find "$game" -maxdepth 1 -iname 'MicrosoftGame.config' -print -quit)
     [[ -n $config ]] || { printf 'run-title.sh: %s has no MicrosoftGame.config: is it the game folder?\n' "$game" >&2; exit 1; }
-    exe=$(python3 -I -c '
+    exe=$("${NATIV64_PYTHON:-python3}" -I -c '
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 m = re.search(r"<Executable\b[^>]*\bName\s*=\s*\"([^\"]+)\"", text)
@@ -44,6 +44,12 @@ if [[ -d $here/lib/deps ]]; then
                export LD_LIBRARY_PATH="$here/lib/deps${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
            fi ;;
     esac
+fi
+
+# Only Radeon DLSS-G loads libcrypto.so.3. Keep the provider dependency
+# outside lib/deps so selecting it does not replace the system C++ runtime.
+if [[ ${NATIV64_VKX_MOTION_FG:-} == radeon && -f $here/lib/provider-deps/libcrypto.so.3 && ${NATIV64_SYSTEM_LIBS:-auto} != 1 ]]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$here/lib/provider-deps"
 fi
 
 if [[ ${1:-} == --check ]]; then

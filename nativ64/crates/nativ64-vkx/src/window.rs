@@ -78,12 +78,35 @@ fn translate(e: &RawEvent) -> Option<Event> {
     })
 }
 
+type MenuKey = fn(nativ64_gpu::wsi::KeyEvent) -> bool;
+static MENU_KEY: std::sync::OnceLock<MenuKey> = std::sync::OnceLock::new();
+
+pub fn set_menu_key(handler: MenuKey) -> bool { MENU_KEY.set(handler).is_ok() }
+
+unsafe extern "C" {
+    fn vkx_set_menu_text(text: *const u8, bytes: u32);
+}
+
+pub fn menu_text(text: &str) {
+    // SAFETY: vkx copies the snapshot during this call. No borrowed text survives it.
+    unsafe { vkx_set_menu_text(text.as_ptr(), text.len() as u32) };
+}
+
 /// vkx's `on_window_event`.
 pub(crate) unsafe extern "C" fn on_event(e: *const RawEvent) {
     // SAFETY: vkx passes a valid event for the call.
     let Some(e) = (unsafe { e.as_ref() }) else {
         return;
     };
+    if let Some(handler) = MENU_KEY.get() {
+        use nativ64_gpu::wsi::KeyEvent;
+        if e.kind == FOCUS {
+            handler(KeyEvent::Focus(e.down != 0));
+        } else if e.kind == KEY && e.repeat == 0 {
+            let code = external::evdev_of_usage(e.code);
+            if handler(KeyEvent::Key { code, down: e.down != 0 }) { return; }
+        }
+    }
     if let Some(ev) = translate(e) {
         external::event(ev, (e.window_width, e.window_height));
     }
@@ -154,6 +177,46 @@ mod window_tests {
     use super::tests::*;
     use nativ64::gameinput;
     use nativ64::windowing::{WM_ACTIVATE, WM_CLOSE};
+
+    #[test]
+    fn direct_camera_drains_relative_motion_without_a_stick_tail() {
+        use super::{external, Owner, RawEvent};
+        use gameinput::mnk::{self, Seat, Title};
+        // Enabling direct input is process-wide and permanent.
+        const CHILD: &str = "NATIV64_VKX_DIRECT_MOUSE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "window::window_tests::direct_camera_drains_relative_motion_without_a_stick_tail"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{out:?}");
+            return;
+        }
+        let owner = Owner { pump: || {}, set_relative: |_| {} };
+        let mut b = external::install_with(owner, true, None);
+        b.on_create(0x1_0000, 1280, 720, "test");
+        let send = |kind, down, code, dx, dy| {
+            let e = RawEvent { kind, down, code, dx, dy, window_width: 1280, window_height: 720, ..Default::default() };
+            // SAFETY: the event is live for the callback.
+            unsafe { super::on_event(&e) };
+        };
+        assert!(mnk::enable(mnk::Config::default()));
+        let pull = || mnk::camera_pull(Title::Playing { seat: Seat::None, wheel: false }, 1);
+        send(K_FOCUS, 1, 0, 0., 0.);
+        pull();
+        send(K_BUTTON, 1, 1, 0., 0.);
+        send(super::RELATIVE, 1, 0, 0., 0.);
+        assert!(gameinput::keyboard_mouse().mouse_captured);
+        for dx in [17., -17., 0.] {
+            send(K_MOTION, 0, 0, dx, 0.);
+            assert_eq!(pull(), (f64::from(dx), 0.));
+            assert_eq!(gameinput::keyboard_mouse().mouse_speed, (0., 0.));
+        }
+        send(K_MOTION, 0, 0, 10., 4.);
+        send(K_FOCUS, 0, 0, 0., 0.);
+        assert_eq!(pull(), (0., 0.));
+        assert!(!gameinput::keyboard_mouse().mouse_captured);
+        b.on_destroy(0x1_0000);
+    }
 
     /// SDL events pushed at vkx's hidden window (`SDL_PushEvent`) reach gameinput's state
     /// through nativ64's own input path, and a close request reaches the title's window as
