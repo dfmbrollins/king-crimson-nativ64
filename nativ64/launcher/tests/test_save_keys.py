@@ -429,7 +429,7 @@ class Reports(TempHome):
     def test_log_zip_and_issue_report_never_take_a_key(self):
         run = self.paths.state / "nativ64-run-KEYSAA"
         run.mkdir(parents=True)
-        (run / "title.log").write_text("nativ64-larp: save keys: captured (aes load 32 bytes; tag key not capturable)\n")
+        (run / "title.log").write_text("nativ64-title: save keys: captured (aes load 32 bytes; tag key not capturable)\n")
         (run / "run.env").write_text(f"{sk.CAPTURE_ENV}={self.home}/.local/share/nativ64/save-keys/game.keys.new\n")
         kf = self.home / ".local/share/nativ64/save-keys/game.keys"
         write_key_file(kf, key_file({1: KEY}))
@@ -442,23 +442,25 @@ class Reports(TempHome):
             for n in z.namelist():
                 self.assertNotIn(KEY, z.read(n))
         from nativ64_launcher import issue_report
-        text = issue_report.diagnostics(self.paths, "vkx")
+        text = issue_report.diagnostics(self.paths)
         self.assertNotIn("game.keys", text)
         self.assertNotIn(KEY.hex(), text)
 
 
 class Capture(TempHome):
     def test_capture_outcome(self):
-        self.assertEqual(sk.capture_outcome("x\nnativ64-larp: save keys: captured (aes load 32 bytes)\n")[0], "captured")
-        self.assertEqual(sk.capture_outcome("nativ64-larp: save keys: not captured: this is not the reviewed game build"),
+        self.assertEqual(sk.capture_outcome("x\nnativ64-title: save keys: captured (aes load 32 bytes)\n")[0], "captured")
+        # Logs of runs from before the runner's crate was renamed.
+        self.assertEqual(sk.capture_outcome("nativ64-larp: save keys: captured (aes load 32 bytes)\n")[0], "captured")
+        self.assertEqual(sk.capture_outcome("nativ64-title: save keys: not captured: this is not the reviewed game build"),
                          ("failed", "this is not the reviewed game build"))
         self.assertEqual(sk.capture_outcome("nothing")[0], "missing")
 
     def test_play_once_adds_the_capture_to_that_run_only(self):
-        c, _ = self.core(engine="vkx")
+        c, _ = self.core()
         seen = {}
 
-        def start(make, diffs, base_env=None):
+        def start(make, diffs, base_env=None, keep_input=()):
             seen["c"] = make("run")
             return SimpleNamespace(log=self.root / "x.log")
 
@@ -482,7 +484,7 @@ class Guide(SaveFolder):
         self.log = self.root / "title.log"
         self.put(b"SARC0003", slot_file(b"SARC0003", self.PLAIN))
 
-    def wizard(self, runner_writes=True, line="nativ64-larp: save keys: captured (aes load 32 bytes)"):
+    def wizard(self, runner_writes=True, line="nativ64-title: save keys: captured (aes load 32 bytes)"):
         def start_play(env):
             self.started.append(env)
             self.up = True
@@ -536,7 +538,7 @@ class Guide(SaveFolder):
 
     def test_a_refused_capture_says_why(self):
         w = self.wizard(runner_writes=False,
-                        line="nativ64-larp: save keys: not captured: this is not the reviewed game build")
+                        line="nativ64-title: save keys: not captured: this is not the reviewed game build")
         w.go(2)
         w.start_btn.click()
         self.finish(w)
@@ -549,7 +551,7 @@ class Guide(SaveFolder):
         def start_play(env):
             self.up = True
             write_key_file(Path(env[sk.CAPTURE_ENV]), key_file({1: OTHER}))
-            self.log.write_text("nativ64-larp: save keys: captured (aes load 32 bytes)\n")
+            self.log.write_text("nativ64-title: save keys: captured (aes load 32 bytes)\n")
             return SimpleNamespace(log=self.log)
 
         w.start_play = start_play
@@ -588,7 +590,7 @@ class Guide(SaveFolder):
         def start_play(env):
             self.up = True
             write_key_file(Path(env[sk.CAPTURE_ENV]), key_file({1: bytes(32)}))
-            self.log.write_text("nativ64-larp: save keys: captured (aes load 32 bytes)\n")
+            self.log.write_text("nativ64-title: save keys: captured (aes load 32 bytes)\n")
             return SimpleNamespace(log=self.log)
 
         w.start_play = start_play

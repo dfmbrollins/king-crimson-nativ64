@@ -339,7 +339,7 @@ class Window(TempHome):
                     self.assertGreaterEqual(b.width(), b.sizeHint().width(), (nav.tabText(i), b.text()))
 
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.7.0")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.7.1")
 
     def test_choose_game_folder_writes_config_and_rechecks(self):
         game = self.root / "picked"
@@ -357,7 +357,7 @@ class Window(TempHome):
         self.assertIsNone(self.w.menuWidget())  # menuBar() would create one.
         tabs = self.w.tabs
         self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Saves", "Folders", "Help"])
+                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Saves", "Folders", "Help"])
         tabs.setCurrentIndex(tabs.count() - 1)
         labels = tabs.currentWidget().findChildren(QtWidgets.QLabel)
         text = "\n".join(label.text() for label in labels)
@@ -373,41 +373,21 @@ class Window(TempHome):
             open_url.assert_called_once_with(gui.QtCore.QUrl.fromLocalFile(str(gui.README)))
 
     def test_a_combo_change_is_written_and_shown_in_the_diff(self):
-        combo = self.w.settings.combos["LARP_DSP_GAIN"]
+        combo = self.w.settings.combos["NATIV64_VKX_DSP_GAIN"]
         self.assertEqual(combo.currentData(), "")
         self.assertIn("nothing", self.w.settings.diff.toPlainText())
         combo.setCurrentIndex([combo.itemData(i) for i in range(combo.count())].index("1"))
-        self.assertEqual(self.c.store.own().values["LARP_DSP_GAIN"], "1")
-        self.assertIn("LARP_DSP_GAIN=1", self.w.settings.diff.toPlainText())
+        self.assertEqual(self.c.store.own().values["NATIV64_VKX_DSP_GAIN"], "1")
+        self.assertIn("NATIV64_VKX_DSP_GAIN=1", self.w.settings.diff.toPlainText())
         self.w.settings.defaults_btn.click()
-        self.assertEqual(self.w.settings.combos["LARP_DSP_GAIN"].currentData(), "")
-        self.assertNotIn("LARP_DSP_GAIN", self.c.store.own().values)
-
-    def test_native_render_choice_follows_effective_upscaler_without_losing_selection(self):
-        page = self.w.settings
-        native, sr = (page.combos[k] for k in ("LARP_NATIVE_RENDER", "LARP_UPSCALER"))
-        with patch.dict(os.environ, {"LARP_UPSCALER": "0"}):
-            page.refresh()
-            self.assertTrue(native.isEnabled())
-            native.setCurrentIndex(native.findData("1"))
-            for provider in ("dlss", "fsr", "fsr4"):
-                sr.setCurrentIndex(sr.findData(provider))
-                self.assertFalse(native.isEnabled())
-            sr.setCurrentIndex(sr.findData("off"))
-            self.assertTrue(native.isEnabled())
-            self.assertEqual(native.currentData(), "1")
-        with patch.dict(os.environ, {"LARP_UPSCALER": "3"}):
-            page.refresh()
-            self.assertFalse(native.isEnabled())
-            self.c.store.set_many({}, extra="-u LARP_UPSCALER")
-            page.refresh()
-            self.assertTrue(native.isEnabled())
+        self.assertEqual(self.w.settings.combos["NATIV64_VKX_DSP_GAIN"].currentData(), "")
+        self.assertNotIn("NATIV64_VKX_DSP_GAIN", self.c.store.own().values)
 
     def test_an_outside_change_of_the_file_shows(self):
-        self.c.store.set_many({"LARP_DSP_CONVOLVE": "0", "LARP_DSP_GAIN": "0.7"})
+        self.c.store.set_many({"NATIV64_VKX_DSP_CONVOLVE": "0", "NATIV64_VKX_DSP_GAIN": "0.7"})
         self.w.settings._poll_files()
-        self.assertEqual(self.w.settings.combos["LARP_DSP_CONVOLVE"].currentData(), "0")
-        self.assertEqual(self.w.settings.combos["LARP_DSP_GAIN"].currentText(), "Other: 0.7")
+        self.assertEqual(self.w.settings.combos["NATIV64_VKX_DSP_CONVOLVE"].currentData(), "0")
+        self.assertEqual(self.w.settings.combos["NATIV64_VKX_DSP_GAIN"].currentText(), "Other: 0.7")
 
     def test_the_screen_is_typed_in(self):
         combo = self.w.settings.combos["NATIV64_OUTPUT"]
@@ -508,10 +488,10 @@ class Window(TempHome):
         self.assertIn("3.2", rows[1].label)
         self.assertEqual([p.usable for p in rows], [True, True, False, False])
 
-    def test_engine_probe_does_not_suggest_replacing_bundled_libraries(self):
+    def test_runner_probe_does_not_suggest_replacing_bundled_libraries(self):
         error = "runner: error while loading shared libraries: liburing.so.2: cannot open shared object file: No such file or directory"
         self.c.has_gpu = True
-        self.c._engines = (127, error, "cannot load runtime libraries")
+        self.c._answer = (127, error, "cannot load runtime libraries")
         bundled = self.c.paths.repo.parent / "lib/deps"
         bundled.mkdir(parents=True)
         for policy, hidden in (("0", True), ("1", False)):

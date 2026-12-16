@@ -42,6 +42,11 @@ def _xdg(env: dict, name: str, home: Path, fallback: str) -> Path:
     return Path(value) if value and os.path.isabs(value) else home / fallback
 
 
+# The runner, relative to the checkout or package (the name of its target folder stays as it was built).
+RUNNER = Path("target/larp/release/nativ64-run")
+# The drivers' shader caches' default folder in the state folder. Its name is older than vkx; it keeps it so
+# that the caches players already have are found.
+DRIVER_CACHES = "larp-cache"
 SAVE_DIR_VAR = "NATIV64_SAVE_DIR"  # Maintenance > Folders > Saves (nativ64 paths::save_base_from)
 
 
@@ -66,7 +71,6 @@ class Paths:
     # The part of each card's Vulkan name that NATIV64_GPU gives (config.toml: card_<value>).
     cards: dict[str, str]
     detected: DetectedCards
-    vkd3d_root: Path | None = None
     # The AMD card's PCI address for DRI_PRIME (config.toml: card_amd_pci); None: found in sysfs.
     card_amd_pci: str | None = None
     icd_dir: Path = Path("/usr/share/vulkan/icd.d")
@@ -85,7 +89,7 @@ class Paths:
     @property
     def driver_caches(self) -> Path:
         """The folder holding the drivers' shader caches (nvidia-glcache, mesa-cache)."""
-        return self.folders.get("drivers") or self.state / "larp-cache"
+        return self.folders.get("drivers") or self.state / DRIVER_CACHES
 
     @property
     def own_state(self) -> Path:
@@ -107,7 +111,7 @@ class Paths:
 
     @property
     def presets(self) -> Path:
-        return self.config / "presets.json"
+        return self.config / "presets-vkx.json"
 
     @property
     def config_file(self) -> Path:
@@ -121,14 +125,9 @@ class Paths:
         return Path(named) if named else self.game / "run-native.sh"
 
     @property
-    def larp_binary(self) -> Path:
-        """The larp base's nativ64-run (the loader's `larp` feature, its own target folder)."""
-        return self.repo / "target" / "larp" / "release" / "nativ64-run"
-
-    @property
-    def vkd3d(self) -> Path:
-        named = os.environ.get("NATIV64_VKD3D_ROOT", "")  # run.sh: the bundled builds
-        return self.vkd3d_root or (Path(named) if named else self.state / "vkd3d-native")
+    def runner_binary(self) -> Path:
+        """The nativ64-run the launcher starts, in its checkout's (or package's) target folder."""
+        return self.repo / RUNNER
 
     @property
     def saves(self) -> Path:
@@ -183,8 +182,6 @@ def load(env: dict | None = None, game: str | None = None, *,
             cfg = tomllib.load(f)
         if cfg.get("game_dir"):
             paths.game = Path(os.path.expanduser(str(cfg["game_dir"])))
-        if cfg.get("vkd3d_root"):
-            paths.vkd3d_root = Path(os.path.expanduser(str(cfg["vkd3d_root"])))
         for card in CARDS:
             if str(cfg.get(f"card_{card}", "")).strip():
                 paths.cards[card] = str(cfg[f"card_{card}"]).strip()
@@ -198,7 +195,7 @@ def load(env: dict | None = None, game: str | None = None, *,
 
 
 def write_game_dir(config: Path, game_dir: str) -> None:
-    """Set game_dir in config.toml, keeping the file's other keys (cards, vkd3d_root)."""
+    """Set game_dir in config.toml, keeping the file's other keys (cards and any key it does not know)."""
     cfg_path = config / "config.toml"
     cfg: dict = {}
     if cfg_path.is_file():

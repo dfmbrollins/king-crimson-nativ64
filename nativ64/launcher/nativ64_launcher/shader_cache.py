@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import save_fs as fs
 from .compose import driver_cache
+from .paths import DRIVER_CACHES
 from .prepare import PrepareError
 
 
@@ -52,80 +53,6 @@ def _walk(parent, name, mount, remove, *, directory=None):
     return size
 
 
-def inspect(paths, env, protected, confirmed=None):
-    """Preview without writing, or check the confirmed list again under prepare.lock."""
-    cache = paths.state / 'larp-cache'
-    xdg = Path(env.get('XDG_STATE_HOME') or '.')
-    state = (xdg if xdg.is_absolute() else Path(env.get('HOME', '/tmp')) / '.local/state') / 'nativ64-launcher'
-    if state.resolve() != paths.state.resolve():
-        raise PrepareError('The extra variables redirect the runner outside the launcher state folder.')
-    drivers = [Path(driver_cache(paths.state, card)[0][1]).name for card in ('amd', 'nvidia')]
-    custom = paths.folders.get('drivers')  # Maintenance > Folders: the drivers' caches elsewhere
-    dirs = ['shaders', 'pipelines', *([] if custom else drivers)]
-    files = ['prepare-files.txt', 'prepare-failed.txt', 'prepare-card.txt', 'prepare-stamp.txt']
-    pipeline = cache / 'vkd3d'
-    vkd3d = Path(env.get('VKD3D_SHADER_CACHE_PATH', str(pipeline))) == pipeline
-    reserved = [p.resolve() for p in protected]
-    if any(cache.resolve().is_relative_to(p) for p in reserved):
-        raise PrepareError('The shader cache overlaps a protected folder; cache not cleared.')
-    if not os.path.lexists(cache):
-        if confirmed and confirmed.entries:
-            raise PrepareError('The shader cache changed. Check its size and try again.')
-        return Inventory(())
-    with ExitStack() as stack:
-        root = stack.enter_context(fs.directory(paths.state))
-        fd = stack.enter_context(fs.opened('larp-cache', fs.DIR, root))
-        mount = fs.mount_id(root)
-        if fs.mount_id(fd) != mount:
-            raise PrepareError('The shader cache is a separate mount; cache not cleared.')
-        # Never replace or delete the inode on which the runner takes its flock.
-        try:
-            lock = stack.enter_context(fs.opened('prepare.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, fd))
-        except FileNotFoundError:
-            lock = None
-            if confirmed is not None:
-                lock = os.open('prepare.lock', os.O_CREAT | os.O_EXCL | os.O_RDONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-                stack.callback(os.close, lock)
-        if lock is not None:
-            if not stat.S_ISREG(os.fstat(lock).st_mode):
-                raise PrepareError('Unexpected prepare.lock; cache not cleared.')
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as e:
-                raise PrepareError('Another prepare holds prepare.lock; wait until it finishes.') from e
-        targets = [(fd, n, n, True) for n in dirs] + [(fd, n, n, False) for n in files]
-        if custom is not None and os.path.lexists(custom):
-            cf = stack.enter_context(fs.directory(custom))
-            listing = os.listdir(cf)
-            for name in drivers:
-                if name in listing:
-                    targets.append((cf, name, 'driver-caches/' + name, True))
-        if vkd3d and 'vkd3d' in os.listdir(fd):
-            vp = stack.enter_context(fs.opened('vkd3d', fs.DIR, fd))
-            if fs.mount_id(vp) != mount:
-                raise PrepareError('The vkd3d cache is a separate mount; cache not cleared.')
-            for stem in ('vkd3d-proton.cache', 'vkd3d-proton.nativ64-run.cache'):
-                for name in (stem, stem + '.write'):
-                    targets.append((vp, name, 'vkd3d/' + name, False))
-        found = []
-        present = []
-        for parent, name, relative, directory in targets:
-            path = (custom.resolve() / name) if relative.startswith('driver-caches/') else cache.resolve() / relative
-            if any(path.is_relative_to(p) or p.is_relative_to(path) for p in reserved):
-                raise PrepareError(f'{relative} overlaps a protected folder; cache not cleared.')
-            if name in os.listdir(parent):
-                size = _walk(parent, name, fs.mount_id(parent), False, directory=directory)
-                found.append((relative, size))
-                present.append((parent, name, directory))
-        inventory = Inventory(tuple(found))
-        if confirmed is not None:
-            if confirmed != inventory:
-                raise PrepareError('The shader cache changed. Check its size and try again.')
-            for parent, name, directory in present:
-                _walk(parent, name, fs.mount_id(parent), True, directory=directory)
-        return inventory
-
-
 # vkx's pipeline store: the compiled binaries and the driver's pipeline cache go; the runs'
 # graphics descriptions (pipelines.capture) and use lists stay, so Prepare rebuilds them all.
 # Lock files are never touched (the runner flocks them).
@@ -152,7 +79,7 @@ def _try_lock(stack, parent, name, create, busy):
 
 def inspect_vkx(paths, store, protected, confirmed=None):
     """vkx: preview its pipeline store's binaries and both drivers' shader caches, or delete the
-    confirmed list again under their locks. Labels: `vkx-pipelines/<name>`, `larp-cache/<name>`."""
+    confirmed list again under their locks. Labels: `vkx-pipelines/<name>`, `driver-caches/<name>`."""
     reserved = [p.resolve() for p in protected]
     groups = []
     if store is not None:
@@ -162,8 +89,8 @@ def inspect_vkx(paths, store, protected, confirmed=None):
         groups.append((store, 'vkx-pipelines', 'pipelines.bin.lock', None))
     drivers = [Path(driver_cache(paths.state, card)[0][1]).name for card in ('amd', 'nvidia')]
     custom = paths.folders.get('drivers')  # Maintenance > Folders: the drivers' caches elsewhere
-    groups.append((custom or paths.state / 'larp-cache', 'driver-caches' if custom else 'larp-cache',
-                   'prepare.lock', drivers))
+    # The default folder's prepare.lock may be made here; a folder of the player's own is left as it is.
+    groups.append((custom or paths.state / DRIVER_CACHES, 'driver-caches', 'prepare.lock', drivers))
     with ExitStack() as stack:
         found, present = [], []
         for folder, label, lock, names in groups:
@@ -171,7 +98,7 @@ def inspect_vkx(paths, store, protected, confirmed=None):
                 continue
             fd = stack.enter_context(fs.directory(folder))
             mount = fs.mount_id(fd)
-            _try_lock(stack, fd, lock, confirmed is not None and label == 'larp-cache',
+            _try_lock(stack, fd, lock, confirmed is not None and label == 'driver-caches' and not custom,
                       'A run or prepare is using the shader cache; wait until it finishes.')
             listing = os.listdir(fd)
             if names is None:

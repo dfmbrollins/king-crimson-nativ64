@@ -4,14 +4,14 @@
 //! vkx's compiled-in defaults apply only where nativ64 has no setting.
 //!
 //! What maps (the launcher's variable, then vkx's counterpart):
-//! - `LARP_UPSCALER` `dlss` with `LARP_UPSCALER_SCALE`: DLSS super resolution, its mode from the
+//! - `NATIV64_VKX_UPSCALER` `dlss` with `NATIV64_VKX_UPSCALER_SCALE`: DLSS super resolution, its mode from the
 //!   scale (1 DLAA, 2/3 quality, 0.58 balanced, 0.5 performance, 1/3 ultra performance; the
 //!   nearest mode for another number; quality when unset). `off` uses the game upscaler.
 //!   `fsr` selects FidelityFX 3.1, `fsr4` prefers the FSR 4 sidecar with 3.1 fallback.
-//! - `LARP_DLSS_PRESET`: the render preset (A..O are NGX's 1..15, `0` NGX's default). Unset: E
+//! - `NATIV64_VKX_DLSS_PRESET`: the render preset (A..O are NGX's 1..15, `0` NGX's default). Unset: E
 //!   below 100% (steadier foliage), NGX's default at DLAA.
-//! - `LARP_DLSS_PATH`: the NGX model folder ([`crate::device::dlss_model_dir`] reads it).
-//! - `LARP_RESOLUTION`: the native display mode at that size (the display-size rules), and at an
+//! - `NATIV64_VKX_DLSS_PATH`: the NGX model folder ([`crate::device::dlss_model_dir`] reads it).
+//! - `NATIV64_VKX_RESOLUTION`: the native display mode at that size (the display-size rules), and at an
 //!   ultrawide size the ultrawide layout. `NATIV64_VKX_HUD_PLACEMENT` `auto` (and unset) puts the
 //!   HUD at the screen edges there (vkx.h 0.44, with the interface plane: the plane takes the
 //!   display's shape at 4K height and the title anchors the HUD to the picture's edges), `centered`
@@ -26,7 +26,7 @@
 //!   `vk_pipeline_cache.bin`, the pipeline binaries `pipelines.bin.*`, `samplers.bin`); `off`
 //!   for none. Unset: `$XDG_CACHE_HOME/nativ64/vkx-pipelines`, else `~/.cache/nativ64/vkx-pipelines`.
 //!
-//! - `LARP_FRAME_RATE`: their `--fps-limit` (vkx.h 0.17): the preset's frame-rate limit, Reflex's
+//! - `NATIV64_VKX_FRAME_RATE`: their `--fps-limit` (vkx.h 0.17): the preset's frame-rate limit, Reflex's
 //!   pacing interval without frame generation, and above 30 their timing rules (the game clock's
 //!   carried milliseconds, the motion, AI, rope, water and GI steps that follow time).
 //! - `NATIV64_VKX_FOV`, `NATIV64_VKX_FOV_SCALE`: their `--fov`, `--fov-scale` (the camera hook).
@@ -107,7 +107,7 @@ pub struct Settings {
     /// The folder of vkx's pipeline caches ([`crate::device::claim_pipeline_cache`]); None: no
     /// cache, every pipeline built again at each start.
     pub pipeline_cache: Option<std::path::PathBuf>,
-    /// The frame-rate limit (`LARP_FRAME_RATE`; 0: the game's own pacing).
+    /// The frame-rate limit (`NATIV64_VKX_FRAME_RATE`; 0: the game's own pacing).
     pub fps_limit: u32,
     /// The camera's vertical FOV in degrees (`NATIV64_VKX_FOV`; 0: the game's) and its
     /// multiplier in percent (`NATIV64_VKX_FOV_SCALE`; 0 or 100: unchanged).
@@ -176,7 +176,7 @@ fn size(v: &str) -> Option<(u32, u32)> {
     Some((w.parse().ok()?, h.parse().ok()?))
 }
 
-/// DLSS super resolution's mode for an upscaler scale (`LARP_UPSCALER_SCALE`).
+/// DLSS super resolution's mode for an upscaler scale (`NATIV64_VKX_UPSCALER_SCALE`).
 fn sr_mode(scale: Option<&str>) -> (u32, Option<String>) {
     let Some(s) = scale.filter(|s| !s.is_empty()) else {
         return (2, None);
@@ -185,7 +185,7 @@ fn sr_mode(scale: Option<&str>) -> (u32, Option<String>) {
         return (
             2,
             Some(format!(
-                "LARP_UPSCALER_SCALE={s} is not a number: DLSS quality"
+                "NATIV64_VKX_UPSCALER_SCALE={s} is not a number: DLSS quality"
             )),
         );
     };
@@ -203,7 +203,7 @@ fn sr_mode(scale: Option<&str>) -> (u32, Option<String>) {
         .copied()
         .unwrap();
     let note = ((at - f).abs() > 0.01)
-        .then(|| format!("LARP_UPSCALER_SCALE={s}: DLSS {name}, the nearest mode vkx has"));
+        .then(|| format!("NATIV64_VKX_UPSCALER_SCALE={s}: DLSS {name}, the nearest mode vkx has"));
     (mode, note)
 }
 
@@ -407,7 +407,7 @@ pub const SPLIT_GEOMETRY_PROGRAMS: &str =
 ///   frame's work in its hole; only without DLSS frame generation, whose copies it would race.
 /// - `NATIV64_VKX_TEXTURE_LOD_BIAS` (`off` default, `auto`, or a number): added to the mip bias
 ///   of the title's samplers that have mipmaps (developer, for foliage that flickers below full
-///   render resolution). Auto is log2 of `LARP_UPSCALER_SCALE` with an upscaler below 100%;
+///   render resolution). Auto is log2 of `NATIV64_VKX_UPSCALER_SCALE` with an upscaler below 100%;
 ///   passed on to vkx as `GFX_TEXTURE_LOD_BIAS` with the number resolved.
 /// Returns the variables and the notes for the run log.
 pub fn gfx_profile(get: &impl Fn(&str) -> Option<String>) -> (Vec<(&'static str, String)>, Vec<String>) {
@@ -473,8 +473,8 @@ fn texture_lod_bias(get: &impl Fn(&str) -> Option<String>) -> Option<(f32, Strin
     match text.as_str() {
         "" | "off" | "0" => None,
         "auto" => {
-            let upscaler = get("LARP_UPSCALER").map(|v| v.trim().to_string()).unwrap_or_default();
-            let scale = get("LARP_UPSCALER_SCALE").and_then(|v| v.trim().parse::<f32>().ok());
+            let upscaler = get("NATIV64_VKX_UPSCALER").map(|v| v.trim().to_string()).unwrap_or_default();
+            let scale = get("NATIV64_VKX_UPSCALER_SCALE").and_then(|v| v.trim().parse::<f32>().ok());
             let bias = match scale {
                 Some(s) if !upscaler.is_empty() && upscaler != "off" && s > 0.0 && s < 1.0 => s.log2(),
                 _ => 0.0,
@@ -529,20 +529,20 @@ pub fn from_env_at(
         s.fullscreen = true;
     }
     // Upscaler.
-    match get("LARP_UPSCALER").as_deref().map(str::trim) {
+    match get("NATIV64_VKX_UPSCALER").as_deref().map(str::trim) {
         Some("dlss") | Some("1") => {
-            let (mode, note) = sr_mode(get("LARP_UPSCALER_SCALE").as_deref());
+            let (mode, note) = sr_mode(get("NATIV64_VKX_UPSCALER_SCALE").as_deref());
             s.notes.extend(note);
             // Without NVIDIA's DLSS libraries NGX cannot start super resolution, and vkx's DLSS
             // patches would still send the game's upscaler there: a black screen. The game's own
             // upscaler runs instead.
-            let path = get("LARP_DLSS_PATH");
+            let path = get("NATIV64_VKX_DLSS_PATH");
             if crate::device::dlss_model_dir_in(path.as_deref()).is_some() {
                 s.dlss.sr = mode;
             } else {
                 let dirs = path.filter(|v| !v.trim().is_empty());
                 s.notes.push(format!(
-                    "LARP_UPSCALER=dlss: no DLSS files (libnvidia-ngx-dlss.so) in {}; DLSS is off and \
+                    "NATIV64_VKX_UPSCALER=dlss: no DLSS files (libnvidia-ngx-dlss.so) in {}; DLSS is off and \
                      the game's own upscaler runs. Install NVIDIA's DLSS libraries or set DLSS model search path",
                     dirs.as_deref().unwrap_or(crate::device::DLSS_MODEL_DIRS).replace(':', ", ")
                 ));
@@ -550,11 +550,11 @@ pub fn from_env_at(
         }
         Some(u @ ("fsr" | "fsr4" | "2" | "xess" | "d4r")) => {
             s.fsr.version = match u { "xess" => 5, "d4r" => 6, "fsr4" => 4, _ => 3 };
-            s.fsr.scale = match get("LARP_UPSCALER_SCALE").as_deref().map(str::trim) {
+            s.fsr.scale = match get("NATIV64_VKX_UPSCALER_SCALE").as_deref().map(str::trim) {
                 None | Some("") => 2.0 / 3.0,
                 Some(value) => value.parse::<f32>().ok().filter(|v| (0.33..=1.0).contains(v))
                     .unwrap_or_else(|| {
-                        s.notes.push(format!("LARP_UPSCALER_SCALE={value}: expected 0.33 to 1, using FSR Quality"));
+                        s.notes.push(format!("NATIV64_VKX_UPSCALER_SCALE={value}: expected 0.33 to 1, using FSR Quality"));
                         2.0 / 3.0
                     }),
             };
@@ -582,8 +582,8 @@ pub fn from_env_at(
                 let root = dirs.into_iter().find(|p| p.join("liblarp_fsr4.so").is_file() && p.join("assets").is_dir());
                 let locate = |key: &str, name: &str| get(key).filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
                     .or_else(|| root.as_ref().map(|p| p.join(name))).filter(|p| p.is_absolute());
-                s.fsr.library = locate("LARP_FSR4_LIBRARY", "liblarp_fsr4.so").filter(|p| p.is_file());
-                s.fsr.assets = locate("LARP_FSR4_ASSETS", "assets").filter(|p| p.is_dir());
+                s.fsr.library = locate("NATIV64_VKX_FSR4_LIBRARY", "liblarp_fsr4.so").filter(|p| p.is_file());
+                s.fsr.assets = locate("NATIV64_VKX_FSR4_ASSETS", "assets").filter(|p| p.is_dir());
                 if s.fsr.library.is_none() || s.fsr.assets.is_none() {
                     s.notes.push("FSR 4 files not found, using FSR 3.1".into());
                     s.fsr = crate::device::Fsr { version: 3, scale: s.fsr.scale, ..Default::default() };
@@ -592,16 +592,16 @@ pub fn from_env_at(
         }
         _ => {}
     }
-    s.dlss.preset = preset(get("LARP_DLSS_PRESET").as_deref());
+    s.dlss.preset = preset(get("NATIV64_VKX_DLSS_PRESET").as_deref());
     // Default preset below 100% (quality and lower): E. Swaying leaves flash under the transformer
     // models at a lowered render size (user's A/B at 1440p quality, 2026-12-15: E calmest, then M,
     // then K, the driver's pick). DLAA keeps NGX's choice; any preset chosen, `0` included, wins.
-    if s.dlss.sr > 1 && get("LARP_DLSS_PRESET").is_none_or(|v| v.trim().is_empty()) {
+    if s.dlss.sr > 1 && get("NATIV64_VKX_DLSS_PRESET").is_none_or(|v| v.trim().is_empty()) {
         s.dlss.preset = DEFAULT_SR_PRESET_BELOW_NATIVE;
         s.notes.push("DLSS model preset E (the default below 100%: steadier foliage)".into());
     }
     // Output resolution: the native display mode, the ultrawide layout at a wide size.
-    if let Some(d) = get("LARP_RESOLUTION").as_deref().and_then(size) {
+    if let Some(d) = get("NATIV64_VKX_RESOLUTION").as_deref().and_then(size) {
         s.display = Some(d);
         if ultrawide_size(d) {
             s.ultrawide = true;
@@ -775,7 +775,7 @@ pub fn from_env_at(
         }
     }
     // The frame-rate cap (larp's variable; under vkx their --fps-limit): 0 the game's pacing.
-    s.fps_limit = number_in(&get, "LARP_FRAME_RATE", 0, 1000, &mut s.notes).unwrap_or(0) as u32;
+    s.fps_limit = number_in(&get, "NATIV64_VKX_FRAME_RATE", 0, 1000, &mut s.notes).unwrap_or(0) as u32;
     // The camera (their --fov, --fov-scale).
     s.minimap_zoom = number_in(&get, "NATIV64_VKX_MINIMAP_ZOOM", 1, 10, &mut s.notes).unwrap_or(5) as u8;
     s.fov_deg = number_in(&get, "NATIV64_VKX_FOV", 0, 120, &mut s.notes)
@@ -1171,13 +1171,13 @@ mod tests {
         assert_eq!(bias(&[]).0, None);
         assert_eq!(bias(&[("NATIV64_VKX_TEXTURE_LOD_BIAS", "off")]).0, None);
         assert_eq!(bias(&[("NATIV64_VKX_TEXTURE_LOD_BIAS", "-1")]).0.as_deref(), Some("-1.000"));
-        let auto = [("NATIV64_VKX_TEXTURE_LOD_BIAS", "auto"), ("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "0.6666667")];
+        let auto = [("NATIV64_VKX_TEXTURE_LOD_BIAS", "auto"), ("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_UPSCALER_SCALE", "0.6666667")];
         assert_eq!(bias(&auto).0.as_deref(), Some("-0.585"));
-        let native = [("NATIV64_VKX_TEXTURE_LOD_BIAS", "auto"), ("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "1")];
+        let native = [("NATIV64_VKX_TEXTURE_LOD_BIAS", "auto"), ("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_UPSCALER_SCALE", "1")];
         let (v, notes) = bias(&native);
         assert_eq!(v, None);
         assert!(notes.iter().any(|n| n.contains("auto: +0.000")));
-        let off = [("NATIV64_VKX_TEXTURE_LOD_BIAS", "auto"), ("LARP_UPSCALER", "off"), ("LARP_UPSCALER_SCALE", "0.5")];
+        let off = [("NATIV64_VKX_TEXTURE_LOD_BIAS", "auto"), ("NATIV64_VKX_UPSCALER", "off"), ("NATIV64_VKX_UPSCALER_SCALE", "0.5")];
         assert_eq!(bias(&off).0, None);
         let (v, notes) = bias(&[("NATIV64_VKX_TEXTURE_LOD_BIAS", "sharp")]);
         assert_eq!(v, None);
@@ -1229,7 +1229,7 @@ mod tests {
         // The shader folder's lookup has its own tests; here it is off unless a test sets it.
         let mut m: HashMap<String, String> = HashMap::from([
             ("NATIV64_VKX_SHADERS".into(), "off".into()),
-            ("LARP_DLSS_PATH".into(), dlss_files().into()),
+            ("NATIV64_VKX_DLSS_PATH".into(), dlss_files().into()),
         ]);
         m.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         from_env(|k| m.get(k).cloned())
@@ -1240,20 +1240,20 @@ mod tests {
         let empty = std::env::temp_dir().join(format!("nativ64-vkx-nodlss-{}", std::process::id()));
         std::fs::create_dir_all(&empty).unwrap();
         let s = env(&[
-            ("LARP_UPSCALER", "dlss"),
+            ("NATIV64_VKX_UPSCALER", "dlss"),
             ("NATIV64_VKX_DLSS_RR", "on"),
             ("NATIV64_VKX_DLSS_RR_PRETRANSP", "on"),
-            ("LARP_DLSS_PATH", empty.to_str().unwrap()),
+            ("NATIV64_VKX_DLSS_PATH", empty.to_str().unwrap()),
         ]);
         assert_eq!((s.dlss.sr, s.dlss.rr, s.rr_pretransp), (0, false, false));
         assert_eq!(s.switches().dlss_sr, 0, "no DLSS patches");
         assert!(
-            s.notes.iter().any(|n| n.starts_with("LARP_UPSCALER=dlss: no DLSS files") && n.contains(empty.to_str().unwrap())),
+            s.notes.iter().any(|n| n.starts_with("NATIV64_VKX_UPSCALER=dlss: no DLSS files") && n.contains(empty.to_str().unwrap())),
             "{:?}",
             s.notes
         );
         // With the files there, DLSS stays on.
-        let s = env(&[("LARP_UPSCALER", "dlss"), ("NATIV64_VKX_DLSS_RR", "on")]);
+        let s = env(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_DLSS_RR", "on")]);
         assert!(s.dlss.sr != 0 && s.dlss.rr);
     }
 
@@ -1261,31 +1261,31 @@ mod tests {
     fn the_frame_rate_cap_and_the_timing_rules() {
         let s = env(&[]);
         assert_eq!((s.fps_limit, s.switches().fps_limit), (0, 0));
-        let s = env(&[("LARP_FRAME_RATE", "60")]);
+        let s = env(&[("NATIV64_VKX_FRAME_RATE", "60")]);
         assert_eq!(s.switches().fps_limit, 60);
         assert!(s.lines().iter().any(|l| l == "frame rate 60 fps (timing rules on), fov the game's scale 100%"), "{:?}", s.lines());
-        let s = env(&[("LARP_FRAME_RATE", "30")]);
+        let s = env(&[("NATIV64_VKX_FRAME_RATE", "30")]);
         assert!(s.lines().iter().any(|l| l.starts_with("frame rate 30 fps (timing rules off)")));
-        let s = env(&[("LARP_FRAME_RATE", "fast")]);
+        let s = env(&[("NATIV64_VKX_FRAME_RATE", "fast")]);
         assert_eq!(s.fps_limit, 0);
-        assert!(s.notes.iter().any(|n| n.contains("LARP_FRAME_RATE=fast")), "{:?}", s.notes);
+        assert!(s.notes.iter().any(|n| n.contains("NATIV64_VKX_FRAME_RATE=fast")), "{:?}", s.notes);
         // Frame generation paces itself.
-        let s = env(&[("LARP_FRAME_RATE", "60"), ("NATIV64_VKX_DLSS_FG", "2x")]);
+        let s = env(&[("NATIV64_VKX_FRAME_RATE", "60"), ("NATIV64_VKX_DLSS_FG", "2x")]);
         assert_eq!(s.switches().frame_generation, 1);
     }
 
     #[test]
     fn the_camera_hook_comes_with_ultrawide_fov_or_dlss_rr_and_fg() {
         assert_eq!(env(&[]).switches().viewport_perspective, 0);
-        assert_eq!(env(&[("LARP_RESOLUTION", "2560x1440")]).switches().viewport_perspective, 0);
-        assert_eq!(env(&[("LARP_RESOLUTION", "3440x1440")]).switches().viewport_perspective, 1);
+        assert_eq!(env(&[("NATIV64_VKX_RESOLUTION", "2560x1440")]).switches().viewport_perspective, 0);
+        assert_eq!(env(&[("NATIV64_VKX_RESOLUTION", "3440x1440")]).switches().viewport_perspective, 1);
         let s = env(&[("NATIV64_VKX_FOV", "75")]);
         assert_eq!((s.switches().fov_deg, s.switches().viewport_perspective), (75, 1));
         let s = env(&[("NATIV64_VKX_FOV_SCALE", "115")]);
         assert_eq!((s.switches().fov_scale_pct, s.switches().viewport_perspective), (115, 1));
         assert_eq!(env(&[("NATIV64_VKX_FOV_SCALE", "100")]).switches().viewport_perspective, 0);
         assert_eq!(env(&[("NATIV64_VKX_DLSS_FG", "3x")]).switches().viewport_perspective, 1);
-        let rr = env(&[("LARP_UPSCALER", "dlss"), ("NATIV64_VKX_DLSS_RR", "on")]);
+        let rr = env(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_DLSS_RR", "on")]);
         assert_eq!(rr.switches().viewport_perspective, 1);
         // Out of range: the game's, with a note.
         let s = env(&[("NATIV64_VKX_FOV", "200")]);
@@ -1410,24 +1410,24 @@ mod tests {
     #[test]
     fn the_launchers_upscaler_and_its_options_map_to_dlss() {
         let s = env(&[
-            ("LARP_UPSCALER", "dlss"),
-            ("LARP_UPSCALER_SCALE", "0.5"),
-            ("LARP_DLSS_PRESET", "M"),
+            ("NATIV64_VKX_UPSCALER", "dlss"),
+            ("NATIV64_VKX_UPSCALER_SCALE", "0.5"),
+            ("NATIV64_VKX_DLSS_PRESET", "M"),
         ]);
         assert_eq!((s.dlss.sr, s.dlss.preset), (4, 13));
         assert_eq!(s.switches().dlss_sr, 1);
         assert_eq!(
-            env(&[("LARP_UPSCALER", "dlss")]).dlss.sr,
+            env(&[("NATIV64_VKX_UPSCALER", "dlss")]).dlss.sr,
             2,
             "quality when unset"
         );
         assert_eq!(
-            env(&[("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "1")])
+            env(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_UPSCALER_SCALE", "1")])
                 .dlss
                 .sr,
             1
         );
-        let near = env(&[("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "0.77")]);
+        let near = env(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_UPSCALER_SCALE", "0.77")]);
         assert_eq!(near.dlss.sr, 2);
         assert_eq!(near.notes.iter().filter(|n| n.contains("nearest mode")).count(), 1, "{:?}", near.notes);
     }
@@ -1436,25 +1436,25 @@ mod tests {
     fn dlss_defaults_to_preset_e_below_native_only() {
         let preset = |pairs: &[(&str, &str)]| env(pairs).dlss.preset;
         // Default below 100%: E, with a run-log note.
-        let q = env(&[("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "0.6666667")]);
+        let q = env(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_UPSCALER_SCALE", "0.6666667")]);
         assert_eq!(q.dlss.preset, 5);
         assert!(q.notes.iter().any(|n| n.contains("preset E")), "{:?}", q.notes);
-        assert_eq!(preset(&[("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "0.5"), ("LARP_DLSS_PRESET", "")]), 5);
-        assert_eq!(preset(&[("LARP_UPSCALER", "dlss")]), 5, "quality when the scale is unset");
+        assert_eq!(preset(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_UPSCALER_SCALE", "0.5"), ("NATIV64_VKX_DLSS_PRESET", "")]), 5);
+        assert_eq!(preset(&[("NATIV64_VKX_UPSCALER", "dlss")]), 5, "quality when the scale is unset");
         // DLAA keeps NGX's choice.
-        assert_eq!(preset(&[("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "1")]), 0);
+        assert_eq!(preset(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_UPSCALER_SCALE", "1")]), 0);
         // A chosen preset wins, NGX default included.
-        assert_eq!(preset(&[("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "0.5"), ("LARP_DLSS_PRESET", "K")]), 11);
-        assert_eq!(preset(&[("LARP_UPSCALER", "dlss"), ("LARP_UPSCALER_SCALE", "0.5"), ("LARP_DLSS_PRESET", "0")]), 0);
+        assert_eq!(preset(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_UPSCALER_SCALE", "0.5"), ("NATIV64_VKX_DLSS_PRESET", "K")]), 11);
+        assert_eq!(preset(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_UPSCALER_SCALE", "0.5"), ("NATIV64_VKX_DLSS_PRESET", "0")]), 0);
         // No DLSS: untouched.
-        assert_eq!(preset(&[("LARP_UPSCALER", "fsr"), ("LARP_UPSCALER_SCALE", "0.5")]), 0);
+        assert_eq!(preset(&[("NATIV64_VKX_UPSCALER", "fsr"), ("NATIV64_VKX_UPSCALER_SCALE", "0.5")]), 0);
     }
 
     #[test]
     fn anr_selects_one_generator_without_changing_safe_paths() {
         for gpu in ["Radeon RX 9070 XT", "GeForce RTX 3060", "RTX 4070", "RTX 5090"] {
             for provider in ["fsr", "dlss"] {
-                let base = [("LARP_UPSCALER", provider), ("NATIV64_GPU", gpu)];
+                let base = [("NATIV64_VKX_UPSCALER", provider), ("NATIV64_GPU", gpu)];
                 let before = env(&base);
                 assert_eq!(before.anr_generated, 0);
                 for (i, mode) in ["anr", "anr3", "anr4", "anr5", "anr6"].into_iter().enumerate() {
@@ -1469,14 +1469,14 @@ mod tests {
             }
         }
         assert!(!env(&[("NATIV64_VKX_MOTION_FG", "anr")]).motion_fg);
-        assert!(!env(&[("NATIV64_VKX_MOTION_FG", "anr7"), ("LARP_UPSCALER", "fsr")]).motion_fg);
+        assert!(!env(&[("NATIV64_VKX_MOTION_FG", "anr7"), ("NATIV64_VKX_UPSCALER", "fsr")]).motion_fg);
     }
 
     #[test]
     fn anr_spacing_is_opt_in_for_both_upscaler_paths() {
         for sr in ["fsr", "dlss"] {
             for (choice, expected) in [("off", false), ("on", true)] {
-                let s = env(&[("LARP_UPSCALER", sr), ("NATIV64_VKX_MOTION_FG", "anr4"),
+                let s = env(&[("NATIV64_VKX_UPSCALER", sr), ("NATIV64_VKX_MOTION_FG", "anr4"),
                               ("NATIV64_VKX_FG_PACING", choice)]);
                 assert_eq!(s.fg_pacing, expected);
                 assert!(!s.device_base().fg_pacing);
@@ -1489,14 +1489,14 @@ mod tests {
     fn motion_generation_needs_fsr_and_enables_hud_capture_without_ngx() {
         let sdk = ("NATIV64_VKX_MOTION_FG", "amd");
         assert!(!env(&[sdk]).amd_fg);
-        let amd = env(&[sdk, ("LARP_UPSCALER", "fsr4")]);
+        let amd = env(&[sdk, ("NATIV64_VKX_UPSCALER", "fsr4")]);
         assert!(amd.amd_fg && amd.motion_fg);
         assert_eq!(amd.switches().frame_generation, 1);
         assert_eq!(amd.switches().dlss_hudless_capture, 1);
         let fg = ("NATIV64_VKX_MOTION_FG", "on");
         assert!(!env(&[fg]).motion_fg);
-        assert!(!env(&[fg, ("LARP_UPSCALER", "dlss")]).motion_fg);
-        let s = env(&[fg, ("LARP_UPSCALER", "fsr")]);
+        assert!(!env(&[fg, ("NATIV64_VKX_UPSCALER", "dlss")]).motion_fg);
+        let s = env(&[fg, ("NATIV64_VKX_UPSCALER", "fsr")]);
         assert!(s.motion_fg);
         assert_eq!(s.dlss.fg, 0);
         assert_eq!(s.switches().frame_generation, 1);
@@ -1511,19 +1511,19 @@ mod tests {
 
     #[test]
     fn fsr_uses_the_ffx_hooks_and_not_ngx() {
-        let s = env(&[("LARP_UPSCALER", "fsr4"), ("LARP_FSR4_LIBRARY", "/not-installed/lib.so"),
+        let s = env(&[("NATIV64_VKX_UPSCALER", "fsr4"), ("NATIV64_VKX_FSR4_LIBRARY", "/not-installed/lib.so"),
                        ("NATIV64_VKX_DLSS_RR", "on"), ("NATIV64_VKX_DLSS_FG", "2x")]);
         assert_eq!(s.fsr.version, 3);
         assert_eq!(s.switches().dlss_sr, 1);
         assert_eq!((s.dlss.sr, s.dlss.fg, s.dlss.rr), (0, 0, false));
         assert!(s.notes.iter().any(|n| n.contains("using FSR 3.1")));
         for (value, scale) in [("0.77", 0.77), ("NaN", 2.0/3.0), ("1.5", 2.0/3.0)] {
-            let s = env(&[("LARP_UPSCALER", "fsr"), ("LARP_UPSCALER_SCALE", value)]);
+            let s = env(&[("NATIV64_VKX_UPSCALER", "fsr"), ("NATIV64_VKX_UPSCALER_SCALE", value)]);
             assert_eq!(s.fsr.scale, scale);
             assert_eq!(s.fsr.version, 3);
         }
-        assert_eq!(env(&[("LARP_DLSS_PRESET", "0")]).dlss.preset, 0);
-        assert_eq!(env(&[("LARP_DLSS_PRESET", "A")]).dlss.preset, 1);
+        assert_eq!(env(&[("NATIV64_VKX_DLSS_PRESET", "0")]).dlss.preset, 0);
+        assert_eq!(env(&[("NATIV64_VKX_DLSS_PRESET", "A")]).dlss.preset, 1);
     }
 
     #[test]
@@ -1533,25 +1533,25 @@ mod tests {
         assert_eq!(env(&[(zoom, "11")]).minimap_zoom, 5);
         assert_eq!(env(&[(zoom, "10")]).minimap_zoom, 10);
         for size in ["1920x1280", "3000x2000", "3840x2560"] {
-            let sw = env(&[("LARP_RESOLUTION", size)]).switches();
+            let sw = env(&[("NATIV64_VKX_RESOLUTION", size)]).switches();
             assert_eq!((sw.ultrawide, sw.viewport_perspective, sw.interface_plane), (1, 1, 1));
         }
         for size in [(1920,1080), (3843,2562), (1200,800), (1200,750), (3842,2401)] { assert!(!ultrawide_size(size)); }
         for size in ["1280x800", "1920x1200", "2560x1600", "3840x2400"] {
-            let sw = env(&[("LARP_RESOLUTION", size)]).switches();
+            let sw = env(&[("NATIV64_VKX_RESOLUTION", size)]).switches();
             assert_eq!((sw.ultrawide, sw.viewport_perspective, sw.interface_plane, sw.hud_edges), (1, 1, 1, 0), "{size}");
         }
     }
 
     #[test]
     fn the_output_resolution_drives_the_display_and_ultrawide_rules() {
-        let s = env(&[("LARP_RESOLUTION", "2560x1440")]);
+        let s = env(&[("NATIV64_VKX_RESOLUTION", "2560x1440")]);
         let sw = s.switches();
         assert_eq!(
             (sw.display_width, sw.display_height, sw.ultrawide),
             (2560, 1440, 0)
         );
-        let s = env(&[("LARP_RESOLUTION", "3440x1440")]);
+        let s = env(&[("NATIV64_VKX_RESOLUTION", "3440x1440")]);
         let sw = s.switches();
         assert_eq!(
             (sw.display_width, sw.display_height, sw.ultrawide),
@@ -1559,7 +1559,7 @@ mod tests {
         );
         // larp's radar placement is larp's alone: vkx's own placement decides (automatic: edges).
         let larp = env(&[
-            ("LARP_RESOLUTION", "5120x1440"),
+            ("NATIV64_VKX_RESOLUTION", "5120x1440"),
             ("LARP_HUD_PLACEMENT", "centered"),
         ]);
         assert_eq!((larp.switches().ultrawide, larp.switches().hud_edges), (1, 1));
@@ -1569,15 +1569,15 @@ mod tests {
     #[test]
     fn the_hud_goes_to_the_screen_edges_with_ultrawide_and_the_plane() {
         let edges = "NATIV64_VKX_HUD_PLACEMENT";
-        let sw = env(&[("LARP_RESOLUTION", "3440x1440"), (edges, "screen edges")]).switches();
+        let sw = env(&[("NATIV64_VKX_RESOLUTION", "3440x1440"), (edges, "screen edges")]).switches();
         assert_eq!((sw.ultrawide, sw.interface_plane, sw.hud_edges, sw.hud_scale_pct), (1, 1, 1, 100));
-        let centred = env(&[("LARP_RESOLUTION", "3440x1440"), (edges, "centered")]);
+        let centred = env(&[("NATIV64_VKX_RESOLUTION", "3440x1440"), (edges, "centered")]);
         assert_eq!(centred.switches().hud_edges, 0);
         assert!(centred.notes.is_empty());
         // Automatic (and unset): the edges at an ultrawide size, centred at any other, no note.
         for auto in [None, Some("auto")] {
             let with = |res: &'static str| {
-                let mut vars = vec![("LARP_RESOLUTION", res)];
+                let mut vars = vec![("NATIV64_VKX_RESOLUTION", res)];
                 vars.extend(auto.map(|v| (edges, v)));
                 env(&vars)
             };
@@ -1591,24 +1591,24 @@ mod tests {
             }
         }
         let auto_no_plane = env(&[
-            ("LARP_RESOLUTION", "3440x1440"),
+            ("NATIV64_VKX_RESOLUTION", "3440x1440"),
             ("NATIV64_VKX_INTERFACE_PLANE", "off"),
         ]);
         assert_eq!(auto_no_plane.switches().hud_edges, 0);
         let no_plane = env(&[
-            ("LARP_RESOLUTION", "3440x1440"),
+            ("NATIV64_VKX_RESOLUTION", "3440x1440"),
             (edges, "screen edges"),
             ("NATIV64_VKX_INTERFACE_PLANE", "off"),
         ]);
         assert_eq!(no_plane.switches().hud_edges, 0);
         assert!(no_plane.notes[0].contains("Menu and HUD scaling"));
-        let narrow = env(&[("LARP_RESOLUTION", "2560x1440"), (edges, "screen edges")]);
+        let narrow = env(&[("NATIV64_VKX_RESOLUTION", "2560x1440"), (edges, "screen edges")]);
         assert_eq!(narrow.switches().hud_edges, 0);
         assert!(narrow.notes[0].contains("ultrawide"));
-        let unknown = env(&[("LARP_RESOLUTION", "3440x1440"), (edges, "left")]);
+        let unknown = env(&[("NATIV64_VKX_RESOLUTION", "3440x1440"), (edges, "left")]);
         assert_eq!(unknown.switches().hud_edges, 1);
         assert!(unknown.notes[0].contains("not one of") && unknown.notes[0].ends_with("; auto"));
-        let three_two = env(&[("LARP_RESOLUTION", "3000x2000"), (edges, "screen edges")]);
+        let three_two = env(&[("NATIV64_VKX_RESOLUTION", "3000x2000"), (edges, "screen edges")]);
         assert_eq!((three_two.switches().ultrawide, three_two.switches().hud_edges), (1, 0));
         assert!(three_two.notes[0].contains("ultrawide"));
     }
@@ -1633,7 +1633,7 @@ mod tests {
     #[test]
     fn vkxs_own_knobs() {
         let s = env(&[
-            ("LARP_UPSCALER", "dlss"),
+            ("NATIV64_VKX_UPSCALER", "dlss"),
             ("NATIV64_VKX_PRESET", "ultra"),
             ("NATIV64_VKX_DLSS_FG", "3x"),
             ("NATIV64_VKX_DLSS_RR", "on"),
@@ -1664,10 +1664,10 @@ mod tests {
         let s = env(&[("NATIV64_VKX_DLSS_RR_PRETRANSP", "on")]);
         assert!(!s.rr_pretransp && s.notes[0].contains("needs DLSS"));
         assert_eq!(s.switches().dlss_rr_pretransp_capture, 0);
-        let s = env(&[("LARP_UPSCALER", "dlss"), ("NATIV64_VKX_DLSS_RR_PRETRANSP", "on")]);
+        let s = env(&[("NATIV64_VKX_UPSCALER", "dlss"), ("NATIV64_VKX_DLSS_RR_PRETRANSP", "on")]);
         assert!(s.rr_pretransp && !s.notes.iter().any(|n| n.contains("needs DLSS")), "{:?}", s.notes);
         assert_eq!(s.switches().dlss_rr_pretransp_capture, 1);
-        assert_eq!(env(&[("LARP_UPSCALER", "dlss")]).switches().dlss_rr_pretransp_capture, 0, "off by default");
+        assert_eq!(env(&[("NATIV64_VKX_UPSCALER", "dlss")]).switches().dlss_rr_pretransp_capture, 0, "off by default");
         // medium is vkx's default preset: none written.
         assert_eq!(
             env(&[("NATIV64_VKX_PRESET", "medium")]).graphics_preset,
@@ -1857,7 +1857,7 @@ mod tests {
 
     #[test]
     fn packet_capture_is_targeted_bounded_and_play_only() {
-        let s = env(&[("NATIV64_VKX_CAPTURE", "on"), ("LARP_RESOLUTION", "1920x1080"),
+        let s = env(&[("NATIV64_VKX_CAPTURE", "on"), ("NATIV64_VKX_RESOLUTION", "1920x1080"),
                       ("NATIV64_VKX_CAPTURE_FRAMES", "busy+0-10"), ("NATIV64_VKX_CAPTURE_SHADERS", "0xabc, 123"),
                       ("NATIV64_VKX_FAULT_HISTORY", "on"), ("NATIV64_VKX_FAULT_CHECKPOINTS", "on"),
                       ("NATIV64_VKX_PROBES", "on"), ("NATIV64_VKX_SYNC_VALIDATION", "on")]);
@@ -1920,13 +1920,13 @@ mod tests {
     #[test]
     fn the_capture_watches_the_centre_of_the_display() {
         assert!(!env(&[]).capture);
-        let s = env(&[("NATIV64_VKX_CAPTURE", "on"), ("LARP_RESOLUTION", "3440x1440")]);
+        let s = env(&[("NATIV64_VKX_CAPTURE", "on"), ("NATIV64_VKX_RESOLUTION", "3440x1440")]);
         assert!(s.capture);
         assert_eq!(s.capture_watch().as_deref(), Some("3440x1440:1720,720:4"));
-        let at = env(&[("NATIV64_VKX_CAPTURE", "on"), ("LARP_RESOLUTION", "3840x2160"),
+        let at = env(&[("NATIV64_VKX_CAPTURE", "on"), ("NATIV64_VKX_RESOLUTION", "3840x2160"),
                        ("NATIV64_VKX_CAPTURE_WATCH", "1920,1950:240,120")]);
         assert_eq!(at.capture_watch().as_deref(), Some("3840x2160:1920,1950:240,120"));
-        let bad = env(&[("NATIV64_VKX_CAPTURE", "on"), ("LARP_RESOLUTION", "3840x2160"),
+        let bad = env(&[("NATIV64_VKX_CAPTURE", "on"), ("NATIV64_VKX_RESOLUTION", "3840x2160"),
                         ("NATIV64_VKX_CAPTURE_WATCH", "1920;1950")]);
         assert_eq!(bad.capture_watch().as_deref(), Some("3840x2160:1920,1080:4"));
         assert!(bad.notes.iter().any(|n| n.starts_with("NATIV64_VKX_CAPTURE_WATCH")), "{:?}", bad.notes);
@@ -1936,9 +1936,9 @@ mod tests {
     fn interface_plane_defaults_on_and_preserves_native_display() {
         let var = "NATIV64_VKX_INTERFACE_PLANE";
         assert_eq!(env(&[]).switches().interface_plane, 1);
-        assert_eq!(env(&[("LARP_RESOLUTION", "3840x2160")]).switches().interface_plane, 1);
+        assert_eq!(env(&[("NATIV64_VKX_RESOLUTION", "3840x2160")]).switches().interface_plane, 1);
         for (value, wanted) in [("on", 1), ("off", 0)] {
-            let sw = env(&[(var, value), ("LARP_RESOLUTION", "5120x1440")]).switches();
+            let sw = env(&[(var, value), ("NATIV64_VKX_RESOLUTION", "5120x1440")]).switches();
             assert_eq!(sw.interface_plane, wanted);
             assert_eq!((sw.display_width, sw.display_height, sw.ultrawide), (5120, 1440, 1));
         }

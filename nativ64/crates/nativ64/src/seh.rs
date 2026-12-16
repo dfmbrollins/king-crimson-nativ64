@@ -1781,7 +1781,9 @@ mod tests {
     unsafe fn round_trip(gen_at: usize, patch_at: usize) -> (u32, [u64; 8], u64) {
         let mut a = Context::new();
         let mut b = Context::new();
-        let mut res = Box::new([0u64; 8]);
+        // The capture returns twice, which Rust does not model: keep `res` opaque (black_box)
+        // and read it back volatile, or a release build assumes it still holds zeros.
+        let res: *mut [u64; 8] = std::hint::black_box(Box::leak(Box::new([0u64; 8])));
         let scratch = Stack::new(16);
         let flag: *mut u32 = Box::leak(Box::new(0u32));
         nativ64_rtl_capture_context(a.0.as_mut_ptr());
@@ -1790,7 +1792,7 @@ mod tests {
             *((patch_at) as *mut u64) = a.0.as_ptr() as u64;
             b.0 = a.0;
             b.set_gp(RAX, 0xaaaa_bbbb_cccc_dddd);
-            b.set_gp(RBX, res.as_mut_ptr() as u64);
+            b.set_gp(RBX, res as u64);
             b.set_gp(12, 0x1212);
             let pat: [u8; 16] = std::array::from_fn(|i| 0xa0 + i as u8);
             let o = CONTEXT_XMM0_OFF + 48;
@@ -1800,7 +1802,7 @@ mod tests {
             b.set(CONTEXT_EFLAGS_OFF, 0x45);
             nativ64_rtl_restore_context(b.0.as_ptr(), std::ptr::null());
         }
-        (std::ptr::read_volatile(flag), *res, scratch.p(8))
+        (std::ptr::read_volatile(flag), std::ptr::read_volatile(res), scratch.p(8))
     }
 
     #[test]

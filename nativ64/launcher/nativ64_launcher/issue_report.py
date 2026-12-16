@@ -30,11 +30,11 @@ def mask_report(text: str, home: Path) -> str:
     return re.sub(r"\S+", hide, text)
 
 
-def diagnostics(paths: Paths, engine: str) -> str:
+def diagnostics(paths: Paths) -> str:
     """Describe the optional attachment without reading its contents or making a zip."""
     system = os.uname()
     lines = [WINDOW_TITLE, f"System: {QtCore.QSysInfo.prettyProductName()}, {system.release}, {system.machine}",
-             f"Qt: {QtCore.qVersion()} ({QtGui.QGuiApplication.platformName()})", f"Selected engine: {engine}"]
+             f"Qt: {QtCore.qVersion()} ({QtGui.QGuiApplication.platformName()})", "Engine: vkx"]
     for device in paths.detected.devices:
         memory = f", {device.vram // (1 << 20)} MiB" if device.vram else ""
         lines.append(f"GPU: {device.vendor} {device.model or device.pci_name} ({device.address}{memory})")
@@ -56,13 +56,13 @@ def diagnostics(paths: Paths, engine: str) -> str:
 
 
 class ReportDialog(QtWidgets.QDialog):
-    def __init__(self, project: str, paths: Paths, engine: str, parent: QtWidgets.QWidget):
+    def __init__(self, project: str, paths: Paths, parent: QtWidgets.QWidget):
         super().__init__(parent)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("Preview issue report")
         self.resize(700, 610)
         self.home = paths.home
-        self.details = diagnostics(paths, engine)
+        self.details = diagnostics(paths)
         self.form = f"{project}/issues/new" if PROJECT.fullmatch(project) else ""
         layout = QtWidgets.QVBoxLayout(self)
         layout.addWidget(theme.label("What went wrong?", "heading"))

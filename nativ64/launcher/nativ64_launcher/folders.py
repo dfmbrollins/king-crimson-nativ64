@@ -7,7 +7,7 @@ was. A choice reaches the runner only through the child's environment:
 
 - vkx pipeline cache: `NATIV64_VKX_PIPELINE_CACHE=<folder>` (vkx runs and prepares).
 - Driver shader caches: `__GL_SHADER_DISK_CACHE_PATH=<folder>/nvidia-glcache` (NVIDIA) and
-  `MESA_SHADER_CACHE_DIR=<folder>/mesa-cache` (Mesa), both engines.
+  `MESA_SHADER_CACHE_DIR=<folder>/mesa-cache` (Mesa).
 - Run logs: the launcher's own `nativ64-run-*` folders and log zips; no variable.
 - Saves: `NATIV64_SAVE_DIR=<folder>` (nativ64 paths::save_base_from), the folder holding the
   game's saves, photos, its own writes, save keys and save backups. Saves are never copied,
@@ -33,6 +33,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+from .paths import DRIVER_CACHES
 
 VERSION = 1
 FILE = "folders.json"
@@ -60,7 +62,7 @@ class Role:
 
 ROLES = (
     Role("vkx_store", "vkx pipeline cache", "vkx-pipelines",
-         "Compiled pipelines for the vkx engine. Prepare fills it."),
+         "Compiled pipelines for vkx. Prepare fills it."),
     Role("drivers", "Driver shader caches", "driver-caches",
          "The graphics driver's own shader cache for the game: NVIDIA and Mesa, one folder each."),
     Role("runs", "Run logs", "nativ64-runs",
@@ -187,7 +189,7 @@ def default_folder(key: str, paths, env: dict) -> Path | None:
     if key == "vkx_store":
         return default_vkx_store(env)
     if key == "drivers":
-        return paths.state / "larp-cache"
+        return paths.state / DRIVER_CACHES
     if key == "saves":
         return paths.default_saves
     return paths.state
@@ -264,8 +266,7 @@ def final_folder(key: str, chosen: Path) -> Path:
 def protected(paths) -> list[tuple[Path, str]]:
     """Folders a choice may not be in or contain."""
     out = [(paths.game, "the game folder"), (paths.repo, "the launcher's own folder"),
-           (paths.config, "the launcher's settings"), (paths.saves, "the saves"),
-           (paths.vkd3d, "the vkd3d libraries")]
+           (paths.config, "the launcher's settings"), (paths.saves, "the saves")]
     return out
 
 

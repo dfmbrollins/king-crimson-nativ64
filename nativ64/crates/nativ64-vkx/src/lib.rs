@@ -7,6 +7,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
 
+pub mod bcpack;
 pub mod device;
 pub mod effects;
 pub mod memory;

@@ -36,7 +36,7 @@ class SimpleWindow(TempHome):
         def on_tab(widget, label):
             return tabs.widget(labels.index(label)).isAncestorOf(widget)
         for sid, tab in [("card", "Graphics"), ("NATIV64_WINDOW", "Display"),
-                         ("NATIV64_PAD_PREFERRED", "Controls"), ("LARP_DSP_GAIN", "Sound and game"),
+                         ("NATIV64_PAD_PREFERRED", "Controls"), ("NATIV64_VKX_DSP_GAIN", "Sound and game"),
                          ("NATIV64_CHEATS", "Sound and game"), ("hang-watch", "Advanced")]:
             self.assertTrue(on_tab(settings.combos[sid], tab), sid)
         self.assertTrue(on_tab(settings.extra, "Advanced"))
@@ -45,31 +45,28 @@ class SimpleWindow(TempHome):
         self.assertTrue(on_tab(settings.defaults_btn, "Profiles") and not settings.defaults_btn.isHidden())
         self.assertTrue(on_tab(settings.diff, "Advanced") and not settings.diff.isHidden())
         self.assertNotIn("(default)", settings.combos["card"].currentText())
-        self.assertEqual(json.loads(self.paths.own_settings.read_text()), {"values": {}, "extra": "", "engine": "larp"},
-                         "only the engine the test chose")
+        self.assertFalse(self.paths.own_settings.exists(), "opening the window saves nothing")
 
     def test_graphics_sections_follow_selected_options(self):
         page = self.w.settings
         def shown(sid):
             return page.combos[sid].isVisibleTo(page.tabs.widget(0))
-        self.assertFalse(shown("LARP_DLSS_PRESET"))
-        self.assertFalse(shown("LARP_FSR_AUTO_EXPOSURE"))
-        self.assertFalse(shown("LARP_HUD_SCALE"))
-        self.core_.store.set_many({"LARP_UPSCALER": "fsr4", "LARP_RESOLUTION": "3440x1440"})
+        self.assertFalse(shown("NATIV64_VKX_DLSS_PRESET"))
+        self.assertFalse(shown("NATIV64_VKX_HUD_PLACEMENT"))
+        self.core_.store.set_many({"NATIV64_VKX_UPSCALER": "fsr4", "NATIV64_VKX_RESOLUTION": "3440x1440"})
         page.refresh()
-        self.assertTrue(shown("LARP_FSR_AUTO_EXPOSURE"))
-        self.assertTrue(shown("LARP_HUD_SCALE"))
-        self.core_.store.set("LARP_UPSCALER", "dlss")
+        self.assertFalse(shown("NATIV64_VKX_DLSS_PRESET"))
+        self.assertTrue(shown("NATIV64_VKX_HUD_PLACEMENT"))
+        self.core_.store.set("NATIV64_VKX_UPSCALER", "dlss")
         page.refresh()
-        self.assertTrue(shown("LARP_DLSS_PRESET"))
-        self.assertFalse(shown("LARP_FSR_AUTO_EXPOSURE"))
+        self.assertTrue(shown("NATIV64_VKX_DLSS_PRESET"))
 
     def test_profile_description_and_extra_line_errors_are_visible_without_diff(self):
         page = self.w.settings
         self.core_.store.set("card", "amd")
         page.refresh()
-        page.preset.setCurrentIndex(page.preset.findData("AMD 1440p FSR"))
-        self.assertIn("FSR 4 (experimental)", page.profile_about.text())
+        page.preset.setCurrentIndex(page.preset.findData("AMD 1440p FSR 4 (experimental)"))
+        self.assertIn("FSR 4 (experimental) Quality at 1440p", page.profile_about.text())
         self.assertNotIn("never run", page.preset.currentData(gui.Qt.ItemDataRole.ToolTipRole))
         self.core_.store.set_many({}, extra="typo")
         page.refresh()
@@ -82,7 +79,7 @@ class SimpleWindow(TempHome):
             return [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]
 
         self.assertEqual(entries(row.preset), entries(page.preset))
-        self.assertIn(("NVIDIA diagnostics (built-in)", "NVIDIA diagnostics"), entries(row.preset))
+        self.assertIn(("Diagnostics (built-in)", "Diagnostics"), entries(row.preset))
         self.assertEqual(row.preset.findData("AMD diagnostics"), -1)
         with patch.object(QtWidgets.QInputDialog, "getText", return_value=("My preset", True)):
             page.save_btn.click()
@@ -112,14 +109,14 @@ class SimpleWindow(TempHome):
 
     def test_play_load_applies_settings_load_environment(self):
         row, page = self.w.run_page.profiles, self.w.settings
-        name = "AMD 1440p FSR"
+        name = "AMD 1440p FSR 4 (experimental)"
         self.core_.store.set("card", "amd")
         page.refresh()
         page.preset.setCurrentIndex(page.preset.findData(name))
         self.assertEqual(row.preset.currentData(), name)
         page.load_btn.click()
         expected = self.core_.compose().environ({})
-        self.assertEqual(expected["LARP_UPSCALER"], "fsr4")
+        self.assertEqual(expected["NATIV64_VKX_UPSCALER"], "fsr4")
         self.core_.store.defaults()
         self.core_.store.set("card", "amd")
         page.refresh()
@@ -130,7 +127,7 @@ class SimpleWindow(TempHome):
         self.assertEqual(row.current.text(), f"Current: {name}")
 
     def test_current_profile_survives_restart_until_game_settings_change(self):
-        name = "NVIDIA 1080p"
+        name = "1080p native"
         self.core_.load_preset(name)
         self.core_.store.set_ui("some_ui_preference", True)
         self.core_.store.set("card", "nvidia")  # Already pinned by the profile.
@@ -148,20 +145,20 @@ class SimpleWindow(TempHome):
 
     def test_profile_filter_uses_saved_card_not_the_name(self):
         row, page = self.w.run_page.profiles, self.w.settings
-        self.core_.load_preset("NVIDIA 1440p")
+        self.core_.load_preset("1440p DLSS")
         page.refresh()
-        self.assertEqual(row.preset.findData("AMD 1440p FSR"), -1)
-        self.core_.presets.save("AMD 1440p FSR", {"values": {"card": "nvidia"}})
+        self.assertEqual(row.preset.findData("AMD 1440p FSR 4 (experimental)"), -1)
+        self.core_.presets.save("AMD 1440p FSR 4 (experimental)", {"values": {"card": "nvidia"}})
         page.refresh()
-        row.preset.setCurrentIndex(row.preset.findData("AMD 1440p FSR"))
-        self.assertEqual(page.preset.currentData(), "AMD 1440p FSR")
-        self.assertEqual(row.current.text(), "Current: NVIDIA 1440p")
+        row.preset.setCurrentIndex(row.preset.findData("AMD 1440p FSR 4 (experimental)"))
+        self.assertEqual(page.preset.currentData(), "AMD 1440p FSR 4 (experimental)")
+        self.assertEqual(row.current.text(), "Current: 1440p DLSS")
         self.assertNotIn("FSR", row.about.text())
         self.core_.store.set("card", "amd")
         page.refresh()
-        self.assertEqual(row.preset.findData("AMD 1440p FSR"), -1)
-        self.assertEqual(page.preset.findData("NVIDIA 1440p"), -1)
-        self.assertGreaterEqual(row.preset.findData("AMD 1080p FSR"), 0)
+        self.assertEqual(row.preset.findData("AMD 1440p FSR 4 (experimental)"), -1)
+        self.assertEqual(page.preset.findData("1440p DLSS"), -1)
+        self.assertGreaterEqual(row.preset.findData("AMD 1080p FSR 3.1"), 0)
 
     def test_old_settings_remain_intact_and_show_custom(self):
         path = self.paths.own_settings
@@ -179,7 +176,7 @@ class SimpleWindow(TempHome):
         self.assertIs(self.w.tabs.currentWidget(), page)
         self.assertEqual(self.w.tabs.tabText(0), "Play")
         self.assertEqual([self.w.tabs.tabText(i) for i in range(self.w.tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Saves", "Folders", "Help"])
+                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Saves", "Folders", "Help"])
         self.assertEqual(self.w.page_title.text(), "Play")
         page.shader_details.click()
         self.assertIs(self.w.tabs.currentWidget(), self.w.prepare_page)

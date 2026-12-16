@@ -439,11 +439,11 @@ pub(crate) fn kernel_write(at: usize, len: usize, done: bool) {
     }
 }
 
-/// DirectStorage's BCPack decoder: `larp_formats::bcpack` with its built-in tables, as larp
+/// DirectStorage's BCPack decoder: [`crate::bcpack`] (from larp) with its built-in tables, as larp
 /// registers it. A vkx run does not start larp, so without this every BCPack read was refused
 /// ("no decoder") and the title's packed textures stayed empty.
 fn unpack_bc(bc: u8, source: &[u8], out: &mut [u8]) -> bool {
-    use larp_formats::bcpack::{Tables, decode};
+    use crate::bcpack::{Tables, decode};
     static TABLES: std::sync::OnceLock<Option<Tables>> = std::sync::OnceLock::new();
     let tables = TABLES.get_or_init(|| match Tables::builtin() {
         Ok(t) => Some(t),

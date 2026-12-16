@@ -4,6 +4,7 @@
 #include "diag/diag.h"
 #include "gfx/rtx_compat.h"
 #include "gfx/memory/gpu_memory_internal.h"
+#include "gfx/memory/memory_type_pick.h"
 #include "gfx/memory/range_c_shadow.h"
 
 #include <cinttypes>
@@ -613,47 +614,25 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
         const VkMemoryPropertyFlags rebar_want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        for (uint32_t t = 0; t < m.mem_props.memoryTypeCount; ++t) {
-            const auto f = m.mem_props.memoryTypes[t].propertyFlags;
-            if ((f & rebar_want) == rebar_want) {
-                m.rebar_type = t;
-                if (!(f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
-                    break;
-            }
-        }
+        // Only types vkx's buffers may use (req.memoryTypeBits): issue 30, NVIDIA 595 on an RTX 3090.
+        const uint32_t buffer_types = req.memoryTypeBits;
+        m.rebar_type = pick_memory_type(m.mem_props, buffer_types, rebar_want, 0, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         // Find Vulkan-native WB-cached system RAM type (HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, !DEVICE_LOCAL)
         // for unified ae_placed placement with 0 VRAM cost and ~4 ns CPU reads.
         const VkMemoryPropertyFlags wb_sys_want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-        for (uint32_t t = 0; t < m.mem_props.memoryTypeCount; ++t) {
-            const auto f = m.mem_props.memoryTypes[t].propertyFlags;
-            if ((f & wb_sys_want) == wb_sys_want && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-                m.placed_wb_sysmem_type = t;
-                break;
-            }
-        }
+        m.placed_wb_sysmem_type =
+            pick_memory_type(m.mem_props, buffer_types, wb_sys_want, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         // HostHeap memory type: prefer HOST_VISIBLE|HOST_CACHED|HOST_COHERENT non-DEVICE_LOCAL (discrete), then any
         // HOST_VISIBLE|HOST_CACHED|HOST_COHERENT (unified/llvmpipe), then HOST_VISIBLE|HOST_COHERENT.
         m.host_cached_type = m.placed_wb_sysmem_type;
-        if (m.host_cached_type == UINT32_MAX) {
-            for (uint32_t t = 0; t < m.mem_props.memoryTypeCount; ++t) {
-                const auto f = m.mem_props.memoryTypes[t].propertyFlags;
-                if ((f & wb_sys_want) == wb_sys_want) {
-                    m.host_cached_type = t;
-                    break;
-                }
-            }
-        }
-        if (m.host_cached_type == UINT32_MAX) {
-            const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            for (uint32_t t = 0; t < m.mem_props.memoryTypeCount; ++t) {
-                if ((m.mem_props.memoryTypes[t].propertyFlags & hv) == hv) {
-                    m.host_cached_type = t;
-                    break;
-                }
-            }
-        }
+        if (m.host_cached_type == UINT32_MAX)
+            m.host_cached_type = pick_memory_type(m.mem_props, buffer_types, wb_sys_want);
+        if (m.host_cached_type == UINT32_MAX)
+            m.host_cached_type = pick_memory_type(m.mem_props, buffer_types,
+                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (m.rebar_type != UINT32_MAX) {
             m.rebar_heap = m.mem_props.memoryTypes[m.rebar_type].heapIndex;
             const uint64_t heap_sz = m.mem_props.memoryHeaps[m.rebar_heap].size;
@@ -691,13 +670,14 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
                                          : 0;
             DIAG(gpu_device,
                  "name=\"%s\" vendor=%#06x device=%#06x driver=\"%s %s\" api=%u.%u.%u vram_mib=%llu bar_mib=%llu "
-                 "bar_type=%d unified=%d",
+                 "bar_type=%d unified=%d buffer_types=%#x",
                  props.deviceName, props.vendorID, props.deviceID, drv.driverName, drv.driverInfo,
                  VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
                  VK_API_VERSION_PATCH(props.apiVersion),
                  static_cast<unsigned long long>(m.mem_props.memoryHeaps[m.device_local_heap].size >> 20),
                  static_cast<unsigned long long>(bar_mib),
-                 m.rebar_type == UINT32_MAX ? -1 : static_cast<int>(m.rebar_type), m.unified_memory ? 1 : 0);
+                 m.rebar_type == UINT32_MAX ? -1 : static_cast<int>(m.rebar_type), m.unified_memory ? 1 : 0,
+                 req.memoryTypeBits);
         }
         if (!m.unified_memory) {
             const uint64_t rebar_sz = (m.rebar_type != UINT32_MAX && m.rebar_heap != UINT32_MAX)

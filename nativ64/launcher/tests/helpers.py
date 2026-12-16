@@ -24,7 +24,7 @@ from nativ64_launcher.runs import Runner  # noqa: E402
 FAKE = r'''#!{python}
 import os, signal, sys, time
 mode = os.environ.get("FAKE_MODE", "exit")
-print("2026-01-01T10:00:00.000001Z  INFO nativ64_larp: fake start", flush=True)
+print("2026-01-01T10:00:00.000001Z  INFO nativ64: fake start", flush=True)
 for v in ("FAKE_SHOW", ):
     if os.environ.get(v):
         print("env " + os.environ[v] + "=" + os.environ.get(os.environ[v], "<unset>"), flush=True)
@@ -47,6 +47,10 @@ sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 '''
 
 
+# A runner that answers `--check --engines` as one with vkx does.
+VKX_RUNNER = '#!/bin/sh\n[ "$*" = "--check --engines" ] && echo "engines: vkx"\nexit 0\n'
+
+
 def fake_name() -> str:
     return "fkn64-" + "".join(random.choice(string.ascii_lowercase) for _ in range(6))
 
@@ -63,6 +67,8 @@ class TempHome(unittest.TestCase):
         self.paths = paths_mod.load(self.env, drm=self.root / "drm", pci_ids=self.root / "pci.ids")
         self.started: list[int] = []
         self.runners: list[Runner] = []
+        # vkx's pipeline store follows XDG_CACHE_HOME: never the computer's own store, whatever a test does.
+        self.enterContext(patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "cache")}))
 
     def tearDown(self):
         # Children of this test only: fake runs and their watchers.
@@ -100,11 +106,11 @@ class TempHome(unittest.TestCase):
         self.paths.repo = repo
         return repo
 
-    def fake_larp_binary(self, text: str = "#!/bin/sh\nexit 0\n") -> Path:
-        """A larp binary in the fake checkout: the default engine's runs start (their command is
-        a fake title, so the script itself never runs unless a test calls it)."""
+    def fake_runner(self, text: str = VKX_RUNNER) -> Path:
+        """A runner in the fake checkout that says it has vkx. Runs start a fake title instead, so the
+        script itself runs only when a test or the launcher asks it something."""
         self.fake_repo()
-        path = self.paths.larp_binary
+        path = self.paths.runner_binary
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         path.chmod(0o755)
@@ -117,19 +123,16 @@ class TempHome(unittest.TestCase):
         p.chmod(0o755)
         return [str(p)], name
 
-    def core(self, mode_env: dict | None = None, engine: str | None = "larp", **runner_kw) -> tuple[Core, str]:
-        """A Core with a fake game and runner. `engine`: the engine saved as chosen (larp, so the larp tests do not
-        follow the default and the computer's cards); None leaves none chosen."""
+    def core(self, mode_env: dict | None = None, **runner_kw) -> tuple[Core, str]:
+        """A Core with a fake game and runner."""
         self.fake_game()
-        self.fake_larp_binary()
+        self.fake_runner()
         command, name = self.fake_command()
         runner = Runner(self.paths, command=command, process_name=name,
                         **runner_kw)
         self.runners.append(runner)
         # (A prepare of a name of its own: a real prepare on this computer is not the test's.)
         core = Core(self.paths, runner=runner, preparer=Preparer(self.paths, process_name="fkp-" + name[6:]))
-        if engine:
-            core.store.set_engine(engine)
         return core, name
 
 

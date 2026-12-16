@@ -34,16 +34,16 @@ class BundledDlss(TempHome):
         bundled = repo.parent / "lib" / "dlss"
         bundled.mkdir(parents=True)
         core = Core(self.paths)
-        self.assertEqual(core.compose(RUN).set["LARP_DLSS_PATH"], str(bundled))
+        self.assertEqual(core.compose(RUN).set["NATIV64_VKX_DLSS_PATH"], str(bundled))
 
     def test_an_extra_line_path_wins(self):
         repo = self.fake_repo()
         (repo.parent / "lib" / "dlss").mkdir(parents=True)
         core = Core(self.paths)
-        core.store.set_many({}, extra="LARP_DLSS_PATH=/my/models")
-        self.assertEqual(core.compose(RUN).set["LARP_DLSS_PATH"], "/my/models")
+        core.store.set_many({}, extra="NATIV64_VKX_DLSS_PATH=/my/models")
+        self.assertEqual(core.compose(RUN).set["NATIV64_VKX_DLSS_PATH"], "/my/models")
 
     def test_no_bundled_dir_leaves_it_unset(self):
         self.fake_repo()
         core = Core(self.paths)
-        self.assertNotIn("LARP_DLSS_PATH", core.compose(RUN).set)
+        self.assertNotIn("NATIV64_VKX_DLSS_PATH", core.compose(RUN).set)

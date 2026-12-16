@@ -44,7 +44,7 @@ class ImportTests(TempHome):
         self.app, _ = self.core()
         (self.paths.game / 'MicrosoftGame.Config').write_text(
             f'<Game><TitleId>{ID}</TitleId><ExecutableList><Executable Name="SomeGame.exe"/></ExecutableList></Game>')
-        self.fake_larp_binary("#!/bin/sh\nprintf 'larp-import-4\\0'\n")
+        self.fake_runner("#!/bin/sh\nprintf 'larp-import-4\\0'\n")
         self.imp = Importer(self.app)
         self.src = fixture(self.root / 'install/data')
         self.target = self.paths.saves / 'SomeGame.gamesave' / REL
@@ -179,7 +179,7 @@ class ImportTests(TempHome):
         self.assertIn('import saves separately from changing settings', err.getvalue())
 
     def test_outdated_converter_is_not_an_empty_scan(self):
-        self.fake_larp_binary("#!/bin/sh\nprintf 'larp-import-3\\0'\n")
+        self.fake_runner("#!/bin/sh\nprintf 'larp-import-3\\0'\n")
         out = io.StringIO()
         self.assertEqual(cli.main(['--import-saves'], core=self.app, out=out, err=out), 1)
         self.assertIn('broken save converter', out.getvalue())
@@ -189,7 +189,7 @@ class ImportTests(TempHome):
 
     def test_cancel_reaps_in_progress_converter(self):
         marker = self.root / 'pid'
-        self.fake_larp_binary(f'#!/bin/sh\necho $$ > {marker}\nexec sleep 60\n')
+        self.fake_runner(f'#!/bin/sh\necho $$ > {marker}\nexec sleep 60\n')
         start = time.monotonic()
         with self.assertRaisesRegex(ValueError, 'Cancelled'):
             self.imp.convert(self.src, cancelled=marker.exists)

@@ -9,7 +9,7 @@
 //! nativ64-run --prepare [--threads N] [--limit N] [GAME_FOLDER]
 //! ```
 //!
-//! The game folder: `GAME_FOLDER`, else `LARP_GAME_DIR`, else the current folder (the launcher
+//! The game folder: `GAME_FOLDER`, else `NATIV64_VKX_GAME_DIR`, else the current folder (the launcher
 //! starts the prepare in the game folder). The store is the run's
 //! ([`crate::settings::Settings::pipeline_cache`]), claimed with the run's lock, so a prepare and
 //! a run never share it. Each run keeps the graphics descriptions it builds in
@@ -215,7 +215,7 @@ pub fn run(args: &[String], settings: &crate::settings::Settings) -> u8 {
     let game = o
         .game
         .clone()
-        .or_else(|| std::env::var_os("LARP_GAME_DIR").map(PathBuf::from))
+        .or_else(|| std::env::var_os("NATIV64_VKX_GAME_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
     let rpf = game.join("shaders.rpf");
     if !rpf.is_file() {

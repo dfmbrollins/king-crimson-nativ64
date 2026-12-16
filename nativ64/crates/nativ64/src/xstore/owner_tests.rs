@@ -23,9 +23,9 @@ fn licences_follow_compiled_policy_and_startup_environment() {
         child
             .args(["--exact", test.split_once("::").unwrap().1])
             .env("XSTORE_UNIT_CASE", case)
-            .env_remove("LARP_OWNED_DURABLES");
+            .env_remove("NATIV64_VKX_OWNED_DURABLES");
         if let Some(value) = value {
-            child.env("LARP_OWNED_DURABLES", value);
+            child.env("NATIV64_VKX_OWNED_DURABLES", value);
         }
         let out = child.output().unwrap();
         assert!(

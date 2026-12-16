@@ -6,7 +6,7 @@
 #   ./run.sh --check --game-dir DIR the windowless import check: loads the game's executable,
 #                                   runs none of it, opens no window
 #   ./run.sh [launcher options]     anything else goes to the launcher, for example
-#                                   --game-dir DIR, --load-preset "NVIDIA 1080p DLSS", --play,
+#                                   --game-dir DIR, --load-preset "1440p DLSS", --play,
 #                                   --prepare, --print-env (./run.sh --help lists them)
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -17,13 +17,9 @@ rt=${NATIV64_APPIMAGE_RUNTIME:-}
 
 # What the launcher and the run script find here (each only when not set already).
 export NATIV64_RUN_TITLE=${NATIV64_RUN_TITLE:-$here/scripts/run-title.sh}
-export NATIV64_VKD3D_ROOT=${NATIV64_VKD3D_ROOT:-$here/lib/vkd3d}
-export LARP_SHADER_REPLACE=${LARP_SHADER_REPLACE:-$here/nativ64/target/shader-replace}
-export LARP_DXCOMPILER=${LARP_DXCOMPILER:-$here/lib/dxc/libdxcompiler.so}
-
-export LARP_FSR4_LIBRARY=${LARP_FSR4_LIBRARY:-$here/lib/fsr4/liblarp_fsr4.so}
+export NATIV64_VKX_FSR4_LIBRARY=${NATIV64_VKX_FSR4_LIBRARY:-$here/lib/fsr4/liblarp_fsr4.so}
 if [[ -d $here/lib/fsr4/assets ]]; then
-    export LARP_FSR4_ASSETS=${LARP_FSR4_ASSETS:-$here/lib/fsr4/assets}
+    export NATIV64_VKX_FSR4_ASSETS=${NATIV64_VKX_FSR4_ASSETS:-$here/lib/fsr4/assets}
 fi
 
 ok=0 bad=0
@@ -39,17 +35,17 @@ ldd_clean() {
         # AppImage's loader; ask that loader, the one the files run with.
         local f=$1
         [[ -f $f.bin ]] && f=$f.bin
-        out=$("$rt/lib/ld-linux-x86-64.so.2" --library-path "$rt/lib:$here/lib/deps:$here/lib/dxc:$here/lib/dxil-spirv" --list "$f" 2>&1) || {
+        out=$("$rt/lib/ld-linux-x86-64.so.2" --library-path "$rt/lib:$here/lib/deps" --list "$f" 2>&1) || {
             fail "$(basename -- "$1"): cannot inspect ELF dependencies: $out"
             return
         }
     else
-        out=$(LD_LIBRARY_PATH="$here/lib/deps:$here/lib/dxc:$here/lib/dxil-spirv${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$1" 2>&1) || {
+        out=$(LD_LIBRARY_PATH="$here/lib/deps${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$1" 2>&1) || {
             fail "$(basename -- "$1"): cannot inspect ELF dependencies: $out"
             return
         }
     fi
-    # ldd includes transitive dependencies. Neither runner may require X libraries
+    # ldd includes transitive dependencies. The runner may not require X libraries
     # at process startup; the X11 backend loads libxcb only when selected.
     if [[ ${1##*/} == nativ64-run ]] && grep -Eq '^[[:space:]]*([^[:space:]]*/)?lib(X11|xcb|Xi)[.-]' <<<"$out"; then
         fail "$(basename -- "$1"): X11 libraries in startup dependency closure"
@@ -64,33 +60,23 @@ ldd_clean() {
 
 self_check() {
     echo "Checking $here (no game files are read)"
-    local bin
-    for bin in nativ64/target/larp/release/nativ64-run nativ64/target/larp-diag/release/nativ64-run; do
-        [[ -e $here/$bin ]] || { [[ $bin == */larp/* ]] && fail "$bin is missing"; continue; }
+    local bin=nativ64/target/larp/release/nativ64-run
+    if [[ -e $here/$bin ]]; then
         ldd_clean "$here/$bin"
         # With no executable named it prints its usage and exits 64: it starts, nothing more.
         local out code=0
         out=$(env -u WAYLAND_DISPLAY -u DISPLAY "$here/$bin" 2>&1) || code=$?
         if [[ $code == 64 && $out == *usage:* ]]; then pass "$bin starts"; else fail "$bin did not start (exit $code): $out"; fi
-    done
-    local lib
-    for lib in "$here"/lib/vkd3d/prefix-*/lib/*.so "$here"/lib/dxc/*.so "$here"/lib/dxil-spirv/*.so; do
-        [[ -e $lib ]] && ldd_clean "$lib"
-    done
-    [[ -f $NATIV64_VKD3D_ROOT/prefix-diag2/lib/libvkd3d-proton-d3d12core.so ]] \
-        && pass "vkd3d-proton: $(cd "$NATIV64_VKD3D_ROOT" && ls -d prefix-* | tr '\n' ' ')" \
-        || fail "no vkd3d-proton prefix-diag2 in $NATIV64_VKD3D_ROOT"
-    [[ -f $LARP_DXCOMPILER ]] && pass "DirectX Shader Compiler library" || fail "no libdxcompiler.so at $LARP_DXCOMPILER"
-    ldd_clean "$LARP_FSR4_LIBRARY"
+    else
+        fail "$bin is missing"
+    fi
+    ldd_clean "$NATIV64_VKX_FSR4_LIBRARY"
     if [[ -d $here/lib/fsr4/assets ]]; then
         (cd "$here/lib/fsr4/assets" && sha256sum --quiet -c ../assets.sha256) \
             && pass "bundled model and shader checksums" || fail "damaged model assets"
     else
         note "no bundled model assets; native FSR 3.1 remains available"
     fi
-    local n
-    n=$(find "$LARP_SHADER_REPLACE" -name '*.dxil' 2>/dev/null | wc -l)
-    [[ $n -gt 0 ]] && pass "larp's replacement shaders: $n compiled" || fail "no compiled replacement shaders in $LARP_SHADER_REPLACE"
     # glibc: the newest version the binaries ask for, against this system's.
     if [[ -n $rt ]]; then
         pass "glibc $("$rt/lib/ld-linux-x86-64.so.2" --version 2>/dev/null | awk 'NR == 1 { sub(/\.$/, "", $NF); print $NF }'), from the AppImage"
@@ -150,7 +136,7 @@ PY
         tmp=$(mktemp -d)
         if XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state" XDG_DATA_HOME="$tmp/data" \
                 "$py" "$launcher" --presets >"$tmp/presets.txt" 2>&1; then
-            pass "launcher: $(grep -c . "$tmp/presets.txt") presets and profiles ($(grep -o '^larp [A-Z]*' "$tmp/presets.txt" | tr '\n' ',' | sed 's/,$//'))"
+            pass "launcher: $(grep -c . "$tmp/presets.txt") presets and profiles"
         else
             fail "the launcher does not start: $(tail -n 3 "$tmp/presets.txt")"
         fi

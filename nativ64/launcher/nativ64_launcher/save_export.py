@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from . import save_fs as tx
-from .core import larp_binary
+from .core import find_runner
 from .larp_saves import FAMILY_PATHS, Title, check_cancel, invoke
 
 
@@ -128,7 +128,7 @@ class Exporter:
                 if portable:
                     count = archive(self.title, native, staged, cancelled)
                 else:
-                    binary, _ = larp_binary(self.core.paths, self.composed)
+                    binary, _ = find_runner(self.core.paths, self.composed)
                     out = invoke(binary, '--export-larp-saves', [self.title.id, tx.fdpath(native), '--stage', staged],
                                  cancelled, (native, work))
                     match = re.fullmatch(rb'larp-export-2 ([1-9][0-9]*)\n', out)

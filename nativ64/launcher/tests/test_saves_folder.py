@@ -110,25 +110,24 @@ class SavesFolder(SavesBase):
         dest = self.root / "saves"
         dest.mkdir()
         self.set_folders(saves=dest)
-        c = self.composed("vkx")
+        c = self.composed()
         self.assertEqual(c.set["NATIV64_SAVE_DIR"], str(dest))
         self.assertEqual(c.source["NATIV64_SAVE_DIR"], "folders")
-        self.assertEqual(self.composed("larp").set["NATIV64_SAVE_DIR"], str(dest))
         core = Core(self.paths)
         root = core.save_root()
         self.assertEqual(root, dest)  # the Saves page, Copy, the editor, backups
         self.assertEqual(sk.key_path(root, STEM).parent.parent, dest)  # save keys and the capture
         # Extra variables still win, as for the other folders.
-        x = self.composed("vkx", extra=f"NATIV64_SAVE_DIR={self.root / 'x'}")
+        x = self.composed(extra=f"NATIV64_SAVE_DIR={self.root / 'x'}")
         self.assertEqual(x.set["NATIV64_SAVE_DIR"], str(self.root / "x"))
         self.assertEqual(x.source["NATIV64_SAVE_DIR"], "extra")
 
     def test_unset_leaves_the_child_environment_without_the_variable(self):
-        self.assertNotIn("NATIV64_SAVE_DIR", self.composed("vkx").set)
+        self.assertNotIn("NATIV64_SAVE_DIR", self.composed().set)
 
     def test_a_missing_chosen_folder_stops_the_run(self):
         self.set_folders(saves=self.root / "gone")
-        self.assertTrue(any("saves folder" in e for e in self.composed("vkx").errors))
+        self.assertTrue(any("saves folder" in e for e in self.composed().errors))
 
     def test_log_zips_skip_both_the_chosen_and_the_default_saves(self):
         dest = self.root / "saves"

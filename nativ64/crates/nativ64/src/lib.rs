@@ -30,6 +30,7 @@ pub mod api_ms_win_core_string;
 pub mod api_ms_win_core_synch;
 pub mod api_ms_win_core_sysinfo;
 pub mod api_ms_win_core_threadpool;
+pub mod api_ms_win_core_timezone;
 pub mod api_ms_win_core_util;
 pub mod api_ms_win_crt_convert;
 pub mod api_ms_win_crt_environment;
@@ -53,6 +54,7 @@ pub mod bcrypt;
 pub mod chad;
 pub mod com;
 pub mod console;
+mod filetime;
 pub mod gameinput;
 pub mod handles;
 pub mod image_patch;
@@ -117,6 +119,7 @@ pub static TABLES: &[&[Export]] = &[
     api_ms_win_core_synch::EXPORTS,
     api_ms_win_core_sysinfo::EXPORTS,
     api_ms_win_core_threadpool::EXPORTS,
+    api_ms_win_core_timezone::EXPORTS,
     api_ms_win_core_util::EXPORTS,
     api_ms_win_crt_convert::EXPORTS,
     api_ms_win_crt_environment::EXPORTS,

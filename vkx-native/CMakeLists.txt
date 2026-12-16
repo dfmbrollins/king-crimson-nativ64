@@ -261,7 +261,7 @@ add_library(vkx STATIC ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_abi.cpp
 # Built by sdk/fg/build.py. Keep FG's copy of the SDK private to its
 # relocatable object: its dynamic views must not use the SR registration code.
 set(VKX_AMD_FG_SDK "" CACHE PATH "Optional GPUOpen SDK 2.4 Kits/FidelityFX directory")
-set(VKX_FSR_COMPAT "${CMAKE_CURRENT_SOURCE_DIR}/../larp-native/crates/larp-gpu/fsr-vk" CACHE PATH "SR portability headers")
+set(VKX_FSR_COMPAT "${CMAKE_CURRENT_SOURCE_DIR}/sdk/fsr-compat" CACHE PATH "SR portability headers")
 if(VKX_AMD_FG_SDK)
     find_program(VKX_FG_DXC dxc REQUIRED)
     find_program(VKX_FG_SPIRV_VAL spirv-val REQUIRED)
@@ -281,6 +281,22 @@ if(VKX_AMD_FG_SDK)
     target_sources(vkx PRIVATE "${fg_obj}")
     set_source_files_properties(${G}/amd_fg.cpp PROPERTIES COMPILE_DEFINITIONS VKX_HAVE_AMD_FG=1)
     target_compile_definitions(vkx PRIVATE VKX_HAVE_AMD_FG=1)
+    # FSR 3.1 upscaling (and the FSR 3.1 fallback of FSR 4 and XeSS), built by sdk/sr/build.py from the same SDK.
+    # vk_fsr.cpp references its entry points strongly when it is built, so the archive member is linked.
+    set(sr_dir "${CMAKE_CURRENT_BINARY_DIR}/fsr-sr")
+    set(sr_obj "${sr_dir}/vkx_fsr_sr.o")
+    file(GLOB_RECURSE sr_inputs CONFIGURE_DEPENDS
+        "${VKX_AMD_FG_SDK}/upscalers/fsr3/*" "${VKX_AMD_FG_SDK}/upscalers/include/*"
+        "${VKX_AMD_FG_SDK}/backend/vk/ffx_vk.*" "${VKX_AMD_FG_SDK}/api/internal/*" "${VKX_AMD_FG_SDK}/api/include/*")
+    add_custom_command(OUTPUT "${sr_obj}"
+        COMMAND ${Python3_EXECUTABLE} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/sdk/sr/build.py
+                "${VKX_AMD_FG_SDK}" "${VKX_FSR_COMPAT}" "${sr_dir}" --dxc "${VKX_FG_DXC}"
+        DEPENDS ${sr_inputs} sdk/sr/build.py sdk/sr/sr.cpp tools/sr_shaders.py "${VKX_FSR_COMPAT}/sdk.patch"
+                "${VKX_FSR_COMPAT}/frame_bindings.inl" "${VKX_FSR_COMPAT}/recording.h" "${VKX_FSR_COMPAT}/host.h"
+                "${VKX_FG_DXC}" VERBATIM)
+    set_source_files_properties("${sr_obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    target_sources(vkx PRIVATE "${sr_obj}")
+    set_source_files_properties(${G}/vk_fsr.cpp PROPERTIES COMPILE_DEFINITIONS VKX_HAVE_FSR_SR=1)
 endif()
 # Test-only archive member, only pulled by the opt-in renderer tests.
 set_source_files_properties(tests/fidelityfx/motion.cpp PROPERTIES COMPILE_DEFINITIONS VKX_TEST_XEFG=1)
@@ -416,6 +432,18 @@ target_link_libraries(vkx_pool_log_test PRIVATE vkx)
 add_executable(vkx_cpu_workers_test tests/cpu_workers_test.cpp)
 target_include_directories(vkx_cpu_workers_test PRIVATE ${H})
 target_link_libraries(vkx_cpu_workers_test PRIVATE vkx)
+
+add_executable(vkx_memory_type_pick_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/memory_type_pick_test.cpp)
+target_include_directories(vkx_memory_type_pick_test PRIVATE ${H})
+target_link_libraries(vkx_memory_type_pick_test PRIVATE Vulkan::Vulkan)
+
+# FSR 3.1 is linked and creates a context on a real device (lavapipe when present). Only with the SDK.
+if(VKX_AMD_FG_SDK)
+    add_executable(vkx_fsr_sr_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/fsr_sr_test.cpp)
+    target_include_directories(vkx_fsr_sr_test PRIVATE ${H})
+    target_link_libraries(vkx_fsr_sr_test PRIVATE vkx)
+    set_target_properties(vkx_fsr_sr_test PROPERTIES LINKER_LANGUAGE CXX)
+endif()
 
 add_executable(vkx_boot_pool_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/boot_pool_test.cpp)
 target_include_directories(vkx_boot_pool_test PRIVATE ${H})

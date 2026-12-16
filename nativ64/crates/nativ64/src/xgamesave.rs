@@ -1385,7 +1385,7 @@ fn timed_submit(
 
 fn submit(update: *mut Update) -> HRESULT {
     let hr = timed_submit(
-        std::env::var_os("LARP_SLOW_FRAME_DETAIL").is_some_and(|v| v == "1"),
+        std::env::var_os("NATIV64_VKX_SLOW_FRAME_DETAIL").is_some_and(|v| v == "1"),
         || update_mut(update).map_or(E_INVALIDARG, Update::submit),
         |phase, us| eprintln!("nativ64: XGameSave submit {phase} unix_us={us} update={update:p}"),
     );

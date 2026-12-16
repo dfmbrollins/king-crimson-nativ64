@@ -505,7 +505,7 @@ def polish(widget: QtWidgets.QWidget) -> None:
 
 
 def icon(kind: str, color: str, size: int = 36) -> QtGui.QIcon:
-    """A small line icon drawn in one colour: play, gear, refresh, clock, save, folder or help."""
+    """A small line icon drawn in one colour: play, gear, refresh, clock, save, folder, chart or help."""
     pix = QtGui.QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
     p = QtGui.QPainter(pix)
@@ -570,6 +570,12 @@ def icon(kind: str, color: str, size: int = 36) -> QtGui.QIcon:
         path.lineTo(box.right(), box.bottom())
         path.closeSubpath()
         p.drawPath(path)
+    elif kind == "chart":
+        base = box.bottom()
+        for i, h in enumerate((0.45, 0.8, 0.6)):
+            x = box.left() + box.width() * (0.15 + 0.35 * i)
+            p.drawLine(QtCore.QPointF(x, base), QtCore.QPointF(x, base - box.height() * h))
+        p.drawLine(QtCore.QPointF(box.left(), base), QtCore.QPointF(box.right(), base))
     elif kind == "help":
         p.drawEllipse(box)
         f = p.font()

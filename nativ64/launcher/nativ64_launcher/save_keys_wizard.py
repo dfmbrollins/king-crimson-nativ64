@@ -228,8 +228,7 @@ class SaveKeysWizard(QtWidgets.QDialog):
         self.slots.clear()
         self.headline.setText("No keys were captured")
         if state == "failed":
-            self.explain.setText(f"The runner said: {detail}.\n\nThe capture works with the vkx engine and this "
-                                 "game version only. Choose vkx on the Play page and try again.")
+            self.explain.setText(f"The runner said: {detail}.\n\nThe capture works with this game version only.")
         else:
             self.explain.setText("The run's log has no capture line. The game may have closed before it loaded "
                                  "or wrote a save. Try again, and load a save and make one manual save before quitting.")

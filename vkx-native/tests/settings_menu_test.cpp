@@ -16,11 +16,11 @@ static void check(const char* name, bool ok) {
 static const char* kDescription =
     "# nativ64 in-game menu\n"
     "page\tupscaling\tUpscaling\n"
-    "row\tLARP_UPSCALER\tUpscaler\tdlss\n"
+    "row\tNATIV64_VKX_UPSCALER\tUpscaler\tdlss\n"
     "choice\toff\tOff\n"
     "choice\tdlss\tDLSS\n"
     "choice\tfsr4\tFSR 4\n"
-    "row\tLARP_UPSCALER_SCALE\tUpscaler render scale\t0.7\n"
+    "row\tNATIV64_VKX_UPSCALER_SCALE\tUpscaler render scale\t0.7\n"
     "choice\t\tDefault\n"
     "choice\t1\tNative (1)\n"
     "choice\t0.6666667\tQuality (2/3)\n"
@@ -152,17 +152,17 @@ int main() {
     {
         // A save writes the rows changed in this session, into what the file had.
         sm::Menu m = menu_from(kDescription);
-        const std::string existing = "# old\nLARP_UPSCALER=fsr4\nNATIV64_VKX_DLSS_FG=2x\nNATIV64_VKX_HUD=full\n";
-        check("nothing_touched", !m.any_touched() && m.merged(existing).find("LARP_UPSCALER=fsr4") != std::string::npos);
+        const std::string existing = "# old\nNATIV64_VKX_UPSCALER=fsr4\nNATIV64_VKX_DLSS_FG=2x\nNATIV64_VKX_HUD=full\n";
+        check("nothing_touched", !m.any_touched() && m.merged(existing).find("NATIV64_VKX_UPSCALER=fsr4") != std::string::npos);
         m.page = 1;
         m.pages[1].sel = 0;
         m.key(sm::kRight, true, false); // frame interpolation anr -> xefg
         const std::string out = m.merged(existing);
         check("touched_written", out.find("NATIV64_VKX_MOTION_FG=xefg\n") != std::string::npos);
-        check("untouched_kept", out.find("LARP_UPSCALER=fsr4\n") != std::string::npos &&
+        check("untouched_kept", out.find("NATIV64_VKX_UPSCALER=fsr4\n") != std::string::npos &&
                                     out.find("NATIV64_VKX_DLSS_FG=2x\n") != std::string::npos &&
                                     out.find("NATIV64_VKX_HUD=full\n") != std::string::npos);
-        check("untouched_not_written", out.find("LARP_UPSCALER_SCALE") == std::string::npos);
+        check("untouched_not_written", out.find("NATIV64_VKX_UPSCALER_SCALE") == std::string::npos);
         check("header", out.rfind("# Written by the in-game menu (F10)", 0) == 0 && out.find("# old") == std::string::npos);
         m.saved();
         check("saved_clears", !m.any_touched());

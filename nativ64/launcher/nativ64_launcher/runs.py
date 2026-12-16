@@ -67,8 +67,7 @@ def write_run_env(path: Path, composed: Composed, diffs: list[str], started: flo
         "# started " + time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)),
     ]
     lines += [f"# differs: {d}" for d in diffs] or ["# differs: (nothing)"]
-    lines += [f"# vkd3d-proton: {composed.vkd3d_prefix}",
-              f"# hang watcher: {'on' if composed.hang_watch else 'off'}"]
+    lines += [f"# hang watcher: {'on' if composed.hang_watch else 'off'}"]
     lines += [f"# {h}" for h in composed.header]
     lines += composed.lines()
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -118,7 +117,9 @@ class Runner:
     # Starting
 
     def start(self, make: Callable[[str], Composed], diffs: Callable[[Composed], list[str]],
-              base_env: dict | None = None) -> RunRecord:
+              base_env: dict | None = None, keep_input: tuple[str, ...] = ()) -> RunRecord:
+        """`keep_input`: input variables of INPUT_VARS this run keeps (the benchmark's scripted
+        input); every other run takes manual input only."""
         up = self.title_up()
         if up:
             raise RunError(f"a {self.name} is already up (pid {up[0].pid}); not starting another")
@@ -133,19 +134,15 @@ class Runner:
             raise RunError(f"The run logs folder {self.paths.runs} is missing. Connect its drive, "
                            "or choose another folder in Maintenance > Folders.")
         d = new_run_dir(self.paths.runs)
-        (d / "frames").mkdir()
         base = os.environ if base_env is None else base_env
         composed = make(str(d)).for_base(base)
-        try:
-            composed.ensure_preload_link()
-        except OSError as e:
-            raise RunError(f"Cannot set up vkd3d preload: {e}") from e
         log = d / "title.log"
         started = time.time()
         write_run_env(d / "run.env", composed, diffs(composed), started)
         env = composed.environ(base)
         for k in INPUT_VARS:
-            env.pop(k, None)
+            if k not in keep_input:
+                env.pop(k, None)
 
         make_driver_cache(env)
         try:

@@ -11,7 +11,7 @@
 //
 // GFX_TEXTURE_LOD_BIAS (the runner sets it from the launcher's developer switch NATIV64_VKX_TEXTURE_LOD_BIAS, with
 // auto already resolved): unset/off (default, the title's bias as given), a number added to every eligible sampler's
-// bias (for example -0.585 for 67%, -1), or auto (log2 of LARP_UPSCALER_SCALE when an upscaler is set and the scale is
+// bias (for example -0.585 for 67%, -1), or auto (log2 of NATIV64_VKX_UPSCALER_SCALE when an upscaler is set and the scale is
 // below 1, else 0; for runs without the runner). Read once per process; samplers are made once per distinct state, so
 // a change needs a restart. Only samplers with mips and a filtered minification take it (not point/no-mip, not depth
 // compare).
@@ -33,7 +33,7 @@ struct TextureLodBiasSetting {
 TextureLodBiasSetting parse_texture_lod_bias(std::string_view text) noexcept;
 
 // The bias to add: Fixed -> value; Auto -> log2(scale) when `upscaler` names one (not empty, not "off") and 0 < scale
-// < 1; otherwise 0. `scale_text` is LARP_UPSCALER_SCALE as given.
+// < 1; otherwise 0. `scale_text` is NATIV64_VKX_UPSCALER_SCALE as given.
 float resolve_texture_lod_bias(const TextureLodBiasSetting& s, std::string_view upscaler,
                                std::string_view scale_text) noexcept;
 

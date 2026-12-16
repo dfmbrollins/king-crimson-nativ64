@@ -28,15 +28,20 @@ struct Slot {
 };
 static_assert(sizeof(View) == 32 && sizeof(Slot) == 48);
 static_assert(sizeof(app::FfxCreateContextDescUpscale) == 48 && sizeof(app::FfxDispatchDescUpscale) == 432);
-// The dual runner already links the patched FidelityFX SDK. An SDK-less build
-// must reject this mode before entering the guest, not leave the FFX dispatch
-// unhandled.
+// sdk/sr/build.py builds the patched FidelityFX SDK's FSR 3.1 upscaler into libvkx.a (VKX_HAVE_FSR_SR): strong
+// references, so the archive member is linked. Without the SDK the entry points stay weak and null, and this mode
+// is rejected before entering the guest instead of leaving the FFX dispatch unhandled.
+#if VKX_HAVE_FSR_SR
+#define VKX_FSR_SR_LINK
+#else
+#define VKX_FSR_SR_LINK __attribute__((weak))
+#endif
 extern "C" {
-__attribute__((weak)) uint32_t larp_fsr_create(VkPhysicalDevice, VkDevice, PFN_vkGetDeviceProcAddr,
-                                               const app::FfxCreateContextDescUpscale&, void**);
-__attribute__((weak)) void larp_fsr_release(void*);
-__attribute__((weak)) uint32_t larp_fsr_eval(void*, VkCommandBuffer, const View (&)[7],
-                                             const app::FfxDispatchDescUpscale&, const Slot&);
+VKX_FSR_SR_LINK uint32_t larp_fsr_create(VkPhysicalDevice, VkDevice, PFN_vkGetDeviceProcAddr,
+                                         const app::FfxCreateContextDescUpscale&, void**);
+VKX_FSR_SR_LINK void larp_fsr_release(void*);
+VKX_FSR_SR_LINK uint32_t larp_fsr_eval(void*, VkCommandBuffer, const View (&)[7],
+                                       const app::FfxDispatchDescUpscale&, const Slot&);
 }
 struct DeviceArgs {
     VkInstance instance;

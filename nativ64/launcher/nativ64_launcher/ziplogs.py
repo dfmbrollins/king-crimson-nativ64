@@ -69,7 +69,7 @@ def masked(data: bytes, home: Path) -> bytes:
     """`data` with the home folder and the user's name masked; other bytes as they were."""
     text = data.decode("utf-8", "surrogateescape")
     # Older launchers logged the offline list in run.env, including the diff.
-    text = re.sub(r"(LARP_OWNED_DURABLES=)[A-Za-z0-9,]+", r"\1<local list>", text)
+    text = re.sub(r"(NATIV64_VKX_OWNED_DURABLES=)[A-Za-z0-9,]+", r"\1<local list>", text)
     text = re.sub(r'(store: offline durable licences.*?ids=)\[[^\n]*?\]', r'\1<local list>', text)
     text = re.sub(r'(store: durable query.*?store_id=)[A-Za-z0-9]+', r'\1<local>', text)
     return mask_user(text, home).encode("utf-8", "surrogateescape")

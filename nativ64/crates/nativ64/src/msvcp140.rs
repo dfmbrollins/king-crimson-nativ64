@@ -569,9 +569,13 @@ mod tests {
 
     #[test]
     fn registered() {
+        // Compare by name and status, not address: Rust does not keep function or constant
+        // addresses unique, and a release build can give each codegen unit its own copy.
         for e in EXPORTS {
             let found = crate::lookup("MSVCP140.dll", e.name).expect(e.name);
-            assert_eq!(found.addr, e.addr);
+            assert_eq!(found.name, e.name);
+            assert_eq!(found.status, e.status, "{}", e.name);
+            assert!(!found.addr.is_null(), "{}", e.name);
         }
     }
 

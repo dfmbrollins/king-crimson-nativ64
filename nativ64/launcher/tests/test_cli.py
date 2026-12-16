@@ -58,8 +58,8 @@ class Cli(TempHome):
         self.with_xdg()
         core, _ = self.core()
         error = "liburing.so.2: cannot open shared object file: No such file or directory"
-        self.fake_larp_binary(f"#!/bin/sh\nprintf '%s\\n' 'runner: error while loading shared libraries: {error}' >&2\nexit 127\n")
-        self.assertIn("runtime libraries", core.runner_engines()[1])
+        self.fake_runner(f"#!/bin/sh\nprintf '%s\\n' 'runner: error while loading shared libraries: {error}' >&2\nexit 127\n")
+        self.assertIn("runtime libraries", core.runner_answer()[2])
         with patch.object(core, "check", return_value=(127, error)):
             code, out = self.run_cli("--check", core=core)
             self.assertEqual(code, 1)
@@ -98,7 +98,7 @@ class Cli(TempHome):
         r = subprocess.run([sys.executable, str(SCRIPT), "--version"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.7.0")
+        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.7.1")
 
     def test_retired_engine_is_rejected_before_changing_settings(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "--engine", "larp", "--card", "amd"],
@@ -110,28 +110,26 @@ class Cli(TempHome):
     def test_print_env_by_the_script(self):
         self.with_xdg()
         # The script checks the selected binary even when it only prints the environment.
-        binary = self.fake_larp_binary()
+        binary = self.fake_runner()
         store = Core(self.paths).store
-        # larp's environment: on a detected NVIDIA card the default engine is vkx.
-        store.set_engine("larp")
         store.set_many({}, extra=f"NATIV64_RUN={shlex.quote(str(binary))}")
         r = subprocess.run([sys.executable, str(SCRIPT), "--print-env"], env=self.env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         lines = r.stdout.splitlines()
         self.assertIn("-u NATIV64_INPUT_SCRIPT", lines)
-        self.assertIn("NATIV64_REFRESH_CHECK=0", lines)
-        self.assertNotIn("LARP_CAPTURE=<run dir>/frames", lines)
+        self.assertIn("NATIV64_D3D12=vkx", lines)
+        self.assertFalse(any(line.startswith(("LARP_", "LD_PRELOAD=", "VKD3D_")) for line in lines))
         self.assertFalse(any(line.startswith("VICTORY_MENU_FILE=") for line in lines))
         self.assertFalse((self.root / "state").exists(), "--print-env wrote something")
 
     def test_print_env_resolves_inherited_upscaler_in_diagnostics(self):
-        self.fake_larp_binary()
+        self.fake_runner()
         core = Core(self.paths)
         core.store.apply_snapshot(core.presets.get("AMD diagnostics"))
-        with patch.dict(os.environ, {"LARP_UPSCALER": "2"}):
+        with patch.dict(os.environ, {"NATIV64_VKX_UPSCALER": "2"}):
             code, out = self.run_cli("--print-env", core=core)
         self.assertEqual(code, 0, out)
-        self.assertIn("VKD3D_CONFIG=fault,no_descriptor_heap", out.splitlines())
+        self.assertIn("NATIV64_D3D12=vkx", out.splitlines())
 
     def test_config_file_sets_the_game_folder(self):
         self.with_xdg()
@@ -140,7 +138,7 @@ class Cli(TempHome):
         (cfg / "config.toml").write_text('game_dir = "/some/game"\ntree = "other"\n')
         p = paths.load(self.env)
         self.assertEqual(str(p.game), "/some/game")
-        self.assertTrue(str(p.larp_binary).endswith("target/larp/release/nativ64-run"))
+        self.assertTrue(str(p.runner_binary).endswith("target/larp/release/nativ64-run"))
         self.assertEqual(str(paths.load(self.env, game="/x").game), "/x")
         self.assertEqual(paths.load({"HOME": str(self.home)}).game, paths.REPO_DIR.parent)
 

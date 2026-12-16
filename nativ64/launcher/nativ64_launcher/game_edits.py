@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 CASH_VAR = "NATIV64_EDIT_CASH"
-# The runner's own limit (nativ64-larp hle/cheats/edit.rs CASH_MAX).
+# The runner's own limit (its cheats' CASH_MAX).
 CASH_MAX = 1_000_000_000
 
 

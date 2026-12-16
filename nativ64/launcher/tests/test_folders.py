@@ -33,9 +33,9 @@ class Base(TempHome):
         (self.paths.config / fo.FILE).write_text(json.dumps(data))
         self.reload()
 
-    def composed(self, engine: str, extra: str = ""):
+    def composed(self, extra: str = ""):
         table = load_table()
-        return compose.compose(self.paths, table, {s.id: s.default for s in table.switches}, extra, RUN, engine)
+        return compose.compose(self.paths, table, {s.id: s.default for s in table.switches}, extra, RUN)
 
     def files(self, folder: Path, names: dict[str, bytes]):
         for rel, data in names.items():
@@ -103,15 +103,14 @@ class Resolver(Base):
 
 class Environment(Base):
     def test_unset_folders_leave_the_child_environment_byte_identical(self):
-        before = {e: self.composed(e) for e in ("larp", "vkx")}
+        old = self.composed()
         self.set_folders()  # a valid file with no choices
-        for engine, old in before.items():
-            new = self.composed(engine)
-            self.assertEqual(new.environ({"HOME": "/h"}), old.environ({"HOME": "/h"}), engine)
-            self.assertEqual(new.unset, old.unset)
-            self.assertNotIn("NATIV64_VKX_PIPELINE_CACHE", new.set)
-            self.assertEqual(new.set["__GL_SHADER_DISK_CACHE_PATH"],
-                             str(self.paths.state / "larp-cache" / "nvidia-glcache"))
+        new = self.composed()
+        self.assertEqual(new.environ({"HOME": "/h"}), old.environ({"HOME": "/h"}))
+        self.assertEqual(new.unset, old.unset)
+        self.assertNotIn("NATIV64_VKX_PIPELINE_CACHE", new.set)
+        self.assertEqual(new.set["__GL_SHADER_DISK_CACHE_PATH"],
+                         str(self.paths.state / "larp-cache" / "nvidia-glcache"))
 
     def test_choices_reach_only_the_child_environment(self):
         drivers, store = self.root / "drv", self.root / "store"
@@ -119,7 +118,7 @@ class Environment(Base):
         store.mkdir()
         self.set_folders(drivers=drivers, vkx_store=store)
         before = dict(os.environ)
-        vkx = self.composed("vkx")
+        vkx = self.composed()
         self.assertEqual(vkx.errors, [])
         env = vkx.environ({"HOME": "/h"})
         self.assertEqual(env["NATIV64_VKX_PIPELINE_CACHE"], str(store))
@@ -129,9 +128,6 @@ class Environment(Base):
         for k in ("XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"):
             self.assertNotIn(k, vkx.set)
         self.assertEqual(dict(os.environ), before)
-        larp = self.composed("larp")
-        self.assertNotIn("NATIV64_VKX_PIPELINE_CACHE", larp.set)
-        self.assertEqual(larp.set["__GL_SHADER_DISK_CACHE_PATH"], str(drivers / "nvidia-glcache"))
 
     def test_amd_cards_get_the_mesa_folder(self):
         drivers = self.root / "drv"
@@ -145,13 +141,13 @@ class Environment(Base):
         drivers.mkdir()
         store.mkdir()
         self.set_folders(drivers=drivers, vkx_store=store)
-        got = self.composed("vkx", "NATIV64_VKX_PIPELINE_CACHE=/elsewhere\n__GL_SHADER_DISK_CACHE_PATH=/gl")
+        got = self.composed("NATIV64_VKX_PIPELINE_CACHE=/elsewhere\n__GL_SHADER_DISK_CACHE_PATH=/gl")
         self.assertEqual(got.set["NATIV64_VKX_PIPELINE_CACHE"], "/elsewhere")
         self.assertEqual(got.set["__GL_SHADER_DISK_CACHE_PATH"], "/gl")
 
     def test_a_missing_chosen_folder_stops_the_run_instead_of_writing_elsewhere(self):
         self.set_folders(drivers=self.root / "gone", vkx_store=self.root / "gone2")
-        got = self.composed("vkx")
+        got = self.composed()
         self.assertEqual(len(got.errors), 2)
         self.assertIn("Maintenance > Folders", got.errors[0])
 
@@ -204,20 +200,6 @@ class Clearing(Base):
         self.assertEqual(sorted(os.listdir(drivers)), ["keep.txt"])
         self.assertEqual(sorted(os.listdir(store)), ["pipelines.capture"])
 
-    def test_larp_clearing_follows_the_chosen_driver_folder(self):
-        drivers = self.root / "drv"
-        self.files(drivers, {"nvidia-glcache/a": b"1", "other/x": b"2"})
-        self.files(self.paths.state / "larp-cache", {"shaders/s": b"s", "nvidia-glcache/old": b"o"})
-        self.set_folders(drivers=drivers)
-        env = {"HOME": str(self.home)}
-        got = shader_cache.inspect(self.paths, env, (self.paths.saves,))
-        names = sorted(n for n, _ in got.entries)
-        self.assertEqual(names, ["driver-caches/nvidia-glcache", "shaders"])
-        shader_cache.inspect(self.paths, env, (self.paths.saves,), got)
-        self.assertEqual(sorted(os.listdir(drivers)), ["other"])
-        # Not this run's folder any more, so not cleared.
-        self.assertTrue((self.paths.state / "larp-cache" / "nvidia-glcache" / "old").exists())
-
 
 class Moving(Base):
     def store(self) -> Path:
@@ -257,7 +239,7 @@ class Moving(Base):
         self.assertEqual(sorted(os.listdir(store)), ["nativ64.lock", "pipelines.bin.lock"])
         self.assertIsNone(fo.old_copy(self.paths, "vkx_store"))
         self.assertEqual(self.tree(dest), copied)
-        vkx = self.composed("vkx")
+        vkx = self.composed()
         self.assertEqual(vkx.set["NATIV64_VKX_PIPELINE_CACHE"], str(dest))
 
     def test_a_folder_with_other_files_gets_a_dedicated_child(self):

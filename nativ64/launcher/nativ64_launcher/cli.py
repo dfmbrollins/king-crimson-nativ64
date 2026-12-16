@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import time
 from pathlib import Path
 
-from . import WINDOW_TITLE, compose, dependencies, desktop, history, paths, saves, ziplogs
-from .core import Core, PAD_PREFERENCE, larp_binary, picker_rows, use_larp
+from . import WINDOW_TITLE, bench, compose, dependencies, desktop, history, paths, saves, ziplogs
+from .core import Core, PAD_PREFERENCE, find_runner, picker_rows, run_header
 from .larp_saves import FAMILY_PATHS, Importer
 from .save_export import Exporter
 from .paths import mask_user
@@ -26,6 +27,33 @@ def parser() -> argparse.ArgumentParser:
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--print-env", action="store_true", help="print the environment of the next run")
     g.add_argument("--play", action="store_true", help="start a play run with the current settings")
+    g.add_argument("--bench", action="store_true",
+                   help="vkx benchmark: play with the current settings, measure a window of frames, take "
+                        "screenshots, stop the run and write a report and a zip under <state>/benchmarks")
+    g.add_argument("--bench-compare", nargs="+", type=Path, metavar="REPORT",
+                   help="benchmark reports side by side (folders, zips or report.json files)")
+    ap.add_argument("--bench-seconds", type=float, default=60.0, metavar="S", help="with --bench: the measured window (60)")
+    ap.add_argument("--bench-warmup", type=float, default=30.0, metavar="S",
+                    help="with --bench: seconds from the first frame to the window, trigger auto (30)")
+    ap.add_argument("--bench-shots", type=int, default=3, metavar="N",
+                    help="with --bench: screenshots inside the window, besides the one at the first frame (3)")
+    ap.add_argument("--bench-trigger", choices=("auto", "shift-f7"), default="auto",
+                    help="with --bench: auto starts the window after the warm-up (the title screen if nothing is "
+                         "pressed); shift-f7 waits until you press Shift+F7 in the game")
+    ap.add_argument("--bench-prepare", action="store_true",
+                    help="with --bench: run a Prepare first when the shaders are not ready, and report its time")
+    ap.add_argument("--bench-scene", choices=("auto", "game", "title"), default="auto",
+                    help="with --bench: game plays itself into the latest save (on a copy of the saves) and pans "
+                         "the camera; title measures the title screen; auto: game when this machine has a save (auto)")
+    ap.add_argument("--bench-nav", metavar="STEPS",
+                    help="with --bench: the steps into the game, comma separated: lit[:T], wait:S, "
+                         "press:BUTTON[:HOLD], log:REGEX[:T] (default: bench.DEFAULT_NAV)")
+    ap.add_argument("--bench-pan", type=float, default=0.6, metavar="X",
+                    help="with --bench, game scene: right stick x held during the window, -1..1 (0.6; 0 stands still)")
+    ap.add_argument("--bench-label", default="", metavar="TEXT", help="with --bench: a name for the report folder")
+    ap.add_argument("--bench-out", type=Path, metavar="DIR", help="with --bench: the folder for reports")
+    ap.add_argument("--bench-first-frame-timeout", type=float, default=900.0, metavar="S",
+                    help="with --bench: give up when no frame was shown after this long (900)")
     g.add_argument("--prepare", action="store_true",
                    help="translate the shaders without starting the title")
     g.add_argument("--stop", action="store_true", help="send SIGTERM to a prepare, else to the current run's title")
@@ -36,7 +64,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--show-all-devices", action="store_true", help="include rejected devices with --detect-controllers")
     ap.add_argument("--controller", metavar="KEY", help="save a detected controller key, or auto for Automatic")
     g.add_argument("--list-pads", action="store_true", help="list controllers and the input backend used")
-    g.add_argument("--check", action="store_true", help="run the windowless import check with the larp binary")
+    g.add_argument("--check", action="store_true", help="run the runner's windowless import check")
     g.add_argument("--install-desktop-entry", action="store_true", help="add the launcher to the desktop menu")
     g.add_argument("--zip-logs", nargs="?", const="", metavar="RUN",
                    help="zip a run's logs and the settings for a bug report, the user's name masked, no saves "
@@ -157,7 +185,12 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         ap.error("manage saves separately from changing settings")
     if a.import_saves is not None and stores:
         ap.error("import saves separately from changing settings")
-    action = any([a.print_env, a.play, a.prepare, a.stop, a.history, a.presets, a.check,
+    bench_opts = [o for o in ("bench_seconds", "bench_warmup", "bench_shots", "bench_trigger", "bench_label",
+                              "bench_out", "bench_first_frame_timeout", "bench_prepare", "bench_scene", "bench_nav", "bench_pan")
+                  if getattr(a, o) != ap.get_default(o)]
+    if bench_opts and not a.bench:
+        ap.error("--" + bench_opts[0].replace("_", "-") + " requires --bench")
+    action = any([a.bench, a.bench_compare, a.print_env, a.play, a.prepare, a.stop, a.history, a.presets, a.check,
                   a.list_pads, a.detect_controllers, a.install_desktop_entry,
                   a.zip_logs is not None, a.import_saves is not None, save_action])
     core = core or Core(paths.load(game=a.game_dir))
@@ -270,20 +303,40 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
     if a.print_env:
         c = core.compose().for_base(os.environ)
         try:
-            use_larp(c, *larp_binary(core.paths, c))
-            if not c.errors:
-                c.ensure_preload_link()  # The printed environment can be used as-is.
+            run_header(c, *find_runner(core.paths, c))
         except (RunError, OSError) as e:
             c.errors.append(str(e))
         for line in c.errors + c.notes:
             for part in line.splitlines():
                 print(f"# {part}", file=out)
-        print(f"# vkd3d-proton: {c.vkd3d_prefix}; hang watcher: {'on' if c.hang_watch else 'off'}", file=out)
+        print(f"# hang watcher: {'on' if c.hang_watch else 'off'}", file=out)
         for line in c.header:
             print(f"# {line}", file=out)
         for line in c.lines():
             print(line, file=out)
         return 1 if c.errors else 0
+    if a.bench_compare:
+        try:
+            print(bench.compare(a.bench_compare), file=out, end="")
+        except (OSError, ValueError, KeyError, StopIteration) as e:
+            print(f"cannot compare: {e}", file=err)
+            return 1
+        return 0
+    if a.bench:
+        opts = bench.Options(seconds=a.bench_seconds, warmup=a.bench_warmup, shots=max(0, a.bench_shots),
+                             trigger=a.bench_trigger, label=a.bench_label, out=a.bench_out,
+                             first_frame_timeout=a.bench_first_frame_timeout, prepare=a.bench_prepare,
+                             scene=a.bench_scene, nav=a.bench_nav or bench.DEFAULT_NAV, pan=a.bench_pan)
+        try:
+            bench.parse_nav(opts.nav)
+        except (ValueError, re.error) as e:
+            print(f"--bench-nav: {e}", file=err)
+            return 2
+        try:
+            return bench.Bench(core, opts, say=lambda text: print(text, file=out, flush=True)).run()
+        except (RunError, PrepareError, OSError) as e:
+            print(mask_user(f"benchmark not finished: {e}"), file=out)
+            return 1
     if a.play:
         for w in core.compose().warnings:
             print(mask_user(f"warning: {w}"), file=err)

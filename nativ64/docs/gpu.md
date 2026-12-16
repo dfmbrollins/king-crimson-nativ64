@@ -2,9 +2,9 @@
 
 `nativ64-gpu` supplies the Wayland window, keyboard events and title, the XMem page pool,
 and DirectStorage queues. The window code fits the source picture into the
-compositor window without changing its aspect ratio. Larp registers observers on the page pool and supplies the
-BCPack decoder for compressed reads. The loader binds `xmem` and `xcrdapi` here.
+compositor window without changing its aspect ratio. Under vkx the window, XMem and the page
+writes are vkx's: `nativ64-vkx` gives DirectStorage its page writer and the BCPack decoder
+(`crates/nativ64-vkx/src/bcpack.rs`, from larp) for compressed reads.
 
-D3D12 and XG imports go to `nativ64-larp`. It uses `larp-gpu` for drawing,
-`larp-shader` for translation and `larp-formats` for texture layouts.
-The old Vulkan replay, shader translator and detiler are in commit `dd4436c`.
+D3D12, XG and XMem imports go to vkx (`nativ64-vkx`, linking vkx-native), which translates the
+title's Direct3D 12 calls and shaders to Vulkan.

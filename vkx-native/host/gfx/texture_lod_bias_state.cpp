@@ -58,7 +58,7 @@ void log_distribution(const char* why) noexcept {
          why, static_cast<unsigned long long>(g_total.load(std::memory_order_relaxed)), at ? buf : "-",
          lo == INT32_MAX ? 0.0 : double(lo) / 256.0, hi == INT32_MIN ? 0.0 : double(hi) / 256.0,
          static_cast<unsigned long long>(g_overflow.load(std::memory_order_relaxed)), double(texture_lod_bias_add()),
-         std::string(env_view("LARP_UPSCALER")).c_str(), std::string(env_view("LARP_UPSCALER_SCALE")).c_str());
+         std::string(env_view("NATIV64_VKX_UPSCALER")).c_str(), std::string(env_view("NATIV64_VKX_UPSCALER_SCALE")).c_str());
 }
 
 } // namespace
@@ -67,7 +67,7 @@ float texture_lod_bias_add() noexcept {
     static const float add = [] {
         const std::string_view text = env_view("GFX_TEXTURE_LOD_BIAS");
         const TextureLodBiasSetting s = parse_texture_lod_bias(text);
-        const float a = resolve_texture_lod_bias(s, env_view("LARP_UPSCALER"), env_view("LARP_UPSCALER_SCALE"));
+        const float a = resolve_texture_lod_bias(s, env_view("NATIV64_VKX_UPSCALER"), env_view("NATIV64_VKX_UPSCALER_SCALE"));
         static constexpr const char* kModes[] = {"off", "auto", "fixed"};
         DIAG(run_config, "texture_lod_bias mode=%s valid=%d added=%.3f text=%s", kModes[int(s.mode)], int(s.valid),
              double(a), text.empty() ? "-" : std::string(text).c_str());

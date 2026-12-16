@@ -6,7 +6,7 @@ from nativ64_launcher.owner_addons import ENV, SWITCH
 class LocalAddons(TempHome):
     def setUp(self):
         super().setUp()
-        self.binary = self.fake_larp_binary('#!/bin/sh\n[ "$*" = "--check --build-features" ] && echo owner-durables\n')
+        self.binary = self.fake_runner('#!/bin/sh\n[ "$*" = "--check --build-features" ] && echo owner-durables\n')
         self.path = self.paths.config / 'owned-addons.txt'
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text('SKU1,SKU2\n')
@@ -47,7 +47,7 @@ class LocalAddons(TempHome):
         log = self.root / "run.env"
         runs.write_run_env(log, launch, core.differences(launch), 0)
         self.assertNotIn("SKU1", log.read_text())
-        self.assertNotIn(b"SKU1", ziplogs.masked(b"LARP_OWNED_DURABLES=SKU1,SKU2", self.home))
+        self.assertNotIn(b"SKU1", ziplogs.masked(b"NATIV64_VKX_OWNED_DURABLES=SKU1,SKU2", self.home))
 
     def test_reads_only_local_ids_and_base_unsets(self):
         core = Core(self.paths)
@@ -76,7 +76,7 @@ class LocalAddons(TempHome):
         from nativ64_launcher import gui
         from helpers import close_window
         self.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-        self.binary.write_text('#!/bin/sh\ncase "$*" in\n*--build-features) echo owner-durables;;\n*--engines) echo "engines: larp vkx";;\nesac\n')
+        self.binary.write_text('#!/bin/sh\ncase "$*" in\n*--build-features) echo owner-durables;;\n*--engines) echo "engines: vkx";;\nesac\n')
         self.paths.cards["amd"] = "Radeon RX 9070 XT"
         w = gui.MainWindow(Core(self.paths))
         self.addCleanup(close_window, w)
@@ -87,7 +87,7 @@ class LocalAddons(TempHome):
         self.assertTrue(w.products.editor.isVisible())
         return w
 
-    def test_sidebar_edits_and_reuses_ids_for_both_engines(self):
+    def test_sidebar_edits_and_reuses_ids(self):
         self.path.unlink()
         w = self.window()
         page = w.products
@@ -98,9 +98,7 @@ class LocalAddons(TempHome):
         page.save_btn.click()
         self.assertEqual(self.path.read_text(), "SKU1,SKU2\n")
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
-        for engine in ("larp", "vkx"):
-            w.core.set_engine(engine)
-            self.assertEqual(w.core.compose().set[ENV], "SKU1,SKU2")
+        self.assertEqual(w.core.compose().set[ENV], "SKU1,SKU2")
         page.mode.click()
         self.assertNotIn(ENV, w.core.compose().environ({ENV: "inherited"}))
         self.assertEqual(self.path.read_text(), "SKU1,SKU2\n")

@@ -11,16 +11,11 @@
 #   default      the value of a run started with no choice made ("" = not set)
 #   experiment   true: marked "experiment" in the window
 #   apply        "env" (default): the value is the variable's value, "" unsets it
-#                "vkd3d-prefix": picks the vkd3d-proton folder for LD_PRELOAD
-#                "captures": "on" sets the frame-capture variables of a play run
 #                "hang-watch": "on" starts the hang watcher next to the run
 #                "card": picks the run's card (NATIV64_GPU from config.toml) and its
 #                driver's shader cache variables (compose.py)
 #   choices      the values offered; aliases are other values that mean the same
 #   free         true: any value may also be typed in; the choices are the list offered
-#   engines      the engines the switch applies to, ["larp"] or ["vkx"] (default: both). The window
-#                shows a switch only under its engines; a run of the other engine does not get its
-#                variable; its saved value stays.
 #
 # Choices are stored in settings.json.
 
@@ -82,7 +77,7 @@ label = "Developer"
 [[ingame_page]]
 id = "upscaling"
 label = "Upscaling"
-rows = ["LARP_UPSCALER", "LARP_UPSCALER_SCALE", "LARP_DLSS_PRESET", "NATIV64_VKX_DLSS_RR",
+rows = ["NATIV64_VKX_UPSCALER", "NATIV64_VKX_UPSCALER_SCALE", "NATIV64_VKX_DLSS_PRESET", "NATIV64_VKX_DLSS_RR",
         "NATIV64_VKX_DLSS_RR_PRETRANSP"]
 
 [[ingame_page]]
@@ -94,7 +89,7 @@ rows = ["NATIV64_VKX_MOTION_FG", "NATIV64_VKX_DLSS_FG", "NATIV64_VKX_REFLEX", "N
 [[ingame_page]]
 id = "display"
 label = "Display"
-rows = ["LARP_FRAME_RATE", "NATIV64_VKX_VSYNC", "NATIV64_VKX_HDR", "NATIV64_VKX_HUD_PLACEMENT", "NATIV64_VKX_HUD",
+rows = ["NATIV64_VKX_FRAME_RATE", "NATIV64_VKX_VSYNC", "NATIV64_VKX_HDR", "NATIV64_VKX_HUD_PLACEMENT", "NATIV64_VKX_HUD",
         "NATIV64_VKX_HUD_CORNER", "NATIV64_VKX_HUD_TRANSPARENCY"]
 
 [[ingame_page]]
@@ -122,7 +117,7 @@ choices = [
 ]
 
 [[switch]]
-var = "LARP_UPSCALER"
+var = "NATIV64_VKX_UPSCALER"
 group = "engine"
 page = "graphics"
 label = "Upscaler"
@@ -137,22 +132,9 @@ choices = [
   { value = "fsr", label = "FSR 3.1" },
 ]
 
-[[switch]]
-var = "LARP_NATIVE_RENDER"
-engines = ["larp"]
-group = "engine"
-page = "graphics"
-label = "Render scale (upscaler off)"
-description = "With Upscaler off, draws at full output resolution. Up to 2560x1440; use DLSS or FSR at 4K. Restart to change it."
-default = ""
-choices = [
-  { value = "", label = "Use environment (normally off)" },
-  { value = "0", label = "Title default" },
-  { value = "1", label = "Native (full resolution)" },
-]
 
 [[switch]]
-var = "LARP_RESOLUTION"
+var = "NATIV64_VKX_RESOLUTION"
 group = "engine"
 page = "graphics"
 label = "Resolution"
@@ -185,25 +167,9 @@ choices = [
   { value = "5120x1440", label = "5120x1440 (ultrawide)" },
 ]
 
-[[switch]]
-var = "LARP_HUD_PLACEMENT"
-engines = ["larp"]
-group = "engine"
-page = "graphics"
-section = "Ultrawide"
-label = "Radar placement"
-description = "Only affects native ultrawide output. Keep the radar within the centered 16:9 area or move it to the screen edge. Screen edge is experimental: a HUD piece can come out stretched for a frame."
-experiment = true
-default = ""
-choices = [
-  { value = "", label = "Use larp setting" },
-  { value = "centered", label = "Centered 16:9 area" },
-  { value = "screen edges", label = "Screen edge (experimental)" },
-]
 
 [[switch]]
 var = "NATIV64_VKX_HUD_PLACEMENT"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "Ultrawide"
@@ -217,25 +183,9 @@ choices = [
   { value = "screen edges", label = "Screen edges (experimental)" },
 ]
 
-[[switch]]
-var = "LARP_HUD_SCALE"
-engines = ["larp"]
-group = "engine"
-page = "graphics"
-section = "Ultrawide"
-label = "Radar scale"
-description = "Only affects native ultrawide output. Change the radar size relative to its bottom left corner. Normal size is 100%."
-experiment = true
-default = ""
-choices = [
-  { value = "", label = "Use larp setting" },
-  { value = "50%", label = "50%" }, { value = "75%", label = "75%" },
-  { value = "100%", label = "100%" }, { value = "125%", label = "125%" },
-  { value = "150%", label = "150%" },
-]
 
 [[switch]]
-var = "LARP_FRAME_RATE"
+var = "NATIV64_VKX_FRAME_RATE"
 group = "engine"
 page = "graphics"
 label = "Frame-rate cap"
@@ -251,11 +201,11 @@ choices = [
 ]
 
 [[switch]]
-var = "LARP_UPSCALER_SCALE"
+var = "NATIV64_VKX_UPSCALER_SCALE"
 group = "engine"
 page = "graphics"
 label = "Upscaler render scale"
-description = "With DLSS or FSR, this sets the fraction of each output dimension to render. Choose a mode or type a number from 0.33 to 1. Larp rounds each dimension to its 16-pixel grid."
+description = "With DLSS or FSR, this sets the fraction of each output dimension to render. Choose a mode or type a number from 0.33 to 1."
 default = ""
 free = true
 choices = [
@@ -268,37 +218,14 @@ choices = [
   { value = "0.33333334", label = "Ultra performance (1/3)" },
 ]
 
-[[switch]]
-var = "LARP_SHARPENING"
-engines = ["larp"]
-group = "engine"
-page = "graphics"
-label = "Upscaler sharpening"
-description = "With DLSS or FSR 3.1, choose a sharpening strength from 0 to 1. Zero turns sharpening off. Leave sharpening off for FSR 4 (experimental)."
-default = ""
-free = true
-choices = [
-  { value = "", label = "Default" },
-  { value = "0", label = "Off" },
-  { value = "0.1", label = "0.1" },
-  { value = "0.2", label = "0.2" },
-  { value = "0.3", label = "0.3" },
-  { value = "0.4", label = "0.4" },
-  { value = "0.5", label = "0.5" },
-  { value = "0.6", label = "0.6" },
-  { value = "0.7", label = "0.7" },
-  { value = "0.8", label = "0.8" },
-  { value = "0.9", label = "0.9" },
-  { value = "1", label = "1" },
-]
 
 [[switch]]
-var = "LARP_DLSS_PRESET"
+var = "NATIV64_VKX_DLSS_PRESET"
 group = "engine"
 page = "graphics"
 section = "DLSS options"
 label = "DLSS model preset"
-description = "DLSS only. On Default, larp asks for M. Vkx uses E below 100% render scale, where it keeps swaying leaves from flashing, and the driver's pick at DLAA. Choose NGX default to let the driver pick the model."
+description = "DLSS only. On Default, vkx asks for E below 100% render scale, where it keeps swaying leaves from flashing, and lets the driver pick at DLAA. Choose NGX default to let the driver pick the model."
 default = ""
 choices = [
   { value = "", label = "Default" },
@@ -320,23 +247,9 @@ choices = [
   { value = "O", label = "O" },
 ]
 
-[[switch]]
-var = "LARP_DLSS_JITTER"
-engines = ["larp"]
-group = "engine"
-page = "developer"
-section = "Engine"
-label = "DLSS jitter"
-description = "DLSS only. Use the sampling offsets from the game or reverse their sign before DLSS reconstructs the picture."
-default = ""
-choices = [
-  { value = "", label = "Default" },
-  { value = "normal", label = "Use game offsets" },
-  { value = "negate", label = "Reverse offsets" },
-]
 
 [[switch]]
-var = "LARP_DLSS_PATH"
+var = "NATIV64_VKX_DLSS_PATH"
 group = "engine"
 page = "graphics"
 section = "DLSS options"
@@ -348,152 +261,14 @@ choices = [
   { value = "", label = "Default" },
 ]
 
-[[switch]]
-var = "LARP_FSR_AUTO_EXPOSURE"
-engines = ["larp"]
-group = "engine"
-page = "graphics"
-section = "FSR options"
-label = "FSR automatic exposure"
-description = "FSR only. Follow the game's automatic exposure setting or turn it off."
-default = ""
-choices = [
-  { value = "", label = "Default" },
-  { value = "1", label = "Follow game" },
-  { value = "0", label = "Off" },
-]
 
-[[switch]]
-var = "LARP_FSR_PRE_EXPOSURE"
-engines = ["larp"]
-group = "engine"
-page = "developer"
-section = "Engine"
-label = "FSR pre-exposure"
-description = "FSR only. Override the game's pre-exposure value for each frame. Choose a value or type a positive number."
-default = ""
-free = true
-choices = [
-  { value = "", label = "Default" },
-  { value = "0.5", label = "0.5" },
-  { value = "1", label = "1" },
-  { value = "2", label = "2" },
-]
 
-[[switch]]
-var = "LARP_UPLOAD_REBAR"
-engines = ["larp"]
-group = "engine"
-page = "advanced"
-section = "Memory"
-label = "Fast upload memory (ReBAR)"
-description = "Experimental. Uses up to 32 MB of video memory. It was slower in our game-free test; leave it off unless you're testing."
-default = ""
-choices = [
-  { value = "", label = "Off (default)" },
-  { value = "auto", label = "Auto (NVIDIA with spare video memory)" },
-  { value = "1", label = "On" },
-]
 
-[[switch]]
-var = "LARP_DLSS_VK_TRACE"
-engines = ["larp"]
-group = "engine"
-page = "advanced"
-section = "Diagnostics"
-label = "Upscaler Vulkan log"
-description = "With DLSS or FSR, write Vulkan resource and command details to the run log. With DLSS this also enables the NGX log."
-default = ""
-choices = [
-  { value = "", label = "Default" },
-  { value = "0", label = "Off" },
-  { value = "1", label = "On" },
-]
 
-[[switch]]
-var = "LARP_FRAME_GENERATOR"
-engines = ["larp"]
-group = "engine"
-page = "graphics"
-section = "Frame generation"
-label = "Frame generator"
-description = "With DLSS or FSR upscaling, MVFG uses the game's motion vectors to generate extra frames. Choose MVFG and a frame multiplier to enable it. This is separate from NVIDIA Smooth Motion."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Default" },
-  { value = "mvfg", label = "MVFG" },
-]
 
-[[switch]]
-var = "LARP_FRAME_GENERATION"
-engines = ["larp"]
-group = "engine"
-page = "graphics"
-section = "Frame generation"
-label = "Frame multiplier"
-description = "With DLSS or FSR upscaling and MVFG selected, 2x adds one frame per game frame and 6x adds five. The game itself runs at the same rate."
-default = ""
-choices = [
-  { value = "", label = "Default" },
-  { value = "off", label = "Off" },
-  { value = "2x", label = "2x" },
-  { value = "3x", label = "3x" },
-  { value = "4x", label = "4x" },
-  { value = "5x", label = "5x" },
-  { value = "6x", label = "6x" },
-]
 
-[[switch]]
-var = "LARP_FG_HUDLESS"
-engines = ["larp"]
-group = "engine"
-page = "developer"
-section = "Engine"
-label = "Frame generator HUD capture"
-description = "While frame generation runs with DLSS or FSR upscaling, larp can copy the picture before the HUD is drawn. Turn this off to skip that copy. MVFG does not use it to remove the HUD."
-default = ""
-choices = [
-  { value = "", label = "Default" },
-  { value = "1", label = "Capture before HUD" },
-  { value = "0", label = "Off" },
-]
 
-[[switch]]
-var = "LARP_FG_PACE_MADE"
-engines = ["larp"]
-group = "engine"
-page = "developer"
-section = "Engine"
-label = "Generated frame timing"
-description = "With DLSS or FSR upscaling and MVFG active, choose when larp starts spacing out the frames it shows."
-default = ""
-choices = [
-  { value = "", label = "Default" },
-  { value = "1", label = "When the first generated frame is ready" },
-  { value = "0", label = "When the game presents" },
-]
 
-[[switch]]
-var = "LARP_MVFG_OFF"
-engines = ["larp"]
-group = "engine"
-page = "developer"
-section = "Engine"
-label = "MVFG rule overrides"
-description = "With DLSS or FSR upscaling and MVFG active, disable individual interpolation rules or flip motion vectors. Pick one flag or type several names separated by commas."
-default = ""
-free = true
-choices = [
-  { value = "", label = "Default" },
-  { value = "nogap", label = "nogap" },
-  { value = "noedge", label = "noedge" },
-  { value = "noshade", label = "noshade" },
-  { value = "nocore", label = "nocore" },
-  { value = "noboth", label = "noboth" },
-  { value = "nofringe", label = "nofringe" },
-  { value = "mvflip", label = "mvflip" },
-]
 
 [[switch]]
 var = "NATIV64_WINDOW"
@@ -514,7 +289,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_OUTPUT"
-engines = ["larp", "vkx"]
 group = "window"
 page = "display"
 label = "Screen"
@@ -539,7 +313,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_HUD"
-engines = ["vkx"]
 group = "window"
 page = "display"
 label = "Performance overlay"
@@ -554,7 +327,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_HUD_CORNER"
-engines = ["vkx"]
 group = "window"
 page = "display"
 label = "Overlay corner"
@@ -569,7 +341,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_HUD_TRANSPARENCY"
-engines = ["vkx"]
 group = "window"
 page = "display"
 label = "Perf HUD background transparency"
@@ -587,7 +358,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_BUILD_NOTICE"
-engines = ["vkx"]
 group = "window"
 page = "display"
 label = "Shader building line"
@@ -598,20 +368,6 @@ choices = [
   { value = "off", label = "Off" },
 ]
 
-[[switch]]
-var = "NATIV64_WINDOW_TOLD"
-engines = ["larp"]
-group = "window"
-page = "developer"
-section = "Window"
-label = "Window size told to the game"
-description = "Tells the game its window's real size. Not set keeps the console's 3840x2160."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "The window's size" },
-  { value = "own", label = "Not set (the game keeps its own)" },
-]
 
 [[switch]]
 var = "NVPRESENT_ENABLE_SMOOTH_MOTION"
@@ -625,70 +381,9 @@ choices = [
   { value = "1", label = "On" },
 ]
 
-[[switch]]
-var = "NATIV64_ALIAS_SPLIT"
-engines = ["larp"]
-group = "speed"
-page = "developer"
-section = "Speed"
-label = "Split write watch"
-description = "Pages seen at two or more addresses are watched through a second userfaultfd instead of asking every view."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
 
-[[switch]]
-var = "NATIV64_REMAP_CREDIT"
-engines = ["larp"]
-group = "speed"
-page = "developer"
-section = "Speed"
-label = "Credit shared views on remap"
-description = "When a shared view changes, its pages count as written at the other views too. Off: the old behaviour."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On", aliases = ["1"] },
-  { value = "0", label = "Off" },
-]
 
-[[switch]]
-var = "NATIV64_FAILED_ASK"
-engines = ["larp"]
-group = "speed"
-page = "developer"
-section = "Speed"
-label = "Failed write-watch question"
-description = "A question about watched memory that fails is answered as written. Refuse: the old behaviour."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Answer written" },
-  { value = "refuse", label = "Refuse" },
-]
 
-[[switch]]
-var = "VKD3D_PREFIX"
-engines = ["larp"]
-group = "speed"
-page = "developer"
-section = "Engine"
-label = "vkd3d-proton build"
-description = "Which local vkd3d-proton build larp loads."
-default = "prefix-player"
-experiment = true
-apply = "vkd3d-prefix"
-choices = [
-  { value = "prefix-player", label = "Player (no trace or assertions)" },
-  { value = "prefix-diag2", label = "prefix-diag2" },
-  { value = "prefix-diag2s", label = "prefix-diag2s" },
-  { value = "prefix-bigheap", label = "prefix-bigheap (AMD card)" },
-  { value = "prefix-v32-diag2", label = "prefix-v32-diag2 (vkd3d-proton 3.2)" },
-  { value = "prefix-v32-bigheap", label = "prefix-v32-bigheap (vkd3d-proton 3.2, AMD card)" },
-]
 
 [[switch]]
 var = "NATIV64_CONSOLE_MODE"
@@ -729,10 +424,10 @@ description = "Detect connected controllers, then choose one. Automatic uses the
 default = ""
 choices = [{ value = "", label = "Automatic" }]
 
-# The empty direct-camera choice uses larp settings on larp and On on vkx.
+# The empty direct-camera choice means On (compose.py); the window offers only Off and On.
 
 [[switch]]
-var = "LARP_MNK"
+var = "NATIV64_VKX_MNK"
 group = "console"
 page = "controls"
 section = "Keyboard and mouse"
@@ -740,13 +435,12 @@ label = "Direct mouse camera"
 description = "On sends captured mouse motion to the camera instead of the right stick. Shift plus movement sprints with the default direct bindings. F11 releases the pointer. Restart to change modes."
 default = ""
 choices = [
-  { value = "", label = "Use larp setting (normally off)" },
+  { value = "", label = "On (default)" },
   { value = "0", label = "Off" }, { value = "1", label = "On" },
 ]
 
 [[switch]]
-var = "LARP_PROMPTS"
-engines = ["larp", "vkx"]
+var = "NATIV64_VKX_PROMPTS"
 group = "console"
 page = "controls"
 section = "Keyboard and mouse"
@@ -770,7 +464,7 @@ description = "Which keys press which pad buttons. PC uses the usual PC keys (Sh
 default = ""
 choices = [
   { value = "", label = "Classic" },
-  { value = "pc", label = "PC (larp's map)" },
+  { value = "pc", label = "PC" },
 ]
 
 [[switch]]
@@ -792,7 +486,7 @@ group = "console"
 page = "controls"
 section = "Keyboard and mouse"
 label = "Mouse look deadzone lift"
-description = "Lifts slow mouse motion over the stick deadzone of the game, so a slow sweep still turns the camera. 0.24 is the game's deadzone, as larp uses it. The camera stops 40 ms after the mouse does."
+description = "Lifts slow mouse motion over the stick deadzone of the game, so a slow sweep still turns the camera. 0.24 is the game's deadzone. The camera stops 40 ms after the mouse does."
 default = ""
 choices = [
   { value = "", label = "Off", aliases = ["0"] },
@@ -827,7 +521,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_CHEATS"
-engines = ["larp", "vkx"]
 group = "gameplay"
 page = "sound"
 label = "Cheats"
@@ -840,7 +533,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_WEATHER"
-engines = ["larp", "vkx"]
 group = "gameplay"
 page = "sound"
 label = "Starting weather"
@@ -856,19 +548,6 @@ choices = [
   { value = "fog", label = "Fog" },
 ]
 
-[[switch]]
-var = "NATIV64_SPEEDOMETER"
-engines = ["larp"]
-group = "gameplay"
-page = "sound"
-label = "Vehicle speed"
-description = "Show speed in larp's F9 panel with Cheats on. A dash means no checked reading for the current vehicle."
-default = ""
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "km/h" },
-  { value = "mph", label = "mph" },
-]
 
 [[switch]]
 var = "NATIV64_RUMBLE"
@@ -958,7 +637,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_AUDIO_BUFFER_MS"
-engines = ["vkx"]
 group = "console"
 page = "sound"
 label = "Audio buffer"
@@ -996,7 +674,7 @@ choices = [
 ]
 
 [[switch]]
-var = "LARP_DSP_CONVOLVE"
+var = "NATIV64_VKX_DSP_CONVOLVE"
 group = "console"
 page = "developer"
 section = "Console"
@@ -1010,7 +688,7 @@ choices = [
 ]
 
 [[switch]]
-var = "LARP_DSP_GAIN"
+var = "NATIV64_VKX_DSP_GAIN"
 group = "console"
 page = "sound"
 label = "DSP sound level"
@@ -1026,64 +704,9 @@ choices = [
 
 # Diagnostics
 
-[[switch]]
-id = "captures"
-engines = ["larp"]
-group = "diagnostics"
-page = "advanced"
-section = "Diagnostics"
-label = "Frame captures"
-description = "Saves PNG frames into the run's frames folder: every 64th world frame and frames 150, 300, 600, 1200."
-default = "off"
-apply = "captures"
-choices = [
-  { value = "on", label = "On" },
-  { value = "off", label = "Off" },
-]
 
-[[switch]]
-var = "NATIV64_REFRESH_CHECK"
-engines = ["larp"]
-group = "diagnostics"
-page = "advanced"
-section = "Diagnostics"
-label = "Refresh check"
-description = "Keeps extra write-watch history for each memory page to help diagnose stale GPU data."
-default = "0"
-choices = [
-  { value = "1", label = "On" },
-  { value = "0", label = "Off", aliases = [""] },
-]
 
-[[switch]]
-var = "LARP_POOL_CHECK"
-engines = ["larp"]
-group = "diagnostics"
-page = "advanced"
-section = "Diagnostics"
-label = "Pool check"
-description = "Logs when the game reads a shared render target that nothing wrote this frame, or that another target on the same memory overwrote. Meant for the smear at 4K native render. Costs CPU time while on."
-default = ""
-choices = [
-  { value = "1", label = "On" },
-  { value = "", label = "Off", aliases = ["0"] },
-]
 
-[[switch]]
-var = "VKD3D_CONFIG"
-engines = ["larp"]
-group = "diagnostics"
-page = "advanced"
-section = "Diagnostics"
-label = "vkd3d-proton diagnostics"
-description = "Choose standard logging or add command-list breadcrumbs. The older descriptor path is the default even when diagnostics are off."
-default = ""
-choices = [
-  { value = "fault", label = "Standard" },
-  { value = "fault,breadcrumbs", label = "Command-list breadcrumbs" },
-  { value = "fault,no_descriptor_heap", label = "Standard, force older descriptor path" },
-  { value = "", label = "Off" },
-]
 
 [[switch]]
 id = "hang-watch"
@@ -1099,53 +722,11 @@ choices = [
   { value = "off", label = "Off" },
 ]
 
-[[switch]]
-var = "NATIV64_VKD3D_DESCRIPTOR_HEAP"
-engines = ["larp"]
-group = "diagnostics"
-page = "developer"
-section = "Diagnostics"
-label = "Allow Vulkan descriptor heap"
-description = "Let vkd3d-proton choose the descriptor path for this experiment. An explicit no_descriptor_heap flag still takes precedence."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
 
 # Settings named by the review of upstream's pull requests (2026-11-28). All default to what
 # the renderer does when the variable is not set.
 
-[[switch]]
-var = "VKD3D_DISABLE_EXTENSIONS"
-engines = ["larp"]
-group = "diagnostics"
-page = "developer"
-section = "Diagnostics"
-label = "vkd3d-proton without NVIDIA raw access chains"
-description = "Disable NVIDIA raw access chains in shaders. Pipelines are rebuilt on the next run."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off (uses them)" },
-  { value = "VK_NV_raw_access_chains", label = "On" },
-]
 
-[[switch]]
-var = "NATIV64_XMEM_OWN_LARGE"
-engines = ["larp"]
-group = "speed"
-page = "developer"
-section = "Speed"
-label = "Large game allocations watched"
-description = "Allocations of 1 MiB or more are watched for writes, so the renderer copies only what changed. Before, it copied them whole at each refresh. Off is the old behaviour."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
 
 [[switch]]
 var = "NATIV64_APU_MAP_ONE_ARG"
@@ -1205,85 +786,18 @@ choices = [
   { value = "31", label = "31 (most)" },
 ]
 
-[[switch]]
-var = "NATIV64_FRAMERATE_FIXES"
-engines = ["larp"]
-group = "gameplay"
-page = "sound"
-section = "Fixes from the shared port"
-label = "Frame-rate fixes"
-description = "Fixes for things that run too fast or too short above 30 fps: swimming, ropes, the game timer, loading deadlines and step floors. Off: the game's code as shipped."
-default = ""
-choices = [
-  { value = "", label = "On", aliases = ["1"] },
-  { value = "0", label = "Off" },
-]
 
-[[switch]]
-var = "NATIV64_WATER_STEP"
-engines = ["larp"]
-group = "gameplay"
-page = "sound"
-section = "Fixes from the shared port"
-label = "Water steps at 30 Hz"
-description = "Above 30 fps, steps the water at the game's 30 Hz so waves keep their speed. Turn it off if water freezes."
-default = ""
-choices = [
-  { value = "", label = "On", aliases = ["1"] },
-  { value = "0", label = "Off" },
-]
 
-[[switch]]
-var = "NATIV64_GI_CADENCE"
-engines = ["larp"]
-group = "gameplay"
-page = "sound"
-section = "Fixes from the shared port"
-label = "GI probe budgets follow frame time"
-description = "Above 36 fps the global illumination probes refresh by real time instead of per frame, which saves GPU time at 60 fps and more. At 36 fps or less the game's own budgets stay."
-default = ""
-choices = [
-  { value = "", label = "On", aliases = ["1"] },
-  { value = "0", label = "Off" },
-]
 
-[[switch]]
-var = "NATIV64_FENCE_WAIT"
-engines = ["larp"]
-group = "gameplay"
-page = "sound"
-section = "Fixes from the shared port"
-label = "Render thread wakes on GPU signal"
-description = "The render thread's wait for the GPU wakes as soon as the GPU signals, instead of yielding or sleeping a whole millisecond."
-default = ""
-choices = [
-  { value = "", label = "On", aliases = ["1"] },
-  { value = "0", label = "Off" },
-]
 
-[[switch]]
-var = "NATIV64_CLWB"
-engines = ["larp"]
-group = "gameplay"
-page = "sound"
-section = "Fixes from the shared port"
-label = "Per-frame cache flush"
-description = "The console flushes CPU cache lines to memory every frame. A PC does not need it. Skip saves the time; Time keeps it and logs what it costs."
-default = ""
-choices = [
-  { value = "", label = "Skip", aliases = ["skip"] },
-  { value = "keep", label = "Keep" },
-  { value = "time", label = "Keep and time it" },
-]
 
 [[switch]]
 var = "NATIV64_TITLE_FIXES"
-engines = ["larp", "vkx"]
 group = "gameplay"
 page = "sound"
 section = "Fixes from the shared port"
 label = "Game bug fixes"
-description = "19 fixes for bugs the console version also has: animals, AI stalls, GPS, turrets, and weather that sticks for days or changes all at once after a mission. larp's play profiles turn them on."
+description = "19 fixes for bugs the console version also has: animals, AI stalls, GPS, turrets, and weather that sticks for days or changes all at once after a mission."
 default = ""
 choices = [
   { value = "", label = "Off", aliases = ["0"] },
@@ -1317,7 +831,6 @@ choices = [{value = "owned", label = "Owned add-ons"}, {value = "base", label = 
 
 [[switch]]
 var = "NATIV64_VKX_VIGNETTE"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "Effects"
@@ -1331,7 +844,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_DEPTH_OF_FIELD"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "Effects"
@@ -1345,7 +857,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_HEAT_HAZE"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "Effects"
@@ -1359,7 +870,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_HDR"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1374,7 +884,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_VSYNC"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1389,7 +898,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_INTERFACE_PLANE"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1403,7 +911,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_PRESET"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1423,7 +930,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_MOTION_FG"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1445,7 +951,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_ANTI_LAG"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1459,7 +964,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_REFLEX"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1474,7 +978,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_DLSS_FG"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1492,7 +995,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_FG_PACING"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1507,7 +1009,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_FG_CUT_HOLD"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1522,7 +1023,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_DLSS_RR"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1536,7 +1036,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_DLSS_RR_PRETRANSP"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1550,7 +1049,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_DLSS_NR"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1564,7 +1062,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_DLSS_NR_DLL"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1578,7 +1075,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_SHADERS"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1592,7 +1088,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_SPLIT_GEOMETRY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1608,7 +1103,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_SPLIT_LISTS"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1623,7 +1117,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_RT_POOL_UNALIAS"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1639,7 +1132,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_DLSS_COMPUTE"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1653,7 +1145,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_TEXTURE_LOD_BIAS"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1670,7 +1161,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_PROVEN_PATHS"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1684,7 +1174,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_CUSTOM_SCOPE"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx"
@@ -1699,7 +1188,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_REEMIT"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1715,7 +1203,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_INDIRECT_GUARD"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1730,7 +1217,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_DESCRIPTOR_GUARD"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1744,7 +1230,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_HEAP_WATCH"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1758,7 +1243,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_NO_UPDATE_COMPACTION"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1772,7 +1256,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_LOOP_GUARD"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1786,7 +1269,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_SAMPLER_FAULTS"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1800,7 +1282,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_INDIRECT_SENTINEL"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -1814,7 +1295,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_MINIMAP_ZOOM"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1836,7 +1316,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_FOV"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1856,7 +1335,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_FOV_SCALE"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1875,7 +1353,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_GI_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1892,7 +1369,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_SHADOW_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1909,7 +1385,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_RT_SHADOWS"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1926,7 +1401,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_REFLECTION_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1943,7 +1417,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_HAIR_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1960,7 +1433,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_TESSELLATION"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1977,7 +1449,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_VOLUMETRICS_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -1994,7 +1465,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_BVH_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2011,7 +1481,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_TEXTURE_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2028,7 +1497,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_TERRAIN_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2045,7 +1513,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_TREE_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2062,7 +1529,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_GRASS_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2079,7 +1545,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_WATER_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2096,7 +1561,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_PARTICLE_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2113,7 +1577,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_POPULATION_DENSITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2130,7 +1593,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_AI_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2147,7 +1609,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_PHYSICS_QUALITY"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2164,7 +1625,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_MOTION_BLUR"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2179,7 +1639,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_SHARPEN"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2194,7 +1653,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_LOD_SCALE"
-engines = ["vkx"]
 group = "engine"
 page = "graphics"
 section = "vkx game settings"
@@ -2213,7 +1671,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_CHECKING"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -2227,7 +1684,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_FAULT_HISTORY"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -2241,7 +1697,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_FAULT_CHECKPOINTS"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -2255,7 +1710,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_BREADCRUMBS"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -2270,7 +1724,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_PERFORMANCE_HISTORY"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -2284,7 +1737,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_PUSH_HISTORY"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -2298,7 +1750,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_NV_DIAGNOSTICS"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -2312,7 +1763,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_COMPUTE_REEMIT"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -2326,7 +1776,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_NULL_TABLE_GUARD"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"
@@ -2340,7 +1789,6 @@ choices = [
 
 [[switch]]
 var = "NATIV64_VKX_CAPTURE"
-engines = ["vkx"]
 group = "engine"
 page = "developer"
 section = "vkx"

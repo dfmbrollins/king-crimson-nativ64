@@ -21,7 +21,10 @@
 //!   A 0x4, B 0x8, X 0x10, Y 0x20, dpad up/down/left/right 0x40/0x80/0x100/0x200. Bad entries are
 //!   logged and skipped.
 //! - `NATIV64_INPUT_SOCKET`, an optional local Unix stream supplied by a test driver. Each byte
-//!   sets (0x80 + bit index) or releases (bit index) one button. Disconnect releases all buttons.
+//!   sets (0x80 + bit index) or releases (bit index) one button. A byte 0x40..0x43 followed by a
+//!   signed byte holds a stick axis (left x, left y, right x, right y; -127..127 is -1..1, y up
+//!   positive) until the next value for that axis. Disconnect releases all buttons and centres the
+//!   sticks.
 //! - [`set_keyboard_buttons`], for a window backend that turns key events into buttons (the
 //!   Wayland one does; its key map is in `docs/library.md`). Shoulders are 0x400 / 0x800,
 //!   stick clicks 0x1000 / 0x2000.
@@ -712,17 +715,28 @@ fn now_micros() -> u64 {
 struct Driver {
     stream: std::os::unix::net::UnixStream,
     held: u32,
+    /// Left x, left y, right x, right y, each -1..1.
+    axes: [f32; 4],
+    /// A stick command byte whose value has not arrived yet.
+    pending: Option<u8>,
 }
+
+/// The first byte of a driver's stick command: 0x40 + axis (left x, left y, right x, right y).
+const DRIVER_STICK: u8 = 0x40;
 
 impl Driver {
     fn read(&mut self) -> u32 {
         use std::io::{ErrorKind, Read};
         let mut bytes = [0; 32];
         match self.stream.read(&mut bytes) {
-            Ok(0) => self.held = 0,
+            Ok(0) => self.release(),
             Ok(n) => {
                 for &b in &bytes[..n] {
-                    if b & 0x7f < 32 {
+                    if let Some(axis) = self.pending.take() {
+                        self.axes[axis as usize] = (b as i8).max(-127) as f32 / 127.0;
+                    } else if (DRIVER_STICK..DRIVER_STICK + 4).contains(&b) {
+                        self.pending = Some(b - DRIVER_STICK);
+                    } else if b & 0x7f < 32 {
                         let bit = 1u32 << (b & 31);
                         if b & 128 != 0 {
                             self.held |= bit;
@@ -733,9 +747,25 @@ impl Driver {
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
-            Err(_) => self.held = 0,
+            Err(_) => self.release(),
         }
         self.held
+    }
+
+    fn release(&mut self) {
+        self.held = 0;
+        self.axes = [0.0; 4];
+        self.pending = None;
+    }
+
+    /// Adds the held stick values to `pad`, clamped to the axis range.
+    fn add_sticks(&self, pad: &mut PadState) {
+        for (axis, value) in [&mut pad.left_x, &mut pad.left_y, &mut pad.right_x, &mut pad.right_y]
+            .into_iter()
+            .zip(self.axes)
+        {
+            *axis = (*axis + value).clamp(-1.0, 1.0);
+        }
     }
 }
 
@@ -943,6 +973,9 @@ impl State {
         // Every source above is read either way; while held the title sees a pad at rest.
         kbm.buttons |= buttons;
         scripted_sticks(&mut kbm, elapsed.as_secs_f64());
+        if let Some(d) = &self.driver {
+            d.lock().unwrap_or_else(|e| e.into_inner()).add_sticks(&mut kbm);
+        }
         history.update(timestamp, Overlay { pad: kbm, held })
     }
 
@@ -1545,7 +1578,7 @@ win32! {
         if let Some(path) = std::env::var_os("NATIV64_INPUT_SOCKET") {
             match std::os::unix::net::UnixStream::connect(path).and_then(|stream| {
                 stream.set_nonblocking(true)?;
-                Ok(Driver {stream, held: 0})
+                Ok(Driver { stream, held: 0, axes: [0.0; 4], pending: None })
             }) {
                 Ok(d) => state.driver = Some(Mutex::new(d)),
                 Err(e) => eprintln!("nativ64: input driver unavailable: {e}"),
@@ -1595,7 +1628,7 @@ mod tests {
         use std::io::Write;
         let (stream, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
-        let mut d = Driver { stream, held: 0 };
+        let mut d = Driver { stream, held: 0, axes: [0.0; 4], pending: None };
         assert_eq!(d.read(), 0);
         writer.write_all(&[130, 131]).unwrap();
         assert_eq!(d.read(), A | B);
@@ -1606,6 +1639,30 @@ mod tests {
         // until its exec, and the peer only sees end of file once every copy is closed
         writer.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(d.read(), 0);
+    }
+
+    #[test]
+    fn driver_sticks_hold_split_commands_and_centre_on_disconnect() {
+        use std::io::Write;
+        let (stream, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut d = Driver { stream, held: 0, axes: [0.0; 4], pending: None };
+        // right x at +0.5 (64/127), a press of A, then right y at -1 split across two reads
+        writer.write_all(&[DRIVER_STICK + 2, 64, 130, DRIVER_STICK + 3]).unwrap();
+        assert_eq!(d.read(), A);
+        writer.write_all(&[0x80]).unwrap(); // -128 is held as -1
+        d.read();
+        let mut pad = PadState { right_x: 0.8, ..Default::default() };
+        d.add_sticks(&mut pad);
+        assert_eq!((pad.left_x, pad.left_y), (0.0, 0.0));
+        assert_eq!(pad.right_x, 1.0); // 0.8 + 0.504, clamped
+        assert_eq!(pad.right_y, -1.0);
+        writer.write_all(&[DRIVER_STICK + 2, 0]).unwrap();
+        d.read();
+        assert_eq!(d.axes[2], 0.0);
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(d.read(), 0);
+        assert_eq!(d.axes, [0.0; 4]);
     }
 
     fn create() -> (*mut Object, &'static Vtbl) {

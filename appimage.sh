@@ -83,7 +83,7 @@ system_lib() {
     return 1
 }
 
-# The release's own libraries (vkd3d-proton, the shader compilers, the upscalers): never a copy
+# The release's own libraries (the upscalers and frame generation providers): never a copy
 # in runtime/lib, which comes first in the library path.
 declare -A own=()
 own_dirs=""
@@ -169,7 +169,7 @@ for p in "${plugins[@]}"; do
     cp -L "$qt_plugins/$p" "$rt/lib/$plugin_rel/$p"
 done
 
-# The libraries all of that needs, and those nativ64-run, vkd3d-proton and the other release
+# The libraries all of that needs, and those nativ64-run and the other release
 # libraries need.
 mapfile -t rt_elves < <(find "$rt" -type f -exec file {} + | grep -E ':.*ELF' | cut -d: -f1 | sort)
 mapfile -t app_elves < <(find "$app" -type f -exec file {} + | grep -E ':.*ELF' | cut -d: -f1 | sort)

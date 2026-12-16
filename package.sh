@@ -3,15 +3,13 @@
 #
 #   dist/nativ64-linux-<version>-x86_64.tar.zst
 #
-# It holds what build/stage holds (nativ64-run, the vkd3d-proton builds, dxil-spirv, the
-# DirectX Shader Compiler's library, larp's compiled replacement shaders, the launcher, run.sh,
-# the licences) plus, in lib/deps, every library the binaries need that is not part of glibc,
-# the graphics driver or the Vulkan loader. BUILD-INFO records the version, the commit and the
-# glibc the binaries need.
+# It holds what build/stage holds (nativ64-run with vkx, the DLSS libraries, the FSR 4 sidecar,
+# the frame generation providers, the launcher, run.sh, the licences) plus, in lib/deps, every
+# library the binaries need that is not part of glibc, the graphics driver or the Vulkan loader.
+# BUILD-INFO records the version, the commit and the glibc the binaries need.
 #
-# The binaries keep the folder they were built in (larp's core crate uses it to
-# refuse writing caches into the source tree). So a release is built from a clone in a folder
-# without a personal name in it, for example:
+# Build paths can end up in the binaries (assert messages, panic locations). So a release is
+# built from a clone in a folder without a personal name in it, for example:
 #   git clone <repository> /var/tmp/nativ64-release && cd /var/tmp/nativ64-release
 #   CARGO_TARGET_DIR=/var/tmp/nativ64-target ./build.sh && ./package.sh
 # package.sh stops if a file holds the home folder's path or the user name as a folder name.
@@ -34,14 +32,15 @@ if find "$STAGE" -name 'nvngx_dlssnr.dll' 2>/dev/null | grep -q .; then
     die "nvngx_dlssnr.dll is staged; the DLSS 5 library is a user drop-in, never bundled"
 fi
 
-for f in run.sh nativ64/target/larp/release/nativ64-run \
-         lib/vkd3d/prefix-{diag2,player}/lib/libvkd3d-proton-{d3d12,d3d12core}.so lib/dxc/libdxcompiler.so \
-         nativ64/target/shader-replace nativ64/launcher/nativ64-launcher scripts/run-title.sh; do
+for f in run.sh nativ64/target/larp/release/nativ64-run nativ64/launcher/nativ64-launcher scripts/run-title.sh; do
     [[ -e $STAGE/$f ]] || die "build/stage/$f is missing: run ./build.sh first"
+done
+for f in lib/vkd3d lib/dxc lib/dxil-spirv nativ64/target/shader-replace nativ64/target/larp-diag; do
+    [[ ! -e $STAGE/$f ]] || die "build/stage/$f is from the engine 1.7.1 dropped: rebuild with ./build.sh"
 done
 # Do not release a source-only build or a partial model catalog.
 [[ -f $STAGE/lib/fsr4/liblarp_fsr4.so ]] || die "missing upscaler sidecar"
-(cd "$STAGE/lib/fsr4/assets" && python3 -I "$ROOT/scripts/fsr4-assets.py" | sha256sum --quiet -c -) || die "rebuild with LARP_FSR4_ASSETS pointing to the release assets"
+(cd "$STAGE/lib/fsr4/assets" && python3 -I "$ROOT/scripts/fsr4-assets.py" | sha256sum --quiet -c -) || die "rebuild with FSR4_ASSETS pointing to the release assets"
 for t in zstd objdump ldd file; do command -v $t >/dev/null || die "$t is missing"; done
 
 work="$ROOT/build/package"
@@ -89,7 +88,7 @@ for e in "${elves[@]}"; do
             cp -L "$path" "$dir/lib/deps/$soname"
             echo "bundled: $soname (from $path)"
         fi
-    done < <(LD_LIBRARY_PATH="$dir/lib/dxc:$dir/lib/dxil-spirv" ldd "$e" 2>/dev/null)
+    done < <(ldd "$e" 2>/dev/null)
 done
 rmdir "$dir/lib/deps" 2>/dev/null || true
 
@@ -103,8 +102,7 @@ dirty=$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null | hea
     echo "architecture: x86_64 Linux"
     echo "glibc needed: $glibc or later"
     echo "rust: $(rustc --version 2>/dev/null || echo unknown)"
-    echo "vkd3d-proton: $(cd "$dir/lib/vkd3d" && ls -d prefix-* | tr '\n' ' ')(build.sh's pins and patches/vkd3d-proton/)"
-    echo "nativ64-run: larp, vkx$( [[ -e $dir/nativ64/target/larp-diag/release/nativ64-run ]] && echo ", larp-diagnostics")"
+    echo "nativ64-run: vkx"
     echo "licences: GPL-3.0-or-later and component terms including NVIDIA RTX SDKs (see LICENSES.md)"
 } >"$dir/BUILD-INFO"
 

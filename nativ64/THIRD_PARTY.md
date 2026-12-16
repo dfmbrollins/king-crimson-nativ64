@@ -27,9 +27,9 @@ DEALINGS IN THE SOFTWARE.
 
 ## Weather fixes and weather picker (GPL-3.0-or-later)
 
-The weather fixes in `crates/nativ64-larp/src/hooks/titlefixes.rs` (the clear, the time
+The weather fixes in `crates/nativ64-title/src/hooks/titlefixes.rs` (the clear, the time
 offset stubs and the scaled blend) and the weather picker in
-`crates/nativ64-larp/src/hle/cheats/script/weather.rs` follow PengVIn's
+`crates/nativ64-title/src/hle/cheats/script/weather.rs` follow PengVIn's
 `crates/pengvin-loader/src/weather.rs` and its mod menu (commit 4789c53). PengVIn credits the
 leads, the functions' addresses and most globals to sov87/larp-weather-fix
 (`rust/weather.rs`, commit 4a675df). Both are GPL-3.0-or-later. Every address, byte and

@@ -661,22 +661,19 @@ pub(crate) fn current_stack() -> Result<(usize, usize), LoadError> {
     }
 }
 
-#[cfg(feature = "larp")]
-fn larp_module(module: &str) -> bool {
-    nativ64_larp::MODULES.contains(&nativ64::normalize_module(module).as_str())
+/// The graphics modules the host always provides: a package file of that name is never mapped
+/// (larp's `MODULES`, kept for vkx).
+fn host_graphics_module(module: &str) -> bool {
+    matches!(nativ64::normalize_module(module).as_str(), "d3d12_xs" | "xg_xs")
 }
 
-/// Larp owns the graphics modules; other imports use the host registries. With the `vkx`
-/// feature and vkx selected (its memory manager started), vkx owns `xmem.dll`, `d3d12_xs.dll`
-/// and `xg_xs.dll`: their imports come from vkx or stay unresolved.
+/// With vkx selected (its memory manager started), vkx owns `xmem.dll`, `d3d12_xs.dll` and
+/// `xg_xs.dll`: their imports come from vkx or stay unresolved. Other imports use the host
+/// registries.
 fn host_export(module: &str, name: &str) -> Option<&'static nativ64::Export> {
     #[cfg(feature = "vkx")]
     if nativ64_vkx::memory::started() && nativ64_vkx::graphics_module(module) {
         return nativ64_vkx::lookup(module, name);
-    }
-    #[cfg(feature = "larp")]
-    if larp_module(module) {
-        return nativ64_larp::lookup(module, name);
     }
     nativ64::lookup(module, name).or_else(|| nativ64_gpu::lookup(module, name))
 }
@@ -756,8 +753,7 @@ impl<'a> Ctx<'a> {
     /// Index of the package DLL for `module` in `dlls`, mapping it (and its dependencies) on
     /// first use. `None`: nativ64 provides the module (no file, forced native, or still loading).
     fn ensure(&mut self, module: &str) -> Result<Option<usize>, LoadError> {
-        #[cfg(feature = "larp")]
-        if larp_module(module) {
+        if host_graphics_module(module) {
             return Ok(None);
         }
         let key = module_key(module);
@@ -928,10 +924,8 @@ mod vkx_tests {
     }
 }
 
-#[cfg(all(test, feature = "larp"))]
 #[test]
-fn graphics_exports_belong_to_larp_without_a_renderer_switch() {
-    for (module, name) in [("D3D12_XS.dll", "D3D12XboxCreateDevice"), ("XG_XS.dll", "XGCreateTextureComputer")] {
-        assert!(std::ptr::eq(host_export(module, name).unwrap(), nativ64_larp::lookup(module, name).unwrap()));
-    }
+fn package_files_never_stand_in_for_the_host_graphics_modules() {
+    assert!(host_graphics_module("D3D12_XS.dll") && host_graphics_module("xg_xs"));
+    assert!(!host_graphics_module("xmem.dll") && !host_graphics_module("kernel32"));
 }

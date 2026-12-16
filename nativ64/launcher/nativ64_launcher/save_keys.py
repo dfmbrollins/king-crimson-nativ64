@@ -4,7 +4,7 @@ A gameplay save's data blob is a plaintext 368-byte header (its hash at 352), th
 padded (PKCS#7) and encrypted by the game's white-box AES in counter mode with a fixed IV, then
 a 32-byte keyed tag. The runner writes the game's key object for each direction it sees (4340
 bytes each, see save_crypto) to a private file when `NATIV64_SAVE_KEY_CAPTURE` names one
-(nativ64-larp `hooks/save_keys.rs`, same layout as `parse` reads). The IV and the cipher's static
+(the runner's save keys hook, same layout as `parse` reads). The IV and the cipher's static
 tables are read from the player's executable when needed; none of them is kept in this source
 tree.
 
@@ -46,7 +46,7 @@ KEY_ID = 0xC3
 IV_RVA = crypto.IV_RVA
 IV_LEN = crypto.IV_LEN
 
-# Run log lines (nativ64-larp: save keys: ...).
+# Run log lines (`nativ64-title: save keys: ...`, `nativ64-larp: ...` in older logs): matched without the prefix.
 CAPTURED = "save keys: captured"
 NOT_CAPTURED = "save keys: not captured"
 HOOK_SKIPPED = "hook set save-keys: not placed"

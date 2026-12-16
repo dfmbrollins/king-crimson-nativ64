@@ -1,5 +1,5 @@
 //! The inventory has no image, renderer or display prerequisite.
-#![cfg(feature = "larp")]
+#![cfg(feature = "vkx")]
 #[test]
 fn inventory_before_renderer_validation() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_nativ64-run"))

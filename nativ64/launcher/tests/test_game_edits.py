@@ -45,8 +45,10 @@ class ParseCash(unittest.TestCase):
 
     def test_runner_limit_matches(self):
         # The runner refuses above its own CASH_MAX; the launcher must never send more.
-        src = os.path.join(os.path.dirname(__file__), "..", "..", "crates", "nativ64-larp", "src", "hle",
-                           "cheats", "edit.rs")
+        crates = os.path.join(os.path.dirname(__file__), "..", "..", "crates")
+        # nativ64-title holds the cheats since larp went; nativ64-larp before.
+        src = next(p for p in (os.path.join(crates, c, "src", "hle", "cheats", "edit.rs")
+                               for c in ("nativ64-title", "nativ64-larp")) if os.path.exists(p))
         with open(src, encoding="utf-8") as f:
             self.assertIn(f"pub const CASH_MAX: u32 = {CASH_MAX:_};", f.read())
 

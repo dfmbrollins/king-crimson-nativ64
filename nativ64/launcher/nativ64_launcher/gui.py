@@ -16,7 +16,7 @@ from PySide6.QtCore import Qt, Signal
 from . import WINDOW_TITLE, checksums, dependencies, history, saves, theme, ziplogs
 from . import core as core_mod
 from . import prepare as prep
-from .compose import (ANR_MODES, VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES, VKX_NVIDIA_ONLY, VKX_ONLY_SIZES, dlss_fg_modes,
+from .compose import (ANR_MODES, VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES, VKX_NVIDIA_ONLY, dlss_fg_modes,
                       geforce_series)
 from .core import Core, PAD_PREFERENCE, picker_rows
 from .issue_report import ReportDialog
@@ -27,7 +27,6 @@ from .save_import_dialog import ExportDialog, ImportDialog, TransferDialog
 from .save_list import SaveList
 from .paths import mask_user, write_game_dir
 from .runs import RunError, RunRecord
-from .settings import ENGINE_LABELS, ENGINE_PICKER_LABELS, ENGINES
 
 README = Path(__file__).resolve().parents[3] / "README.md"
 try:
@@ -132,13 +131,12 @@ def fill_card_picker(combo, core):
 class SettingsPage(QtWidgets.QWidget):
     changed = Signal()
     preset_changed = Signal()
-    engine_changed = Signal()
 
     def __init__(self, core: Core):
         super().__init__()
         self.core = core
         self.combos: dict[str, QtWidgets.QComboBox] = {}
-        # Each switch's widgets and each section's box with its switches: shown under their engines.
+        # Each switch's widgets and each section's box with its switches (some hide for a card).
         self.rows: dict[str, list[QtWidgets.QWidget]] = {}
         self.section_boxes: list[tuple[QtWidgets.QGroupBox, list]] = []
         self._stamp = None
@@ -292,33 +290,17 @@ class SettingsPage(QtWidgets.QWidget):
             row += 1
         return row
 
-    def show_engine(self, card: str, custom: bool) -> None:
+    def show_rows(self, card: str, custom: bool) -> None:
         """Hide unsupported rows without touching saved choices for the other card."""
-        engine = self.core.engine
-        amd_vkx = engine == "vkx" and card == "amd"
+        amd = card == "amd"
         for s in self.core.table.switches:
-            visible = s.applies(engine) and not (amd_vkx and s.id in VKX_NVIDIA_ONLY)
+            visible = not (amd and s.id in VKX_NVIDIA_ONLY)
             if s.id == "NATIV64_VKX_ANTI_LAG":
-                visible = amd_vkx
-            if engine == "vkx" and not custom and s.id in VKX_CUSTOM_ONLY:
+                visible = amd
+            if not custom and s.id in VKX_CUSTOM_ONLY:
                 visible = False
             for w in self.rows[s.id]:
                 w.setVisible(visible)
-
-    def set_engine(self, engine: str) -> None:
-        """Switches the engine: its switches show and its profile list, at the profile last used
-        with it (its first, the first time). Raises ValueError when it cannot run here."""
-        old = self.core.engine
-        if engine == old:
-            return
-        self.core.store.set_picked_profile(old, self.preset.currentData())
-        self.core.set_engine(engine)
-        chosen = self.core.store.picked_profile(engine) or self.core.store.own().loaded_profile
-        self.preset.blockSignals(True)
-        self.preset.clear()
-        self.preset.blockSignals(False)
-        self.refresh(chosen)
-        self.engine_changed.emit()
 
     def _file_stamp(self):
         try:
@@ -333,23 +315,14 @@ class SettingsPage(QtWidgets.QWidget):
 
     def refresh(self, profile: str | None = None) -> None:
         values = self.core.store.values()
-        vkx = self.core.engine == "vkx"
-        launch = self.core.compose() if vkx else None
-        custom = vkx and launch.custom_shaders_available
-        self.show_engine(values["card"], custom)
+        launch = self.core.compose()
+        custom = launch.custom_shaders_available
+        self.show_rows(values["card"], custom)
         for s in self.core.table.switches:
             combo = self.combos[s.id]
-            if s.id == "LARP_RESOLUTION":
-                help_text = s.description
-                if vkx:
-                    help_text = "The game's output size, separate from Window size. Restart to change it."
-                self.rows[s.id][1].setText(help_text)
-            if s.id == "LARP_UPSCALER":
+            if s.id == "NATIV64_VKX_UPSCALER":
                 self.rows[s.id][1].setText("Off uses the game's upscaler. FSR 4 falls back to FSR 3.1 if unavailable."
-                                           if vkx and values["card"] == "amd" else s.description)
-            if s.id == "LARP_UPSCALER_SCALE":
-                self.rows[s.id][1].setText("Choose a render scale. FSR accepts 0.33 to 1. DLSS uses the nearest mode."
-                                           if vkx else s.description)
+                                           if values["card"] == "amd" else s.description)
             if s.apply == "card":
                 fill_card_picker(combo, self.core)
                 continue
@@ -365,7 +338,7 @@ class SettingsPage(QtWidgets.QWidget):
                     combo.blockSignals(False)
                     continue
             if s.id == "NATIV64_VKX_PROVEN_PATHS":
-                fixed = vkx and launch.safe_vulkan_paths_fixed
+                fixed = launch.safe_vulkan_paths_fixed
                 combo.setEnabled(not fixed)
                 self.rows[s.id][1].setText("Always on for GeForce RTX 30 and 40 series." if fixed else s.description)
                 if fixed:
@@ -380,39 +353,34 @@ class SettingsPage(QtWidgets.QWidget):
             combo.clear()
             v = values[s.id]
             choices = s.choices
-            if vkx and s.id == "LARP_MNK":
+            if s.id == "NATIV64_VKX_MNK":
                 choices = [c for c in choices if c.value]
                 v = v or "1"
             if s.id == "NATIV64_CHEATS":
-                self.rows[s.id][1].setText("Cheats are the last page of the F10 settings menu. Use arrows, Enter and Esc. Money can persist in your save."
-                                           if vkx else s.description)
-            if not vkx and s.id == "LARP_RESOLUTION":
-                choices = [c for c in choices if not c.label.endswith(VKX_ONLY_SIZES)]
-                if not any(c.means(v) for c in choices):
-                    v = s.default
-            if vkx and s.id == "NATIV64_VKX_DLSS_FG":
+                self.rows[s.id][1].setText("Cheats are the last page of the F10 settings menu. Use arrows, Enter "
+                                           "and Esc. Money can persist in your save.")
+            if s.id == "NATIV64_VKX_DLSS_FG":
                 supported = dlss_fg_modes(launch.set.get("NATIV64_GPU", ""))
                 choices = [c for c in choices if c.value in supported]
                 if v not in supported:
                     v = "off"
-            if vkx and s.id == "NATIV64_VKX_MOTION_FG":
-                provider = self.core.compose().environ(os.environ).get("LARP_UPSCALER", "off")
+            if s.id == "NATIV64_VKX_MOTION_FG":
+                provider = self.core.compose().environ(os.environ).get("NATIV64_VKX_UPSCALER", "off")
                 allowed = self.core.interpolators(provider, values["card"], launch.set.get("NATIV64_GPU"))
                 choices = [c for c in choices if c.value in allowed]
                 if v not in allowed:
                     v = s.default
-            if s.id == "LARP_UPSCALER":
+            if s.id == "NATIV64_VKX_UPSCALER":
                 allowed = {"off", "dlss", "fsr4", "fsr"}
-                if vkx:
-                    if values["card"] == "amd":
-                        allowed.discard("dlss")
-                    allowed.update(self.core.external_upscalers(values["card"]))
+                if values["card"] == "amd":
+                    allowed.discard("dlss")
+                allowed.update(self.core.external_upscalers(values["card"]))
                 choices = [c for c in choices if c.value in allowed]
                 if not any(c.means(v) for c in choices):
                     v = s.default
             for c in choices:
                 label = c.label + (" (default)" if c.means(s.default) else "")
-                if vkx and s.id == "LARP_MNK" and c.value == "1":
+                if s.id == "NATIV64_VKX_MNK" and c.value == "1":
                     label = "On (default)"
                 tip = f"{s.var or s.id}={c.value}" if c.value else f"{s.var or s.id} not set"
                 combo.addItem(label, c.value)
@@ -474,12 +442,12 @@ class SettingsPage(QtWidgets.QWidget):
                 tip = "Your preset" + (", in place of the built-in profile of this name"
                                        if name in presets.profiles() else "")
             self.preset.setItemData(self.preset.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
-        if cur not in names and self.core.engine == "vkx" and card == "amd":
-            cur = "vkx AMD 1080p"
+        if cur not in names and card == "amd":
+            cur = "AMD 1080p"
         if cur in names:
             self.preset.setCurrentIndex(names.index(cur))
         self.preset.blockSignals(False)
-        self.profile_list.setText(f"{ENGINE_LABELS[self.core.engine]} profiles for {card.upper()}")
+        self.profile_list.setText(f"Profiles for {card.upper()}")
         self._preset_buttons()
 
     def _preset_buttons(self) -> None:
@@ -497,21 +465,19 @@ class SettingsPage(QtWidgets.QWidget):
         # Match the runner after inherited variables and the extra line. Keep the
         # stored scale choice so switching back to TAA2 restores it.
         env = c.environ(os.environ)
-        provider = env.get("LARP_UPSCALER", "off").strip().lower()
-        self.combos["LARP_NATIVE_RENDER"].setEnabled(provider in {"off", "0"})
+        provider = env.get("NATIV64_VKX_UPSCALER", "off").strip().lower()
         fsr = provider in {"fsr", "fsr4", "2", "xess", "d4r"}
         interp = self.combos["NATIV64_VKX_MOTION_FG"]
-        if c.engine == "vkx":
-            available = self.core.interpolators(provider, c.card, env.get("NATIV64_GPU"))
-            if {interp.itemData(i) for i in range(interp.count())} != available:
-                interp.blockSignals(True)
-                interp.clear()
-                for item in self.core.table.by_id("NATIV64_VKX_MOTION_FG").choices:
-                    if item.value in available:
-                        interp.addItem(item.label, item.value)
-                interp.setCurrentIndex(max(0, interp.findData(env.get("NATIV64_VKX_MOTION_FG", "off"))))
-                interp.blockSignals(False)
-            interp.setEnabled(len(available) > 1)
+        available = self.core.interpolators(provider, c.card, env.get("NATIV64_GPU"))
+        if {interp.itemData(i) for i in range(interp.count())} != available:
+            interp.blockSignals(True)
+            interp.clear()
+            for item in self.core.table.by_id("NATIV64_VKX_MOTION_FG").choices:
+                if item.value in available:
+                    interp.addItem(item.label, item.value)
+            interp.setCurrentIndex(max(0, interp.findData(env.get("NATIV64_VKX_MOTION_FG", "off"))))
+            interp.blockSignals(False)
+        interp.setEnabled(len(available) > 1)
         smooth = "NVPRESENT_ENABLE_SMOOTH_MOTION"
         blocked = c.generates_frames(os.environ)
         self.combos[smooth].setEnabled(not blocked)
@@ -531,15 +497,13 @@ class SettingsPage(QtWidgets.QWidget):
             self.rows[anti][1].setText("Turn off Frame interpolation to restore your saved Anti-Lag setting."
                                        if anti_blocked else switch.description)
         fg = env.get("NATIV64_VKX_MOTION_FG", "off")
-        if c.engine == "vkx":
-            for widget in self.rows["NATIV64_VKX_FG_PACING"]:
-                widget.setVisible(c.card != "amd" or fg in ANR_MODES)
+        for widget in self.rows["NATIV64_VKX_FG_PACING"]:
+            widget.setVisible(c.card != "amd" or fg in ANR_MODES)
         for key in VKX_DLSS_SWITCHES:
             blocked_fg = key == "NATIV64_VKX_DLSS_FG" and (fg in {"xefg", *ANR_MODES} or self.combos[key].count() < 2)
             self.combos[key].setEnabled(not fsr and not blocked_fg)
         sections = {"DLSS options": provider in {"dlss", "1"},
-                    "FSR options": fsr,
-                    "Ultrawide": env.get("LARP_RESOLUTION") in {"2560x1080", "3440x1440", "5120x1440"}}
+                    "Ultrawide": env.get("NATIV64_VKX_RESOLUTION") in {"2560x1080", "3440x1440", "5120x1440"}}
         for box, switches in self.section_boxes:
             enabled = sections.get(box.title(), True) if box in self.graphics_sections.values() else True
             box.setVisible(enabled and any(not self.combos[s.id].isHidden() for s in switches))
@@ -597,7 +561,7 @@ class SettingsPage(QtWidgets.QWidget):
             self.refresh()  # NATIV64_GPU may have changed shader eligibility
 
     def _defaults(self) -> None:
-        self.core.store.defaults(self.core.engine)
+        self.core.store.defaults()
         self.extra.setText("")
         self.refresh()
 
@@ -618,7 +582,7 @@ class SettingsPage(QtWidgets.QWidget):
             if question and QtWidgets.QMessageBox.question(self, "Save preset", question) \
                     != QtWidgets.QMessageBox.StandardButton.Yes:
                 return
-            presets.save(name, self.core.store.snapshot(self.core.engine))
+            presets.save(name, self.core.store.snapshot())
             self.refresh()
             self.fill_presets(name)
 
@@ -637,7 +601,7 @@ class SettingsPage(QtWidgets.QWidget):
         if QtWidgets.QMessageBox.question(self, "Delete preset", f"Delete the preset '{name}'?{after}") \
                 == QtWidgets.QMessageBox.StandardButton.Yes:
             self.core.presets.delete(name)
-            self.core.store.forget_profile(name, self.core.engine)
+            self.core.store.forget_profile(name)
             self.refresh()
 
     def _rename_preset(self) -> None:
@@ -653,8 +617,7 @@ class SettingsPage(QtWidgets.QWidget):
                 return
             own = self.core.store.own()
             if own.loaded_profile == name:
-                self.core.store.apply_snapshot(self.core.presets.get(new.strip()), profile=new.strip(),
-                                               engine=self.core.engine)
+                self.core.store.apply_snapshot(self.core.presets.get(new.strip()), profile=new.strip())
             self.refresh(new.strip())
 
     def _export_preset(self) -> None:
@@ -675,7 +638,7 @@ class SettingsPage(QtWidgets.QWidget):
             self.import_profile(Path(path))
 
     def import_profile(self, path: Path) -> str | None:
-        """Adds an exported profile to the engine's list; another engine's is refused, said in a
+        """Adds an exported profile to the list; a file that is not one is refused, said in a
         message box. Returns the name it got."""
         try:
             name = self.core.presets.import_from(path)
@@ -698,6 +661,8 @@ class LogTail:
         self.rest = b""
         self.lines: deque[str] = deque(maxlen=TAIL_LINES)
         self.fps: str | None = None
+        self._shown: float | None = None
+        self._fg_left = 0
 
     def poll(self) -> bool:
         try:
@@ -724,13 +689,34 @@ class LogTail:
         if skip_partial and parts:
             parts.pop(0)
         for raw in parts:
-            if b" fps, " in raw:
-                fl = history.frame_line(raw)
-                if fl:
-                    d = f", {fl[2]} draws/frame" if fl[2] is not None else ""
-                    self.fps = f"{fl[0]:.1f} fps, {fl[1]:.1f} ms/frame{d}"
+            self._frame_rate(raw)
             self.lines.append(raw.decode("utf-8", "replace")[:400])
         return True
+
+
+    def _frame_rate(self, raw: bytes) -> None:
+        """vkx's `metrics.frames` line every second; with frame generation, its `fg_frames` line adds the
+        displayed rate (kept for the next few seconds, so the row does not flip between the two lines). An older
+        runner's "N fps, M ms/frame" line still reads."""
+        if b"metrics.frames" in raw:
+            m = history.VKX_RATE.search(raw)
+            if m and float(m[1]) > 0:
+                fps = float(m[1])
+                if self._fg_left > 0 and self._shown is not None:
+                    self._fg_left -= 1
+                    self.fps = f"{self._shown:.1f} fps shown, {fps:.1f} rendered"
+                else:
+                    self.fps = f"{fps:.1f} fps, {1000 / fps:.1f} ms/frame"
+        elif b"what=fg_frames" in raw:
+            m = history.VKX_FG.search(raw)
+            if m:
+                self._shown, self._fg_left = float(m[2]), 3
+                self.fps = f"{self._shown:.1f} fps shown, {float(m[1]):.1f} rendered"
+        elif b" fps, " in raw:
+            fl = history.frame_line(raw)
+            if fl:
+                d = f", {fl[2]} draws/frame" if fl[2] is not None else ""
+                self.fps = f"{fl[0]:.1f} fps, {fl[1]:.1f} ms/frame{d}"
 
 
 class PlayProfileRow(QtWidgets.QGridLayout):
@@ -750,20 +736,13 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         self.about.setWordWrap(True)
         self.current = Label()
         self.current.setTextFormat(Qt.TextFormat.PlainText)
-        # The engine: larp, or vkx where the runner and card allow it.
-        self.engine = QtWidgets.QComboBox()
-        self.engine.setAccessibleName("Engine")
-        for e in ENGINES:
-            self.engine.addItem(ENGINE_PICKER_LABELS[e], e)
-        self.engine.activated.connect(self._engine_picked)
-        self.engine_note = Label()
-        self.engine_note.setWordWrap(True)
-        self.engine_note.setTextFormat(Qt.TextFormat.PlainText)
-        self.engine_note.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
+        # What to know about this card and runner: vkx cannot run, AMD, RTX 30/40, DLSS 5's file.
+        self.note = Label()
+        self.note.setWordWrap(True)
+        self.note.setTextFormat(Qt.TextFormat.PlainText)
+        self.note.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
         self.run_up = False
-        self.addWidget(Label("Engine"), 0, 0)
-        self.addWidget(self.engine, 0, 1)
-        self.addWidget(self.engine_note, 0, 2, 1, 3)
+        self.addWidget(self.note, 0, 0, 1, 5)
         self.addWidget(Label("Profile"), 1, 0)
         self.addWidget(self.preset, 1, 1)
         self.addWidget(self.load_btn, 1, 2)
@@ -772,52 +751,31 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         self.addWidget(self.about, 2, 0, 1, 5)
         settings.preset_changed.connect(self.refresh)
         settings.changed.connect(self.refresh)
-        settings.engine_changed.connect(self.refresh)
-        self.refresh()
-
-    def _engine_picked(self, _index: int) -> None:
-        engine = self.engine.currentData()
-        try:
-            self.settings.set_engine(engine)
-        except ValueError as e:
-            self.engine_note.setText(str(e))
         self.refresh()
 
     def set_run_up(self, up: bool) -> None:
-        """The engine stays as it is while a run is up."""
         if up != self.run_up:
             self.run_up = up
             self.refresh()
 
-    def refresh_engine(self) -> None:
+    def refresh_note(self) -> None:
         core = self.settings.core
         notes = []
-        for i, e in enumerate(ENGINES):
-            ok, why = core.engine_available(e)
-            item = self.engine.model().item(i)
-            item.setEnabled(ok)
-            item.setToolTip("" if ok else f"{ENGINE_LABELS[e]}: {why}")
-            if not ok:
-                notes.append(f"{ENGINE_LABELS[e]}: {why}")
-        with QtCore.QSignalBlocker(self.engine):
-            self.engine.setCurrentIndex(ENGINES.index(core.engine))
-        self.engine.setEnabled(not self.run_up)
-        if self.run_up:
-            notes.insert(0, "The engine can change when the run has ended.")
-        note = core.engine_note()
-        if core.engine == "vkx":
-            values = core.store.values()
-            if values["card"] == "amd":
-                notes.append("AMD: use Mesa RADV and Translated shaders. Run Prepare after switching cards.")
-            elif geforce_series(core.compose().set.get("NATIV64_GPU", "")) in (30, 40):
-                notes.append("RTX 30/40 support is alpha. Use a normal profile for play or RTX 30/40 diagnostics to report a problem.")
-            elif nr := core.vkx_dlssnr_note(values):
-                notes.append(nr)
-        self.engine_note.setText(note or "\n".join(notes))
+        if note := core.vkx_note():
+            notes.append(note)
+        values = core.store.values()
+        if values["card"] == "amd":
+            notes.append("AMD: use Mesa RADV and Translated shaders. Run Prepare after switching cards.")
+        elif geforce_series(core.compose().set.get("NATIV64_GPU", "")) in (30, 40):
+            notes.append("RTX 30/40 support is alpha. Use a normal profile for play or RTX 30/40 diagnostics to report a problem.")
+        elif nr := core.vkx_dlssnr_note(values):
+            notes.append(nr)
+        self.note.setText("\n".join(notes))
+        self.note.setVisible(bool(notes))
 
     def refresh(self) -> None:
         settings = self.settings
-        self.refresh_engine()
+        self.refresh_note()
         self.preset.setCurrentIndex(settings.preset.currentIndex())
         name = self.preset.currentData()
         self.load_btn.setEnabled(bool(name))
@@ -831,9 +789,8 @@ class PlayProfileRow(QtWidgets.QGridLayout):
                                                                    self.preset.sizeHint().width()))
 
 
-# The Play page's first line before any run, by engine.
-FIRST_RUN = {"larp": "First run? Prepare the shaders before you play to shorten startup.",
-             "vkx": "First run with vkx? Prepare builds the shaders before you play, so the game loads in about a minute."}
+# The Play page's first line before any run.
+FIRST_RUN = "First run? Prepare builds the shaders before you play, so the game loads in about a minute."
 
 
 class LibraryNotice(QtWidgets.QWidget):
@@ -936,7 +893,7 @@ class RunPage(QtWidgets.QWidget):
         words = QtWidgets.QVBoxLayout()
         words.setSpacing(4)
         self.headline = theme.label("Ready to play", "heroTitle")
-        self.summary = Label(FIRST_RUN["larp"])
+        self.summary = Label(FIRST_RUN)
         self.summary.setObjectName("subtitle")
         self.summary.setWordWrap(True)
         words.addWidget(self.headline)
@@ -975,7 +932,7 @@ class RunPage(QtWidgets.QWidget):
         self.zip_btn.clicked.connect(self.zip_logs)
         self.report_btn = QtWidgets.QPushButton("Preview issue report…")
         self.report_btn.clicked.connect(lambda: ReportDialog(
-            PROJECT_URL, self.core.paths, self.profiles.engine.currentData(), self).open())
+            PROJECT_URL, self.core.paths, self).open())
         report_actions = QtWidgets.QVBoxLayout()
         report_actions.addWidget(self.report_btn)
         report_actions.addWidget(self.zip_btn)
@@ -988,7 +945,7 @@ class RunPage(QtWidgets.QWidget):
         lay.addWidget(hero)
         self.libraries = LibraryNotice()
         lay.addWidget(self.libraries)
-        # The cached engine probe runs outside the portable wrapper. If the
+        # The cached runner probe runs outside the portable wrapper. If the
         # wrapper can supply bundled libraries, wait for an actual launch error.
         bundled = core.paths.repo.parent / "lib/deps"
         if core.has_gpu and (not bundled.is_dir() or os.environ.get("NATIV64_SYSTEM_LIBS") == "1"):
@@ -1062,12 +1019,8 @@ class RunPage(QtWidgets.QWidget):
                                                "playing, or the first runs freeze while shaders compile."),
                 "missing-binary": ("missing", "The runner is missing."),
             }[state]
-            if state == "ready" and stamp.get("base") == "vkx":
+            if state == "ready":
                 text += f" {stamp.get('pipelines_failed', '0')} failed."
-                if prep.has_shader_failures(stamp):
-                    badge = "check"
-            elif state == "ready":
-                text += " " + prep.shader_outcomes(stamp) + "."
                 if prep.has_shader_failures(stamp):
                     badge = "check"
             if cache_note:
@@ -1090,16 +1043,15 @@ class RunPage(QtWidgets.QWidget):
 
 
 class PreparePage(QtWidgets.QWidget):
-    ABOUT = {"larp": "Prepare translates shaders without starting the game. Pipelines are built during play.",
-             "vkx": "Prepare builds the game's shaders into vkx's pipeline cache without starting the game, "
-                    "so the game loads without building them."}
+    ABOUT = ("Prepare builds the game's shaders into vkx's pipeline cache without starting the game, "
+             "so the game loads without building them.")
 
     def __init__(self, core: Core):
         super().__init__()
         self.core = core
         self._seen = None
         self.progress_state = prep.Progress()
-        self.about = about = Label(self.ABOUT["larp"])
+        self.about = about = Label(self.ABOUT)
         about.setWordWrap(True)
         self.last = Label("")
         self.last.setWordWrap(True)
@@ -1193,7 +1145,7 @@ class PreparePage(QtWidgets.QWidget):
         self.bar.setValue(int(1000 * p.fraction()))
         self.bar.setFormat(f"{p.step} %p%" if p.step else "")
         failed = (prep.has_shader_failures(p.summary) if p.end else
-                  p.step == "shaders" and prep.has_shader_failures(p.counts, ""))
+                  bool(p.step) and prep.has_shader_failures(p.counts, ""))
         self.status.setStyleSheet(f"color: {theme.ORANGE}" if failed else "")
         self.status.setText(p.status())
         self.libraries.update_error(text if p.exit else "")
@@ -1334,17 +1286,15 @@ class HistoryPage(QtWidgets.QWidget):
         self.status.setWordWrap(True)
         self.refresh_btn = QtWidgets.QPushButton("Refresh")
         self.open_btn = QtWidgets.QPushButton("Open run folder")
-        self.frames_btn = QtWidgets.QPushButton("Open frames folder")
         self.refresh_btn.clicked.connect(self.reload)
         self.open_btn.clicked.connect(lambda: self._open(""))
-        self.frames_btn.clicked.connect(lambda: self._open("frames"))
         self.performance_btn = QtWidgets.QPushButton("Performance")
         self.performance_btn.setToolTip("Analyze or export vkx Shift+F7 recordings")
         self.performance_btn.clicked.connect(lambda: PerformanceDialog(self.core.paths.state / "performance", self).exec())
         self.table.itemSelectionChanged.connect(self._selection)
         bar = QtWidgets.QHBoxLayout()
         bar.addWidget(self.status, 1)
-        for b in (self.refresh_btn, self.open_btn, self.frames_btn, self.performance_btn):
+        for b in (self.refresh_btn, self.open_btn, self.performance_btn):
             bar.addWidget(b)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(self.table, 1)
@@ -1415,7 +1365,6 @@ class HistoryPage(QtWidgets.QWidget):
     def _selection(self) -> None:
         d = self._selected()
         self.open_btn.setEnabled(d is not None)
-        self.frames_btn.setEnabled(d is not None and (d / "frames").is_dir())
 
     def _open(self, sub: str) -> None:
         d = self._selected()
@@ -1691,7 +1640,7 @@ class SavesPage(QtWidgets.QWidget):
         from .save_editor import SaveEditor
         key, exe, root = target
         from .save_codec import runner_signer
-        runner = self.core.paths.larp_binary
+        runner = self.core.paths.runner_binary
         dlg = SaveEditor(row.source, row.reference, key, exe, root, self.run_up, self,
                          signer_from=lambda _keys: runner_signer(runner, exe) if runner.is_file() else None)
         dlg.exec()
@@ -1931,7 +1880,8 @@ class HelpPage(QtWidgets.QWidget):
         inner.setSpacing(6)
         inner.addWidget(theme.label(WINDOW_TITLE, "heroTitle"))
         inner.addWidget(theme.label("Runs an Xbox Series title natively on Linux without Wine or Proton.", "subtitle"))
-        inner.addWidget(theme.label("Host library and loader: MIT or Apache-2.0; larp: GPL-3.0-or-later.", "subtitle"))
+        inner.addWidget(theme.label("Host library and loader: MIT or Apache-2.0. Game fixes ported from larp and "
+                                    "VIctory: GPL-3.0-or-later.", "subtitle", wrap=True))
         link = QtWidgets.QLabel('<a href="README.md">Read the guide</a>')
         link.setTextInteractionFlags(Qt.TextBrowserInteraction)
         link.linkActivated.connect(lambda url: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(README))))
@@ -1984,6 +1934,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.files = FilesPage(core, self.bridge)
         from .folders_page import FoldersPage
         self.folders = FoldersPage(core, self.run_up)
+        from .bench_page import BenchPage
+        self.bench_page = BenchPage(core, self.run_up)
         self.tabs = theme.SideNav()
         extras = ()
         from .owner_addons import SWITCH, products_page
@@ -1995,6 +1947,7 @@ class MainWindow(QtWidgets.QMainWindow):
                             *extras)),
                   ("Maintenance", ((self.prepare_page, "Prepare", "refresh", theme.YELLOW),
                                    (self.history, "History", "clock", theme.TEAL),
+                                   (self.bench_page, "Benchmark", "chart", theme.GREEN),
                                    (self.saves, "Saves", "save", theme.PURPLE),
                                    (self.folders, "Folders", "folder", theme.YELLOW),
                                    (self.files, "Files", "folder", theme.TEAL))),
@@ -2009,14 +1962,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.tabs.addTab(page, name, theme.icon(icon, color))
 
         self.tabs.currentChanged.connect(self._page_shown)
-        self.show_engine_tools()
+        self.show_prepare_tools()
         self.state = Label("")
         self.state.setObjectName("footer")
         self.state.setWordWrap(True)
         self.pads_btn = QtWidgets.QPushButton("Controllers")
         self.pads_btn.clicked.connect(self.controllers)
         self.check_btn = QtWidgets.QPushButton("Check")
-        self.check_btn.setToolTip("run-native.sh --check: the windowless import check, with the larp binary")
+        self.check_btn.setToolTip("run-native.sh --check: the runner's windowless import check")
         self.play_btn = QtWidgets.QPushButton("Play")
         self.play_btn.setObjectName("primary")
         self.stop_btn = QtWidgets.QPushButton("Stop")
@@ -2091,8 +2044,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.saves.refresh()
         elif self.tabs.currentWidget() is self.folders and not self.folders.busy:
             self.folders.refresh()
+        elif self.tabs.currentWidget() is self.bench_page:
+            self.bench_page.reload()
 
     def closeEvent(self, event):
+        if self.bench_page.running():
+            self.tabs.setCurrentWidget(self.bench_page)
+            self.bench_page.state.setText("A benchmark is running. Stop it and wait for its report before closing.")
+            event.ignore()
+            return
         dialog = self.findChild(TransferDialog)
         if dialog is not None and dialog.isVisible():
             if dialog.scanning:
@@ -2107,10 +2067,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def settings_changed(self) -> None:
         c = self.core.compose()
         self.run_warnings = c.errors + c.warnings
-        self.prepare_binary = Path(c.set.get("NATIV64_RUN") or self.core.paths.larp_binary)
+        self.prepare_binary = Path(c.set.get("NATIV64_RUN") or self.core.paths.runner_binary)
         fill_card_picker(self.run_page.card, self.core)
-        self.vkx = c.engine == "vkx"
-        self.show_engine_tools()
+        self.show_prepare_tools()
         sole = self.core.paths.detected.sole_vendor()
         mismatch = bool(sole and sole != c.card)
         if mismatch:
@@ -2133,18 +2092,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run_page.controller.setText(controller)
         self.prepare_page.show_stamp()
 
-    def show_engine_tools(self) -> None:
-        """Prepare's wording, its cache-clearing buttons (larp's) and the first-run line follow the
-        engine; vkx's prepare fills its pipeline store."""
-        vkx = getattr(self, "vkx", False)
-        # Both engines can clear: larp its caches, vkx its pipeline store's binaries and the driver caches.
+    def show_prepare_tools(self) -> None:
+        """Prepare's cache-clearing buttons (vkx's pipeline store's binaries and the driver caches) and the
+        pipeline store the Prepare page shows."""
         self.run_page.rebuild.setVisible(True)
         self.prepare_page.rebuild.setVisible(True)
         self.prepare_page.tip.setVisible(True)
-        self.prepare_page.about.setText(PreparePage.ABOUT["vkx" if vkx else "larp"])
-        self.vkx_cache = self.core.vkx_pipeline_cache() if vkx else None
-        if self.run_page.summary.text() in FIRST_RUN.values():
-            self.run_page.summary.setText(FIRST_RUN["vkx" if vkx else "larp"])
+        self.vkx_cache = self.core.vkx_pipeline_cache()
 
     def show_last_run(self, run: history.Run) -> None:
         if self.rec or self.checking or self.message:
@@ -2204,7 +2158,6 @@ class MainWindow(QtWidgets.QMainWindow):
         preparing = self.core.preparer.running()
         self.prepare_page.follow()
         if self.preparing and not preparing:
-            self.core.preparer.settle()
             self.prepare_page.follow()
             self.prepare_page.show_stamp()
             self.message = self.prepare_page.progress_state.status()
@@ -2259,7 +2212,7 @@ class MainWindow(QtWidgets.QMainWindow):
         progress = None
         if preparing:
             progress = self.prepare_page.progress_state.status() if self.core.preparer.ours() else "Preparing elsewhere."
-        cache_note = core_mod.vkx_cache_note(self.vkx_cache) if self.vkx and not preparing else ""
+        cache_note = core_mod.vkx_cache_note(self.vkx_cache) if not preparing else ""
         self.run_page.show_shaders(state, self.files_ok, progress, self.prepare_page.stamp, cache_note)
         lines = list(self.run_warnings)
         if not preparing and state not in {"ready", "missing-binary"}:
@@ -2338,13 +2291,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.not_started(str(e))
             return
         names = "\n".join(name for name, _ in inventory.entries) or "No cache files found."
-        if getattr(self, "vkx", False):
-            where = f"{self.core.vkx_pipeline_cache() or 'the pipeline cache'} and {self.core.preparer.cache}"
-            after = ("Prepare then rebuilds every pipeline the game has used. That takes several minutes. "
-                     "Play without preparing and the first minutes stutter.")
-        else:
-            where = str(self.core.preparer.cache)
-            after = "Preparing again takes about 12 minutes or more. The first drive may stutter."
+        where = f"{self.core.vkx_pipeline_cache() or 'the pipeline cache'} and {self.core.paths.driver_caches}"
+        after = ("Prepare then rebuilds every pipeline the game has used. That takes several minutes. "
+                 "Play without preparing and the first minutes stutter.")
         prompt = (f"Delete these entries in {where} ({human_size(inventory.size)} on disk)?"
                   f"\n\n{names}\n\n{after}")
         buttons = QtWidgets.QMessageBox.StandardButton
@@ -2444,8 +2393,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 def save_window_icon(path: Path) -> None:
-    """The game window's icon as a picture: the theme's applications-games, the icon larp's window
-    names to the compositor. vkx's SDL window can only send a picture (NATIV64_WINDOW_ICON_PNG)."""
+    """The game window's icon as a picture: the theme's applications-games. vkx's SDL window can only send a
+    picture (NATIV64_WINDOW_ICON_PNG), not an icon name."""
     icon = QtGui.QIcon.fromTheme("applications-games")
     if icon.isNull():
         return

@@ -1,5 +1,73 @@
 # Release notes
 
+## 1.7.1
+
+### larp is gone: vkx is the only engine
+
+**We dropped larp to focus on improving our own engine, vkx.** vkx has been the default on
+Radeon and GeForce since 1.6.0, and almost every fix in the last releases went into it. Keeping
+larp meant testing every change twice and shipping a second renderer most players no longer
+used. From now on all our renderer work goes into vkx.
+
+larp got this port to its first playable builds, and its texture, audio and save code still
+runs inside vkx. Thanks to its authors and contributors.
+
+What this means for you:
+
+- **The engine choice on Play is gone.** If you had larp selected, the launcher now starts vkx
+  with your vkx settings.
+- **Your settings carry over by themselves.** Settings, your presets, imported profiles,
+  **Extra variables** and the in-game menu's choices that use the old `LARP_` names load under
+  their new `NATIV64_VKX_` names. Settings that only larp read are dropped. Nothing is written
+  back until you save. If you start the runner yourself with an old `LARP_` variable set, its
+  log names that variable once.
+- **Built-in profiles lose the "vkx " prefix.** `vkx 1440p DLSS` is now `1440p DLSS`, and
+  `vkx diagnostics` is `Diagnostics`. Your saved choice and any preset you saved in place of a
+  built-in follow the new name.
+- **No built-in profile uses DLSS frame generation any more**, on GeForce or through Radeon
+  DLSS-G. Both kinds are still settings under **Settings > Graphics > vkx**.
+- **The ANR profiles upscale with XeSS, and there are 1440p ones now.** `1440p XeSS + ANR 2x`,
+  `1440p XeSS + ANR 4x`, `4K XeSS + ANR 2x` and `4K XeSS + ANR 4x` are for GeForce RTX 30, 40
+  and 50. Radeon has the same four, starting with `AMD`. All use XeSS Quality: 1707x960 for
+  a 1440p display, 2560x1440 for 4K.
+- **Your larp presets stay on disk but are no longer listed.** Save the settings you want to
+  keep as a vkx preset.
+- **Saves don't change.** Import from larp builds still works.
+- **The vehicle speed readout is gone.** Only larp's F9 panel drew it. We plan to bring it
+  back in vkx's overlay.
+- **The download is smaller.** It no longer carries vkd3d-proton, dxil-spirv, larp's
+  replacement shaders or the shader compiler's library.
+
+If vkx doesn't start on a card where you used larp, please open an issue with the log ZIP.
+
+### Fixes
+
+- **vkx no longer stops half a second after starting with `ReBAR placement failed` on some
+  NVIDIA drivers.** Seen on an RTX 3090 with driver 595.45 (#30). vkx chose the memory type for
+  a large buffer by the memory's properties alone, and that driver doesn't allow buffers in the
+  type it chose. vkx now only picks types the buffer allows, and logs which ones those are.
+- **The Play page's Frame rate row works with vkx.** It read only larp's log lines, so it
+  stayed empty with vkx. It now shows vkx's rate each second, and with frame
+  generation both the shown and the rendered rate.
+- Four date and time conversions the game imports were missing and are now in, and a text
+  comparison handles a missing string the way Windows does. Both come from upstream nativ64
+  (Ybucaille, with FJKiXfaR).
+
+### Launcher
+
+- **Benchmark** is a new page under **Maintenance**. It measures a minute of play with your
+  current settings and keeps a history, so you can compare runs after changing a setting or a
+  driver. On a machine that has already played, it continues your latest save from a copy
+  and slowly turns the camera. Otherwise it measures the title screen. Your saves aren't
+  touched.
+- **No new Prepare is needed.** vkx's shader translator is the same as in 1.7.0, so your shader
+  cache stays valid.
+
+### Credits
+
+Thanks to sagaro for the RTX 3090 report (#30), to Ybucaille and FJKiXfaR for the upstream
+nativ64 fixes, and to larp's authors and contributors.
+
 ## 1.7.0
 
 ### DLSS and FSR 4 are still being refined

@@ -166,8 +166,6 @@ class FoldersPage(QtWidgets.QWidget):
             folder = self.core.vkx_pipeline_cache()
             var = "NATIV64_VKX_PIPELINE_CACHE"
             extra = c.source.get(var) == "extra"
-            if c.engine != "vkx" and paths.folders.get(key):
-                folder = paths.folders[key]
         elif key == "drivers":
             folder = paths.driver_caches
             extra = any(c.source.get(v) == "extra" for v in ("__GL_SHADER_DISK_CACHE_PATH", "MESA_SHADER_CACHE_DIR"))

@@ -135,6 +135,7 @@ class Support(TempHome):
 
     def test_play_preview_preserves_inventory_and_only_opens_empty_form_after_consent(self):
         core, _ = self.core()
+        core.store.set("NATIV64_WINDOW", "windowed")  # a settings.json to list
         window = gui.MainWindow(core)
         self.addCleanup(close_window, window)
         self.assertTrue(wait_for(lambda: (APP.processEvents(), not window.history.loading)[1]))
@@ -152,7 +153,7 @@ class Support(TempHome):
         dialog.description.setPlainText(f"Tester, ALIAS: {self.home}/tmp /media/tester-drive/a C:\\alias\\b\n"
                                         "<b>raw text</b> ?token=synthetic")
         text = dialog.preview.toPlainText()
-        for item in ("~/tmp", "/media/user-drive/a", "<b>raw text</b>", "Selected engine: larp", "8192 MiB",
+        for item in ("~/tmp", "/media/user-drive/a", "<b>raw text</b>", "Engine: vkx", "8192 MiB",
                      "title.log", "run.env", "stacks-1.txt", "events.jsonl", "timings.tsv", "settings.json"):
             self.assertIn(item, text)
         for item in ("tester", "alias", str(self.home), "pic.png", "link.log", "synthetic run contents"):
@@ -173,7 +174,7 @@ class Support(TempHome):
     def test_no_run_or_invalid_pin_still_allows_local_preview(self):
         parent = QtWidgets.QWidget()
         self.addCleanup(close_window, parent)
-        dialog = issue_report.ReportDialog(PROJECT + "?test", self.paths, "vkx", parent)
+        dialog = issue_report.ReportDialog(PROJECT + "?test", self.paths, parent)
         self.assertIn("No run logs", dialog.preview.toPlainText())
         self.assertFalse(dialog.consent.isEnabled())
         dialog.open_form()
