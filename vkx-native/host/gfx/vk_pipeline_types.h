@@ -242,6 +242,10 @@ struct VkBackendConfig {
 // reads the environment (vk_config_env.cpp). Applies nothing when cfg.read_standalone_env is false.
 // Clears read_standalone_env once applied.
 void apply_standalone_env(VkBackendConfig& cfg);
+// The settings menu's key from a gamepad (any thread): queued for the window thread, which hands it to on_menu_input
+// as a key (HID usage) and never to the game, whether the menu takes it or not. False before the window's events
+// are up.
+bool push_menu_pad_key(uint32_t scancode, bool down, bool repeat);
 // Mesa's own MESA_VK_WSI_DEBUG (read whatever read_standalone_env says): set by the player, vkx never changes it.
 bool mesa_wsi_debug_set() noexcept;
 // MESA_VK_WSI_DEBUG=buffer for every Vulkan instance created from here on (Mesa reads it when an instance enumerates

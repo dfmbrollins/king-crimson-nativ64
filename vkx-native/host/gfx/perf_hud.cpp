@@ -88,6 +88,15 @@ std::string upper(std::string_view s) {
 
 } // namespace
 
+void perf_hud_version(const char* env, char (&out)[24]) {
+    size_t n = 0;
+    for (const char* c = env; c && *c && n + 1 < sizeof out; ++c)
+        if ((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '.' ||
+            *c == '+' || *c == '-')
+            out[n++] = *c;
+    out[n] = 0;
+}
+
 PerfHudLevel perf_hud_level(std::string_view name) {
     for (PerfHudLevel l : {PerfHudLevel::Fps, PerfHudLevel::Frame, PerfHudLevel::Full})
         if (name == perf_hud_level_name(l))
@@ -559,9 +568,11 @@ void PerfHud::layout(PerfHudLevel level, uint32_t width, uint32_t height) {
         }
     }
 
+    card_row_.clear();
     if (level == PerfHudLevel::Full) {
-        if (st.output_w && st.output_h) {
+        if ((st.output_w && st.output_h) || st.adapter[0])
             section("DISPLAY");
+        if (st.output_w && st.output_h) {
             std::string note;
             auto add = [&](const std::string& part) { note += (note.empty() ? "" : " \xc2\xb7 ") + part; };
             if (st.refresh_hz > 0) {
@@ -591,6 +602,19 @@ void PerfHud::layout(PerfHudLevel level, uint32_t width, uint32_t height) {
                 how += (how.empty() ? "" : " \xc2\xb7 ") + short_number(s.rendered_fps) + " FPS rendered";
                 line("Frame Gen", buf, how);
             }
+        }
+        if (st.adapter[0]) {
+            // The card and its driver, so a screenshot of the HUD says what it ran on. A driver given as a bare
+            // number (NVIDIA's) is named; Mesa's starts with "Mesa". On its own row when both do not fit on one.
+            const std::string driver = !st.driver[0]                        ? std::string()
+                                       : (st.driver[0] >= '0' && st.driver[0] <= '9') ? "Driver " + std::string(st.driver)
+                                                                                      : std::string(st.driver);
+            const bool one_row = driver.empty() || text_width(Value, st.adapter) + px(12) + text_width(Label, driver) <=
+                                                       iw - label_w;
+            line("GPU", st.adapter, one_row ? driver : std::string());
+            if (!one_row)
+                line("Driver", st.driver);
+            card_row_ = driver.empty() ? std::string(st.adapter) : std::string(st.adapter) + " \xc2\xb7 " + driver;
         }
         if (st.vram_used || st.ram_used) {
             // The warning a memory row is there for: the driver has paged the host's memory off the card (a stall
@@ -670,6 +694,7 @@ void PerfHud::layout(PerfHudLevel level, uint32_t width, uint32_t height) {
         }
     }
 
+    footer_.clear();
     if (level != PerfHudLevel::Fps) {
         // The footer: what machine and mode this is (a screenshot of the HUD should say), as far as it fits beside
         // the frame number (drawn every frame: frame_number()).
@@ -682,10 +707,12 @@ void PerfHud::layout(PerfHudLevel level, uint32_t width, uint32_t height) {
             if (text_width(Caps, longer, caps_track) <= room)
                 id = longer;
         };
-        add(st.adapter);
-        if (level == PerfHudLevel::Full) {
-            add(st.driver);
-        } else {
+        // The nativ64 release first, so a screenshot of the HUD says which build it is.
+        if (st.version[0])
+            add(std::string("v") + st.version);
+        // At the Full level the DISPLAY section has the card and driver on a row of their own.
+        if (level != PerfHudLevel::Full) {
+            add(st.adapter);
             add(st.upscaler);
             if (st.output_w && st.output_h) {
                 std::snprintf(buf, sizeof buf, "%u \xc3\x97 %u", st.output_w, st.output_h);
@@ -694,6 +721,7 @@ void PerfHud::layout(PerfHudLevel level, uint32_t width, uint32_t height) {
         }
         rect(ix, y + px(2), iw, hair, kRule);
         text(ix, y + px(20), Caps, id, kDim, Align::Left, caps_track);
+        footer_ = id;
         frame_right_ = right;
         frame_baseline_ = y + px(20);
         y += px(22);

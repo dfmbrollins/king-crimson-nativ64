@@ -26,7 +26,7 @@ from nativ64_launcher import paths as paths_mod  # noqa: E402
 from nativ64_launcher import prepare as prep  # noqa: E402
 from nativ64_launcher.core import Core  # noqa: E402
 from nativ64_launcher.prepare import Preparer  # noqa: E402
-from nativ64_launcher.settings import Table, load_table  # noqa: E402
+from nativ64_launcher.settings import Store, Table, load_table  # noqa: E402
 
 RUN = "/RUN-DIR"
 CARD = compose.CARD_ID
@@ -61,9 +61,14 @@ def table_without_card() -> Table:
 
 
 class CardHome(RunnerHome):
+    AUTO = False  # True: Setup works as it does for players (test_autosetup)
+
     def setUp(self):
         super().setUp()
         self.fake_machine()
+        if not self.AUTO:
+            # These tests compare the card variables under the default settings: Custom, not Auto's.
+            self.enterContext(patch.object(Store, "_auto", staticmethod(lambda own: False)))
 
     def fake_machine(self, nodes=CARDS_HERE, icds=("radeon_icd.json", "nvidia_icd.json"), where: str = "sys",
                      ids=PCI_IDS, vram=None) -> None:

@@ -5,17 +5,19 @@ services the game expects and renders through Vulkan. You don't need Wine, Proto
 at runtime. You do need your own unpacked game files. This repository contains no game files
 or instructions for obtaining or decrypting them.
 
-**1.7.1 drops the larp engine to focus on improving our own, vkx.** vkx has been the default since
-1.6.0 and almost every fix in the last releases went into it. From now on all our work goes there.
-Your settings, profiles and saves carry over by themselves. This release also fixes a stop at
-startup on some NVIDIA drivers (`ReBAR placement failed`) and fills in the frame rate on Play.
-See [the release notes](RELEASE-NOTES.md#larp-is-gone-vkx-is-the-only-engine).
+**1.7.5 picks your graphics settings for you.** With **Settings: Auto**, the new default, you
+press Play and the launcher chooses settings that fit your card's model, video memory and
+screen. Run Prepare once after updating. This release also starts on NVIDIA 595 drivers, keeps
+some video memory free for the driver, fixes the Low and Series S presets and XeSS on PCs with
+an Intel GPU, opens the F10 menu from a controller and adds a Hardware page. See
+[the release notes](RELEASE-NOTES.md#settings-auto-picks-your-graphics-settings).
 
 **vkx runs on AMD Radeon and NVIDIA GeForce.** Radeon users can start at native resolution or
 try FSR, XeSS and experimental DLSS preset M.
 
 **GeForce RTX 30 and 40 series support is alpha.** The game runs on an RTX 3080 since 1.7.0,
-but performance on RTX 30 series still needs work. We need
+but performance on RTX 30 series still needs work. On an RTX 3060 12 GB, Auto runs Medium at
+1920x1080 with XeSS at about 20 fps in our benchmark scene. We need
 [diagnostic logs](#rtx-30-and-40-series-reports) from both generations, including successful
 runs. Use a normal GeForce profile for play.
 
@@ -37,9 +39,9 @@ Recommended for most systems. It includes glibc, Python, PySide6, Qt and the Vul
 You still need your system's graphics driver. Install FUSE 3 for normal startup.
 
 ```sh
-sha256sum -c nativ64-linux-1.7.1-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.7.1-x86_64.AppImage
-./nativ64-linux-1.7.1-x86_64.AppImage
+sha256sum -c nativ64-linux-1.7.5-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.7.5-x86_64.AppImage
+./nativ64-linux-1.7.5-x86_64.AppImage
 ```
 
 Without FUSE, add `--appimage-extract-and-run` to the last command. Startup takes longer
@@ -52,9 +54,9 @@ loader, Python 3.11 or newer and PySide6 for the launcher window. Check glibc wi
 `ldd --version`. If it's older, use the AppImage or build from source.
 
 ```sh
-sha256sum -c nativ64-linux-1.7.1-x86_64.tar.zst.sha256
-tar --zstd -xf nativ64-linux-1.7.1-x86_64.tar.zst
-cd nativ64-linux-1.7.1-x86_64
+sha256sum -c nativ64-linux-1.7.5-x86_64.tar.zst.sha256
+tar --zstd -xf nativ64-linux-1.7.5-x86_64.tar.zst
+cd nativ64-linux-1.7.5-x86_64
 ./run.sh
 ```
 
@@ -62,8 +64,11 @@ cd nativ64-linux-1.7.1-x86_64
 
 1. On **Play**, click **Choose game folder…**. Select the folder containing
    `MicrosoftGame.config` and the executable it names.
-2. Select your **Graphics card**. Pick a profile below and click **Load**. The launcher
-   filters the list by card and installed components.
+2. Select your **Graphics card**. **Settings: Auto**, the default, picks the graphics settings
+   for your card from its model, video memory and screen size. The line under Settings says
+   what it picked. Under Auto you can still choose the **Resolution**, a **Target** frame rate
+   and an amount of **Frame generation**. To choose everything yourself, set Settings to
+   **Custom** or pick a profile below and click **Load**. The launcher filters the list by card and installed components.
 
    | Card | Start with | What to expect |
    | --- | --- | --- |
@@ -73,7 +78,8 @@ cd nativ64-linux-1.7.1-x86_64
 
 3. Open **Prepare** in the sidebar and click **Prepare**. This optional step builds the
    shader cache without starting the game. It can take a while on the first run. Skipping
-   it moves more compilation into startup and play.
+   it moves more compilation into startup and play. If your graphics driver can't run vkx,
+   Prepare says which driver you need.
 4. Return to **Play** and click **Play**. The first launch can still take several minutes.
    Watch the shader count in the corner for progress.
 
@@ -84,7 +90,7 @@ shader cache and prepare again** on Prepare clears vkx's compiled pipelines and 
 then rebuilds every pipeline your runs have recorded.
 
 If the launcher won't open, run `./run.sh --self-check` or
-`./nativ64-linux-1.7.1-x86_64.AppImage --self-check`. This checks the package and lists
+`./nativ64-linux-1.7.5-x86_64.AppImage --self-check`. This checks the package and lists
 detected cards without reading game files. You only need one GPU vendor.
 
 ## Requirements
@@ -92,7 +98,8 @@ detected cards without reading game files. You only need one GPU vendor.
 - x86-64 Linux, a CPU with the x86-64-v3 instruction set including AVX2, and a Wayland or
   Xorg session. The launcher uses systemd to limit memory use. Audio uses PipeWire or PulseAudio.
 - A GPU with mesh shaders, fragment shader barycentrics and hardware ray tracing, plus a
-  current Vulkan driver. For vkx, check for Vulkan 1.4 and `VK_EXT_descriptor_heap`.
+  current Vulkan driver. vkx needs Vulkan 1.4 and `VK_EXT_descriptor_heap`. NVIDIA drivers
+  from the 595 series and Mesa RADV 26.2 or newer have it.
   On Radeon, use Mesa RADV. Detecting a card doesn't guarantee driver support.
 - We recommend **16 GB of VRAM and 32 GB of system RAM**. These are guidelines, not hard
   cutoffs. With less memory, start at 1080p without frame generation. Diagnostic profiles
@@ -202,8 +209,8 @@ Load the profile or turn on **Neural rendering** in **Settings > Graphics > vkx*
 
 | Key in vkx | Action |
 | --- | --- |
-| **F9** | Cycle the performance overlay. |
-| **F10** | Open or close the in-game settings menu. With Cheats on, its last page holds the cheats. |
+| **F9** | Cycle the performance overlay. Its footer shows the nativ64 version. At the Full level it also shows your card and driver. |
+| **F10** | Open or close the in-game settings menu. With Cheats on, its last page holds the cheats. On a controller, press Start and View together. |
 | **F11** | Release the mouse. Click the game window to capture it again. |
 | **Alt+Enter** | Switch between fullscreen and a window. |
 | **Shift+F7** | Start or stop a performance recording, up to 30 seconds. |
@@ -291,7 +298,8 @@ sharing ZIP. Export never replaces an existing saves folder or ZIP.
 
 To use single-player cheats, enable **Settings > Sound and game > Cheats** before starting.
 The cheats are the last page of the **F10** menu. Navigate with the arrows,
-Enter and Escape. **Some changes, including money, can persist in a save.**
+Enter and Escape. A controller works too: Start and View together open the menu, the d-pad
+moves, LB and RB change the page, A is Enter and B is Escape. **Some changes, including money, can persist in a save.**
 
 **Settings > Sound and game > Starting weather** holds Sunny, Clear, Cloudy, Overcast, Rain or
 Fog from the start of each game you load. The default, Live, leaves the weather to the game's
@@ -335,6 +343,9 @@ try your normal play profile with **Settings > Developer > GPU breadcrumbs > Ful
 Restart, reproduce once and zip the logs before another run. Turn off the extra checks or
 reload your play profile afterwards. The two targeted checks are off in normal play.
 
+**Maintenance > Hardware** shows what vkx sees on your card: memory, Resizable BAR, queues,
+the features vkx needs and the defaults for that card. Issue reports include it.
+
 **Preview issue report** lets you review and copy the report. Opening the issue form does
 not upload anything. The ZIP masks your username and home path and excludes saves,
 screenshots and your owned product list. Review it before attaching it yourself.
@@ -344,7 +355,7 @@ screenshots and your owned product list. Review it before attaching it yourself.
 | Symptom | What to try |
 | --- | --- |
 | Black menus or missing graphics on RTX 30/40 | Collect [diagnostics](#rtx-30-and-40-series-reports) and attach them to an issue. |
-| `ReBAR placement failed` before the first frame | 1.7.1 fixes the cause seen on an RTX 3090 with driver 595. Keep full ReBAR enabled if available. If it still happens, open an issue with the log ZIP. |
+| `ReBAR placement failed` before the first frame | 1.7.1 and 1.7.5 fix the causes seen on an RTX 3090 with driver 595. Keep full ReBAR enabled if available. If it still happens, open an issue with the log ZIP. |
 | Square shadows | Remove conflicting Extra variables, then report it with your logs. |
 | Hitches on the first visit to a scene | Run Prepare again after playing. A driver may still need to build new pipelines during play. |
 | Stutters with FSR 4 (experimental) | Select FSR 3.1 directly to compare without the model. |
@@ -356,7 +367,7 @@ screenshots and your owned product list. Review it before attaching it yourself.
 ## Command-line options
 
 These examples use the tarball or a staged source build. With the AppImage, replace
-`./run.sh` with `./nativ64-linux-1.7.1-x86_64.AppImage`.
+`./run.sh` with `./nativ64-linux-1.7.5-x86_64.AppImage`.
 
 | Command | What it does |
 | --- | --- |

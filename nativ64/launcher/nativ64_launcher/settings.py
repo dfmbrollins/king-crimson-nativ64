@@ -14,8 +14,11 @@ import re
 import shlex
 import tempfile
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from . import card_policy
 
 TABLE = Path(__file__).with_name("switches.toml")
 PROFILES = Path(__file__).with_name("profiles.toml")
@@ -79,6 +82,9 @@ class Table:
             if s.id == sid:
                 return s
         raise KeyError(sid)
+
+    def has_id(self, sid: str) -> bool:
+        return any(s.id == sid for s in self.switches)
 
     def by_var(self, var: str) -> Switch | None:
         for s in self.switches:
@@ -258,6 +264,25 @@ def _atomic_write(path: Path, text: str) -> None:
 
 # The launcher's own settings
 
+# The switches Setup: Auto picks from the card (autosetup.py). Changing one of them makes the setup Custom.
+AUTO_MANAGED = (
+    "NATIV64_VKX_PRESET",
+    "NATIV64_VKX_UPSCALER",
+    "NATIV64_VKX_UPSCALER_SCALE",
+    "NATIV64_VKX_DLSS_RR",
+    "NATIV64_VKX_DLSS_RR_PRETRANSP",
+    "NATIV64_VKX_DLSS_FG",
+    "NATIV64_VKX_MOTION_FG",
+    "NATIV64_VKX_TEXTURE_QUALITY",
+    "NATIV64_VKX_FRAME_RATE",
+    "NATIV64_VKX_ADAPTIVE_RES",
+)
+# OwnSettings.ui's key for Setup: True is Auto, False is Custom. A file without it (from before Setup) is Auto unless
+# the player chose graphics settings or loaded a profile (read_own).
+AUTO_SETUP = "auto_setup"
+# OwnSettings.ui's keys for Auto's targets on the Play page: frames a second to show, frame generation amount.
+AUTO_FPS, AUTO_FG = "auto_fps", "auto_fg"
+
 
 @dataclass
 class OwnSettings:
@@ -302,6 +327,20 @@ def _read_ingame(path: Path) -> dict[str, str]:
     return out
 
 
+def ingame_changes(path: Path) -> dict[str, str]:
+    """The in-game menu's changes not yet in the launcher's settings: the rows of ingame.conf, when the menu wrote
+    it after the launcher's last save, whose value is not what the launcher stored. The menu writes only the rows
+    the player changed, into what the launcher wrote there."""
+    try:
+        if _ingame(path).stat().st_mtime <= path.stat().st_mtime:
+            return {}
+        stored = renamed_values({str(k): str(v) for k, v in
+                                 dict(json.loads(path.read_text(encoding="utf-8")).get("values", {})).items()})
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {k: v for k, v in _read_ingame(path).items() if stored.get(k) != v}
+
+
 def _write_ingame(path: Path, values: dict[str, str]) -> None:
     lines = ["# The in-game menu's settings (F10); the launcher keeps them in step"]
     lines += [f"{k}={values.get(k, '')}" for k in INGAME_KEYS if k in values]
@@ -339,13 +378,18 @@ def read_own(path: Path) -> OwnSettings:
         return OwnSettings()
     # Saved under older names: read under today's (written back with the next change).
     values = renamed_values({str(k): str(v) for k, v in dict(data.get("values", {})).items()})
+    ui = data.get("ui", {})
+    ui = dict(ui) if isinstance(ui, dict) else {}
+    if AUTO_SETUP not in ui:
+        # A file from before Setup: Custom if the player chose graphics settings or loaded a profile (before the
+        # in-game menu's rows are put in: under Auto those are compared with Auto's in Store.own).
+        ui[AUTO_SETUP] = not _profile_name(data, "loaded") and not any(k in values for k in AUTO_MANAGED)
     try:  # the in-game menu's choices, when it wrote them after the launcher last saved
         if _ingame(path).stat().st_mtime > path.stat().st_mtime:
             values.update(_read_ingame(path))
     except OSError:
         pass
-    ui = data.get("ui", {})
-    return OwnSettings(values, renamed_extra(str(data.get("extra", ""))), ui if isinstance(ui, dict) else {},
+    return OwnSettings(values, renamed_extra(str(data.get("extra", ""))), ui,
                        _profile_name(data, "loaded"), _profile_name(data, "picked"))
 
 
@@ -407,7 +451,76 @@ class Store:
             victory_file.rename(archive)
 
     def own(self) -> OwnSettings:
-        return read_own(self.own_file)
+        own = read_own(self.own_file)
+        if self.auto_values is not None and not self._reading and self._auto(own):
+            changed = {k: v for k, v in ingame_changes(self.own_file).items() if k in AUTO_MANAGED}
+            auto: dict[str, str] = {}
+            if changed:
+                self._reading = True
+                try:
+                    auto = {k: v for k, v in self.auto_values().items() if self.table.has_id(k)}
+                finally:
+                    self._reading = False
+                # The menu saves the rows changed in the game, which started with Auto's values.
+                changed = {k: v for k, v in changed.items() if auto.get(k, self.table.by_id(k).default) != v}
+            if changed:
+                # The in-game menu changed a setting Auto picks: Custom, from Auto's choices with those changes.
+                auto.update(changed)
+                self._update_choices(own, auto, None)
+                own.ui[AUTO_SETUP] = False
+                own.loaded_profile = None
+                write_own(self.own_file, own)
+        return own
+
+    _reading = False  # in own(), asking for Auto's values
+
+    # Auto's values for the managed switches (Core sets it: they depend on the card). None: Auto is not known
+    # here, and changing a managed switch keeps the other stored values as they are.
+    auto_values: Callable[[], dict[str, str]] | None = None
+
+    @staticmethod
+    def _auto(own: OwnSettings) -> bool:
+        return bool(own.ui.get(AUTO_SETUP, True))  # read_own decides for a file from before Setup
+
+    def auto_setup(self) -> bool:
+        """Setup: Auto (True) or Custom."""
+        return self._auto(self.own())
+
+    def set_auto_setup(self, on: bool) -> None:
+        """Auto leaves the stored values alone and runs its own over them. Custom goes back to the player's own
+        values, or starts from what Auto chose when there are none."""
+        own = self.own()
+        if self._auto(own) == on and AUTO_SETUP in own.ui:
+            return
+        if not on and self._auto(own) and not any(k in own.values for k in AUTO_MANAGED):
+            self._take_auto(own)  # nothing of the player's own to go back to
+        own.ui[AUTO_SETUP] = on
+        if on:
+            own.loaded_profile = None
+        write_own(self.own_file, own)
+
+    def auto_targets(self) -> tuple[int, int]:
+        """Auto's targets: frames a second to show (60) and the frame generation amount (1: none)."""
+        ui = self.own().ui
+        fps, fg = ui.get(AUTO_FPS), ui.get(AUTO_FG)
+        fps = fps if isinstance(fps, int) and not isinstance(fps, bool) and 30 <= fps <= 1000 else 60
+        fg = fg if isinstance(fg, int) and not isinstance(fg, bool) and 1 <= fg <= 6 else 1
+        return fps, fg
+
+    def set_auto_targets(self, fps: int | None = None, fg: int | None = None) -> None:
+        """Changing a target keeps Setup on Auto: Auto plans around it."""
+        own = self.own()
+        if fps is not None:
+            own.ui[AUTO_FPS] = int(fps)
+        if fg is not None:
+            own.ui[AUTO_FG] = int(fg)
+        write_own(self.own_file, own)
+
+    def _take_auto(self, own: OwnSettings) -> None:
+        """Store Auto's choices as the player's, the step from Auto to Custom."""
+        if self.auto_values is not None:
+            self._update_choices(own, {k: v for k, v in self.auto_values().items()
+                                       if self.table.has_id(k)}, None)
 
     def set_ui(self, key: str, value: bool) -> None:
         own = self.own()
@@ -425,7 +538,12 @@ class Store:
     def set_many(self, values: dict[str, str | None], extra: str | None = None) -> None:
         """Stores the given choices. None resets a switch to its default."""
         own = self.own()
-        if self._update_choices(own, values, extra):
+        custom = self._auto(own) and any(k in AUTO_MANAGED for k in values)
+        if custom:
+            # A managed switch changed under Auto: Custom, from Auto's choices with this change.
+            self._take_auto(own)
+            own.ui[AUTO_SETUP] = False
+        if self._update_choices(own, values, extra) or custom:
             # The profile loaded is no longer what runs.
             own.loaded_profile = None
             write_own(self.own_file, own)
@@ -459,19 +577,22 @@ class Store:
             write_own(self.own_file, own)
 
     def defaults(self) -> None:
-        """Reset every switch and clear the extra line."""
-        self.apply_snapshot({})
+        """Reset every switch and clear the extra line; the setup goes back to Auto."""
+        self.apply_snapshot({}, auto=True)
 
     def snapshot(self) -> dict:
-        """The values of the switches and the extra line."""
+        """The values of the switches and the extra line: under Auto, Auto's for the managed ones (what runs)."""
         values = self.values()
+        if self.auto_values is not None and self._auto(self.own()):
+            values.update({k: v for k, v in self.auto_values().items() if k in values})
         if "card" not in self.own().values:
             values.pop("card", None)  # Keep automatic selection when loading this preset.
         return {"values": values, "extra": self.extra()}
 
-    def apply_snapshot(self, snap: dict, *, profile: str | None = None) -> None:
+    def apply_snapshot(self, snap: dict, *, profile: str | None = None, auto: bool = False) -> None:
         """Ordinary snapshots reset unspecified switches. A changes-only profile keeps
-        other choices and the extra line so the same scene can be compared."""
+        other choices and the extra line so the same scene can be compared. A profile or preset makes the setup
+        Custom (a changes-only one only if it sets a managed switch, from Auto's choices); `auto` makes it Auto."""
         partial = snap.get("changes_only") is True
         choices = canonical(snap.get("values", {}))
         vals: dict[str, str | None] = {s.id: None for s in self.table.switches if not partial or s.id in choices}
@@ -479,8 +600,14 @@ class Store:
             if k in vals:
                 vals[k] = str(v)
         own = self.own()
+        was_auto = self._auto(own)
+        now_auto = auto or (was_auto and partial and not any(k in AUTO_MANAGED for k in choices))
+        if was_auto and not now_auto and partial:
+            self._take_auto(own)
+        setup_changed = own.ui.get(AUTO_SETUP) != now_auto
+        own.ui[AUTO_SETUP] = now_auto
         changed = self._update_choices(own, vals, None if partial else str(snap.get("extra", "")))
-        if changed or own.loaded_profile != profile:
+        if changed or setup_changed or own.loaded_profile != profile:
             own.loaded_profile = profile or None
             write_own(self.own_file, own)
 
@@ -532,7 +659,7 @@ def load_profiles(path: Path = PROFILES) -> dict[str, Profile]:
         if "engine" in e:
             raise ValueError(f"{path.name}: {name}: vkx is the only engine; drop `engine`")
         series = e.get("rtx_series", [])
-        if not isinstance(series, list) or any(v not in (30, 40, 50) for v in series):
+        if not isinstance(series, list) or any(v not in card_policy.GEFORCE_SERIES for v in series):
             raise ValueError(f"{name}: expected GeForce series numbers")
         out[name] = Profile(name, {str(k): str(v) for k, v in dict(e.get("values", {})).items()}, str(extra),
                             bool(e.get("played", False)), str(e.get("about", "")),

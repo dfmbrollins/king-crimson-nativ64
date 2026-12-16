@@ -34,7 +34,7 @@ texts are in the tarball's `licenses/` folder):
   Exception
 
 Up to 1.7.0 the release also carried the larp renderer, vkd3d-proton, dxil-spirv, larp's
-replacement shaders and DXC's library. 1.7.1 carries none of them.
+replacement shaders and DXC's library. Since 1.7.1 it carries none of them.
 
 ## Bundled FSR 4 (experimental) provider and assets
 

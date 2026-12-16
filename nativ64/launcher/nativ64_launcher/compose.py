@@ -20,7 +20,7 @@ import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import WINDOW_TITLE, cards
+from . import WINDOW_TITLE, card_policy, cards
 from .paths import CARDS, DRIVER_CACHES, Paths
 from .settings import Table, new_name
 
@@ -35,12 +35,11 @@ ANR_MODES = {"anr", "anr3", "anr4", "anr5", "anr6"}
 # Keep saved DLSS choices for a switch back to NVIDIA.
 VKX_DLSS_SWITCHES = ("NATIV64_VKX_DLSS_FG", "NATIV64_VKX_DLSS_RR",
                      "NATIV64_VKX_DLSS_RR_PRETRANSP", "NATIV64_VKX_DLSS_NR", "NATIV64_VKX_DLSS_COMPUTE")
-VKX_AMD_OFF = (*VKX_DLSS_SWITCHES, "NATIV64_VKX_FAULT_CHECKPOINTS")
-VKX_AMD_UNSET = ("NATIV64_VKX_REFLEX",
-                 "NATIV64_VKX_DLSS_PRESET", "NATIV64_VKX_DLSS_PATH",
-                 "NATIV64_VKX_DLSS_NR_DLL", "NVPRESENT_ENABLE_SMOOTH_MOTION")
+# The card policy's (card_policy.txt) NVIDIA-only switches: off or unset with the AMD card.
+VKX_AMD_OFF = card_policy.rule("nvidia-only-off").switches
+VKX_AMD_UNSET = card_policy.rule("nvidia-only-unset").switches
 VKX_NVIDIA_ONLY = frozenset(VKX_AMD_OFF + VKX_AMD_UNSET)
-VKX_CUSTOM_ONLY = ("NATIV64_VKX_CUSTOM_SCOPE", "NATIV64_VKX_HEAP_WATCH")
+VKX_CUSTOM_ONLY = card_policy.rule("custom-shader-switches-rtx50").switches
 # run-native.sh's NATIV64_GPU when none is given.
 RUN_NATIVE_GPU = "RTX 5090"
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -71,21 +70,6 @@ def parse_extra(text: str) -> tuple[list[tuple[str, str | None]], list[str]]:
     return items, errors
 
 
-def geforce_series(name: str) -> int | None:
-    """Use a concrete GeForce model, not the vendor or a workstation RTX 4000/5000."""
-    match = re.fullmatch(r"(?:NVIDIA )?(?:GeForce )?RTX (30|40|50)([1-9])0(?:D|Ti)?(?: .*)?", name.strip())
-    if not match or (match[1] != "50" and int(match[2]) < 5):
-        return None
-    return int(match[1])
-
-
-def dlss_fg_modes(name: str) -> tuple[str, ...]:
-    series = geforce_series(name)
-    if series == 50:
-        return ("off", "2x", "3x", "4x", "5x", "6x")
-    return ("off", "2x") if series == 40 else ("off",)
-
-
 @dataclass
 class Composed:
     set: dict[str, str] = field(default_factory=dict)
@@ -103,11 +87,11 @@ class Composed:
     def custom_shaders_available(self) -> bool:
         # Match the final Vulkan name filter, not any installed GPU or run-native.sh's fallback.
         # A vendor-only filter is ambiguous on a machine with two NVIDIA generations.
-        return self.card == NVIDIA and geforce_series(self.set.get("NATIV64_GPU", "")) == 50
+        return card_policy.offers(self.card, self.set.get("NATIV64_GPU", ""), "NATIV64_VKX_SHADERS", "custom")
 
     @property
     def safe_vulkan_paths_fixed(self) -> bool:
-        return self.card == NVIDIA and geforce_series(self.set.get("NATIV64_GPU", "")) in (30, 40)
+        return card_policy.fixed(self.card, self.set.get("NATIV64_GPU", "")).get("NATIV64_VKX_PROVEN_PATHS") == "on"
 
     def generates_frames(self, base: dict) -> bool:
         def value(key: str) -> str:
@@ -167,8 +151,8 @@ def driver_cache(state: Path, card: str = NVIDIA, parent: Path | None = None) ->
             ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")]
 
 
-# NVIDIA's driver variables, unset with the AMD card.
-NVIDIA_PREFIXES = ("NVPRESENT_", "__GL_")
+# NVIDIA's driver variables, unset with the AMD card (card policy).
+NVIDIA_PREFIXES = tuple(s.rstrip("*") for s in card_policy.rule("nvidia-driver-variables").switches)
 # The loader's layers of NVIDIA's driver, off with the AMD card.
 NVIDIA_LAYERS = "VK_LAYER_NV_*,VK_LAYER_NVIDIA_*"
 
@@ -255,7 +239,8 @@ def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_
 
     # The run's fixed variables (they came after the settings file in play-run.sh too).
     if c.card == AMD:
-        if c.set.get("NATIV64_VKX_UPSCALER") not in ("fsr", "fsr4", "2", "xess", "d4r"):
+        upscaler = c.set.get("NATIV64_VKX_UPSCALER")
+        if upscaler in (None, "off") or not card_policy.offers(c.card, "", "NATIV64_VKX_UPSCALER", upscaler):
             put("NATIV64_VKX_UPSCALER", "off", "card")
         for k in VKX_AMD_OFF:
             put(k, "off", "card")
@@ -329,8 +314,9 @@ def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_
             drop(k, "extra")
         else:
             put(k, v, "extra")
-    if c.card != AMD:
-        drop("NATIV64_VKX_ANTI_LAG", "card")
+    for k in card_policy.rule("radeon-anti-lag").switches:
+        if not card_policy.offers(c.card, c.set.get("NATIV64_GPU", ""), k):
+            drop(k, "card")
     if c.set.get("NATIV64_VKX_UPSCALER") in ("fsr", "fsr4", "2", "xess", "d4r"):
         for k in VKX_DLSS_SWITCHES:
             put(k, "off", "engine")
@@ -338,7 +324,7 @@ def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_
     # Do not silently substitute another generator or overwrite the saved choice.
     fg = "NATIV64_VKX_DLSS_FG"
     if (c.card == NVIDIA and c.source.get(fg) != "extra" and
-            c.set.get(fg, "off") not in dlss_fg_modes(c.set.get("NATIV64_GPU", ""))):
+            c.set.get(fg, "off") not in card_policy.dlss_fg_modes(c.set.get("NATIV64_GPU", ""))):
         c.notes.append("DLSS frame generation needs RTX 40 or 50 series for 2x and RTX 50 for higher modes. Off for this run.")
         put(fg, "off", "card")
     if not c.custom_shaders_available:
@@ -347,9 +333,12 @@ def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_
         put("NATIV64_VKX_SHADERS", "off", "card")
         for k in VKX_CUSTOM_ONLY:
             drop(k, "card")
-    if c.safe_vulkan_paths_fixed:
-        # GeForce RTX 30 and 40 series always take Safe Vulkan Paths (the runner forces it too).
-        put("NATIV64_VKX_PROVEN_PATHS", "on", "card")
+    # The card policy's fixed values (GeForce RTX 30/40: Safe Vulkan Paths); the runner applies them too.
+    gpu = c.set.get("NATIV64_GPU", "")
+    for k, v in card_policy.fixed(c.card, gpu).items():
+        put(k, v, "card")
+    for r in card_policy.rules_for(c.card, gpu, "fixed"):
+        c.header += [f"card policy: {r.id} {k}={v[0]} (fixed): {r.why}" for k, v in r.settings.items()]
     gpu = c.set.get("NATIV64_GPU", RUN_NATIVE_GPU)  # unset: run-native.sh's
     if c.source.get("NATIV64_GPU") == "extra" and gpu != paths.card_name(c.card):
         c.notes.append(f"NATIV64_GPU={gpu} from the extra line picks the card; the driver's cache variables "
@@ -378,10 +367,15 @@ def display_value(key: str, value: str) -> str:
     return "<local list>" if key == "NATIV64_VKX_OWNED_DURABLES" else value
 
 
+# Facts about the run rather than choices: never a difference from the defaults.
+RUN_FACTS = ("NATIV64_VERSION",)
+
+
 def differences(now: Composed, base: Composed) -> list[str]:
     """What `now` does that `base` does not, one line each, with where it comes from."""
     out = []
-    now_set, base_set = now.set, base.set
+    now_set = {k: v for k, v in now.set.items() if k not in RUN_FACTS}
+    base_set = {k: v for k, v in base.set.items() if k not in RUN_FACTS}
     for k, v in now_set.items():
         if base_set.get(k) != v:
             out.append(f"{k}={display_value(k, v)}    [{now.source.get(k, '?')}]")

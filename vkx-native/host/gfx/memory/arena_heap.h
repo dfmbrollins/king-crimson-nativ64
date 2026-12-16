@@ -82,12 +82,19 @@ class ArenaHeap {
         uint64_t commit_gpu_staged_writes = 0;
         uint64_t commit_gpu_staged_bytes = 0;
         uint64_t device_free_bytes = 0; // reusable free-list space inside !is_sysmem blocks (excludes pending_free)
+        uint64_t sysmem_block_bytes = 0; // the part of block_bytes in system-memory fallback blocks (not on the card)
         uint64_t bvh_store_skipped_chunks = 0;
         uint64_t bvh_store_skipped_bytes = 0;
         uint64_t vk_allocs = 0;
         uint64_t vk_frees = 0;
         uint64_t pregrow_bg_allocs = 0;
     };
+
+    // The arena's blocks on the card: block_bytes less its system-memory fallback blocks, which the driver's
+    // device-local usage never counts.
+    static constexpr uint64_t card_block_bytes(const Stats& s) noexcept {
+        return s.block_bytes > s.sysmem_block_bytes ? s.block_bytes - s.sysmem_block_bytes : 0;
+    }
 
     struct Block {
         uint64_t id = 0;
@@ -536,6 +543,9 @@ class ArenaHeap {
     // Emits gfx.alloc_refused for a span alloc_span_locked cannot back (and stops if asked); returns false.
     bool refuse_locked(const char* why, uint64_t bytes) HOST_REQUIRES(mu_);
     uint64_t largest_free_locked() const HOST_REQUIRES(mu_);
+    // The primary result of a video-memory block vkx did not ask the driver for, because it would have taken usage into
+    // the share CardMemory keeps free for the driver (issue 31). The spill that follows logs arena_heap_driver_reserve.
+    static constexpr VkResult kKeptDriverReserve = VK_NOT_READY;
     std::shared_ptr<Block> create_block_unlocked(uint8_t sc, uint64_t capacity, bool dedicated, AllocPolicy policy,
                                                  VkResult* out_primary_result = nullptr,
                                                  VkResult sysmem_reason_result = VK_ERROR_OUT_OF_DEVICE_MEMORY)
@@ -627,6 +637,7 @@ class ArenaHeap {
 
     std::atomic<uint64_t> stat_blocks_{0};
     std::atomic<uint64_t> stat_block_bytes_{0};
+    std::atomic<uint64_t> stat_sysmem_block_bytes_{0};
     std::atomic<uint64_t> stat_live_chunks_{0};
     std::atomic<uint64_t> stat_live_bytes_{0};
     std::atomic<uint64_t> stat_peak_live_bytes_{0};

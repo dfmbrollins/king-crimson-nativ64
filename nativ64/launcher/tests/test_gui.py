@@ -45,6 +45,20 @@ class Window(TempHome):
         close_window(self.w)
         super().tearDown()
 
+    def test_auto_screen_follows_the_window_screen(self):
+        # Auto's Screen size is the window's screen (where the game opens), not Qt's primary.
+        screen = APP.primaryScreen()
+        size = screen.size()
+        want = (round(size.width() * screen.devicePixelRatio()), round(size.height() * screen.devicePixelRatio()))
+        self.c.display_size = (2560, 720)
+        self.w.show()
+        pump(lambda: self.c.display_size == want, 2.0)
+        self.assertEqual(self.c.display_size, want)
+        self.c.display_size = (2560, 720)
+        self.w.screen_changed(screen)
+        self.assertEqual(self.c.display_size, want)
+        self.assertEqual(gui.display_size(APP), want)
+
     def test_every_visible_button_on_every_page_stays_round_with_a_small_font(self):
         # Qt draws a button square when its radius is more than half its height (theme.pill_min_height).
         from nativ64_launcher import theme
@@ -339,7 +353,7 @@ class Window(TempHome):
                     self.assertGreaterEqual(b.width(), b.sizeHint().width(), (nav.tabText(i), b.text()))
 
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.7.1")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.7.5")
 
     def test_choose_game_folder_writes_config_and_rechecks(self):
         game = self.root / "picked"
@@ -357,7 +371,7 @@ class Window(TempHome):
         self.assertIsNone(self.w.menuWidget())  # menuBar() would create one.
         tabs = self.w.tabs
         self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Saves", "Folders", "Help"])
+                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Hardware", "Saves", "Folders", "Help"])
         tabs.setCurrentIndex(tabs.count() - 1)
         labels = tabs.currentWidget().findChildren(QtWidgets.QLabel)
         text = "\n".join(label.text() for label in labels)

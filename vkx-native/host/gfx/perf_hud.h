@@ -107,7 +107,11 @@ struct PerfHudStats {
     uint32_t compiling = 0;              // driver pipeline compiles under way now (the full level names them)
     char adapter[40] = "";               // "RTX 5080"
     char driver[24] = "";                // "620.73"
+    char version[24] = "";               // the nativ64 release the launcher runs ("1.7.1", "1.7.1+a7b3c9f")
 };
+
+// NATIV64_VERSION as the HUD shows it: letters, digits and . + - only, at most 23 of them; "" for none.
+void perf_hud_version(const char* env, char (&out)[24]);
 
 struct HudColour {
     uint8_t r, g, b, a;
@@ -158,6 +162,10 @@ class PerfHud {
         PerfHudStats stats;
     };
     const Shown& shown() const { return shown_; }
+    // The footer's words as last built ("" at the FPS level): the version, the card and the mode. For tests.
+    const std::string& footer() const { return footer_; }
+    // The GPU row's words as last built at the Full level ("" without a card name): the card and driver. For tests.
+    const std::string& card_row() const { return card_row_; }
 
     static constexpr uint64_t kWindowNs = 6'000'000'000ull; // the graph's span and the percentiles' window
     static constexpr uint64_t kRefreshNs = 250'000'000ull;  // how often the numbers change
@@ -204,6 +212,7 @@ class PerfHud {
     size_t static_quads_ = 0; // quads_ up to here change only with the numbers
     int graph_x_ = 0, graph_y_ = 0, graph_w_ = 0, graph_h_ = 0, graph_bar_ = 0; // 0 wide: this level has no graph
     int frame_right_ = 0, frame_baseline_ = 0; // where the frame number goes; 0: nowhere
+    std::string footer_, card_row_;
     // The graph's columns, kept as frames come: a ring over slices of time, columns_[i % size] the longest frame (ns)
     // that overlaps slice i; column_newest_ is the latest slice a frame has reached. No slice length: no graph.
     std::vector<uint32_t> columns_;

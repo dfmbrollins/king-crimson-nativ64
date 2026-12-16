@@ -185,7 +185,8 @@ class VictoryFile(TempHome):
         own = core.store.own()
         # Only Victory's names with a reader today are taken; VICTORY_REFRESH_CHECK's went with larp.
         self.assertEqual(own.values, {"NATIV64_WINDOW": "windowed", "NATIV64_VKX_DSP_GAIN": "3"})
-        self.assertEqual((own.extra, own.ui), ("A=1", {"dev": True}))
+        # A file from before Setup gets its choice (no graphics settings chosen here: Auto).
+        self.assertEqual((own.extra, own.ui), ("A=1", {"dev": True, "auto_setup": True}))
         archive = self.paths.victory_settings.with_suffix(".txt.imported")
         self.assertFalse(self.paths.victory_settings.exists())
         self.assertEqual(archive.read_bytes(), text.encode())

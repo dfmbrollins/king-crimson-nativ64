@@ -243,6 +243,9 @@ bool player_hooks_on_session_loading_postfx_hudless_capture(void* gfx_ctx, uint3
 // (mode == 5 and TLS->current_dl_command == 0; normal gameplay CRenderPhasePostFX_Draw & CHud_ExecuteDrawList run
 // inside a draw-list command with current_dl_command != 0).
 bool player_hooks_is_session_loading_postfx_context() noexcept;
+// The session loading screen is up (g_CLoadingScreens_SessionMode == 5), from any thread; false before the game's base
+// is known (player_hooks_set_game_base). Adaptive resolution's freeze (gfx/adaptive_res.h).
+bool player_hooks_session_loading_screen() noexcept;
 bool player_hooks_is_session_loading_postfx_tls(uint64_t tls_current_dl_cmd, uint32_t session_mode) noexcept;
 
 

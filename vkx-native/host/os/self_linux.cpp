@@ -74,6 +74,14 @@ uint64_t peak_resident_bytes() {
     return proc_status_bytes("VmHWM:");
 }
 
+uint64_t resident_anon_bytes() {
+    return proc_status_bytes("RssAnon:");
+}
+
+uint64_t resident_shmem_bytes() {
+    return proc_status_bytes("RssShmem:");
+}
+
 uint64_t committed_bytes() {
     return proc_status_bytes("VmData:");
 }

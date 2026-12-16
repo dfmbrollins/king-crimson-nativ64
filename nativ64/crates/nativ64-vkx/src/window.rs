@@ -129,6 +129,28 @@ pub fn set_menu_page(title: &str, open: PageOpen, key: PageKey) -> bool {
     unsafe { vkx_menu_host_page(title.as_ptr(), page_open, page_key) == 0 }
 }
 
+unsafe extern "C" {
+    fn vkx_menu_pad_key(usage: u32, down: i32, repeat: i32) -> i32;
+    fn vkx_menu_is_open() -> i32;
+}
+
+fn pad_menu_open() -> bool {
+    // SAFETY: no arguments.
+    unsafe { vkx_menu_is_open() != 0 }
+}
+
+fn pad_menu_key(usage: u32, down: bool, repeat: bool) {
+    // SAFETY: plain values; vkx queues the key for its window thread.
+    unsafe { vkx_menu_pad_key(usage, i32::from(down), i32::from(repeat)) };
+}
+
+/// The gamepad drives the F10 settings menu (`vkx_menu_pad_key`, vkx 0.48): Start and View
+/// together open and close it ([`nativ64::gameinput::set_pad_menu`]). False with an older vkx or
+/// a menu set already.
+pub fn set_pad_menu() -> bool {
+    crate::abi_version().1 >= 48 && nativ64::gameinput::set_pad_menu(pad_menu_open, pad_menu_key)
+}
+
 /// vkx's `on_window_event`.
 pub(crate) unsafe extern "C" fn on_event(e: *const RawEvent) {
     // SAFETY: vkx passes a valid event for the call.

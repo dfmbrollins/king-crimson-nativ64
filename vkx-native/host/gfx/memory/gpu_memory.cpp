@@ -381,33 +381,6 @@ GpuMemory::~GpuMemory() {
     shutdown();
 }
 
-namespace {
-
-bool is_unified_memory_device(const VkPhysicalDeviceProperties& props, const VkPhysicalDeviceMemoryProperties& mp) {
-    bool all_dev_heaps_host_cached = true;
-    for (uint32_t h = 0; h < mp.memoryHeapCount; ++h) {
-        if (!(mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
-            continue;
-        bool has_cached = false;
-        for (uint32_t t = 0; t < mp.memoryTypeCount; ++t) {
-            if (mp.memoryTypes[t].heapIndex != h)
-                continue;
-            const auto f = mp.memoryTypes[t].propertyFlags;
-            if ((f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
-                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
-                has_cached = true;
-        }
-        if (!has_cached)
-            all_dev_heaps_host_cached = false;
-    }
-    // RADV APUs expose a DEVICE_LOCAL heap without HOST_CACHED even though it shares system DDR5 with GTT,
-    // so treat INTEGRATED_GPU and CPU devices as unified alongside true unified heap flags (llvmpipe, Apple/Intel).
-    return all_dev_heaps_host_cached || props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
-           props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
-}
-
-} // namespace
-
 void DeviceRequirements::add(VkPhysicalDevice device, std::vector<const char*>& extensions,
                              VkPhysicalDeviceFeatures& core, VkPhysicalDeviceVulkan12Features& v12) {
     uint32_t n = 0;
@@ -506,6 +479,9 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
     m.card.set_queue_families(ctx.queue_family, ctx.compute_family, mem_family);
     m.card.set_zero_initialize_memory(ctx.zero_init_device_memory);
     m.opt = options;
+    // Live steering keeps a share of the driver's budget free for the driver (issue 31); a fixed budget is the
+    // caller's own figure and keeps none.
+    m.card.set_driver_reserve_cap(m.opt.vram_budget_bytes == kLiveVramBudget ? CardMemory::kDriverReserveCap : 0);
     m.trace_memory_diag_atomic.store(m.opt.trace_memory_diag, std::memory_order_release);
     m.state_mu.set_enabled(m.opt.trace_memory_diag);
     if (m.opt.staging_chunk_bytes % kPage || m.opt.vram_block_bytes % kPage) {
@@ -633,6 +609,26 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
             m.host_cached_type = pick_memory_type(m.mem_props, buffer_types,
                                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        // The frame arena's buffer is exportable for its twin CPU mapping, and an exportable buffer may allow fewer
+        // types than a plain one (issue 30: NVIDIA 595 on an RTX 3090 drops the ReBAR type). Ask with the same
+        // usage and the OPAQUE_FD handle type. Without an answer, assume the plain buffer's types (as before).
+        m.export_types = buffer_types;
+        if (m.get_memory_fd) {
+            VkExternalMemoryBufferCreateInfo ext_bi{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+            ext_bi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            VkBufferCreateInfo ebi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ext_bi};
+            ebi.size = kPage;
+            ebi.usage = mirror_usage_for(options);
+            m.card.share_between_queues(ebi);
+            VkBuffer export_probe = VK_NULL_HANDLE;
+            if (vkCreateBuffer(ctx.device, &ebi, nullptr, &export_probe) == VK_SUCCESS) {
+                VkMemoryRequirements ereq{};
+                vkGetBufferMemoryRequirements(ctx.device, export_probe, &ereq);
+                vkDestroyBuffer(ctx.device, export_probe, nullptr);
+                m.export_types = ereq.memoryTypeBits;
+            }
+        }
+        m.twin_types = pick_twin_types(m.mem_props, buffer_types, m.export_types);
         if (m.rebar_type != UINT32_MAX) {
             m.rebar_heap = m.mem_props.memoryTypes[m.rebar_type].heapIndex;
             const uint64_t heap_sz = m.mem_props.memoryHeaps[m.rebar_heap].size;
@@ -670,14 +666,16 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
                                          : 0;
             DIAG(gpu_device,
                  "name=\"%s\" vendor=%#06x device=%#06x driver=\"%s %s\" api=%u.%u.%u vram_mib=%llu bar_mib=%llu "
-                 "bar_type=%d unified=%d buffer_types=%#x",
+                 "bar_type=%d unified=%d buffer_types=%#x export_types=%#x twin_types=%d,%d",
                  props.deviceName, props.vendorID, props.deviceID, drv.driverName, drv.driverInfo,
                  VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
                  VK_API_VERSION_PATCH(props.apiVersion),
                  static_cast<unsigned long long>(m.mem_props.memoryHeaps[m.device_local_heap].size >> 20),
                  static_cast<unsigned long long>(bar_mib),
                  m.rebar_type == UINT32_MAX ? -1 : static_cast<int>(m.rebar_type), m.unified_memory ? 1 : 0,
-                 req.memoryTypeBits);
+                 req.memoryTypeBits, m.export_types,
+                 m.twin_types.rebar == UINT32_MAX ? -1 : static_cast<int>(m.twin_types.rebar),
+                 m.twin_types.sysmem == UINT32_MAX ? -1 : static_cast<int>(m.twin_types.sysmem));
         }
         if (!m.unified_memory) {
             const uint64_t rebar_sz = (m.rebar_type != UINT32_MAX && m.rebar_heap != UINT32_MAX)
@@ -687,7 +685,7 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
             // Keep the normal mapping whenever BAR capacity is sufficient. The
             // small-aperture path still needs both placed mapping and FD export.
             m.small_bar_host = rtx_compat::host_twin(rtx_compat::affected(props.vendorID, props.deviceName),
-                                                     rebar_sz, dev_sz, m.placed_wb_sysmem_type != UINT32_MAX,
+                                                     rebar_sz, dev_sz, m.twin_types.sysmem != UINT32_MAX,
                                                      m.has_placed, m.get_memory_fd != nullptr);
             const std::string req_err =
                 check_discrete_requirements(props.deviceName, m.has_placed_ext, rebar_sz, dev_sz,
@@ -899,6 +897,10 @@ void GpuMemory::shutdown() {
     if (!m.ready.load(std::memory_order_acquire))
         return;
     m.stop_dead_pool_worker();
+    {
+        StateLockGuard lk(m.state_mu);
+        m.log_memory_fit_summary_locked("end");
+    }
     host::mem::set_observer(nullptr);
     if (guard::installed()) {
         {

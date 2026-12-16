@@ -1,14 +1,18 @@
 //! Links `libvkx.a` from the vkx-native companion tree, built beforehand with its own CMake
 //! (`cmake -S vkx-native -B vkx-native/build -G Ninja -DCMAKE_C_COMPILER=clang
 //! -DCMAKE_CXX_COMPILER=clang++ && ninja -C vkx-native/build vkx`). `VKX_NATIVE_LIB_DIR`
-//! overrides the folder holding the archive. Nothing is built or fetched from here.
+//! overrides the folder holding the archive. Without it, the tree is looked for inside this
+//! repository (`vkx-native/`, the collaborators' single repository) and then beside it
+//! (`../vkx-native`, the separate checkouts). Nothing is built or fetched from here.
 
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=VKX_NATIVE_LIB_DIR");
     let dir = std::env::var_os("VKX_NATIVE_LIB_DIR").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../../vkx-native/build")
+        let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+        let in_tree = crate_dir.join("../../vkx-native/build");
+        if in_tree.join("libvkx.a").exists() { in_tree } else { crate_dir.join("../../../vkx-native/build") }
     });
     let archive = dir.join("libvkx.a");
     if !archive.exists() {

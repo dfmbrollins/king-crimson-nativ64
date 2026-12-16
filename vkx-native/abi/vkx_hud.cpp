@@ -317,6 +317,14 @@ extern "C" void vkx_set_menu_text(const char* text, uint32_t bytes) {
     }
 }
 
+extern "C" int32_t vkx_menu_pad_key(uint32_t usage, int32_t down, int32_t repeat) {
+    return host::gfx::push_menu_pad_key(usage, down != 0, repeat != 0) ? 0 : -1;
+}
+
+extern "C" int32_t vkx_menu_is_open(void) {
+    return settings_ui::g_menu_open.load(std::memory_order_acquire) ? 1 : 0;
+}
+
 extern "C" int32_t vkx_menu_host_page(const char* title, VkxMenuPageOpen open, VkxMenuPageKey key) {
     if (!title || !*title || !open || !key)
         return -1;

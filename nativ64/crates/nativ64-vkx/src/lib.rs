@@ -14,6 +14,7 @@ pub mod memory;
 pub mod minimap;
 pub mod patches;
 pub mod prebuild;
+pub mod card_policy;
 pub mod settings;
 pub mod trust;
 pub mod storage;
@@ -93,6 +94,7 @@ unsafe extern "C" {
     fn vkx_abi_version() -> u32;
     fn vkx_build_info() -> *const c_char;
     fn vkx_translator_fingerprint() -> *const c_char;
+    fn vkx_hardware_report(device_name: *const c_char, out: *mut c_char, out_len: u64) -> i32;
     fn vkx_init(host: *const HostCallbacks) -> i32;
     fn vkx_shutdown();
 }
@@ -129,6 +131,33 @@ pub fn translator_fingerprint() -> Option<String> {
     let p = unsafe { vkx_translator_fingerprint() };
     // SAFETY: checked for null; static for the process.
     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
+/// The vkx ABI minor that has `vkx_hardware_report`.
+pub const HARDWARE_REPORT_ABI: u32 = 49;
+
+/// The hardware report (ABI 0.49): what the card offers and what vkx would choose on it, as
+/// `key=value` lines (vkx.h). `device`: a part of the card's name (NATIV64_GPU), None for the
+/// first discrete GPU. Makes a temporary Vulkan device; no window, no `init`.
+pub fn hardware_report(device: Option<&str>) -> Result<String, String> {
+    let (_, minor) = abi_version();
+    if minor < HARDWARE_REPORT_ABI {
+        return Err(format!("the hardware report needs vkx ABI 0.{HARDWARE_REPORT_ABI} or newer; this runner has 0.{minor}"));
+    }
+    let name = std::ffi::CString::new(device.unwrap_or("").trim()).map_err(|_| "the card name has a NUL byte".to_string())?;
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        // SAFETY: `name` is NUL-terminated; `buf` is writable for its length; vkx writes at most len - 1 bytes and a NUL.
+        let n = unsafe { vkx_hardware_report(name.as_ptr(), buf.as_mut_ptr().cast(), buf.len() as u64) };
+        let text = CStr::from_bytes_until_nul(&buf).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        if n < 0 {
+            return Err(if text.is_empty() { "no Vulkan card found".into() } else { text });
+        }
+        if (n as usize) < buf.len() {
+            return Ok(text);
+        }
+        buf.resize(n as usize + 1, 0);
+    }
 }
 
 /// Gives the library its callbacks. Fails if the library's major differs or it refuses them.

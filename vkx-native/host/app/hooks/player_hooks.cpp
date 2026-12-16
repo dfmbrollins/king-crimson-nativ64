@@ -1014,6 +1014,15 @@ bool player_hooks_is_session_loading_postfx_context() noexcept {
     return player_hooks_is_session_loading_postfx_tls(tls_dl_cmd, session_mode);
 }
 
+bool player_hooks_session_loading_screen() noexcept {
+    const uint64_t base = g_rr_game_base.load(std::memory_order_acquire);
+    if (!base)
+        return false;
+    uint32_t session_mode = 0;
+    std::memcpy(&session_mode, reinterpret_cast<const uint8_t*>(base + kRvaSessionLoadingMode), sizeof(session_mode));
+    return session_mode == 5u;
+}
+
 bool player_hooks_on_session_loading_postfx_hudless_capture(void* gfx_ctx, uint32_t session_mode,
                                                             uint64_t tls_current_dl_cmd) noexcept {
     if (!gfx_ctx || !hudless_fg_active())

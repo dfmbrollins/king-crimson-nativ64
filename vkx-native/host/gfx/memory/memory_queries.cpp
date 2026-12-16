@@ -1080,6 +1080,7 @@ Stats GpuMemory::stats() const {
         }
         s.frame_suffix_ring_wrap_checks = impl_->frame_suffix_ring_wrap_checks.load(std::memory_order_relaxed);
         s.frame_suffix_ring_wrap_hazards = impl_->frame_suffix_ring_wrap_hazards.load(std::memory_order_relaxed);
+        s.frame_suffix_ring_cross_reads = impl_->frame_suffix_ring_cross_reads.load(std::memory_order_relaxed);
         s.frame_sub390_sweep_checks = impl_->frame_sub390_sweep_checks.load(std::memory_order_relaxed);
         s.frame_sub390_sweep_mismatches = impl_->frame_sub390_sweep_mismatches.load(std::memory_order_relaxed);
         s.frame_suffix_fixed_hazard_checks = impl_->frame_suffix_fixed_hazard_checks.load(std::memory_order_relaxed);

@@ -421,6 +421,7 @@ struct Stats {
     uint64_t mem_watch_suppressed = 0;
     uint64_t frame_suffix_ring_wrap_checks = 0;
     uint64_t frame_suffix_ring_wrap_hazards = 0;
+    uint64_t frame_suffix_ring_cross_reads = 0; // of those: the next frame reading the slot (ring_hazard_kind.h)
     uint64_t frame_sub390_sweep_checks = 0;
     uint64_t frame_sub390_sweep_mismatches = 0;
     uint64_t frame_suffix_fixed_hazard_checks = 0;

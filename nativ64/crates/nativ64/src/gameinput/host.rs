@@ -148,6 +148,8 @@ pub(super) struct Host {
     /// The input `touch` was looked up for.
     touch_for: Option<PathBuf>,
     touch_down: bool,
+    /// The renderer's settings menu on the pad ([`super::padmenu`]).
+    menu: super::padmenu::Gate,
 }
 
 impl Host {
@@ -180,6 +182,7 @@ impl Host {
             touch: None,
             touch_for: None,
             touch_down: false,
+            menu: Default::default(),
         }
     }
     fn refresh(&mut self, diagnostic: bool) -> Vec<String> {
@@ -654,14 +657,24 @@ impl Host {
         Drain { pad: s, more }
     }
     fn publish(&mut self, shared: &Mutex<Published>, pending: &mut Published) -> bool {
-        let drain = self.sample(|time, pad| {
+        let mut gate = std::mem::take(&mut self.menu);
+        let mut menu = super::padmenu::Global;
+        let observe = |pending: &mut Published, time: u64, pad: PadState| {
             super::menumouse::observe_pad(pending.pad, pad);
             pending.observe(time, pad);
+        };
+        let drain = self.sample(|time, pad| {
+            let mut emit = |t, p| observe(pending, t, p);
+            let pad = gate.step(time, pad, Instant::now(), &mut menu, &mut emit);
+            observe(pending, time, pad);
         });
         // A backend level is authoritative but not itself a button event.
         // Reconciling it must not invent a fresh press timestamp.
-        super::menumouse::observe_pad(pending.pad, drain.pad);
-        pending.pad = drain.pad;
+        let mut emit = |t, p| observe(pending, t, p);
+        let level = gate.step(super::now_micros(), drain.pad, Instant::now(), &mut menu, &mut emit);
+        self.menu = gate;
+        super::menumouse::observe_pad(pending.pad, level);
+        pending.pad = level;
         if !drain.more {
             // Commit the level and the press latches atomically. Never let a
             // poll mistake the middle of a capped backend read for a level.
@@ -788,6 +801,8 @@ impl Host {
             self.sdl.as_ref().unwrap().wait();
             return;
         }
+        // The settings menu's gate looks again soon while a press waits or the menu is open.
+        let limit = self.menu.wake_within(Instant::now());
         // Connected: input, disconnect, output requests, or output maintenance.
         // Disconnected: hotplug or the next discovery (watch is optional).
         let timeout = if self.kernel.is_some() {
@@ -797,6 +812,7 @@ impl Host {
                 .map(|t| t.saturating_duration_since(Instant::now()))
                 .unwrap_or_default()
         };
+        let timeout = limit.map_or(timeout, |l| timeout.min(l));
         let mut fds = [
             wake_fd,
             watch,

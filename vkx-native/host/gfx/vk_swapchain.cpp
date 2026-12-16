@@ -3,6 +3,8 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -65,7 +67,38 @@ SwapchainMaintOps make_vulkan_maint_ops(VkDevice device) noexcept {
     return ops;
 }
 
+// The event type of a gamepad's settings-menu key (push_menu_pad_key): registered once, 0 until then.
+std::atomic<uint32_t> g_menu_pad_event{0};
+
+uint32_t menu_pad_event_type() {
+    uint32_t t = g_menu_pad_event.load(std::memory_order_acquire);
+    if (t)
+        return t;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    t = g_menu_pad_event.load(std::memory_order_acquire);
+    if (!t) {
+        t = SDL_RegisterEvents(1);
+        if (t)
+            g_menu_pad_event.store(t, std::memory_order_release);
+    }
+    return t;
+}
+
 } // namespace
+
+bool push_menu_pad_key(uint32_t scancode, bool down, bool repeat) {
+    if ((SDL_WasInit(SDL_INIT_EVENTS) & SDL_INIT_EVENTS) == 0)
+        return false;
+    const uint32_t type = menu_pad_event_type();
+    if (!type)
+        return false;
+    SDL_Event ev{};
+    ev.user.type = type;
+    ev.user.code = int32_t(scancode);
+    ev.user.data1 = reinterpret_cast<void*>(uintptr_t((down ? 1u : 0u) | (repeat ? 2u : 0u)));
+    return SDL_PushEvent(&ev);
+}
 
 // ---------------------------------------------------------------- swapchain_maintenance1
 
@@ -1041,13 +1074,9 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
             return;
         }
         // the settings menu (F10) takes the keyboard and mouse while it is open.
-        if (config_.on_menu_input && (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_HIDDEN) == 0) {
-            int menu = 0;
-            if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP)
-                menu = config_.on_menu_input(0, uint32_t(ev.key.scancode), ev.type == SDL_EVENT_KEY_DOWN, ev.key.repeat);
-            else if (ev.type == SDL_EVENT_MOUSE_MOTION || ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
-                     ev.type == SDL_EVENT_MOUSE_BUTTON_UP || ev.type == SDL_EVENT_MOUSE_WHEEL)
-                menu = config_.on_menu_input(1, 0, false, false);
+        const bool visible = (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_HIDDEN) == 0;
+        auto to_menu = [&](int kind, uint32_t scancode, bool down, bool repeat) {
+            const int menu = config_.on_menu_input(kind, scancode, down, repeat);
             if (menu == 2 && config_.on_window_event) {
                 // the game lets go of every key it holds, so nothing stays pressed behind the menu
                 int n = 0;
@@ -1064,6 +1093,23 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                     config_.on_window_event(&up);
                 }
             }
+            return menu;
+        };
+        // A gamepad's key for the menu (push_menu_pad_key): the menu's or nobody's, never the game's.
+        if (const uint32_t pad = g_menu_pad_event.load(std::memory_order_acquire); pad && ev.type == pad) {
+            if (config_.on_menu_input && visible) {
+                const auto flags = uint32_t(reinterpret_cast<uintptr_t>(ev.user.data1));
+                to_menu(0, uint32_t(ev.user.code), (flags & 1) != 0, (flags & 2) != 0);
+            }
+            return;
+        }
+        if (config_.on_menu_input && visible) {
+            int menu = 0;
+            if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP)
+                menu = to_menu(0, uint32_t(ev.key.scancode), ev.type == SDL_EVENT_KEY_DOWN, ev.key.repeat);
+            else if (ev.type == SDL_EVENT_MOUSE_MOTION || ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                     ev.type == SDL_EVENT_MOUSE_BUTTON_UP || ev.type == SDL_EVENT_MOUSE_WHEEL)
+                menu = to_menu(1, 0, false, false);
             if (menu != 0)
                 return;
         }

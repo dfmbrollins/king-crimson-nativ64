@@ -25,6 +25,10 @@ uint64_t page_faults();
 uint64_t resident_bytes();
 // This process's peak resident memory so far, in bytes (Linux VmHWM; Windows PeakWorkingSetSize); 0 when unavailable.
 uint64_t peak_resident_bytes();
+// The anonymous and the shared-memory part of resident_bytes() (Linux RssAnon and RssShmem: shmem holds memfd pages
+// such as the guest frame file); 0 when the OS cannot say.
+uint64_t resident_anon_bytes();
+uint64_t resident_shmem_bytes();
 // Private memory this process has committed now, in bytes (Windows its commit charge, PrivateUsage; Linux VmData); 0
 // when the OS cannot say.
 uint64_t committed_bytes();

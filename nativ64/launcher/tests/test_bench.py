@@ -250,6 +250,14 @@ class ScriptedTest(unittest.TestCase):
             self.assertFalse(d.path.exists())
 
 
+class VariablesTest(unittest.TestCase):
+    def test_every_benchmark_shows_the_full_performance_overlay(self):
+        once = bench.bench_variables(Path("/tmp/b"))
+        self.assertEqual(once["NATIV64_VKX_HUD"], "full")
+        self.assertEqual(once["NATIV64_BENCH_DIR"], "/tmp/b")
+        self.assertEqual(once["NATIV64_VKX_PERFORMANCE_HISTORY"], "on")
+
+
 class ApiTest(unittest.TestCase):
     def test_reports_are_listed_newest_first(self):
         with tempfile.TemporaryDirectory() as tmp:

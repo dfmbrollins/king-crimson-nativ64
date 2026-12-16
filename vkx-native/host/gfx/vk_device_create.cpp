@@ -24,6 +24,8 @@
 #include "gfx/memory/unmap_ranges.h"
 #include "gfx/root_binding.h"
 #include "gfx/runtime_invariants.h"
+#include "gfx/driver_advice.h"
+#include "gfx/queue_plan.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_fsr.h"
 #include "gfx/vk_present_state.h"
@@ -441,16 +443,14 @@ create_instance:
     for (VkPhysicalDevice pd : pds) {
         VkPhysicalDeviceProperties p{};
         vkGetPhysicalDeviceProperties(pd, &p);
-        if (!pick.empty() ? !std::strstr(p.deviceName, pick.c_str())
-                          : p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        if (!device_wanted(p, pick))
             continue;
         uint32_t nf = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &nf, nullptr);
         std::vector<VkQueueFamilyProperties> qf(nf);
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &nf, qf.data());
         for (uint32_t i = 0; i < nf; ++i) {
-            const VkQueueFlags want = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-            if ((qf[i].queueFlags & want) != want)
+            if (!universal_family(qf[i]))
                 continue;
             if (surface_) {
                 VkBool32 sup = VK_FALSE;
@@ -460,43 +460,15 @@ create_instance:
             }
             phys_ = pd;
             phys_props_ = p;
-            family_ = i;
-            timestamp_valid_bits_ = qf[i].timestampValidBits;
-            // Async compute lanes run on a compute-only queue family when the device offers one (one universal queue
-            // plus compute-family queues), falling back to extra queues of the universal family and clamped to what
-            // the families offer. When no compute-only family exists and the universal family has >= 2 queues (e.g.
-            // llvmpipe), reserve 1 queue for the dedicated `present_vk_queue_` owned by `gfx_present`.
-            family_queue_count_ = qf[i].queueCount;
-            compute_family_ = UINT32_MAX;
-            for (uint32_t j = 0; j < nf; ++j) {
-                if ((qf[j].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != VK_QUEUE_COMPUTE_BIT ||
-                    !qf[j].timestampValidBits || qf[j].timestampValidBits != qf[i].timestampValidBits)
-                    continue;
-                compute_family_ = j;
-                break;
-            }
-            const uint32_t max_universal_queues = (compute_family_ == UINT32_MAX && qf[i].queueCount >= 2u)
-                                                      ? std::min<uint32_t>(qf[i].queueCount - 1u, kMaxQueues)
-                                                      : std::min<uint32_t>(qf[i].queueCount, kMaxQueues);
-            const uint32_t max_queues = (compute_family_ != UINT32_MAX)
-                                            ? (1u + std::min(kMaxQueues - 1u, qf[compute_family_].queueCount))
-                                            : max_universal_queues;
-            vk_queue_count_ =
-                std::clamp<uint32_t>(requested_vk_queue_count(config_.device, config_.nvperf), 1u, max_queues);
-            if (vk_queue_count_ == 1)
-                compute_family_ = UINT32_MAX;
-            transfer_family_ = UINT32_MAX;
-            if (config_.device.transfer_queue_family) {
-                for (uint32_t j = 0; j < nf; ++j) {
-                    const VkQueueFlags mask = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
-                    if ((qf[j].queueFlags & mask) != VK_QUEUE_TRANSFER_BIT)
-                        continue;
-                    if (!qf[j].timestampValidBits || qf[j].timestampValidBits != qf[i].timestampValidBits)
-                        continue;
-                    transfer_family_ = j;
-                    break;
-                }
-            }
+            // The families and queue count (queue_plan.h; the hardware report plans the same way).
+            const QueuePlan plan = plan_queues(qf.data(), nf, i, requested_vk_queue_count(config_.device, config_.nvperf),
+                                               config_.device.transfer_queue_family, kMaxQueues);
+            family_ = plan.family;
+            timestamp_valid_bits_ = plan.timestamp_bits;
+            family_queue_count_ = plan.family_queue_count;
+            compute_family_ = plan.compute_family;
+            vk_queue_count_ = plan.queue_count;
+            transfer_family_ = plan.transfer_family;
             gpu_name_ = p.deviceName;
             memory::heavy_lock_set_device(p.vendorID); // the compile lock's estimates are per driver
             if (p.limits.timestampPeriod > 0)
@@ -588,9 +560,20 @@ create_instance:
     ul.unifiedImageLayouts = VK_TRUE;
     // The bindless store (descriptor_heap.h): VK_EXT_descriptor_heap, and null descriptors for index 0.
     // RADV has it from Mesa 26.1; vkx asks for Mesa 26.2 (the memory calls it makes were checked there).
+    // A driver without an extension vkx needs: the DIAG line, then one sentence a player can act on (driver_advice.h).
+    const auto driver_missing = [&](const char* ext) {
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+        vkGetPhysicalDeviceProperties2(phys_, &p2);
+        std::string driver = drv.driverName;
+        if (drv.driverInfo[0])
+            driver += std::string(driver.empty() ? "" : " ") + drv.driverInfo;
+        std::fprintf(stderr, "%s\n", missing_extension_advice(ext, phys_props_.vendorID, driver).c_str());
+    };
     if (!has_device_extension(phys_, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME)) {
         DIAG(gpu_init_failed, "type=missing_extension ext=VK_EXT_descriptor_heap gpu=%s hint=%s", gpu_name_.c_str(),
              phys_props_.vendorID == 0x1002 ? "Mesa_26.2_or_newer" : "update_the_graphics_driver");
+        driver_missing(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
         return false;
     }
     dev_exts.push_back(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
@@ -617,6 +600,7 @@ create_instance:
                     return std::strcmp(e.extensionName, required) == 0;
                 })) {
                 DIAG(gpu_init_failed, "type=missing_extension ext=%s gpu=%s", required, gpu_name_.c_str());
+                driver_missing(required);
                 return false;
             }
         }

@@ -317,6 +317,7 @@ bool probe_rage_meshlet_ib(memory::GpuMemory& gm, uint64_t ib_va, uint32_t reque
     if (cls.arena_alias) {
         uint64_t missing_page = 0;
         if (!gm.check_alias_pages_bound(ib_va, exact_bytes, &missing_page)) {
+            out.unbound_payload = true;
             why = "RAGE meshlet IB at " + format_hex(ib_va) + " truncated in streaming arena alias at page " +
                   format_hex(missing_page) + " (need " + std::to_string(exact_bytes) +
                   " bytes: clusters=" + std::to_string(clusters) + ", triangles=" + std::to_string(triangles) +
@@ -945,8 +946,9 @@ RtOpResult RtManager::record_blas_batch_locked(VkCommandBuffer cmd, const RtOpPa
                         std::string mib_why;
                         const bool mib_ok = probe_rage_meshlet_ib(gm, t.index_buffer_va, prims, mib, mib_why);
                         if (!mib_ok && rage_meshlet_ib_build_empty(mib, want_update)) {
-                            // A zeroed header names no triangles, and a refit whose index buffer's page is unbound
-                            // names a buffer the game no longer keeps (issues 23 and 17). Build this geometry
+                            // A zeroed header names no triangles, and a refit whose index buffer (header or
+                            // payload) is on an unbound page names a buffer the game no longer keeps (issues 23 and
+                            // 17). Build this geometry
                             // empty: the changed signature turns a refit into a full build, so the other
                             // geometries keep their new positions.
                             static std::atomic<uint32_t> logged_zero{0};
@@ -955,7 +957,9 @@ RtOpResult RtManager::record_blas_batch_locked(VkCommandBuffer cmd, const RtOpPa
                                 DIAG(gpu_bvh_anomaly,
                                      "kind=%s stage=submit dest=%#llx geom=%zu prims=%u ib=%#llx refit=%d "
                                      "action=empty_geometry text=%s",
-                                     mib.zero_header ? "meshlet_ib_zero_header" : "meshlet_ib_unbound_refit",
+                                     mib.zero_header     ? "meshlet_ib_zero_header" :
+                                     mib.unbound_payload ? "meshlet_ib_unbound_payload_refit" :
+                                                           "meshlet_ib_unbound_refit",
                                      static_cast<unsigned long long>(desc.dest_va), gi, prims,
                                      static_cast<unsigned long long>(t.index_buffer_va), int(current_op_is_refit),
                                      diag::quote(q, sizeof q, mib_why.c_str()));

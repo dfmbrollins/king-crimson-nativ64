@@ -124,6 +124,8 @@ pub struct Settings {
     pub vsync: u32,
     /// What did not map, said once per run.
     pub notes: Vec<String>,
+    /// The card policy rules applied to this run (`card_policy::line`), logged at start.
+    pub card_policy: Vec<String>,
 }
 
 /// The game's settings a vkx run can set on top of its preset: (vkx's key, the launcher's
@@ -366,25 +368,6 @@ fn capture_options(get: &impl Fn(&str) -> Option<String>, d: &mut crate::device:
     Ok(())
 }
 
-// vkx selects a physical device by a literal substring of its Vulkan name. Require a
-// concrete GeForce model before probing any shader folder, even for direct CLI launches.
-// A generic NVIDIA filter could select an older GPU. RTX 5000 is a workstation model.
-fn geforce_model(name: Option<&str>) -> Option<&str> {
-    let name = name?.trim();
-    let name = name.strip_prefix("NVIDIA ").unwrap_or(name);
-    let name = name.strip_prefix("GeForce ").unwrap_or(name);
-    let model = name.strip_prefix("RTX ")?.split(' ').next()?;
-    Some(model.strip_suffix('D').or_else(|| model.strip_suffix("Ti")).unwrap_or(model))
-}
-
-fn custom_shaders_available(name: Option<&str>) -> bool {
-    matches!(geforce_model(name).map(str::as_bytes), Some([b'5', b'0', b'1'..=b'9', b'0']))
-}
-
-fn rtx_compatibility(name: Option<&str>) -> bool {
-    matches!(geforce_model(name).map(str::as_bytes), Some([b'3' | b'4', b'0', b'5'..=b'9', b'0']))
-}
-
 /// The settings of a vkx run from the environment the launcher composed.
 /// The six geometry-pass mesh programs King Crimson splits (its Milestone 5A profile).
 pub const SPLIT_GEOMETRY_PROGRAMS: &str =
@@ -409,6 +392,13 @@ pub const SPLIT_GEOMETRY_PROGRAMS: &str =
 ///   of the title's samplers that have mipmaps (developer, for foliage that flickers below full
 ///   render resolution). Auto is log2 of `NATIV64_VKX_UPSCALER_SCALE` with an upscaler below 100%;
 ///   passed on to vkx as `GFX_TEXTURE_LOD_BIAS` with the number resolved.
+/// - `NATIV64_VKX_ADAPTIVE_RES` (`off` default, `on`): adaptive resolution, passed on as
+///   `GFX_ADAPTIVE_RES=1`. vkx measures the GPU's time per frame and logs the render scale that
+///   holds the frame-rate budget (`gfx.adaptive_res`, `suggest=`). The title sizes its render
+///   targets once, so the scale applies from the next start: `NATIV64_VKX_ADAPTIVE_RES_START`
+///   (a percent of each output dimension, or a 0..1 fraction; the launcher sets it from the last
+///   run's suggestion) becomes `GFX_ADAPTIVE_RES_START`, and `NATIV64_VKX_ADAPTIVE_RES_FLOOR`
+///   (default 50) `GFX_ADAPTIVE_RES_FLOOR`. Never above the upscaler mode's own size.
 /// Returns the variables and the notes for the run log.
 pub fn gfx_profile(get: &impl Fn(&str) -> Option<String>) -> (Vec<(&'static str, String)>, Vec<String>) {
     let on = |k: &str, default: bool| match get(k).as_deref().map(str::trim) {
@@ -458,6 +448,21 @@ pub fn gfx_profile(get: &impl Fn(&str) -> Option<String>) -> (Vec<(&'static str,
             notes.push("NATIV64_VKX_DLSS_COMPUTE=on: DLSS stays on the graphics queue with frame generation".into());
         }
     }
+    if on("NATIV64_VKX_ADAPTIVE_RES", false) {
+        vars.push(("GFX_ADAPTIVE_RES", "1".to_string()));
+        for (var, gfx) in [
+            ("NATIV64_VKX_ADAPTIVE_RES_START", "GFX_ADAPTIVE_RES_START"),
+            ("NATIV64_VKX_ADAPTIVE_RES_FLOOR", "GFX_ADAPTIVE_RES_FLOOR"),
+        ] {
+            let Some(text) = get(var).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            match adaptive_percent(&text) {
+                Some(pct) => vars.push((gfx, pct.to_string())),
+                None => notes.push(format!("{var}={text} is not a percent (1..100) or a fraction (0..1): ignored")),
+            }
+        }
+    }
     if let Some((bias, note)) = texture_lod_bias(get) {
         if bias != 0.0 {
             vars.push(("GFX_TEXTURE_LOD_BIAS", format!("{bias:.3}")));
@@ -465,6 +470,20 @@ pub fn gfx_profile(get: &impl Fn(&str) -> Option<String>) -> (Vec<(&'static str,
         notes.push(note);
     }
     (vars, notes)
+}
+
+/// A percent for adaptive resolution's start and floor: `80`, `80%` or `0.8`; None when it is
+/// neither, or outside 1..100.
+fn adaptive_percent(text: &str) -> Option<u32> {
+    let t = text.trim_end_matches('%').trim();
+    let pct = match t.parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => {
+            let f = t.parse::<f64>().ok().filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0)?;
+            (f * 100.0).round() as u32
+        }
+    };
+    (1..=100).contains(&pct).then_some(pct)
 }
 
 /// `NATIV64_VKX_TEXTURE_LOD_BIAS` resolved: the bias to add and a note, or None when off.
@@ -506,7 +525,9 @@ pub fn from_env_at(
     let mut s = Settings::default();
     let on = |k: &str| get(k).is_some_and(|v| matches!(v.trim(), "on" | "1" | "yes"));
     s.device_name = get("NATIV64_GPU").filter(|v| !v.trim().is_empty());
-    let rtx_compat = rtx_compatibility(s.device_name.as_deref());
+    // The card policy (card_policy.txt): vkx selects a device by a substring of its Vulkan name, so
+    // the rules match the selected model, never the vendor alone.
+    let card = s.device_name.clone().unwrap_or_default();
     let automatic = |k: &str| get(k).is_none_or(|v| v.trim() == "auto");
     // Window.
     match get("NATIV64_WINDOW").as_deref().map(str::trim) {
@@ -763,7 +784,10 @@ pub fn from_env_at(
     // RTX 30 and 40 series; Prepare gets the same translations through device_base. They no longer
     // bring the graphics state refresh or the indirect guard: those slow every frame and are
     // diagnostics, so on RTX 30/40 only the diagnostics profile (or the Developer page) adds them.
-    if rtx_compat { s.diagnostics.recording_flags |= PROVEN_PATHS; }
+    if let Some(("on", rule)) = crate::card_policy::fixed(&card, "NATIV64_VKX_PROVEN_PATHS") {
+        s.diagnostics.recording_flags |= PROVEN_PATHS;
+        s.card_policy.push(crate::card_policy::line(rule, "NATIV64_VKX_PROVEN_PATHS", "on"));
+    }
     if let Some(value) = get("NATIV64_VKX_NO_BATCH_SHADER") {
         let text = value.trim();
         let hash = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
@@ -804,7 +828,7 @@ pub fn from_env_at(
     // folder of custom shaders (`<hash>.spv` and `.desc`) still loads on a GeForce RTX 50.
     match get("NATIV64_VKX_SHADERS").as_deref().map(str::trim) {
         None | Some("" | "off") => {}
-        Some(_) if !custom_shaders_available(s.device_name.as_deref()) => {
+        Some(p) if !crate::card_policy::offers(&card, "NATIV64_VKX_SHADERS", p) => {
             s.notes.push("Custom shaders require a selected GeForce RTX 50-series model; using Translated".into());
         }
         Some(p) => s.shader_overrides = Some(p.into()),
@@ -855,7 +879,14 @@ pub fn from_env_at(
     }
     s.hdr = pick("NATIV64_VKX_HDR", &HDR_MODES, &mut s.notes);
     s.vsync = pick("NATIV64_VKX_VSYNC", &VSYNC_MODES, &mut s.notes);
-    if rtx_compat && s.hdr == 0 { s.hdr = 2; }
+    if s.hdr == 0 {
+        if let Some((v, rule)) = crate::card_policy::auto_default(&card, "NATIV64_VKX_HDR") {
+            if let Some(i) = HDR_MODES.iter().position(|m| *m == v) {
+                s.hdr = i as u32;
+                s.card_policy.push(crate::card_policy::line(rule, "NATIV64_VKX_HDR", v));
+            }
+        }
+    }
     s
 }
 
@@ -1182,6 +1213,31 @@ mod tests {
         let (v, notes) = bias(&[("NATIV64_VKX_TEXTURE_LOD_BIAS", "sharp")]);
         assert_eq!(v, None);
         assert!(notes.iter().any(|n| n.contains("not off, auto or a number")));
+    }
+
+    #[test]
+    fn adaptive_resolution_is_opt_in_with_its_start_and_floor() {
+        let get = |vars: &[(&str, String)], k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        let (vars, _) = profile(&[("NATIV64_VKX_ADAPTIVE_RES_START", "80")]);
+        assert_eq!(get(&vars, "GFX_ADAPTIVE_RES"), None);
+        assert_eq!(get(&vars, "GFX_ADAPTIVE_RES_START"), None, "the start needs the switch on");
+        let (vars, _) = profile(&[("NATIV64_VKX_ADAPTIVE_RES", "off")]);
+        assert_eq!(get(&vars, "GFX_ADAPTIVE_RES"), None);
+        let (vars, notes) = profile(&[("NATIV64_VKX_ADAPTIVE_RES", "on")]);
+        assert_eq!(get(&vars, "GFX_ADAPTIVE_RES").as_deref(), Some("1"));
+        assert_eq!(get(&vars, "GFX_ADAPTIVE_RES_START"), None);
+        assert!(!notes.iter().any(|n| n.contains("ADAPTIVE")));
+        let (vars, _) = profile(&[
+            ("NATIV64_VKX_ADAPTIVE_RES", "on"),
+            ("NATIV64_VKX_ADAPTIVE_RES_START", "0.775"),
+            ("NATIV64_VKX_ADAPTIVE_RES_FLOOR", "60%"),
+        ]);
+        assert_eq!(get(&vars, "GFX_ADAPTIVE_RES_START").as_deref(), Some("78"));
+        assert_eq!(get(&vars, "GFX_ADAPTIVE_RES_FLOOR").as_deref(), Some("60"));
+        let (vars, notes) =
+            profile(&[("NATIV64_VKX_ADAPTIVE_RES", "on"), ("NATIV64_VKX_ADAPTIVE_RES_START", "150")]);
+        assert_eq!(get(&vars, "GFX_ADAPTIVE_RES_START"), None);
+        assert!(notes.iter().any(|n| n.contains("NATIV64_VKX_ADAPTIVE_RES_START=150")), "{notes:?}");
     }
 
     #[test]

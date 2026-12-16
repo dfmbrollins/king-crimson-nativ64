@@ -26,7 +26,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.7.1`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.7.5`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The window has a sidebar on the left. Under Game are Play and Settings. Under
@@ -76,11 +76,65 @@ something. The full table is `launcher/nativ64_launcher/renamed_vars.toml`. `LAR
 its name: it belongs to the standalone larp app, and the launcher reads it only to find that
 app's saves.
 
-Play opens first. Its top card holds **Play** and **Stop**. Below it come the profile
-row and "Ready to play?", one line each for game files, graphics card, shaders and
+Play opens first. Its top card holds **Play** and **Stop**. Below it come the Settings and
+profile rows and "Ready to play?", one line each for game files, graphics card, shaders and
 controller. **Shader details** goes to Prepare. The shaders line also says how much the
 pipeline cache holds. The red card under them is for bug reports. **Zip logs for a report**
 does what `--zip-logs` does for the latest run and shows where it put the zip.
+
+### Settings: Auto or Custom
+
+With **Settings: Auto**, the default, you press Play and the launcher picks the graphics settings
+for your card. It looks at the card model, its video memory and the screen size, then sets the
+graphics preset, the upscaler and its mode, ray reconstruction, texture quality and a 60 fps
+cap, and turns on adaptive resolution. Frame generation stays off. The line under Settings says
+what it picked, for example "Auto: Medium preset, DLSS Quality, ray reconstruction, adaptive
+resolution, 60 fps cap, for your GeForce RTX 5070 with 12 GB." Cards with 12 GB or less get the lighter presets, because long sessions on heavy
+settings can fill the card's memory. 8 GB cards, and slower cards such as the RX 6700 XT, get the
+Series S preset. GeForce RTX 30 cards with 12 GB or more, such as the RTX 3060 12 GB, get at
+least Medium. Auto never goes lighter than Series S. Below 8 GB it lowers texture quality
+instead.
+
+Under Auto, the Play page has three choices in place of the profile list. **Resolution** is the
+size the game draws at. Screen picks the largest listed size that fits your main screen, in its
+shape, but never more than the preset's own output: 1920x1080 for Low and Series S, 3840x2160
+from Medium up. Slower cards such as the RTX 3060 or RX 6700 XT draw at 1920x1080 at most,
+and the window scales that up to the screen. So Medium on a 2560x1440 screen draws at 2560x1440 instead of 3840x2160, and
+Series S on a 4K screen stays at 1920x1080. **Target** is the frame rate you want to
+see. Above 90 fps Auto renders smaller, and at 40 fps or less it renders larger. **Frame
+generation** lists the amounts your card can run. Auto uses ANR, 2x to 6x, wherever the build has
+it. Without ANR it falls back to DLSS frame generation (up to 6x on RTX 50 cards, 2x on RTX 40)
+or AMD FSR 2x on Radeon. For the upscaler, Auto picks XeSS on every card that can run it, and
+DLSS or FSR otherwise. With frame generation, the frame cap counts the
+game's own frames, so 120 fps with 2x caps the game at 60. Changing these keeps Settings on Auto.
+
+**Custom** runs your own settings. It starts from what Auto picked, so you can change one
+thing and keep the rest. Changing one of those settings in Settings or in the in-game menu (F10)
+switches to Custom on its own. Profiles load only under Custom. If your choices look too heavy for the
+card's memory, the Play page says so in orange. Back to Auto with the Settings list; your Custom
+values stay saved for the next time you pick Custom. Changing a setting while on Auto starts
+Custom from what Auto showed instead. "Back to defaults" returns to Auto.
+
+**Adaptive resolution** (Settings > Graphics, on under Auto) keeps the frame rate steady on
+slower cards. The game sets its render size when it starts and keeps it for the session, so the
+change comes one start later. During play, vkx measures how long the card takes for each frame.
+At the next start, the launcher renders at the size that held 60 fps for most of the last
+session (at least two minutes of play). It never goes above the upscaler mode's own size or below
+half the screen. When the last session had room to spare, the next start goes back up. The line
+under Settings shows the size once a session has suggested one, for example "The last run
+suggests rendering at 57% of the screen."
+
+Auto also learns how much the card's memory holds. During play, vkx notes when video memory
+runs short and stays short for 10 seconds. After such a session, Auto starts the next one a
+preset lighter (below Low, with low textures) and says so on the Play page. After a session of
+20 minutes or more with 2 GB to spare, it goes one preset back up, but not to one that ran short
+in the last two weeks. The game builds these settings when it starts, so each change waits for
+the next start. Under Custom nothing changes on its own; the Play page only says when your last
+session ran short.
+
+Auto needs to find the card. If the launcher finds none, the saved settings run as they are.
+Older launchers had no Auto: if you already chose graphics settings or loaded a profile,
+you start on Custom with everything as you left it.
 
 "Extra variables" takes any `VAR=value` words, and `-u VAR` to unset one. The launcher applies
 them last. It always unsets `NATIV64_INPUT_SCRIPT` and `NATIV64_INPUT_SOCKET`, so a run
@@ -208,7 +262,9 @@ gamepad layout. To use SDL directly with a physical Steam Controller instead, se
 ## Graphics engine
 
 The game runs on **vkx**, which draws directly through Vulkan on AMD and NVIDIA cards. The driver
-needs to support vkx's Vulkan extensions, including `VK_EXT_descriptor_heap`. If the runner was
+needs to support vkx's Vulkan extensions, including `VK_EXT_descriptor_heap`. NVIDIA drivers from the
+595 series have it (595.45.04 and 620 are known to work); on Radeon, Mesa RADV 26.2 or newer.
+With an older driver, Prepare and Play stop at the start and say which driver lacks what. If the runner was
 built without vkx (`nativ64-run --check --engines` doesn't list it), Play shows a line saying so.
 
 Earlier launchers also offered larp, which drew Direct3D 12 through vkd3d-proton. It is gone.
@@ -243,7 +299,7 @@ turns the launcher's settings into vkx's device setup and its rule switches.
 | Split geometry (`NATIV64_VKX_SPLIT_GEOMETRY`), Split geometry lists (`NATIV64_VKX_SPLIT_LISTS`) | Experimental, Auto by default. Runs six heavy geometry-pass programs in two parts so more of their work is in flight on the GPU. vkx learns which programs are safe to split from the shaders it runs and keeps that in the pipeline cache, so the first run after a Prepare splits little and later runs split most. Auto and On are the same. Program lists (`storefree.txt`, `nobufwrite.txt`) are optional and only make it stricter: they come from the lists folder, or a `split-geometry` folder beside a custom shader folder. The run log says which it used |
 | Ray tracing pool overlap (`NATIV64_VKX_RT_POOL_UNALIAS`) | Experimental, Auto by default. Ray-tracing buffers the GPU may use at the same time stop sharing memory, so the graphics and compute queues wait on each other less. It only takes sharing away, never adds it, and costs video memory: about 300 MB at 3440x1440. Auto turns it on for cards with 16 GB of video memory or more and off for 12 GB and smaller cards, which are already short of memory. The run log records the choice (`kind=pool_overlap`) |
 | Hold frames at scene cuts (`NATIV64_VKX_FG_CUT_HOLD`) | Experimental, on by default. With ANR frame generation, ANR marks a frame it judges a scene cut, and the rendered frame is shown in place of the generated ones, so no frame blends two shots. The check and the copy run on the GPU |
-| In game: F9, F10, F11 | F9 steps the performance overlay through Off, FPS, Frame timing and Full, as Performance overlay does. F10 opens the settings menu described below, and Esc or F10 closes it. F11 releases the mouse, and Alt+Enter switches fullscreen |
+| In game: F9, F10, F11 | F9 steps the performance overlay through Off, FPS, Frame timing and Full, as Performance overlay does. F10 opens the settings menu described below, and Esc or F10 closes it. On a controller, Start and View pressed together open and close it. F11 releases the mouse, and Alt+Enter switches fullscreen |
 | Frame-rate cap | The game's frame-rate limit, paced through Reflex. Above 30 it also turns on the shared port's high frame-rate fixes: the game clock keeps its carried milliseconds, and motion, AI, rope, water and lighting steps follow time |
 | Window, Window size, Screen | Fullscreen, or the window's size. A named screen means full screen on it |
 | DSP sound level, DSP sound computed | nativ64's sound: XMA decoding and DSP convolutions ported from larp |
@@ -255,6 +311,15 @@ F10 opens one menu with five pages: Upscaling, Frame generation, Display, Game s
 Performance (Ray tracing pool overlap). With Cheats on, a sixth page holds the single-player cheats. Tab and Shift+Tab,
 or Page Down and Page Up, change the page. Up and Down pick a row, and Left and Right change it.
 Game settings is long, so the list scrolls.
+
+The menu works from a controller too. Press Start and View together to open it, and press them
+together again to close it. Some pads call View Back or Select. The d-pad or the left stick
+picks rows and changes them, and holding a direction repeats it. LB and RB change the page, A
+does what Enter does and B what Esc does. While the menu is open the game gets no controller
+input, and a button you're still holding when the menu closes, such as the B that closed it,
+only reaches the game after you let go. Start or View pressed on its own reaches the game
+0.15 seconds late, which is how the menu tells it from the pair. A quick tap still counts as a
+tap. The keyboard's F10 works as before, and a menu opened with it takes the controller too.
 
 The rows are the launcher's own switches, with the same names and choices, and each starts at
 the value the game started with. Rows marked "now" change at once: the overlay level, corner and
@@ -367,7 +432,10 @@ set by Overlay corner. F9 in the game steps it through Off, FPS, Frame timing an
 level a run starts at.
 **Perf HUD background transparency** ranges from 0% (opaque) to 100% (no background or
 border). The default is 10%. Text and graphs stay visible at every setting. Full shows
-card memory by use, draw calls, dispatches and the shaders built. Its game, render and GPU time
+card memory by use, draw calls, dispatches and the shaders built. Every level but FPS ends with
+a line that starts with the nativ64 version, such as V1.7.1, followed by the card. A launcher
+run from a git checkout adds the commit (V1.7.1+A7B3C9F). A screenshot of the overlay then
+says which build it came from, and the same value is in run.env as `NATIV64_VERSION`. Its game, render and GPU time
 split and its streaming rate stay blank under vkx, which keeps no frame ledger and does not do
 the package reads. While vkx builds shaders, a line in that corner reads "Building shaders: N in
 progress, M done" and goes 2 seconds after the last build finishes. It shows even with the
@@ -435,7 +503,7 @@ off for the run.
 
 **Settings > Sound and game > Cheats** is off by default. Turn it on and restart to use
 single-player cheats. They are the last page of the F10 settings menu: move with the arrows,
-press Enter to select a row and Escape to go back. F11 releases the mouse. The page restores
+press Enter to select a row and Escape to go back. On a controller that's the d-pad, A and B. F11 releases the mouse. The page restores
 health, moves the wanted level up or down, changes the weather, moves the clock forward, spawns
 five vehicles and adds $10,000 or $1,000,000. Each row runs once when you press Enter on it.
 With Cheats off there is no such page and the game's code stays as it is. The menu does not
@@ -520,9 +588,29 @@ date.
 
 `--card nvidia` or `--card amd` saves the choice from the command line.
 
+### Card defaults
+
+Every setting that depends on the card is decided in one file,
+`launcher/nativ64_launcher/card_policy.txt`. The launcher reads it and the runner carries a copy
+built in, so the two can't disagree. Each rule names the cards it is for (vendor, GeForce RTX
+series, Radeon RX generation) and has a kind:
+
+- **fixed**: always on for those cards. Safe Vulkan Paths on RTX 30 and 40 series is one.
+- **default**: what Auto picks, for example HDR off on RTX 30 and 40 or FSR 4 (experimental) on an RX 9000.
+  You can choose another value.
+- **only**: offered on those cards alone, such as custom shaders on RTX 50, DLSS frame
+  generation 2x on RTX 40, or Anti-Lag on Radeon.
+- **note**: a line on the Play page.
+- **engine**: something vkx does by itself on those cards, listed so the file covers it.
+
+Each rule also carries a sentence saying why. Settings shows it next to a fixed switch, the runner
+writes a `card policy:` line to the log for each rule it applied, and `run.env` lists the fixed
+ones. `nativ64-run --check --card-policy "NVIDIA GeForce RTX 3060"` prints every rule for a card.
+
 ## Built-in profiles
 
-Choose your card, then the profile for your output size and upscaler. The play profiles leave
+Settings: Auto is the simplest start. To pick for yourself, choose your card, then the profile for
+your output size and upscaler. Loading a profile switches Settings to Custom. The play profiles leave
 frame captures, write-watch history and the hang watcher off; the diagnostics profiles turn them
 on.
 
@@ -695,6 +783,11 @@ Expect slower play and bigger logs. Send the run's `title.log`, or run
 it. Each run leaves a folder under `~/.local/state/nativ64-launcher/benchmarks/` and a zip of
 that folder. Attach the zip to a report. It holds no saves, and it masks your home folder and
 user name the way `--zip-logs` does.
+
+The performance overlay is always on at Full during a benchmark, whatever Performance overlay
+says, so the screen shows the frame rate, card memory and the nativ64 version while it runs.
+Your setting stays as it is. The screenshots in the folder show the picture without the overlay,
+because the benchmark judges each one by brightness.
 
 On a machine with a save, the benchmark plays itself into the game. It copies the save folder
 into the benchmark folder and points the run at the copy, so the game's autosaves land there
@@ -893,6 +986,28 @@ and zips after you confirm. A report that can't be read shows as "Unreadable rep
 hiding the other runs.
 
 The window doesn't close while a benchmark runs. Stop it first and wait for its report.
+
+## Hardware page
+
+Maintenance > Hardware shows what your graphics card offers and what the engine picks on it. The
+launcher asks the runner (`nativ64-run --check --hardware`), which opens the card for a moment
+without starting the game. The page lists:
+
+- the card's name, driver, Vulkan version and video memory
+- where the game's per-frame data lives. Video memory with Resizable BAR is the fast case. System
+  memory works too, and the page says why it was chosen, for example a driver that can't share
+  Resizable BAR memory
+- the memory heaps with the driver's budget, and the memory types
+- the queue families and which queues the engine uses
+- the Vulkan features the engine checks, ticked or crossed
+- the defaults for this card, each with its reason: what is always on, what Auto picks and
+  which options only some cards get (the card defaults above)
+
+With more than one graphics device in the computer, for example a discrete card and the CPU's
+integrated graphics, a list at the top picks which one the page shows. The one Play uses is
+marked. The launcher keeps the last report and asks again when you change the graphics card or install a
+new runner. Refresh asks again now. Copy report puts the raw text on the clipboard. Preview issue
+report adds the last report, so a bug report says what the card offered.
 
 ## Saves page
 

@@ -328,6 +328,32 @@ void interface_plane_checks() {
     const bool at_4k = fw[kUiOverlay] == 0 && u32(fw, kUiOverlayWidth) == 0xeeeeeeeeu &&
                        u32(fw, kResolutionWidth) == 3840u;
     check("interface_plane_settings", plane && at_4k);
+    {
+        // Pedestrian and vehicle density apart (after the population pair), and the values line shows them.
+        auto i32 = [](const uint8_t* f, size_t at) {
+            int32_t v = 0;
+            std::memcpy(&v, f + at, 4);
+            return v;
+        };
+        PresetOverrideConfig cfg;
+        cfg.population_density = "high";
+        cfg.ped_density = "low";
+        std::memset(fw, 0, sizeof fw);
+        check("ped_density_needed", preset_overrides_needed(cfg));
+        preset_overrides_apply_to_struct(fw, cfg);
+        check("ped_density_alone", i32(fw, kPedDensity) == 0 && i32(fw, kVehicleDensity) == 2);
+        cfg.population_density = "preset";
+        cfg.ped_density = "preset";
+        cfg.vehicle_density = "medium";
+        std::memset(fw, 0, sizeof fw);
+        int32_t ped = 3;
+        std::memcpy(fw + kPedDensity, &ped, 4);
+        preset_overrides_apply_to_struct(fw, cfg);
+        check("vehicle_density_alone", i32(fw, kPedDensity) == 3 && i32(fw, kVehicleDensity) == 1);
+        const std::string line = preset_values_line(fw);
+        check("preset_values_line", line.find("ped_density=3 vehicle_density=1 ") != std::string::npos &&
+                                        line.find("lod_scale=0.000 ") == 0);
+    }
 
     // The HUD at the screen edges: the canvas at the display's shape and 4K height.
     auto size_is = [](InterfacePlaneSize s, uint32_t w, uint32_t h) { return s.width == w && s.height == h; };

@@ -13,11 +13,11 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
-from . import WINDOW_TITLE, checksums, dependencies, history, saves, theme, ziplogs
+from . import WINDOW_TITLE, autosetup, card_policy, checksums, dependencies, history, saves, theme, ziplogs
 from . import core as core_mod
 from . import prepare as prep
-from .compose import (ANR_MODES, VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES, VKX_NVIDIA_ONLY, dlss_fg_modes,
-                      geforce_series)
+from .card_policy import dlss_fg_modes
+from .compose import ANR_MODES, VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES
 from .core import Core, PAD_PREFERENCE, picker_rows
 from .issue_report import ReportDialog
 from .larp_saves import Importer, Title
@@ -292,11 +292,10 @@ class SettingsPage(QtWidgets.QWidget):
 
     def show_rows(self, card: str, custom: bool) -> None:
         """Hide unsupported rows without touching saved choices for the other card."""
-        amd = card == "amd"
+        model = self.core.paths.card_name(card)
         for s in self.core.table.switches:
-            visible = not (amd and s.id in VKX_NVIDIA_ONLY)
-            if s.id == "NATIV64_VKX_ANTI_LAG":
-                visible = amd
+            # Card policy "only" rules: NVIDIA's switches on NVIDIA, Anti-Lag on AMD.
+            visible = s.id in VKX_CUSTOM_ONLY or card_policy.offers(card, model, s.id)
             if not custom and s.id in VKX_CUSTOM_ONLY:
                 visible = False
             for w in self.rows[s.id]:
@@ -314,7 +313,7 @@ class SettingsPage(QtWidgets.QWidget):
             self.refresh()
 
     def refresh(self, profile: str | None = None) -> None:
-        values = self.core.store.values()
+        values = self.core.run_values()  # under Auto, Auto's choices: changing one starts Custom from them
         launch = self.core.compose()
         custom = launch.custom_shaders_available
         self.show_rows(values["card"], custom)
@@ -340,7 +339,8 @@ class SettingsPage(QtWidgets.QWidget):
             if s.id == "NATIV64_VKX_PROVEN_PATHS":
                 fixed = launch.safe_vulkan_paths_fixed
                 combo.setEnabled(not fixed)
-                self.rows[s.id][1].setText("Always on for GeForce RTX 30 and 40 series." if fixed else s.description)
+                self.rows[s.id][1].setText(card_policy.why(launch.card, launch.set.get("NATIV64_GPU", ""), s.id)
+                                           if fixed else s.description)
                 if fixed:
                     combo.blockSignals(True)
                     combo.clear()
@@ -454,7 +454,10 @@ class SettingsPage(QtWidgets.QWidget):
         name = self.preset.currentData()
         builtin = self.core.presets.is_builtin(name)
         self.profile_about.setText(self.core.presets.profiles()[name].about if builtin else "")
-        self.load_btn.setEnabled(bool(name))
+        # Under Settings: Auto the profiles are off; Custom turns them back on.
+        auto = self.core.store.auto_setup()
+        self.load_btn.setEnabled(bool(name) and not auto)
+        self.load_btn.setToolTip("Settings are on Auto: switch them to Custom to load a profile." if auto else "")
         self.del_btn.setEnabled(bool(name) and not builtin)
         self.rename_btn.setEnabled(bool(name) and not builtin)
         self.export_btn.setEnabled(bool(name))
@@ -741,14 +744,51 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         self.note.setWordWrap(True)
         self.note.setTextFormat(Qt.TextFormat.PlainText)
         self.note.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
+        # Settings: Auto picks the graphics settings from the card; Custom runs the player's own.
+        self.setup = QtWidgets.QComboBox()
+        self.setup.setAccessibleName("Settings")
+        self.setup.addItem("Auto (recommended)", True)
+        self.setup.addItem("Custom", False)
+        self.setup.setToolTip("Auto picks the graphics preset, upscaler, frame rate cap and texture quality for "
+                              "your card. Changing one of them switches to Custom; profiles need Custom.")
+        self.setup.activated.connect(self._pick_setup)
+        self.target = QtWidgets.QComboBox()
+        self.target.setAccessibleName("Resolution")
+        self.target.setToolTip("The game's output size. Auto picks the upscaler quality for it.")
+        self.target.activated.connect(self._pick_target)
+        self.fps = QtWidgets.QComboBox()
+        self.fps.setAccessibleName("Target fps")
+        self.fps.setToolTip("The frame rate to aim for. Auto sets the frame cap and render scale for it.")
+        for f in autosetup.TARGET_FPS:
+            self.fps.addItem(f"{f} fps", f)
+        self.fps.activated.connect(lambda i: self._pick_targets(fps=self.fps.itemData(i)))
+        self.fg = QtWidgets.QComboBox()
+        self.fg.setAccessibleName("Frame generation")
+        self.fg.setToolTip("Generated frames for each rendered one. Auto lists what your card can run.")
+        self.fg.activated.connect(lambda i: self._pick_targets(fg=self.fg.itemData(i)))
+        self.auto_box = QtWidgets.QWidget()
+        box = QtWidgets.QHBoxLayout(self.auto_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        for text, w in (("Resolution", self.target), ("Target", self.fps), ("Frame generation", self.fg)):
+            box.addWidget(Label(text))
+            box.addWidget(w)
+        box.addStretch(1)
+        self.setup_note = Label()
+        self.setup_note.setWordWrap(True)
+        self.setup_note.setTextFormat(Qt.TextFormat.PlainText)
         self.run_up = False
         self.addWidget(self.note, 0, 0, 1, 5)
-        self.addWidget(Label("Profile"), 1, 0)
-        self.addWidget(self.preset, 1, 1)
-        self.addWidget(self.load_btn, 1, 2)
+        self.addWidget(Label("Settings"), 1, 0)
+        self.addWidget(self.setup, 1, 1)
+        self.addWidget(self.setup_note, 2, 0, 1, 5)
+        self.row_label = Label("Profile")
+        self.addWidget(self.row_label, 3, 0)
+        self.addWidget(self.preset, 3, 1)
+        self.addWidget(self.auto_box, 3, 0, 1, 5)
+        self.addWidget(self.load_btn, 3, 2)
         self.setColumnStretch(3, 1)
-        self.addWidget(self.current, 1, 4)
-        self.addWidget(self.about, 2, 0, 1, 5)
+        self.addWidget(self.current, 3, 4)
+        self.addWidget(self.about, 4, 0, 1, 5)
         settings.preset_changed.connect(self.refresh)
         settings.changed.connect(self.refresh)
         self.refresh()
@@ -758,16 +798,79 @@ class PlayProfileRow(QtWidgets.QGridLayout):
             self.run_up = up
             self.refresh()
 
+    def _pick_setup(self, index: int) -> None:
+        self.settings.core.store.set_auto_setup(bool(self.setup.itemData(index)))
+        self.settings.refresh()
+        self.settings._preset_buttons()
+
+    def fill_target(self) -> None:
+        core = self.settings.core
+        sw = core.table.by_var("NATIV64_VKX_RESOLUTION")
+        if sw is None:
+            return
+        current = core.store.values().get(sw.id, "")
+        # Auto's pick for Screen (the size that fits, no taller than the preset's own); the screen without a card.
+        fit = core.auto_choice().values.get("NATIV64_VKX_RESOLUTION", "") if core.auto_active() and not current else ""
+        screen = core.display_size
+        fit = fit or (f"{screen[0]}x{screen[1]}" if screen else "")
+        items = [("", f"Screen ({fit})" if fit else "Screen")]
+        items += [(c.value, c.label) for c in sw.choices if c.value]
+        if current and not any(v == current for v, _ in items):
+            items.append((current, current))
+        self.target.blockSignals(True)
+        self.target.clear()
+        for value, label in items:
+            self.target.addItem(label, value)
+        self.target.setCurrentIndex(max(0, self.target.findData(current)))
+        self.target.blockSignals(False)
+
+    def fill_targets(self) -> None:
+        core = self.settings.core
+        fps, amount = core.store.auto_targets()
+        self.fps.blockSignals(True)
+        if self.fps.findData(fps) < 0:
+            self.fps.addItem(f"{fps} fps", fps)
+        self.fps.setCurrentIndex(self.fps.findData(fps))
+        self.fps.blockSignals(False)
+        gens = core.auto_frame_gen()
+        self.fg.blockSignals(True)
+        self.fg.clear()
+        self.fg.addItem("Off", 1)
+        for g in gens:
+            self.fg.addItem(f"{g.amount}x", g.amount)
+        self.fg.setCurrentIndex(max(0, self.fg.findData(amount)))
+        self.fg.blockSignals(False)
+        self.fg.setEnabled(bool(gens))
+
+    def _pick_targets(self, fps: int | None = None, fg: int | None = None) -> None:
+        self.settings.core.store.set_auto_targets(fps, fg)
+        self.settings.refresh()
+
+    def _pick_target(self, index: int) -> None:
+        sw = self.settings.core.table.by_var("NATIV64_VKX_RESOLUTION")
+        if sw is not None:
+            self.settings.core.store.set(sw.id, self.target.itemData(index) or "")
+            self.settings.refresh()
+
+    def refresh_setup(self) -> None:
+        core = self.settings.core
+        auto = core.store.auto_setup()
+        self.setup.setCurrentIndex(self.setup.findData(auto))
+        text = core.setup_note()
+        if auto and not text:
+            text = "Auto needs the graphics card: none was found, so your saved settings run."
+        self.setup_note.setText(text)
+        self.setup_note.setStyleSheet("" if auto else f"color: {theme.ORANGE}")
+        self.setup_note.setVisible(bool(text))
+
     def refresh_note(self) -> None:
         core = self.settings.core
         notes = []
         if note := core.vkx_note():
             notes.append(note)
         values = core.store.values()
-        if values["card"] == "amd":
-            notes.append("AMD: use Mesa RADV and Translated shaders. Run Prepare after switching cards.")
-        elif geforce_series(core.compose().set.get("NATIV64_GPU", "")) in (30, 40):
-            notes.append("RTX 30/40 support is alpha. Use a normal profile for play or RTX 30/40 diagnostics to report a problem.")
+        if card_notes := card_policy.notes(values["card"], core.compose().set.get("NATIV64_GPU", "")):
+            notes += card_notes
         elif nr := core.vkx_dlssnr_note(values):
             notes.append(nr)
         self.note.setText("\n".join(notes))
@@ -776,14 +879,24 @@ class PlayProfileRow(QtWidgets.QGridLayout):
     def refresh(self) -> None:
         settings = self.settings
         self.refresh_note()
+        self.refresh_setup()
         self.preset.setCurrentIndex(settings.preset.currentIndex())
         name = self.preset.currentData()
+        auto = settings.core.store.auto_setup()
         self.load_btn.setEnabled(bool(name))
+        # Under Auto the row holds the targets Auto plans for; under Custom it loads a profile.
+        for w in (self.row_label, self.preset, self.load_btn, self.current):
+            w.setVisible(not auto)
+        self.auto_box.setVisible(auto)
+        if auto:
+            self.fill_target()
+            self.fill_targets()
         about = settings.profile_about.text() or ("Your saved settings." if name else "")
         first, stop, _ = about.partition(". ")
         self.about.setText(first + stop.rstrip())
+        self.about.setVisible(not auto and bool(self.about.text()))
         own = settings.core.store.own()
-        active = f"Current: {own.loaded_profile or 'Custom'}"
+        active = f"Current: {'Auto' if settings.core.auto_active() else own.loaded_profile or 'Custom'}"
         self.current.setToolTip(active)
         self.current.setText(self.current.fontMetrics().elidedText(active, Qt.TextElideMode.ElideRight,
                                                                    self.preset.sizeHint().width()))
@@ -1893,6 +2006,21 @@ class HelpPage(QtWidgets.QWidget):
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle is not None and not getattr(self, "_follows_screen", False):
+            # The game opens where the compositor puts it, normally the screen the player works on: this window's.
+            self._follows_screen = True
+            handle.screenChanged.connect(self.screen_changed)
+            self.screen_changed(handle.screen())
+
+    def screen_changed(self, screen: QtGui.QScreen | None) -> None:
+        size = autosetup.game_screen([screen_facts(screen)]) if screen is not None else None
+        if size and size != self.core.display_size:
+            self.core.display_size = size
+            self.run_page.profiles.refresh()
+
     def __init__(self, core: Core):
         super().__init__()
         self.core = core
@@ -1936,6 +2064,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.folders = FoldersPage(core, self.run_up)
         from .bench_page import BenchPage
         self.bench_page = BenchPage(core, self.run_up)
+        from .hardware_page import HardwarePage
+        self.hardware_page = HardwarePage(core)
         self.tabs = theme.SideNav()
         extras = ()
         from .owner_addons import SWITCH, products_page
@@ -1948,6 +2078,7 @@ class MainWindow(QtWidgets.QMainWindow):
                   ("Maintenance", ((self.prepare_page, "Prepare", "refresh", theme.YELLOW),
                                    (self.history, "History", "clock", theme.TEAL),
                                    (self.bench_page, "Benchmark", "chart", theme.GREEN),
+                                   (self.hardware_page, "Hardware", "chip", theme.ORANGE),
                                    (self.saves, "Saves", "save", theme.PURPLE),
                                    (self.folders, "Folders", "folder", theme.YELLOW),
                                    (self.files, "Files", "folder", theme.TEAL))),
@@ -2046,6 +2177,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.folders.refresh()
         elif self.tabs.currentWidget() is self.bench_page:
             self.bench_page.reload()
+        elif self.tabs.currentWidget() is self.hardware_page:
+            self.hardware_page.reload()
 
     def closeEvent(self, event):
         if self.bench_page.running():
@@ -2402,11 +2535,23 @@ def save_window_icon(path: Path) -> None:
     icon.pixmap(256, 256).save(str(path), "PNG")
 
 
+def screen_facts(screen: QtGui.QScreen) -> tuple[int, int, float]:
+    size = screen.size()
+    return size.width(), size.height(), screen.devicePixelRatio()
+
+
+def display_size(app: QtWidgets.QApplication) -> tuple[int, int] | None:
+    """Before the window is shown, the screen the game most likely opens on (autosetup.game_screen), in device
+    pixels: the game's output size when Resolution is not set. MainWindow then follows its own screen."""
+    return autosetup.game_screen(screen_facts(s) for s in app.screens())
+
+
 def run_gui(core: Core) -> int:
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     app.setApplicationName("nativ64-launcher")
     app.setDesktopFileName("nativ64-launcher")
     save_window_icon(core.paths.window_icon)
+    core.display_size = display_size(app)
     w = MainWindow(core)
     w.show()
     return app.exec()

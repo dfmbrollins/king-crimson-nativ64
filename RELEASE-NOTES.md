@@ -1,5 +1,90 @@
 # Release notes
 
+## 1.7.5
+
+### Settings: Auto picks your graphics settings
+
+**Press Play and the launcher chooses settings that fit your card.** Settings: Auto is the
+new default on the Play page. It looks at your card's model, its video memory and your
+screen, then sets the graphics preset, the upscaler, texture quality, a 60 fps cap and
+adaptive resolution. The line under Settings says what it picked and for which card.
+
+- **Under Auto, the Play page asks three things instead of a profile.** Resolution is the size
+  the game draws at. Screen, the default, picks the largest size that fits the screen the
+  launcher is on.
+  Target is the frame rate you want to see, and Frame generation lists the amounts your card
+  can run.
+- **Auto upscales with XeSS and generates frames with ANR** wherever the package can run them.
+  Those gave the best picture and pacing in our tests on Radeon and GeForce. Frame generation
+  stays off until you pick an amount.
+- **Cards with less video memory get lighter presets.** 8 GB cards and slower cards such as
+  the RX 6700 XT get the Series S preset. GeForce RTX 30 cards with 12 GB or more, such as the
+  RTX 3060 12 GB, get at least Medium. Slower cards draw at 1920x1080 at most and the window scales that up,
+  so a 4K screen doesn't put a 4K load on an RTX 3060. On our RTX 3060 12 GB, Auto runs
+  Medium with XeSS at about 20 fps in the benchmark scene, twice what Medium gave at 4K.
+- **Adaptive resolution** measures how long the card takes for each frame during play. At the
+  next start, the launcher renders at the size that held 60 fps for most of the last
+  session. The game fixes its render size when it starts, so each change waits for the next
+  start.
+- **Auto learns how much your card's memory holds.** If video memory ran short for 10 seconds
+  or more, the next start is one preset lighter, and the Play page says so. After a long
+  session with 2 GB to spare, it goes one step back up.
+- **Custom runs your own settings.** It starts from what Auto picked. Changing a graphics
+  setting in Settings or in the F10 menu, or loading a profile, switches to Custom. If you
+  already chose settings or loaded a profile in an older version, you start on Custom with
+  everything as you left it.
+
+### Fixes
+
+- **vkx starts on NVIDIA 595 drivers** (#30). 1.7.1 fixed the first `ReBAR placement failed`
+  stop, but on 595 a second buffer, the one vkx shares between its threads, can't live in
+  ReBAR memory. vkx now checks which memory that buffer may use and puts it in system memory
+  when ReBAR isn't allowed, as it already did on systems with a small BAR.
+- **Putting on a diving suit while carrying a bag no longer stops the game after a while**
+  (#23). The fix in 1.6.1 covered the first form of this stop. The second form, a stale
+  piece of character geometry read while it was being swapped out, now builds that geometry
+  empty for one update instead of stopping.
+- **vkx leaves some video memory free for the driver** (#31). It keeps 384 MB free, or a
+  sixteenth of the budget on smaller cards. The NVIDIA driver crashed in a long session on a 12 GB card when
+  the game used its memory up to the last few megabytes. Buffers that don't fit under the
+  new limit go to system memory instead.
+- **The Low and Series S presets start.** They stopped half a second in, before the first
+  frame. The game sized a menu memory pool for the Series X layout while drawing the Series S
+  one. vkx now gives that pool the room it needs.
+- **XeSS no longer crashes on PCs with an Intel GPU**, including the graphics built into many
+  Intel CPUs. The XeSS library looked for Intel's driver through a Windows device list that
+  nativ64 returned empty in a form the library misread. It now gets a clear "not found" and
+  uses its own code.
+- **Prepare says when the graphics driver can't run vkx** (#35). It used to stop with "the
+  Vulkan device did not start". Now it names the driver and what it lacks, for example:
+  "NVIDIA 580.95.05 does not have VK_EXT_descriptor_heap, which vkx needs. NVIDIA drivers
+  from the 595 series have it." On Radeon it names Mesa RADV 26.2 or newer.
+
+### Launcher
+
+- **Run Prepare once after updating.** vkx's shader translator changed, so the shader cache
+  from 1.7.1 is rebuilt. The Play page says so.
+- **The F10 menu works from a controller** (#33). Press Start and View together to open or
+  close it. The d-pad or left stick moves, LB and RB change the page, A is Enter and B is
+  Escape. The game doesn't see these presses while the menu is open.
+- **Hardware** is a new page under **Maintenance**. It shows what vkx sees on your card: its
+  memory and budget, Resizable BAR, the queues vkx uses, the features it needs and the
+  defaults the launcher and vkx apply to that card. With more than one graphics device, a list at the top
+  picks which one to show, and the card Play uses is marked. **Copy report** puts it on the
+  clipboard, and issue reports include it.
+- **The performance overlay names the build, the card and the driver.** The version leads the
+  footer, and at the Full level (F9) the Display section has a GPU row with the card and its
+  driver version. A screenshot of the overlay now says what it ran on.
+- **Benchmarks always show the performance overlay**, for that run only.
+- The Play page row that holds Auto and Custom is now called **Settings**.
+
+### Credits
+
+Thanks to sagaro for the RTX 3090 report on driver 595 (#30), uesto for the diving suit logs
+(#23), Tr3s for the long 12 GB session that showed the driver crash (#31), cantk0d for the
+RTX 3070 reports (#18), bunnypig for asking for the F10 menu on a controller (#33) and
+whale-food for the driver report (#35).
+
 ## 1.7.1
 
 ### larp is gone: vkx is the only engine

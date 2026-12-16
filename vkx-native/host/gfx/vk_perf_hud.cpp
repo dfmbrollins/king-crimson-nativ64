@@ -1,6 +1,7 @@
 // What the performance HUD shows of the device (VkDeviceContext::perf_hud_stats; perf_hud.h).
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "gfx/vk_backend.h"
@@ -87,6 +88,7 @@ void VkDeviceContext::perf_hud_stats(PerfHudStats& out, bool detail) {
             VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
             vkGetPhysicalDeviceProperties2(phys_, &props);
             std::snprintf(d.driver, sizeof d.driver, "%s", driver.driverInfo);
+            perf_hud_version(std::getenv("NATIV64_VERSION"), d.version);
         }
     }
     const PerfHudStats& d = c.detail;
@@ -100,6 +102,7 @@ void VkDeviceContext::perf_hud_stats(PerfHudStats& out, bool detail) {
     out.vram_paged_out = d.vram_paged_out, out.vram_over_budget = d.vram_over_budget;
     std::memcpy(out.adapter, d.adapter, sizeof out.adapter);
     std::memcpy(out.driver, d.driver, sizeof out.driver);
+    std::memcpy(out.version, d.version, sizeof out.version);
     out.draws = draws, out.dispatches = dispatches, out.lists = lists;
     out.presented = 1 + generated;
 }

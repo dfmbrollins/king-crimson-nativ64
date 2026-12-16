@@ -1,6 +1,7 @@
 // Exercise the real XMem budget check. Linux backs these frame IDs only on first touch.
 #include "gfx/memory/game_budgets.h"
 #include "gfx/memory/alias_page_history.h"
+#include "gfx/memory/card_memory.h"
 #include "gfx/memory/gpu_memory.h"
 #include "gfx/rt_pool_plan.h"
 #include "gfx/rt_manager_internal.h"
@@ -100,10 +101,39 @@ void alias_history() {
     check(alias_page_details(page, 5, 0, 8, &h).find("history=rollback last_frame=72") != std::string::npos,
           "failed map is not an ordinary unmap");
 }
+// Issue 31: vkx keeps a share of the driver's budget free for the driver's own allocations.
+void driver_reserve() {
+    using C = CardMemory;
+    // RTX 5070 12 GB from the issue: budget 10,801 MiB keeps 384 MiB (the cap); a small budget keeps a sixteenth.
+    check(C::driver_reserve_of(10801 * MiB, C::kDriverReserveCap) == 384 * MiB, "12 GB card keeps the cap");
+    check(C::driver_reserve_of(4 * GiB, C::kDriverReserveCap) == 256 * MiB, "4 GiB budget keeps a sixteenth");
+    check(C::driver_reserve_of(10801 * MiB, 0) == 0, "no cap keeps nothing");
+    const C::HeapSample h = C::driver_sample(10764 * MiB, 10801 * MiB, C::kDriverReserveCap);
+    check(h.valid && h.budget == 10417 * MiB && h.raw_budget() == 10801 * MiB, "sample budget less the reserve");
+    check(!C::driver_sample(0, 0, C::kDriverReserveCap).valid, "no budget, no sample");
+    // The issue's last steering line: 10,764 MiB in use is already inside the kept share.
+    check(C::driver_reserve_crossed(h, 10764 * MiB, 0, 1), "usage inside the reserve crosses");
+    check(!C::driver_reserve_crossed(h, 9000 * MiB, 0, 512 * MiB), "room under the reserve");
+    check(C::driver_reserve_crossed(h, 9000 * MiB, 1000 * MiB, 512 * MiB), "reservations count");
+    check(!C::driver_reserve_crossed(C::driver_sample(10764 * MiB, 10801 * MiB, 0), 10764 * MiB, 0, 16 * MiB),
+          "no reserve never crosses");
+    // Paging on a WDDM driver still starts past the driver's own budget.
+    check(C::not_resident_of(h, 10500 * MiB, 0, /*usage_is_logical=*/true, true) == 0, "logical paging uses raw budget");
+    // A real CardMemory reads the reserve into every pressure decision.
+    C card;
+    card.set_driver_reserve_cap(C::kDriverReserveCap);
+    card.set_heap_probe_for_test([] { return std::pair{9000 * MiB, 10801 * MiB}; });
+    const C::PressureState ps = card.pressure_state();
+    check(ps.valid && ps.budget == 10417 * MiB && ps.available_bytes == 1417 * MiB, "pressure reads the kept budget");
+    card.set_heap_probe_for_test([] { return std::pair{10200 * MiB, 10801 * MiB}; });
+    check(card.pressure_state().under_pressure, "217 MiB under the kept budget is pressure");
+    card.set_heap_probe_for_test({});
+}
 } // namespace
 
 int main() {
     alias_history();
+    driver_reserve();
     auto supports = [](uint64_t mib, bool host_twin, bool placed = true, bool fd = true) {
         return host::gfx::memory::GpuMemory::check_discrete_requirements(
             "fixture", placed, mib << 20, 12ull << 30, fd, true, host_twin).empty();
@@ -120,6 +150,23 @@ int main() {
         check(blas_vk_build_flags(3, fetch) == (initial | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR),
               "ordinary BLAS still compact");
         check(blas_vk_build_flags(2, fetch, true) == blas_vk_build_flags(2, fetch), "static BLAS unchanged");
+    }
+    // GFX_RT_UPDATABLE_PREF on an updatable BLAS: 0 forces fast build, 1 keeps the game's preference bits (0x4 fast
+    // trace, 0x8 fast build, or neither), 2 forces fast trace. Static BLASes keep the game's bits in every mode.
+    {
+        constexpr VkBuildAccelerationStructureFlagsKHR kTrace = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        constexpr VkBuildAccelerationStructureFlagsKHR kBuild = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+        const auto pref = [&](uint32_t flags, int mode) { return blas_vk_build_flags(flags, false, false, mode) & (kTrace | kBuild); };
+        check(pref(1 | 0x4, 0) == kBuild, "updatable mode 0: fast build over the game's fast trace");
+        check(pref(1, 0) == kBuild, "updatable mode 0: fast build with no game preference");
+        check(pref(1 | 0x4, 1) == kTrace, "updatable mode 1: the game's fast trace kept");
+        check(pref(1 | 0x8, 1) == kBuild, "updatable mode 1: the game's fast build kept");
+        check(pref(1, 1) == 0, "updatable mode 1: no preference added");
+        check(pref(1 | 0x8, 2) == kTrace, "updatable mode 2: fast trace over the game's fast build");
+        for (int mode = 0; mode <= 2; ++mode) {
+            check(pref(0x4, mode) == kTrace, "static BLAS keeps the game's fast trace");
+            check(pref(0, mode) == 0, "static BLAS gets no preference");
+        }
     }
     {
         // Issue 20: a host-visible RT buffer whose device-local allocation fails moves to system RAM.
@@ -150,13 +197,17 @@ int main() {
         // Issue 17: an unbound streaming page is tolerated only on a refit.
         using host::gfx::RageMeshletIbInfo;
         using host::gfx::rage_meshlet_ib_build_empty;
-        RageMeshletIbInfo zero{}, unbound{}, other{};
+        RageMeshletIbInfo zero{}, unbound{}, payload{}, other{};
         zero.zero_header = true;
         unbound.unbound_alias = true;
+        payload.unbound_payload = true;
         check(rage_meshlet_ib_build_empty(zero, false) && rage_meshlet_ib_build_empty(zero, true),
               "zeroed header builds empty on any build");
         check(rage_meshlet_ib_build_empty(unbound, true) && !rage_meshlet_ib_build_empty(unbound, false),
               "unbound page builds empty only on a refit");
+        // Issue 23 on 1.7.0: a stale header whose payload crosses an unbound page, on the same refit.
+        check(rage_meshlet_ib_build_empty(payload, true) && !rage_meshlet_ib_build_empty(payload, false),
+              "payload on an unbound page builds empty only on a refit");
         check(!rage_meshlet_ib_build_empty(other, true), "other probe failures still stop");
     }
     {

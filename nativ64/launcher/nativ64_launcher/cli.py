@@ -194,6 +194,9 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
                   a.list_pads, a.detect_controllers, a.install_desktop_entry,
                   a.zip_logs is not None, a.import_saves is not None, save_action])
     core = core or Core(paths.load(game=a.game_dir))
+    if (a.bench or a.play or a.print_env) and core.display_size is None:
+        from .core import probe_display_size
+        core.display_size = probe_display_size()  # Auto's "Screen" size, as the window finds it
     if not action and not stores:
         try:
             from .gui import run_gui

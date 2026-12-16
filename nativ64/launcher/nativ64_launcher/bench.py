@@ -381,6 +381,13 @@ class Presents:
         return self.origin + max(k[0] for k in self.frames) / 1e6
 
 
+def bench_variables(folder: Path) -> dict[str, str]:
+    """What every benchmark run adds to the settings: its folder (screenshots, rings), vkx's performance history,
+    and the performance overlay at Full, so what is on screen during a benchmark always says the frame rate, the
+    card, the build and the mode."""
+    return {"NATIV64_BENCH_DIR": str(folder), "NATIV64_VKX_PERFORMANCE_HISTORY": "on", "NATIV64_VKX_HUD": "full"}
+
+
 def window_stats(frames: list[tuple], start_us: int, end_us: int, shots_us: list[int] = ()) -> dict:
     """Frame time statistics of the presents in [start_us, end_us). Rendered frames (not
     generated) give the frame times; presented counts generated ones too."""
@@ -950,7 +957,7 @@ class Bench:
             (self.dir / "report.json").write_text(json.dumps({"format": FORMAT, "verdict": self.outcome,
                                                               "system": info}, indent=1) + "\n", encoding="utf-8")
             return 2
-        once = {"NATIV64_BENCH_DIR": str(self.dir), "NATIV64_VKX_PERFORMANCE_HISTORY": "on"}
+        once = bench_variables(self.dir)
         keep: tuple[str, ...] = ()
         self.driver = None
         self.nav_steps = parse_nav(opts.nav) if opts.scene != "title" else []

@@ -929,6 +929,19 @@ choices = [
 ]
 
 [[switch]]
+var = "NATIV64_VKX_ADAPTIVE_RES"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Adaptive resolution"
+description = "Measures how hard the graphics card works and picks a render resolution that keeps the frame rate steady. It never goes above the upscaler's own resolution. Takes effect from the next start."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
 var = "NATIV64_VKX_MOTION_FG"
 group = "engine"
 page = "graphics"

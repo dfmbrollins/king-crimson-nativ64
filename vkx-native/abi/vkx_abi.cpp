@@ -4,7 +4,11 @@
 #include "build_stamp.h"
 #include "xlat/translator.h"
 #include "../host/gfx/code_patches/code_patch_table.h"
+#include "../host/gfx/hardware_report.h"
+#include "../host/gfx/vk_config.h"
+#include "../host/gfx/vk_pipeline_types.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
@@ -74,4 +78,22 @@ extern "C" int32_t vkx_init(const VkxHostCallbacks* host) {
 
 extern "C" void vkx_shutdown(void) {
     g_host.store(nullptr, std::memory_order_release);
+}
+
+// The hardware report (hardware_report.h): the card the run would pick, with the same name and queue settings.
+extern "C" int32_t vkx_hardware_report(const char* device_name, char* out, uint64_t out_len) {
+    host::gfx::VkBackendConfig cfg;
+    if (device_name && device_name[0])
+        cfg.device.name = device_name;
+    host::gfx::apply_standalone_env(cfg); // GFX_VK_QUEUES, GFX_TRANSFER_QUEUE_FAMILY, GFX_VK_DEVICE: as initialize()
+    host::gfx::HardwareFacts facts;
+    std::string why;
+    const bool ok = host::gfx::collect_hardware_facts(cfg, facts, why);
+    const std::string text = ok ? host::gfx::format_hardware_report(facts) : why;
+    if (out && out_len) {
+        const size_t n = std::min<size_t>(text.size(), size_t(out_len - 1));
+        std::memcpy(out, text.data(), n);
+        out[n] = 0;
+    }
+    return ok ? int32_t(std::min<size_t>(text.size(), INT32_MAX)) : -1;
 }

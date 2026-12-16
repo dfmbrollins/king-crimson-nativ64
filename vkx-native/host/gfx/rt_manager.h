@@ -135,15 +135,21 @@ struct RageMeshletIbInfo {
     // named an index buffer whose page had been unbound some 112,000 frames earlier. A refit keeps the topology of
     // its source build, so the BLAS batch builds that geometry empty on refits; a fresh build still stops.
     bool unbound_alias = false;
+    // Set when the header is readable but the payload it declares runs into a streaming-arena page that is not
+    // bound. Public issue 23 on 1.7.0: the same character refit read a stale header (clusters=65537,
+    // triangles=536805376, 3.2 GB of payload) whose range crossed a page the game had unbound. Like an unbound
+    // header, this builds empty on refits and still stops a fresh build.
+    bool unbound_payload = false;
 };
 // True when a readable RAGE meshlet IB header is entirely zero: cleared memory, not a corrupt header.
 constexpr bool rage_meshlet_header_is_zero(uint32_t w0, uint32_t triangles, uint32_t vertex_refs) noexcept {
     return w0 == 0u && triangles == 0u && vertex_refs == 0u;
 }
 // Whether a meshlet geometry whose probe failed may be built with no triangles instead of stopping: an all-zero
-// header on any build, or an unbound streaming page on a refit (D3D12 PERFORM_UPDATE).
+// header on any build, or an unbound streaming page under the header or its payload on a refit (D3D12
+// PERFORM_UPDATE).
 constexpr bool rage_meshlet_ib_build_empty(const RageMeshletIbInfo& failed, bool want_update) noexcept {
-    return failed.zero_header || (failed.unbound_alias && want_update);
+    return failed.zero_header || ((failed.unbound_alias || failed.unbound_payload) && want_update);
 }
 bool probe_rage_meshlet_ib(memory::GpuMemory& gm, uint64_t ib_va, uint32_t requested_prims, RageMeshletIbInfo& out,
                            std::string& why);

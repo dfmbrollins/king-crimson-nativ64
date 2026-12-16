@@ -32,6 +32,8 @@ STEP = re.compile(r"^prepare: step (shaders|pipelines) (.*)$")
 END = re.compile(r"^prepare: end (done|stopped|failed) (.*)$")
 EXIT = re.compile(r"^exit (-?\d+)$")
 # Driver info and fixme lines in the log (errors and warnings are kept in the window's box).
+# vkx's sentence when the graphics driver lacks an extension it needs (vkx host/gfx/driver_advice.h).
+DRIVER_PREFIX = "vkx: the graphics driver cannot run vkx: "
 NOISE = re.compile(r"^[0-9a-f]+:(info|fixme):")
 
 
@@ -77,6 +79,7 @@ class Progress:
     summary: dict[str, str] = field(default_factory=dict)
     exit: int | None = None
     refused: str | None = None
+    driver: str | None = None  # why the driver cannot run vkx, from vkx's own line
     failures: int = 0
 
     def feed(self, line: str) -> None:
@@ -90,6 +93,8 @@ class Progress:
             self.total = int(w.get("todo", w.get("total", "0")) or 0)
         elif m := END.match(line):
             self.end, self.summary = m[1], words(m[2])
+        elif line.startswith(DRIVER_PREFIX):
+            self.driver = line.removeprefix(DRIVER_PREFIX)
         elif line.startswith("prepare: refused "):
             self.refused = line.removeprefix("prepare: refused ")
         elif line.startswith("prepare: failed "):
@@ -102,6 +107,8 @@ class Progress:
 
     def status(self) -> str:
         """One line for the window and the terminal."""
+        if self.refused and self.driver:
+            return f"Not started: the graphics driver can't run vkx. {self.driver}"
         if self.refused:
             return f"Not started: {self.refused}"
         if self.end:
@@ -144,6 +151,29 @@ def read_stamp(path: Path) -> dict[str, str]:
         k, _, v = line.partition("=")
         out[k.strip()] = v.strip()
     return out
+
+
+STORE_MAGIC = b"VKX6PBN1"
+
+
+def store_cards(folder: Path) -> set[tuple[int, int]]:
+    """The cards (PCI vendor, device) that have a pipeline store in `folder` holding at least one record: the
+    active one and those vkx set aside for another card (pipelines.bin.idx.<suffix>, swapped back in when that
+    card starts). The header is vkx's StoreHeader: magic, format, vendor, device."""
+    found = set()
+    try:
+        names = [p for p in folder.iterdir() if p.name == "pipelines.bin.idx" or p.name.startswith("pipelines.bin.idx.")]
+    except OSError:
+        return found
+    for path in names:
+        try:
+            with path.open("rb") as f:
+                head = f.read(64)
+            if len(head) == 64 and head[:8] == STORE_MAGIC and path.stat().st_size >= 64 + 48:
+                found.add((int.from_bytes(head[12:16], "little"), int.from_bytes(head[16:20], "little")))
+        except OSError:
+            continue
+    return found
 
 
 def vkx_store_present(folder: Path, stamp: dict[str, str]) -> bool:
@@ -296,6 +326,8 @@ class Preparer:
         self.name = process_name
         # The run's NATIV64_GPU, for the stamp's card (Core sets it; None: not checked).
         self.card: Callable[[], str | None] = lambda: None
+        # The selected card's PCI (vendor, device) (Core sets it; None: unknown).
+        self.card_ids: Callable[[], tuple[int, int] | None] = lambda: None
         # vkx's pipeline store (Core sets it): the stamp is beside it.
         self.vkx_cache: Callable[[], Path | None] = lambda: None
         self._children: list[subprocess.Popen] = []
@@ -351,6 +383,12 @@ class Preparer:
         # The runner is asked only when the stamp names a translator.
         translator = runner_translator(binary) if stamp.get("translator") else None
         state = shader_state(binary, stamp, card, translator)
+        if state == "other-card":
+            # The stamp is the last Prepare's, for one card; the selected card may have its own store beside it.
+            ids = self.card_ids()
+            if ids and ids in store_cards(path.parent):
+                return shader_state(binary, stamp, None, translator)
+            return state
         if state == "ready" and not vkx_store_present(path.parent, stamp):
             return "never"
         return state

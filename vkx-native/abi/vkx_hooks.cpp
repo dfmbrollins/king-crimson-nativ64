@@ -13,7 +13,9 @@
 #include "dlss_seam.h"
 #include "entity_batch_commit.h"
 #include "game_events.h"
+#include "gfx/adaptive_res.h"
 #include "gfx/memory/game_budgets.h"
+#include "gfx/memory/memory_fit.h"
 #include "gfx/memory/gpu_memory.h"
 #include "gfx/textures/texture_registry.h"
 #include "gfx/d3d12_xs.h"
@@ -46,6 +48,7 @@
 #include <span>
 #include <charconv>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
 #include <map>
@@ -326,6 +329,7 @@ enum class When {
     rt_pool_expand,     // main.cpp:1483 (no DLSS seam) or 1425 (apply_dlss_exe_patches): the RT pool's readers/alloc
     dlss_seam,          // main.cpp:1423, dlss_sr != off (selector, sizing slot 10, FSR slot 15)
     native_display,     // main.cpp:1324, native_display_mode (mode table, buffer budget, TAA2 scale)
+    ui_pool,            // the buffer budget alone: native display mode, or a preset on the Series S baseline
     ultrawide,          // main.cpp:1351, ultrawide != off at an ultrawide native display size
     preset_select,      // main.cpp:1398, a preset other than medium
     preset_fields,      // main.cpp:1398, per-field overrides (native display resolution)
@@ -363,6 +367,8 @@ When when_of(const HostPatchRow& row) {
             return When::rt_pool_expand;
         if (listed(kDlssSeamRules, n))
             return When::dlss_seam;
+        if (n == "graphics.native-display-buffer-budget")
+            return When::ui_pool;
         if (listed(kNativeDisplayRules, n))
             return When::native_display;
         if (n == "graphics.preset-select")
@@ -426,6 +432,8 @@ std::string apply_preset_fields(PresetOverrideConfig& c, std::string_view spec) 
         {"water_quality", &PresetOverrideConfig::water_quality, kLevels},
         {"particle_quality", &PresetOverrideConfig::particle_quality, kLevels},
         {"population_density", &PresetOverrideConfig::population_density, kLevels},
+        {"ped_density", &PresetOverrideConfig::ped_density, kLevels},
+        {"vehicle_density", &PresetOverrideConfig::vehicle_density, kLevels},
         {"ai_quality", &PresetOverrideConfig::ai_quality, kLevels},
         {"physics_quality", &PresetOverrideConfig::physics_quality, kLevels},
         {"motion_blur", &PresetOverrideConfig::motion_blur, kOnOff},
@@ -472,7 +480,16 @@ PresetOverrideConfig preset_config(const VkxHookSwitches& sw) {
     c.fps_limit = sw.fps_limit;
     if (sw.preset_fields)
         (void)apply_preset_fields(c, sw.preset_fields); // checked at bind (-2)
+    // DIAGNOSTIC (perf-frametime): GFX_PRESET_FIELDS adds per-field overrides ("key=value,...", after the runner's) for
+    // A/B measurements of one family at a time; an unparsable list is ignored from its first bad item.
+    if (const char* extra = std::getenv("GFX_PRESET_FIELDS"); extra && extra[0])
+        (void)apply_preset_fields(c, extra);
     return c;
+}
+
+// Low and Series S select the Series S baseline (preset_overrides_base_key 0xDEADBEEF).
+bool series_s_baseline(const VkxHookSwitches& sw) {
+    return preset_overrides_base_key(preset_config(sw).preset) == 0xDEADBEEFu;
 }
 
 // Their predicates (host_patches.cpp always/checking_only/...) and their main's feature decisions: nullptr when
@@ -510,6 +527,10 @@ const char* unwanted_by(When when, const VkxHookSwitches& sw) {
         return sw.dlss_sr ? nullptr : "dlss_sr";
     case When::native_display:
         return display ? nullptr : "display_width/display_height (native display mode)";
+    case When::ui_pool:
+        return display || series_s_baseline(sw) ? nullptr
+                                                : "display_width/display_height (native display mode) or a Series S "
+                                                  "baseline preset";
     case When::ultrawide:
         return sw.ultrawide && display && (is_ultrawide_resolution(sw.display_width, sw.display_height) ||
                                             is_native_tall(sw.display_width, sw.display_height))
@@ -916,10 +937,15 @@ host::app::InterfacePlaneSize plane_size(const VkxHookSwitches& sw) {
 }
 
 void size_ui_pool(const std::vector<Section>& image, Bound& b, const VkxHookSwitches& sw) {
-    const bool plane = sw.interface_plane && host::app::interface_plane_wanted(
+    const bool display = sw.display_width && sw.display_height;
+    const bool plane = display && sw.interface_plane && host::app::interface_plane_wanted(
         sw.display_width, sw.display_height, sw.frame_generation != 0);
-    if (!plane && !(host::app::is_native_tall(sw.display_width, sw.display_height) &&
-                    host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, false) > (64u << 20)))
+    // The Series S baseline (Low, Series S) lays out the Series S display targets, which need the Series S pool
+    // (0x5200000); on this machine the title picks the Series X size (0x4000000) and its UI allocator stops at
+    // start (int3 at image+0x56a2afd, 0x870000 asked with 0x40000 left). Both sizes take at least the Series S one.
+    if (!plane && !series_s_baseline(sw) &&
+        !(host::app::is_native_tall(sw.display_width, sw.display_height) &&
+          host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, false) > (64u << 20)))
         return;
     uint32_t rva = 0;
     const uint8_t* m = nullptr;
@@ -1251,6 +1277,8 @@ extern "C" int32_t vkx_hooks_finish(uint64_t image_base, char* why, uint64_t why
     const VkxHookSwitches& sw = g_switches;
     host::app::dlss_seam_set_camera_reader(&host::app::player_hooks_read_current_guest_viewport_camera);
     host::app::dlss_seam_set_session_loading_detector(&host::app::player_hooks_is_session_loading_postfx_context);
+    host::gfx::adaptive_res_set_loading_probe(&host::app::player_hooks_session_loading_screen);
+    host::gfx::memory::memory_fit_set_loading_probe(&host::app::player_hooks_session_loading_screen);
     if (sw.dlss_sr || sw.dlss_rr_capture || sw.dlss_hudless_capture)
         host::app::player_hooks_set_game_base(image_base);
     if (placed("graphics.dlss-rr-capture")) {

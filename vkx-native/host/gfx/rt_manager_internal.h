@@ -75,19 +75,21 @@ inline RtDiagCounters& rt_diag() noexcept {
 // Build flags of a native BLAS: the D3D12 flags, ALLOW_DATA_ACCESS while position fetch is on, and ALLOW_UPDATE BLASes
 // (skinned meshes refit every frame) built PREFER_FAST_BUILD instead of PREFER_FAST_TRACE, for both the initial build
 // and every refit so blas_sig_matches() stays exact.
+// `pref_mode` is rt_updatable_pref_mode(): 0 forces PREFER_FAST_BUILD, 1 keeps the game's own preference bits, 2 forces
+// PREFER_FAST_TRACE.
 inline VkBuildAccelerationStructureFlagsKHR blas_vk_build_flags(uint32_t inputs_flags, bool position_fetch,
-                                                               bool no_update_compaction = false) noexcept {
+                                                               bool no_update_compaction = false,
+                                                               int pref_mode = rt_updatable_pref_mode()) noexcept {
     VkBuildAccelerationStructureFlagsKHR out = d3d12_to_vk_build_flags(inputs_flags);
     if (position_fetch)
         out |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_KHR;
     if ((out & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0) {
         if (no_update_compaction)
             out &= ~VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
-        const int mode = rt_updatable_pref_mode(); // perf-frametime diagnostic: 2 = PREFER_FAST_TRACE; else upstream's
-        if (mode == 2) {
+        if (pref_mode == 2) {
             out &= ~VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
             out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-        } else {
+        } else if (pref_mode == 0) {
             out &= ~VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
             out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
         }

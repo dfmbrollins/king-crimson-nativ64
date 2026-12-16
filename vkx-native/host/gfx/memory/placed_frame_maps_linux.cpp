@@ -160,9 +160,11 @@ PlacedBuffer* GpuMemory::Impl::allocate_placed_locked(uint64_t va, uint64_t size
         if (out_fail)
             *out_fail = {reason, r};
     };
-    const uint32_t target_type = use_sysmem ? placed_wb_sysmem_type : rebar_type;
+    // The twin-mapped buffer is exportable, so its type comes from the exportable mask (issue 30).
+    const uint32_t target_type = want_twin_map ? (use_sysmem ? twin_types.sysmem : twin_types.rebar)
+                                               : (use_sysmem ? placed_wb_sysmem_type : rebar_type);
     if (unified_memory || !has_placed || target_type == UINT32_MAX || !size || (va & (kSub - 1)) ||
-        (size & (kSub - 1)) || (want_twin_map && ((use_sysmem && !small_bar_host) || !get_memory_fd))) {
+        (size & (kSub - 1)) || (want_twin_map && !get_memory_fd)) {
         set_fail("placed_unavailable_or_misaligned", VK_ERROR_FEATURE_NOT_PRESENT);
         return nullptr;
     }

@@ -450,7 +450,14 @@ void GpuTimeline::set_ledger_sink_for_test(GpuLedger::Sink sink) {
     test_sink_ = std::move(sink);
 }
 
+void GpuTimeline::set_row_observer(GpuLedger::Sink observer) {
+    std::lock_guard lk(retire_mu_);
+    observer_ = std::move(observer);
+}
+
 void GpuTimeline::ledger_row(const GpuLedger::Row& row) {
+    if (observer_)
+        observer_(row);
     if (test_sink_) {
         test_sink_(row);
         return;

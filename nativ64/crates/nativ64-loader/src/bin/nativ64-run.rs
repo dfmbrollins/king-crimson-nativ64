@@ -150,11 +150,33 @@ fn main() -> ExitCode {
         eprintln!("nativ64-run: this runner has no vkx translator fingerprint");
         return ExitCode::FAILURE;
     }
+    // The hardware report for the card a run would use (NATIV64_GPU, else the first discrete GPU):
+    // the launcher's Hardware page. A temporary Vulkan device, no window, no title.
+    if args == ["--check", "--hardware"] {
+        let gpu = std::env::var("NATIV64_GPU").ok().filter(|v| !v.trim().is_empty());
+        return match nativ64_vkx::hardware_report(gpu.as_deref()) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("nativ64-run: {why}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // The save file's tag from the title's own signer: no title start (nativ64_loader::save_tag).
     if args.len() >= 2 && args[0] == "--check" && (args[1] == "--save-tag" || args[1] == "--save-tag-self-test") {
         // Nothing of vkx is started for it; the loader would refuse to map without its memory.
         std::env::remove_var("NATIV64_D3D12");
         return ExitCode::from(nativ64_loader::save_tag::cli(&args[1], &args[2..]));
+    }
+    // The card policy's rules for a GPU name (card_policy.txt): no device, no title.
+    if args.len() == 3 && args[0] == "--check" && args[1] == "--card-policy" {
+        for line in nativ64_vkx::card_policy::report(&args[2]) {
+            println!("{line}");
+        }
+        return ExitCode::SUCCESS;
     }
     if args == ["--check", "--build-features"] {
         #[cfg(feature = "owner-durables")]
@@ -223,6 +245,10 @@ fn main() -> ExitCode {
         for n in notes {
             eprintln!("nativ64: {n}");
         }
+    }
+    // The card policy rules this run applies (fixed values, Auto defaults), one line each.
+    for line in &vkx_settings().card_policy {
+        eprintln!("nativ64: {line}");
     }
     // First, before anything maps memory: vkx's memory manager claims its windows.
     if let Err(code) = vkx_preinit() {
@@ -647,6 +673,10 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
             return ExitCode::from(2);
         }
         eprintln!("vkx: single-player cheats on the F10 settings menu's Cheats page");
+    }
+    // The gamepad's Start and View together open the same menu.
+    if nativ64_vkx::window::set_pad_menu() {
+        eprintln!("nativ64-vkx: the F10 settings menu opens with the pad's Start and View together");
     }
     nativ64::windowing::set_backend(nativ64_vkx::window::backend());
     match img.run_main() {

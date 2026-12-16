@@ -265,6 +265,12 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
     host::app::TranslatorConfig tc;
     if (!vkx::apply_start_diagnostics(*config, cfg.vk, tc))
         return -1;
+    // DIAGNOSTIC (perf-frametime): GFX_VK_QUEUES=1..3 sets the Vulkan queue count for A/B measurements (the runner
+    // starts vkx without its standalone variables, where GFX_VK_QUEUES is read).
+    if (const char* q = std::getenv("GFX_VK_QUEUES"); q && q[0] >= '1' && q[0] <= '3' && !q[1]) {
+        cfg.vk.device.vk_queue_count = uint32_t(q[0] - '0');
+        cfg.vk.device.vk_queue_count_explicit = true;
+    }
     if (config->struct_size >= offsetof(VkxStartConfig, profile_lazy) + sizeof(config->profile_lazy) &&
         config->nvperf && config->nvperf[0] && !config->prebuild) {
 #if HOST_GFX_HAVE_NVPERF

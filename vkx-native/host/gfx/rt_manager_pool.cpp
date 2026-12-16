@@ -61,17 +61,21 @@ bool RtManager::alloc_buf(VkDeviceSize bytes, VkBufferUsageFlags usage, bool hos
         mai.pNext = &afi;
     mai.allocationSize = req.size;
     mai.memoryTypeIndex = mt;
-    VkResult alloc_r = card_->allocate(memory::MemClass::Internal, mai, &out.memory);
-    if (alloc_r != VK_SUCCESS && host_visible) {
+    // A host-visible buffer that would take video memory into the share kept free for the driver goes straight to
+    // system RAM (issue 31), as it would after the driver refused it.
+    const uint32_t sys = host_visible ? rt_detail::rt_sysmem_fallback_type(mem, req.memoryTypeBits, mt) : UINT32_MAX;
+    const bool keep_reserve = sys != UINT32_MAX && card_->crosses_driver_reserve(mt, req.size);
+    VkResult alloc_r =
+        keep_reserve ? VK_ERROR_OUT_OF_DEVICE_MEMORY : card_->allocate(memory::MemClass::Internal, mai, &out.memory);
+    if (alloc_r != VK_SUCCESS && sys != UINT32_MAX) {
         // Out of video memory: a host-visible buffer still works from system RAM, as ArenaHeap spills do.
-        if (const uint32_t sys = rt_detail::rt_sysmem_fallback_type(mem, req.memoryTypeBits, mt); sys != UINT32_MAX) {
-            out.memory = VK_NULL_HANDLE;
-            mai.memoryTypeIndex = sys;
-            const VkResult first_r = alloc_r;
-            alloc_r = card_->allocate(memory::MemClass::SysMem, mai, &out.memory);
-            DIAG(gfx_vram_fallback, "va=0x0 bytes=%llu reason=rt_buf_sysmem label=%s type=%u vk_result=%d ok=%d",
-                 static_cast<unsigned long long>(req.size), label, sys, int(first_r), int(alloc_r == VK_SUCCESS));
-        }
+        out.memory = VK_NULL_HANDLE;
+        mai.memoryTypeIndex = sys;
+        const VkResult first_r = keep_reserve ? VK_SUCCESS : alloc_r;
+        alloc_r = card_->allocate(memory::MemClass::SysMem, mai, &out.memory);
+        DIAG(gfx_vram_fallback, "va=0x0 bytes=%llu reason=%s label=%s type=%u vk_result=%d ok=%d",
+             static_cast<unsigned long long>(req.size), keep_reserve ? "rt_buf_driver_reserve" : "rt_buf_sysmem",
+             label, sys, int(first_r), int(alloc_r == VK_SUCCESS));
     }
     if (alloc_r != VK_SUCCESS || vkBindBufferMemory(device_, out.buffer, out.memory, 0) != VK_SUCCESS) {
         if (out.memory)

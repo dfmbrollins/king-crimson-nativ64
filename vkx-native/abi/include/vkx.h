@@ -11,7 +11,7 @@ extern "C" {
 
 /* The ABI version this library implements; nativ64 refuses a library whose major differs. */
 #define VKX_ABI_MAJOR 0
-#define VKX_ABI_MINOR 47
+#define VKX_ABI_MINOR 49
 
 /* (major << 16) | minor. */
 uint32_t vkx_abi_version(void);
@@ -666,6 +666,21 @@ const char* vkx_translator_fingerprint(void);
 typedef void (*VkxMenuPageOpen)(int32_t open);
 typedef int32_t (*VkxMenuPageKey)(uint32_t usage, int32_t down);
 int32_t vkx_menu_host_page(const char* title, VkxMenuPageOpen open, VkxMenuPageKey key);
+
+/* 0.48: the F10 settings menu from a gamepad. vkx_menu_pad_key queues a key (HID usage, as the window's: F10 opens or
+ * closes the menu, the arrows, Enter, Escape, Page Up/Down) for the window thread, which gives it to the menu as if
+ * typed; it never reaches the game, whether the menu takes it or not. Any thread; 0 queued, -1 before the window's
+ * events are up. vkx_menu_is_open: 1 while the menu is open (by the keyboard or a gamepad), else 0. Any thread. */
+int32_t vkx_menu_pad_key(uint32_t usage, int32_t down, int32_t repeat);
+int32_t vkx_menu_is_open(void);
+
+/* 0.49: the hardware report: what the card offers and what vkx would choose on it (memory types and heaps, the frame
+ * arena's layout, queue families and the queues vkx uses, the features it checks, its own card decisions), as
+ * `key=value` lines. device_name: a part of the card's name (NATIV64_GPU), NULL or empty for the first discrete GPU;
+ * the GFX_* queue settings in the environment apply as at vkx_start. Makes a temporary Vulkan instance and device,
+ * no window. Writes at most out_len - 1 bytes and a NUL; returns the full length, or -1 when there is no Vulkan or no
+ * such card (out then holds why). Static; works before vkx_init. */
+int32_t vkx_hardware_report(const char* device_name, char* out, uint64_t out_len);
 
 #ifdef __cplusplus
 }

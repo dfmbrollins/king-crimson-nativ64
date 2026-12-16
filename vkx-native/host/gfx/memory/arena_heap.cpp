@@ -132,6 +132,7 @@ void ArenaHeap::initialize(const Config& cfg) {
 
     stat_blocks_.store(0, std::memory_order_relaxed);
     stat_block_bytes_.store(0, std::memory_order_relaxed);
+    stat_sysmem_block_bytes_.store(0, std::memory_order_relaxed);
     stat_live_chunks_.store(0, std::memory_order_relaxed);
     stat_live_bytes_.store(0, std::memory_order_relaxed);
     stat_peak_live_bytes_.store(0, std::memory_order_relaxed);
@@ -197,6 +198,7 @@ void ArenaHeap::shutdown() {
         block_by_id_.clear();
         stat_blocks_.store(0, std::memory_order_relaxed);
         stat_block_bytes_.store(0, std::memory_order_relaxed);
+        stat_sysmem_block_bytes_.store(0, std::memory_order_relaxed);
         stat_live_chunks_.store(0, std::memory_order_relaxed);
         stat_live_bytes_.store(0, std::memory_order_relaxed);
         stat_pending_free_chunks_.store(0, std::memory_order_relaxed);
@@ -517,21 +519,35 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::create_block_unlocked(uint8_t sc, u
     VkDeviceMemory mem = VK_NULL_HANDLE;
     bool block_coherent = sysmem_only ? cfg_.fallback_host_coherent : cfg_.host_coherent;
     bool block_sysmem = sysmem_only;
+    // A video-memory block that would take usage into the share kept free for the driver is not asked for (issue
+    // 31): VramThenSysmem spills below, the pooled policies return kKeptDriverReserve so the caller spills.
+    // OptionalVram already keeps its headroom under the same budget.
+    const bool can_spill = cfg_.fallback_mem_type != UINT32_MAX && (req.memoryTypeBits & (1u << cfg_.fallback_mem_type));
+    const bool keep_reserve = !sysmem_only && policy != AllocPolicy::OptionalVram && can_spill &&
+                              cfg_.card->crosses_driver_reserve(initial_mem_type, ai.allocationSize);
+    if (keep_reserve && policy != AllocPolicy::VramThenSysmem) {
+        if (out_primary_result)
+            *out_primary_result = kKeptDriverReserve;
+        vkDestroyBuffer(cfg_.device, buf, nullptr);
+        return nullptr;
+    }
     // A pressure snapshot alone doesn't account for image refills racing us or driver padding in req.size.
-    VkResult alloc_r = !sysmem_only && policy == AllocPolicy::OptionalVram
+    VkResult alloc_r = keep_reserve ? kKeptDriverReserve
+                       : !sysmem_only && policy == AllocPolicy::OptionalVram
                            ? cfg_.card->allocate_optional(MemClass::Pages, ai, &mem)
                            : cfg_.card->allocate(sysmem_only ? MemClass::SysMem : MemClass::Pages, ai, &mem);
     if (sysmem_only) {
         if (alloc_r == VK_SUCCESS) {
             if (!cfg_.host_only)
-                DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=arena_heap_rebar_oom vk_result=%d", capacity,
-                     int(sysmem_reason_result));
+                DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=%s vk_result=%d", capacity,
+                     sysmem_reason_result == kKeptDriverReserve ? "arena_heap_driver_reserve" : "arena_heap_rebar_oom",
+                     sysmem_reason_result == kKeptDriverReserve ? 0 : int(sysmem_reason_result));
         } else {
             vkDestroyBuffer(cfg_.device, buf, nullptr);
             return nullptr;
         }
     } else if (alloc_r != VK_SUCCESS) {
-        if (policy == AllocPolicy::PooledVram || policy == AllocPolicy::VramThenSysmem) {
+        if (!keep_reserve && (policy == AllocPolicy::PooledVram || policy == AllocPolicy::VramThenSysmem)) {
             // Reclaim any warm empty slabs synchronously before retrying device-local ReBAR on OOM.
             std::vector<std::shared_ptr<Block>> oom_dropped;
             {
@@ -554,8 +570,9 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::create_block_unlocked(uint8_t sc, u
             if (alloc_r == VK_SUCCESS) {
                 block_coherent = cfg_.fallback_host_coherent;
                 block_sysmem = true;
-                DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=arena_heap_rebar_oom vk_result=%d", capacity,
-                     int(primary_r));
+                DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=%s vk_result=%d", capacity,
+                     keep_reserve ? "arena_heap_driver_reserve" : "arena_heap_rebar_oom",
+                     keep_reserve ? 0 : int(primary_r));
             }
         }
         if (alloc_r != VK_SUCCESS) {
@@ -618,6 +635,8 @@ void ArenaHeap::install_block_locked(const std::shared_ptr<Block>& blk) {
 
     stat_blocks_.fetch_add(1, std::memory_order_relaxed);
     stat_block_bytes_.fetch_add(blk->capacity, std::memory_order_relaxed);
+    if (blk->is_sysmem)
+        stat_sysmem_block_bytes_.fetch_add(blk->capacity, std::memory_order_relaxed);
     stat_vk_allocs_.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -907,6 +926,8 @@ void ArenaHeap::drain_retired_locked(bool release_all_empty, std::vector<std::sh
             block_by_id_.erase(b->id);
             stat_blocks_.fetch_sub(1, std::memory_order_relaxed);
             stat_block_bytes_.fetch_sub(b->capacity, std::memory_order_relaxed);
+            if (b->is_sysmem)
+                stat_sysmem_block_bytes_.fetch_sub(b->capacity, std::memory_order_relaxed);
             stat_vk_frees_.fetch_add(1, std::memory_order_relaxed);
             if (out_dropped)
                 out_dropped->push_back(std::move(*it));
@@ -933,6 +954,8 @@ void ArenaHeap::drain_retired_locked(bool release_all_empty, std::vector<std::sh
                 block_by_id_.erase(b->id);
                 stat_blocks_.fetch_sub(1, std::memory_order_relaxed);
                 stat_block_bytes_.fetch_sub(b->capacity, std::memory_order_relaxed);
+                if (b->is_sysmem)
+                    stat_sysmem_block_bytes_.fetch_sub(b->capacity, std::memory_order_relaxed);
                 stat_vk_frees_.fetch_add(1, std::memory_order_relaxed);
                 if (out_dropped)
                     out_dropped->push_back(std::move(*it));
@@ -2282,6 +2305,7 @@ ArenaHeap::Stats ArenaHeap::stats() const noexcept {
     s.commit_gpu_staged_writes = stat_commit_gpu_staged_writes_.load(std::memory_order_relaxed);
     s.commit_gpu_staged_bytes = stat_commit_gpu_staged_bytes_.load(std::memory_order_relaxed);
     s.device_free_bytes = stat_device_free_bytes_.load(std::memory_order_relaxed);
+    s.sysmem_block_bytes = stat_sysmem_block_bytes_.load(std::memory_order_relaxed);
     s.bvh_store_skipped_chunks = stat_bvh_skipped_chunks_.load(std::memory_order_relaxed);
     s.bvh_store_skipped_bytes = stat_bvh_skipped_bytes_.load(std::memory_order_relaxed);
     s.vk_allocs = stat_vk_allocs_.load(std::memory_order_relaxed);

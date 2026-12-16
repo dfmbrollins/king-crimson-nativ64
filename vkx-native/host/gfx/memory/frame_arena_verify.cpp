@@ -4,6 +4,7 @@
 
 #include "gfx/memory/gpu_memory_internal.h"
 #include "gfx/memory/range_c_shadow.h"
+#include "gfx/memory/ring_hazard_kind.h"
 #include "os/thread.h"
 
 #include <algorithm>
@@ -25,13 +26,25 @@ bool GpuMemory::Impl::check_frame_arena_ring_wrap_in_writer(uint32_t ring_idx, u
         frame_suffix_ring_wrap_checks.fetch_add(1, std::memory_order_relaxed);
         frame_suffix_ring_wrap_hazards.fetch_add(1, std::memory_order_relaxed);
         const auto rinfo = snapshot_reader_info();
-        DIAG(mem_frame_arena_ring_hazard,
-             "ring=%s ring_id=%u slot=%u queue=pending pending=%u va=0x%llx bytes=%llu caller=0x%llx "
-             "last_reader_gva=0x%llx last_reader_bytes=%llu last_reader_pso=%s last_reader_slot_off=0x%x",
-             rname, ring_idx, slot_idx, pending, static_cast<unsigned long long>(va),
-             static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(caller_pc),
-             static_cast<unsigned long long>(rinfo.gva), static_cast<unsigned long long>(rinfo.bytes),
-             rinfo.pso[0] ? rinfo.pso : "?", static_cast<unsigned>(rinfo.slot_off));
+        const uint64_t rot_gen = frame_ring_rot_gen[ring_idx].load(std::memory_order_acquire);
+        const uint64_t reader_gen = frame_suffix_ring_reader_gen[ring_idx][slot_idx].load(std::memory_order_relaxed);
+        const uint32_t reader_cur = frame_suffix_ring_reader_cur[ring_idx][slot_idx].load(std::memory_order_relaxed);
+#define VKX_RING_PENDING_ARGS                                                                                          \
+    "ring=%s ring_id=%u slot=%u queue=pending pending=%u rot_gen=%llu reader_gen=%llu reader_cur_slot=%u va=0x%llx "   \
+    "bytes=%llu caller=0x%llx last_reader_gva=0x%llx last_reader_bytes=%llu last_reader_pso=%s "                       \
+    "last_reader_slot_off=0x%x",                                                                                       \
+        rname, ring_idx, slot_idx, pending, static_cast<unsigned long long>(rot_gen),                                  \
+        static_cast<unsigned long long>(reader_gen), reader_cur, static_cast<unsigned long long>(va),                  \
+        static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(caller_pc),                            \
+        static_cast<unsigned long long>(rinfo.gva), static_cast<unsigned long long>(rinfo.bytes),                      \
+        rinfo.pso[0] ? rinfo.pso : "?", static_cast<unsigned>(rinfo.slot_off)
+        if (ring_hazard_kind(slot_idx, reader_cur, reader_gen, rot_gen) == RingHazardKind::cross_slot) {
+            frame_suffix_ring_cross_reads.fetch_add(1, std::memory_order_relaxed);
+            DIAG(mem_frame_arena_ring_cross_read, VKX_RING_PENDING_ARGS);
+        } else {
+            DIAG(mem_frame_arena_ring_hazard, VKX_RING_PENDING_ARGS);
+        }
+#undef VKX_RING_PENDING_ARGS
         return true;
     }
     // 2. Check every queue whose published reader serial advanced past the last verified serial for (ring, slot),
@@ -63,15 +76,28 @@ bool GpuMemory::Impl::check_frame_arena_ring_wrap_in_writer(uint32_t ring_idx, u
                 hazard = true;
                 frame_suffix_ring_wrap_hazards.fetch_add(1, std::memory_order_relaxed);
                 const auto rinfo = snapshot_reader_info();
-                DIAG(mem_frame_arena_ring_hazard,
-                     "ring=%s ring_id=%u slot=%u queue=%u reader_serial=%llu completed=%llu va=0x%llx bytes=%llu "
-                     "caller=0x%llx last_reader_gva=0x%llx last_reader_bytes=%llu last_reader_pso=%s "
-                     "last_reader_slot_off=0x%x",
-                     rname, ring_idx, slot_idx, q, static_cast<unsigned long long>(need),
-                     static_cast<unsigned long long>(completed), static_cast<unsigned long long>(va),
-                     static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(caller_pc),
-                     static_cast<unsigned long long>(rinfo.gva), static_cast<unsigned long long>(rinfo.bytes),
-                     rinfo.pso[0] ? rinfo.pso : "?", static_cast<unsigned>(rinfo.slot_off));
+                const uint64_t rot_gen = frame_ring_rot_gen[ring_idx].load(std::memory_order_acquire);
+                const uint64_t reader_gen =
+                    frame_suffix_ring_reader_gen[ring_idx][slot_idx].load(std::memory_order_relaxed);
+                const uint32_t reader_cur =
+                    frame_suffix_ring_reader_cur[ring_idx][slot_idx].load(std::memory_order_relaxed);
+#define VKX_RING_QUEUE_ARGS                                                                                            \
+    "ring=%s ring_id=%u slot=%u queue=%u reader_serial=%llu completed=%llu rot_gen=%llu reader_gen=%llu "              \
+    "reader_cur_slot=%u va=0x%llx bytes=%llu caller=0x%llx last_reader_gva=0x%llx last_reader_bytes=%llu "             \
+    "last_reader_pso=%s last_reader_slot_off=0x%x",                                                                    \
+        rname, ring_idx, slot_idx, q, static_cast<unsigned long long>(need), static_cast<unsigned long long>(completed), \
+        static_cast<unsigned long long>(rot_gen), static_cast<unsigned long long>(reader_gen), reader_cur,             \
+        static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes),                                   \
+        static_cast<unsigned long long>(caller_pc), static_cast<unsigned long long>(rinfo.gva),                        \
+        static_cast<unsigned long long>(rinfo.bytes), rinfo.pso[0] ? rinfo.pso : "?",                                  \
+        static_cast<unsigned>(rinfo.slot_off)
+                if (ring_hazard_kind(slot_idx, reader_cur, reader_gen, rot_gen) == RingHazardKind::cross_slot) {
+                    frame_suffix_ring_cross_reads.fetch_add(1, std::memory_order_relaxed);
+                    DIAG(mem_frame_arena_ring_cross_read, VKX_RING_QUEUE_ARGS);
+                } else {
+                    DIAG(mem_frame_arena_ring_hazard, VKX_RING_QUEUE_ARGS);
+                }
+#undef VKX_RING_QUEUE_ARGS
             } else {
                 while (prev_checked < need &&
                        !checked_cell.compare_exchange_weak(prev_checked, need, std::memory_order_release,
@@ -616,6 +642,8 @@ void GpuMemory::check_frame_arena_ring_rotate(FrameArenaCheckRingId id, uint32_t
     if ((active & (1u << r)) != 0u) {
         const Tier3SuffixRing ring = m.frame_check_rings[r];
         if (ring.stride && ring.count && incoming_slot < ring.count) {
+            m.frame_ring_cur_slot[r].store(incoming_slot, std::memory_order_release);
+            m.frame_ring_rot_gen[r].fetch_add(1, std::memory_order_acq_rel);
             const uint64_t slot_va = ring.base + uint64_t(incoming_slot) * ring.stride;
             if (__builtin_expect(watch_on, 0)) {
                 char op_buf[48]{};
@@ -838,6 +866,10 @@ uint64_t GpuMemory::note_frame_arena_ring_reader_queued(uint32_t slot_mask) noex
             ++found->pending;
             stamped_pool4_gen = g;
         } else {
+            m.frame_suffix_ring_reader_gen[r][s].store(m.frame_ring_rot_gen[r].load(std::memory_order_acquire),
+                                                       std::memory_order_relaxed);
+            m.frame_suffix_ring_reader_cur[r][s].store(m.frame_ring_cur_slot[r].load(std::memory_order_acquire),
+                                                       std::memory_order_relaxed);
             m.frame_suffix_ring_pending[r][s].fetch_add(1, std::memory_order_acq_rel);
         }
     }

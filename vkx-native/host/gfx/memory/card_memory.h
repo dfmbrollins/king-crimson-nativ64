@@ -71,9 +71,32 @@ class CardMemory {
     }
     struct HeapSample {
         uint64_t usage = 0;  // the driver's heapUsage of the main device-local heap (this process)
-        uint64_t budget = 0; // its heapBudget
+        uint64_t budget = 0; // its heapBudget, less the share kept free for the driver (driver_sample)
         bool valid = false;
+        uint64_t driver_budget = 0; // heapBudget as the driver reported it (0: same as `budget`)
+        uint64_t raw_budget() const noexcept { return driver_budget ? driver_budget : budget; }
     };
+    // Video memory vkx leaves unused under the driver's budget, for the driver's own allocations: a sixteenth of the
+    // budget, at most kDriverReserveCap. Public issue 31 (RTX 5070 12 GB, driver 621.73.03): with vkx's steering
+    // aiming at the budget itself, usage reached 37 MiB under it, the kernel then failed to map the driver's own
+    // objects (dmaAllocMapping "can't update VA space") and a driver worker thread crashed on a null object.
+    static constexpr uint64_t kDriverReserveCap = 384ull << 20;
+    static constexpr uint64_t driver_reserve_of(uint64_t driver_budget, uint64_t cap) noexcept {
+        return std::min<uint64_t>(cap, driver_budget / 16);
+    }
+    // The sample every budget decision reads: `budget` is the driver's figure less driver_reserve_of().
+    static constexpr HeapSample driver_sample(uint64_t usage, uint64_t driver_budget, uint64_t cap) noexcept {
+        const uint64_t keep = driver_reserve_of(driver_budget, cap);
+        return HeapSample{usage, driver_budget - keep, driver_budget > 0, driver_budget};
+    }
+    // Whether `bytes` more on top of `base` (max(heapUsage, ours)) and `reserved` reaches into the kept share.
+    static constexpr bool driver_reserve_crossed(const HeapSample& h, uint64_t base, uint64_t reserved,
+                                                 uint64_t bytes) noexcept {
+        if (!h.valid || h.raw_budget() == h.budget)
+            return false;
+        const uint64_t need = base + reserved;
+        return need > h.budget || bytes > h.budget - need;
+    }
     // At least this much of ours (`card` bytes on the main device-local heap) is not resident there. Resident-usage
     // drivers: what heapUsage leaves out, trusted only when `usage_covers` (queried after every current allocation, so
     // a fresh allocation against a stale heapUsage is not taken for a page-out). Logical-usage drivers (WDDM): what of
@@ -84,9 +107,11 @@ class CardMemory {
             return 0;
         uint64_t gap = 0;
         if (usage_is_logical) {
+            // Paging starts past the driver's own budget, not past the share vkx keeps free under it.
             const uint64_t effective = h.usage > card ? h.usage : card;
-            if (effective > h.budget)
-                gap = effective - h.budget < card ? effective - h.budget : card;
+            const uint64_t budget = h.raw_budget();
+            if (effective > budget)
+                gap = effective - budget < card ? effective - budget : card;
         } else if (usage_covers && card > h.usage) {
             gap = card - h.usage;
         }
@@ -204,6 +229,14 @@ class CardMemory {
     // `priority`: VK_EXT_memory_priority is enabled on the device; `budget`: VK_EXT_memory_budget is.
     void init(VkPhysicalDevice physical_device, VkDevice device, bool priority, bool budget) HOST_EXCLUDES(mu_);
     void set_zero_initialize_memory(bool enabled) noexcept { zero_init_memory_ = enabled; }
+    // Caps the video memory kept free for the driver (driver_reserve_of); 0, the default, keeps none. Set before the
+    // first heap sample: a sample already cached keeps its budget until the next refresh.
+    void set_driver_reserve_cap(uint64_t bytes) noexcept { driver_reserve_cap_.store(bytes, std::memory_order_release); }
+    uint64_t driver_reserve_cap() const noexcept { return driver_reserve_cap_.load(std::memory_order_acquire); }
+    // True when a device-local allocation of `bytes` in `memory_type` would take vkx's usage into the share kept free
+    // for the driver. Callers with a system-memory fallback take it instead of calling the driver. Reads the cached
+    // heap sample; false without a sample, without a reserve, or for host-only types.
+    bool crosses_driver_reserve(uint32_t memory_type, uint64_t bytes) const HOST_EXCLUDES(mu_);
     bool zero_initialize_memory() const noexcept { return zero_init_memory_; }
     void start_async_free() HOST_EXCLUDES(mu_, free_mu_);
     void stop_async_free() HOST_EXCLUDES(mu_, free_mu_, driver_alloc_mu_);
@@ -421,6 +454,7 @@ class CardMemory {
     uint64_t device_heap_size_ = 0;
     bool priority_ = false, budget_ = false, zero_init_memory_ = false, nvidia_ = false;
     std::atomic<bool> usage_is_logical_{false}; // the model in use
+    std::atomic<uint64_t> driver_reserve_cap_{0};
     bool device_usage_is_logical_ = false;      // the device's own
     PFN_vkSetDeviceMemoryPriorityEXT set_memory_priority_ = nullptr;
     std::atomic<uint64_t> priority_updates_{0};

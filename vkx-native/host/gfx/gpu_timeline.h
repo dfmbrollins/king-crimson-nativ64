@@ -152,6 +152,9 @@ class GpuTimeline {
     Stats stats() const;
     // A test's sink for the ledger's rows (else diag::tl's columns); before the first present.
     void set_ledger_sink_for_test(GpuLedger::Sink sink);
+    // Also hands each row to `observer` (on the completion thread, under the retire lock: keep it short); before the
+    // first present. Adaptive resolution's GPU time (adaptive_res.h).
+    void set_row_observer(GpuLedger::Sink observer);
     // Whether the finished batch `r` took the mark of unbracketed work before it (tests; before it retires).
     bool after_unbracketed_for_test(const Ref& r) const { return r.count && heads_[r.first].after_unbracketed; }
     // Brackets off (begin() gives none): A/B measurements of their cost (and GFX_GPU_BRACKETS=0 at device creation).
@@ -216,6 +219,7 @@ class GpuTimeline {
 
     GpuLedger ledger_;
     GpuLedger::Sink test_sink_;
+    GpuLedger::Sink observer_;
     std::atomic<uint64_t> st_batches_{0}, st_stamps_{0}, st_spans_{0}, st_full_{0}, st_unavailable_{0},
         st_calibrations_{0}, st_recorded_{0};
 };

@@ -142,6 +142,8 @@ struct PresetOverrideConfig {
     std::string water_quality = "preset";       // preset|low|medium|high|ultra (sim + surface waves + tessellation)
     std::string particle_quality = "preset";    // preset|low|medium|high|ultra (particles + lighting)
     std::string population_density = "preset";  // preset|low|medium|high|ultra (ped + vehicle density)
+    std::string ped_density = "preset";         // preset|low|medium|high|ultra (pedestrians only; after population)
+    std::string vehicle_density = "preset";     // preset|low|medium|high|ultra (vehicles only; after population)
     std::string ai_quality = "preset";          // preset|low|medium|high|ultra (behavior/components/motion/timeslicing)
     std::string physics_quality = "preset";     // preset|low|medium|high|ultra
     std::string motion_blur = "preset";         // preset|off|on
@@ -185,6 +187,9 @@ uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_
 
 // True if any field override needs to run after CSystemSettings_ApplyNamedPreset deserializes.
 bool preset_overrides_needed(const PresetOverrideConfig& cfg) noexcept;
+// One line with the preset's own values of the fields the overrides touch, before they are applied (base key, LOD
+// scale, densities, quality levels), so a family can be set to another preset's value.
+std::string preset_values_line(const uint8_t* fw_settings);
 
 // Configures the active runtime override config (call before guest code runs).
 void preset_overrides_configure(const PresetOverrideConfig& cfg);

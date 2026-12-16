@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "diag/diag.h"
+#include "gfx/adaptive_res.h"
 #include "gfx/d3d12_xs.h"
 #include "loader/import_registry.h"
 #include "loader/pe_image.h"
@@ -125,6 +126,8 @@ bool query_optimal_render(const DlssSeamHooks& hooks, uint32_t out_w, uint32_t o
                                         : host::gfx::dlss_sr_query_optimal(out_w, out_h, rw, rh, sharpness);
     if (!ok || rw == 0 || rh == 0)
         return ok;
+    // Adaptive resolution's start for this run (no larger than the mode's own size; the same answer all run long).
+    host::gfx::adaptive_res_render_size(out_w, out_h, rw, rh);
     rw = dlss_align_rage_render_width(rw, out_w);
     rh = dlss_align_rage_render_dim(rh, out_h);
     return true;

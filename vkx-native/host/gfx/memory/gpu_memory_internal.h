@@ -17,11 +17,13 @@
 #endif
 
 #include "gfx/memory/memory_sync.h"
+#include "gfx/memory/memory_type_pick.h"
 #include "gfx/memory/memory_types.h"
 
 #include "gfx/memory/card_memory.h"
 #include "gfx/memory/gpu_wait.h"
 #include "gfx/memory/image_heap.h"
+#include "gfx/memory/memory_fit.h"
 #include "gfx/memory/memcpy_worker_pool.h"
 #include "gfx/memory/write_guard.h"
 #include "loader/import_registry.h"
@@ -124,6 +126,8 @@ struct GpuMemory::Impl {
     uint32_t rebar_heap = UINT32_MAX;
     bool small_bar_host = false; // keep the aperture for renderer tables; place bulk data in coherent host memory
     uint32_t placed_wb_sysmem_type = UINT32_MAX; // HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, !DEVICE_LOCAL
+    uint32_t export_types = 0;                   // memoryTypeBits of an exportable (OPAQUE_FD) buffer
+    TwinTypes twin_types{};                      // frame arena types, from export_types (issue 30)
     uint64_t bar_cap = 0;
     uint64_t bar_used HOST_GUARDED_BY(state_mu) = 0;
     bool bar_cap_explicit = false; // M21: true when opt.bar_budget_bytes / env / test override pins bar_cap
@@ -773,6 +777,7 @@ struct GpuMemory::Impl {
     std::atomic<uint64_t> frame_suffix_spot_mismatches{0};
     std::atomic<uint64_t> frame_suffix_ring_wrap_checks{0};
     std::atomic<uint64_t> frame_suffix_ring_wrap_hazards{0};
+    std::atomic<uint64_t> frame_suffix_ring_cross_reads{0};
     std::atomic<uint64_t> frame_sub390_sweep_checks{0};
     std::atomic<uint64_t> frame_sub390_sweep_mismatches{0};
     std::atomic<bool> frame_sub390_sweep_active{false};
@@ -799,6 +804,13 @@ struct GpuMemory::Impl {
                                                          [kMaxFrameSuffixCheckQueues]{};
     std::atomic<uint64_t> frame_suffix_ring_checked_serial[kMaxFrameArenaCheckRings][kMaxFrameSuffixRingSlots]
                                                           [kMaxFrameSuffixCheckQueues]{};
+    // Per ring: rotations seen and the current slot (gfxRangePool_RotateRings). Per slot: the ring's rotation count and
+    // current slot when the slot's last reader was queued, which tell a reuse race from a cross-frame read
+    // (ring_hazard_kind.h).
+    std::atomic<uint64_t> frame_ring_rot_gen[kMaxFrameArenaCheckRings]{};
+    std::atomic<uint32_t> frame_ring_cur_slot[kMaxFrameArenaCheckRings]{};
+    std::atomic<uint64_t> frame_suffix_ring_reader_gen[kMaxFrameArenaCheckRings][kMaxFrameSuffixRingSlots]{};
+    std::atomic<uint32_t> frame_suffix_ring_reader_cur[kMaxFrameArenaCheckRings][kMaxFrameSuffixRingSlots]{};
     mutable host::os::CheckedMutex frame_suffix_ring_reader_info_mu;
     mutable GpuMemory::FrameArenaRingReaderInfo
         frame_suffix_ring_reader_info[kMaxFrameArenaCheckRings][kMaxFrameSuffixRingSlots] HOST_GUARDED_BY(
@@ -872,10 +884,14 @@ struct GpuMemory::Impl {
     uint64_t reported_squeezed_ns HOST_GUARDED_BY(state_mu) = 0;
     uint64_t logged_pool HOST_GUARDED_BY(state_mu) = 0;    // the page-pool size memory.pool_steer last reported
     uint64_t logged_pool_ns HOST_GUARDED_BY(state_mu) = 0; // when
+    std::atomic<uint64_t> host_memory_logged_ns{0}; // when metrics.gpu_memory was last written (host_memory_due)
     uint64_t post_trim_target_free_seq HOST_GUARDED_BY(state_mu) =
         0; // defer live-budget tighten until driver sample covers post-trim frees
     uint64_t post_trim_deadline_ns HOST_GUARDED_BY(state_mu) = 0;
     DynamicBudgetController live_budget_controller HOST_GUARDED_BY(state_mu);
+    // Whether the session's video memory fit (memory_fit.h): memory.fit lines for the launcher's Setup Auto.
+    MemoryFitTracker memory_fit HOST_GUARDED_BY(state_mu);
+    void log_memory_fit_summary_locked(const char* when) HOST_REQUIRES(state_mu);
     mutable host::os::CheckedMutex live_budget_mu;
     DynamicBudgetStats live_budget_snapshot HOST_GUARDED_BY(live_budget_mu){};
     void publish_live_budget_stats_locked() HOST_REQUIRES(state_mu);

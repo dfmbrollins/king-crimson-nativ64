@@ -662,9 +662,10 @@ void GpuMemory::Impl::log_pool_steer_locked(const char* cause, uint64_t driver_u
     // Rate-limited above (pool_log_due), so every due line is written.
     DIAG_ALWAYS(memory_pool_steer,
                 "cause=%s pool_mib=%llu boot_mib=%llu min_mib=%llu driver_usage_mib=%llu driver_budget_mib=%llu "
-                "card_mib=%llu",
+                "card_mib=%llu driver_reserve_mib=%llu",
                 cause, mib(st.current_pool_bytes), mib(st.boot_pool_bytes), mib(st.min_pool_bytes), mib(driver_usage),
-                mib(driver_budget), mib(card.card_bytes()));
+                mib(driver_budget), mib(card.card_bytes()),
+                mib(CardMemory::driver_reserve_of(driver_budget, card.driver_reserve_cap())));
 }
 
 void GpuMemory::Impl::publish_live_budget_stats_locked() {

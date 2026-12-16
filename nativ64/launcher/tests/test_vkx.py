@@ -13,7 +13,7 @@ from helpers import close_window, wait_for  # noqa: E402
 from PySide6 import QtWidgets  # noqa: E402
 from test_card import CARDS_HERE, PCI_IDS, CardHome  # noqa: E402
 
-from nativ64_launcher import compose  # noqa: E402
+from nativ64_launcher import card_policy, compose  # noqa: E402
 from nativ64_launcher import core as core_mod  # noqa: E402
 from nativ64_launcher.core import Core  # noqa: E402
 from nativ64_launcher.settings import RENAMED, load_profiles, load_table  # noqa: E402
@@ -176,6 +176,9 @@ class Cards(EngineHome):
                 self.fake_runner(VKX_RUNNER)
                 c.store.set_many({key: None}, extra="")  # the store outlives each subtest's machine
                 self.assertEqual(c.compose().safe_vulkan_paths_fixed, fixed)
+                # run.env says which card policy rule fixed it.
+                self.assertEqual(any(h.startswith("card policy: rtx30-40-safe-vulkan-paths NATIV64_VKX_PROVEN_PATHS=on")
+                                     for h in c.compose().header), fixed)
                 self.assertEqual(c.compose().environ({})[key], "on" if fixed else "off")
                 c.store.set_many({key: "off"}, extra=f"{key}=off")
                 self.assertEqual(c.compose().environ({key: "off"})[key], "on" if fixed else "off")
@@ -583,6 +586,9 @@ class Window(EngineHome):
             # No built-in uses DLSS frame generation; the ANR ones upscale with XeSS.
             self.assertFalse([n for n in names if "DLSS + FG" in n or "DLSS + ANR" in n], model)
             self.assertEqual("RTX 30/40 support is alpha" in self.row.note.text(), alpha)
+            # Safe Vulkan Paths' row gives the card policy's reason where the policy fixes it.
+            safe = self.s.rows["NATIV64_VKX_PROVEN_PATHS"][1].text()
+            self.assertEqual(safe == card_policy.rule("rtx30-40-safe-vulkan-paths").why, alpha, safe)
             # Diagnostic profiles are useful for comparisons even on a 5090 or with a vendor-only filter.
             for name in ("RTX 30/40 diagnostics", "RTX 30/40 shader diagnostics"):
                 self.assertIn(name, names, model)

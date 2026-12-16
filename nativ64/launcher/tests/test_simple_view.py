@@ -111,6 +111,7 @@ class SimpleWindow(TempHome):
         row, page = self.w.run_page.profiles, self.w.settings
         name = "AMD 1440p FSR 4 (experimental)"
         self.core_.store.set("card", "amd")
+        self.core_.store.set_auto_setup(False)  # profiles need Setup: Custom
         page.refresh()
         page.preset.setCurrentIndex(page.preset.findData(name))
         self.assertEqual(row.preset.currentData(), name)
@@ -119,12 +120,40 @@ class SimpleWindow(TempHome):
         self.assertEqual(expected["NATIV64_VKX_UPSCALER"], "fsr4")
         self.core_.store.defaults()
         self.core_.store.set("card", "amd")
+        self.core_.store.set_auto_setup(False)
         page.refresh()
         self.assertNotEqual(self.core_.compose().environ({}), expected)
         row.load_btn.click()
         self.assertEqual(self.core_.compose().environ({}), expected)
         self.assertEqual(page.combos["card"].currentData(), "amd")
         self.assertEqual(row.current.text(), f"Current: {name}")
+
+    def test_auto_swaps_the_profile_row_for_its_targets(self):
+        row, page = self.w.run_page.profiles, self.w.settings
+        self.core_.display_size = (2560, 1440)
+        self.core_.store.set_auto_setup(True)
+        page.refresh()
+        self.assertTrue(row.row_label.isHidden() and row.preset.isHidden() and row.load_btn.isHidden())
+        self.assertFalse(row.auto_box.isHidden())
+        self.assertTrue(row.about.isHidden(), "a profile's description does not belong to Auto")
+        self.assertEqual(row.target.currentText(), "Screen (2560x1440)")
+        self.assertEqual(row.fps.currentData(), 60)
+        self.assertEqual(row.fg.currentData(), 1)
+        self.assertFalse(page.load_btn.isEnabled())
+        i = row.target.findData("3840x2160")
+        row.target.setCurrentIndex(i)
+        row.target.activated.emit(i)
+        i = row.fps.findData(120)
+        row.fps.setCurrentIndex(i)
+        row.fps.activated.emit(i)
+        self.assertTrue(self.core_.store.auto_setup())  # the targets keep Auto
+        self.assertEqual(self.core_.store.values()["NATIV64_VKX_RESOLUTION"], "3840x2160")
+        self.assertEqual(self.core_.store.auto_targets(), (120, 1))
+        self.assertEqual(self.core_.auto_output(self.core_.store.values()), (3840, 2160))
+        row.setup.activated.emit(row.setup.findData(False))
+        self.assertFalse(row.row_label.isHidden() or row.preset.isHidden())
+        self.assertTrue(row.auto_box.isHidden())
+        self.assertEqual(page.load_btn.isEnabled(), bool(page.preset.currentData()))
 
     def test_current_profile_survives_restart_until_game_settings_change(self):
         name = "1080p native"
@@ -176,7 +205,7 @@ class SimpleWindow(TempHome):
         self.assertIs(self.w.tabs.currentWidget(), page)
         self.assertEqual(self.w.tabs.tabText(0), "Play")
         self.assertEqual([self.w.tabs.tabText(i) for i in range(self.w.tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Saves", "Folders", "Help"])
+                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Hardware", "Saves", "Folders", "Help"])
         self.assertEqual(self.w.page_title.text(), "Play")
         page.shader_details.click()
         self.assertIs(self.w.tabs.currentWidget(), self.w.prepare_page)

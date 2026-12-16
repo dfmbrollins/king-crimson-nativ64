@@ -133,6 +133,17 @@ class Lines(unittest.TestCase):
         r = prep.Progress()
         r.feed("prepare: refused a play run is up (pid 7): prepare once it has ended")
         self.assertEqual(r.status(), "Not started: a play run is up (pid 7): prepare once it has ended")
+        # Issue 35: an RTX 3060 on a driver without VK_EXT_descriptor_heap; vkx says so in a line of its own.
+        d = prep.Progress()
+        for line in ("E +0000.000179 f-      ld-linux-x86-64/7128       gpu.init_failed        type=missing_extension "
+                     "ext=VK_EXT_descriptor_heap gpu=NVIDIA GeForce RTX 3060 hint=update_the_graphics_driver",
+                     "vkx: the graphics driver cannot run vkx: NVIDIA 580.95.05 does not have VK_EXT_descriptor_heap, "
+                     "which vkx needs. NVIDIA drivers from the 595 series have it (595.45.04 and 620 are known to work).",
+                     "prepare: refused vkx device: the Vulkan device did not start", "exit 5"):
+            d.feed(line)
+        self.assertEqual(d.status(), "Not started: the graphics driver can't run vkx. NVIDIA 580.95.05 does not have "
+                                     "VK_EXT_descriptor_heap, which vkx needs. NVIDIA drivers from the 595 series have "
+                                     "it (595.45.04 and 620 are known to work).")
 
     def test_prepares_are_never_titles(self):
         run = ["/x/release/nativ64-run", "--timeout", "0", "--data", "/g", "/g/t.exe"]
@@ -153,6 +164,33 @@ class Stamp(TempHome):
         self.assertEqual(prep.shader_state(binary, stamp), "ready")
         self.assertEqual(prep.shader_state(binary, dict(stamp, binary_size="1")), "earlier-build")
         self.assertEqual(prep.shader_state(binary, dict(stamp, host="AMD"), "NVIDIA"), "other-card")
+
+    def test_a_store_set_aside_for_the_selected_card_is_not_another_card(self):
+        def store(name, vendor, device, records=1):
+            head = prep.STORE_MAGIC + (3).to_bytes(4, "little") + vendor.to_bytes(4, "little") \
+                + device.to_bytes(4, "little")
+            (folder / name).write_bytes(head.ljust(64, b"\0") + b"\1" * 48 * records)
+        folder = self.root / "vkx-pipelines"
+        folder.mkdir()
+        binary = self.root / "runner"
+        binary.touch()
+        (folder / "prepare-stamp.txt").write_text(
+            f"binary={binary}\nbinary_size=0\nbinary_mtime={int(binary.stat().st_mtime)}\n"
+            "host=AMD Radeon RX 9070 XT (RADV GFX1201)\nend=done\nstore=binary\n")
+        store("pipelines.bin.idx", 0x1002, 0x7550)
+        (folder / "pipelines.bin.dat").write_bytes(b"\0" * 64)
+        store("pipelines.bin.idx.0123456789abcdef", 0x10de, 0x2b85)
+        store("pipelines.bin.idx.fedcba9876543210", 0x10de, 0x2d04, records=0)  # a header only: nothing kept
+        self.assertEqual(prep.store_cards(folder), {(0x1002, 0x7550), (0x10de, 0x2b85)})
+        p = Preparer(self.paths)
+        p.vkx_cache = lambda: folder
+        p.card = lambda: "GeForce RTX 5090"
+        p.card_ids = lambda: (0x10de, 0x2b85)
+        self.assertEqual(p.readiness(binary), "ready")
+        p.card_ids = lambda: (0x10de, 0x2d04)  # another GeForce: its store holds nothing
+        self.assertEqual(p.readiness(binary), "other-card")
+        p.card_ids = lambda: None
+        self.assertEqual(p.readiness(binary), "other-card")
 
     def test_the_translator_decides_when_both_name_one(self):
         binary = self.root / "runner"

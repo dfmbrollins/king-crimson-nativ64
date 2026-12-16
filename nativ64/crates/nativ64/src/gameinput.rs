@@ -95,6 +95,8 @@ pub mod haptics;
 pub mod pad;
 mod pad_audio;
 pub mod pad_effects;
+mod padmenu;
+pub use padmenu::set_pad_menu;
 mod pad_speaker;
 pub mod playstation;
 mod rumble;
