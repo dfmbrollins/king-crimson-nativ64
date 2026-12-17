@@ -51,6 +51,7 @@ pub mod ext_ms_win_rtcore_ntuser_window;
 pub mod ext_ms_win_rtcore_ntuser_window_ansi;
 
 pub mod bcrypt;
+pub mod before_exit;
 pub mod chad;
 pub mod com;
 pub mod console;

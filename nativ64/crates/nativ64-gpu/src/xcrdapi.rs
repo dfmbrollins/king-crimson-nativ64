@@ -20,7 +20,7 @@
 //! an event command sets the event. A failed read also goes in the queue's error record and
 //! signals the queue's error event.
 //!
-//! Options bit 0 (zlib): the source is read into a scratch buffer and inflated with `miniz_oxide`
+//! Options bit 0 (zlib): the source is read into a scratch buffer and inflated with libdeflate
 //! into the destination, which `destination_size` bounds (the request has no separate
 //! uncompressed size). A zlib-wrapped stream (valid header) and a raw deflate stream are both
 //! accepted, and the first of each kind seen is logged. Output larger than the destination fails
@@ -74,7 +74,7 @@ use nativ64::handles::{close_handle, create_event, reset_event, set_event, Handl
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const E_PENDING: HRESULT = 0x8000_000Au32 as i32;
@@ -479,6 +479,18 @@ fn page_count(r: &Request) -> usize {
 // ------------------------------------------------------------------ destination hooks
 
 mod destinations;
+mod inflate_cache;
+pub mod inflate_store;
+
+/// The inflate cache's line for the periodic storage log, when the cache is on.
+pub fn inflate_cache_summary() -> Option<String> {
+    inflate_cache::global().map(|c| c.summary())
+}
+
+/// The inflate store's line for the periodic storage log, when the store is on.
+pub fn inflate_store_summary() -> Option<String> {
+    inflate_store::global().map(|s| s.summary())
+}
 
 /// Where a read's address destination lies, as the destination hook says at its enqueue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -873,6 +885,22 @@ impl Worker {
     }
 }
 
+/// Runs first on a queue's worker thread. With `low`, it lowers the thread to the title's
+/// lowest priority (`NATIV64_STORAGE_LOW_PRIORITY`) and never raises it. Without `low`, it makes
+/// no system call. The unpack threads of a batch inherit the value from this thread. When the
+/// call fails, this logs one line and the thread keeps its priority.
+fn prepare_worker_thread(low: bool) {
+    if !low {
+        return;
+    }
+    if let Err(errno) = nativ64::handles::lower_current_thread_to_lowest() {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!("nativ64: storage low priority refused (errno {errno}); the storage threads keep their priority");
+        }
+    }
+}
+
 /// The queue's worker, started on first use; `None` for a synchronous queue or when no thread
 /// could be started.
 unsafe fn worker(q: Q) -> Option<Arc<Worker>> {
@@ -885,7 +913,10 @@ unsafe fn worker(q: Q) -> Option<Arc<Worker>> {
         let at = q as usize;
         std::thread::Builder::new()
             .name("nativ64-storage".into())
-            .spawn(move || thread.run(at))
+            .spawn(move || {
+                prepare_worker_thread(nativ64::handles::storage_low_priority());
+                thread.run(at)
+            })
             .is_ok()
     }).then(|| st.work.clone())
 }
@@ -1013,7 +1044,57 @@ unsafe fn read_source(r: &Request, dst: &mut [u8]) -> Result<(), HRESULT> {
         }
         done += n as usize;
     }
+    FILE_BYTES.fetch_add(len as u64, Ordering::Relaxed);
     Ok(())
+}
+
+/// Bytes read from files by [`read_source`] since the start (a cache hit reads none).
+static FILE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// What the storage read since the start, for the HUD: bytes from files, and the inflate cache's
+/// bound, use, hits, misses and bytes served (all zero when the cache is off).
+///
+/// With the inflate store on ([`inflate_store`]), its hits count as cache hits and their bytes
+/// as hit bytes and as file bytes (they are read from the store's files); the misses are the
+/// reads that neither the RAM cache nor the store held. Without the RAM cache, the bound is the
+/// store's size cap and the use its size on disk, so the HUD's cache row shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadCounts {
+    pub file_bytes: u64,
+    pub cache_limit: u64,
+    pub cache_used: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_hit_bytes: u64,
+}
+
+/// The running counts of [`ReadCounts`].
+pub fn read_counts() -> ReadCounts {
+    let mut c = ReadCounts { file_bytes: FILE_BYTES.load(Ordering::Relaxed), ..ReadCounts::default() };
+    if let Some(cache) = inflate_cache::global() {
+        (c.cache_hits, c.cache_misses) = cache.counts();
+        c.cache_limit = cache.limit();
+        c.cache_used = cache.bytes();
+        c.cache_hit_bytes = cache.hit_bytes();
+    }
+    if let Some(store) = inflate_store::global() {
+        add_store_counts(&mut c, store.counts(), store.hit_bytes(), (store.disk_bytes(), store.cap_bytes()));
+    }
+    c
+}
+
+/// Folds the inflate store's hits, misses, hit bytes, size on disk and cap into `c` (see
+/// [`ReadCounts`]). The store is asked only after the RAM cache missed, so its misses are the
+/// reads neither held.
+fn add_store_counts(c: &mut ReadCounts, (hits, misses): (u64, u64), hit_bytes: u64, (disk, cap): (u64, u64)) {
+    c.cache_hits += hits;
+    c.cache_misses = misses;
+    c.cache_hit_bytes += hit_bytes;
+    c.file_bytes += hit_bytes;
+    if c.cache_limit == 0 {
+        c.cache_limit = cap.max(disk).max(1);
+        c.cache_used = disk;
+    }
 }
 
 /// True when `data` starts with a valid zlib header (deflate method, 32 KiB window at most,
@@ -1029,25 +1110,61 @@ fn has_zlib_header(data: &[u8]) -> bool {
     }
 }
 
+/// Largest scratch buffer a thread keeps between calls (4 MiB). A larger output uses a buffer that
+/// is freed after the call. The bound keeps the memory of each worker thread small.
+const INFLATE_SCRATCH_KEEP: usize = 4 << 20;
+
+thread_local! {
+    /// The libdeflate decompressor of this thread. It is freed with the thread.
+    static DECOMPRESSOR: std::cell::RefCell<libdeflater::Decompressor> =
+        std::cell::RefCell::new(libdeflater::Decompressor::new());
+    /// Output buffer of [`inflate`]. libdeflate overwrites bytes past the decoded end inside the
+    /// output buffer, so it never decodes into title memory directly.
+    static INFLATE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Inflates `src` into `dst` and returns the output size. A zlib-wrapped stream is detected by its
-/// header; anything else is raw deflate (a raw stream that happens to look like a zlib header and
-/// fails as such is retried raw). Output beyond `dst` is `ERROR_INSUFFICIENT_BUFFER`; corrupt or
-/// truncated data is `ERROR_INVALID_DATA`.
+/// header; anything else is raw deflate (a stream that fails as zlib is retried raw, and the
+/// zlib error stands if the retry fails). Output beyond `dst` is `ERROR_INSUFFICIENT_BUFFER`;
+/// corrupt or truncated data is `ERROR_INVALID_DATA`. Bytes after the end of the stream are
+/// ignored. `dst` is written only up to the decoded size.
 fn inflate(src: &[u8], dst: &mut [u8]) -> Result<usize, HRESULT> {
-    use miniz_oxide::inflate::{decompress_slice_iter_to_slice, TINFLStatus};
+    use libdeflater::DecompressionError;
     static LOGGED: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
     let zlib = has_zlib_header(src);
-    let run = |dst: &mut [u8], wrapped: bool| {
-        decompress_slice_iter_to_slice(dst, std::iter::once(src), wrapped, false)
-    };
-    let mut res = run(dst, zlib);
-    let mut wrapped = zlib;
-    if zlib && res.is_err() {
-        if let Ok(n) = run(dst, false) {
-            res = Ok(n);
-            wrapped = false;
+    let decode = |d: &mut libdeflater::Decompressor, out: &mut [u8]| {
+        let mut res = if zlib { d.zlib_decompress(src, out) } else { d.deflate_decompress(src, out) };
+        let mut wrapped = zlib;
+        if zlib && res.is_err() {
+            if let Ok(n) = d.deflate_decompress(src, out) {
+                res = Ok(n);
+                wrapped = false;
+            }
         }
-    }
+        (res, wrapped)
+    };
+    let (res, wrapped) = DECOMPRESSOR.with(|d| {
+        let d = &mut *d.borrow_mut();
+        if dst.len() > INFLATE_SCRATCH_KEEP {
+            let mut big = vec![0u8; dst.len()];
+            let (res, wrapped) = decode(d, &mut big);
+            if let Ok(n) = res {
+                dst[..n].copy_from_slice(&big[..n]);
+            }
+            return (res, wrapped);
+        }
+        INFLATE_SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() < dst.len() {
+                s.resize(dst.len(), 0);
+            }
+            let (res, wrapped) = decode(d, &mut s[..dst.len()]);
+            if let Ok(n) = res {
+                dst[..n].copy_from_slice(&s[..n]);
+            }
+            (res, wrapped)
+        })
+    });
     match res {
         Ok(n) => {
             LOGGED[usize::from(wrapped)].call_once(|| {
@@ -1062,8 +1179,8 @@ fn inflate(src: &[u8], dst: &mut [u8]) -> Result<usize, HRESULT> {
             });
             Ok(n)
         }
-        Err(TINFLStatus::HasMoreOutput) => Err(ERROR_INSUFFICIENT_BUFFER),
-        Err(_) => Err(ERROR_INVALID_DATA),
+        Err(DecompressionError::InsufficientSpace) => Err(ERROR_INSUFFICIENT_BUFFER),
+        Err(DecompressionError::BadData) => Err(ERROR_INVALID_DATA),
     }
 }
 
@@ -1427,6 +1544,7 @@ unsafe fn execute(
         return Err(E_INVALIDARG);
     }
     let len = r.source_size as usize;
+    let slot = if bc == 0 { CacheSlot::lookup(r) } else { None };
     if tag.is_some() {
         let page = usize::from(r.options & OPT_PAGE_DESTINATION == 0) * 2;
         let packed = usize::from(r.options & OPT_ZLIB != 0 || bc != 0);
@@ -1438,19 +1556,25 @@ unsafe fn execute(
         if r.options & OPT_ZLIB == 0 && bc == 0 && len > cap {
             return Err(ERROR_INSUFFICIENT_BUFFER);
         }
-        let bytes = if let Some(decode) = unpack {
-            bc_counted(r, ahead.unwrap_or_else(|| read_unpacked(r, bc, decode)))?
-        } else {
-            let mut bytes = vec![0u8; len];
-            read_source(r, &mut bytes)?;
-            if r.options & OPT_ZLIB != 0 {
-                let mut out = vec![0u8; cap];
-                let written = inflate(&bytes, &mut out)?;
-                out.truncate(written);
-                bytes = out;
-            }
-            bytes
-        };
+        let bytes: std::borrow::Cow<[u8]> =
+            if let Some(hit) = slot.as_ref().and_then(|s| s.hit.as_deref()) {
+                hit.into()
+            } else if let Some(decode) = unpack {
+                bc_counted(r, ahead.unwrap_or_else(|| read_unpacked(r, bc, decode)))?.into()
+            } else {
+                let mut bytes = vec![0u8; len];
+                read_source(r, &mut bytes)?;
+                if r.options & OPT_ZLIB != 0 {
+                    let mut out = vec![0u8; cap];
+                    let written = inflate(&bytes, &mut out)?;
+                    out.truncate(written);
+                    bytes = out;
+                    if let Some(slot) = &slot {
+                        slot.store(&bytes);
+                    }
+                }
+                bytes.into()
+            };
         if bytes.is_empty() {
             return Ok(());
         }
@@ -1511,14 +1635,34 @@ unsafe fn execute(
         return Ok(());
     }
     if r.options & OPT_ZLIB != 0 {
+        let cap = r.destination_size as usize;
+        if let Some(hit) = slot.as_ref().and_then(|s| s.hit.as_deref()) {
+            // The same bracket and the same bytes as a miss writes.
+            write(at, cap, &mut || {
+                std::ptr::copy_nonoverlapping(hit.as_ptr(), at as *mut u8, hit.len());
+                Ok(())
+            })?;
+            stage(hit.len());
+            return Ok(());
+        }
         let mut scratch = vec![0u8; len];
         read_source(r, &mut scratch)?;
-        let cap = r.destination_size as usize;
         let mut inflated = 0;
-        write(at, cap, &mut || {
-            inflated = inflate(&scratch, std::slice::from_raw_parts_mut(at as *mut u8, cap))?;
-            Ok(())
-        })?;
+        if let Some(slot) = &slot {
+            // The cache's copy does not come from the destination. Renderer memory can be slow to read.
+            let mut out = vec![0u8; cap];
+            write(at, cap, &mut || {
+                inflated = inflate(&scratch, &mut out)?;
+                std::ptr::copy_nonoverlapping(out.as_ptr(), at as *mut u8, inflated);
+                Ok(())
+            })?;
+            slot.store(&out[..inflated]);
+        } else {
+            write(at, cap, &mut || {
+                inflated = inflate(&scratch, std::slice::from_raw_parts_mut(at as *mut u8, cap))?;
+                Ok(())
+            })?;
+        }
         stage(inflated);
         return Ok(());
     }
@@ -1530,6 +1674,73 @@ unsafe fn execute(
     })?;
     stage(len);
     Ok(())
+}
+
+/// The inflate cache's and the inflate store's part of one zlib read from a file: the read's key,
+/// the file, and the inflated bytes when the RAM cache or the store holds them.
+struct CacheSlot {
+    cache: Option<&'static inflate_cache::InflateCache>,
+    store: Option<Arc<inflate_store::Store>>,
+    key: inflate_cache::Key,
+    fd: i32,
+    hit: Option<Arc<[u8]>>,
+}
+
+impl CacheSlot {
+    /// The slot of `r`, or None when both the cache and the store are off or do not take this
+    /// read. Only a zlib read from a file that they may hold takes part. The RAM cache is asked
+    /// first, then the store; a store hit goes into the RAM cache. Each lookup counts as a hit or
+    /// a miss.
+    unsafe fn lookup(r: &Request) -> Option<CacheSlot> {
+        if r.options & OPT_ZLIB == 0 || r.options & OPT_MEMORY_SOURCE != 0 || r.source.is_null() {
+            return None;
+        }
+        let cache = inflate_cache::global();
+        let store = inflate_store::global();
+        if cache.is_none() && store.is_none() {
+            return None;
+        }
+        let fd = (*(r.source as *const FileObj))
+            .data
+            .fd
+            .load(Ordering::Acquire);
+        let key = inflate_cache::file_key(
+            fd,
+            inflate_cache::roots(),
+            r.offset,
+            r.source_size,
+            r.destination_size,
+        )?;
+        let mut hit = cache.and_then(|c| c.get(&key));
+        if hit.is_none() {
+            if let Some(s) = &store {
+                hit = s.get(&key);
+                if let (Some(c), Some(h)) = (cache, &hit) {
+                    if !h.is_empty() {
+                        c.put(key, h.clone());
+                    }
+                }
+            }
+        }
+        Some(CacheSlot { cache, store, key, fd, hit })
+    }
+
+    /// After a read inflated its bytes: stores them in the RAM cache and queues them for the
+    /// inflate store's writer. One copy serves both; it runs outside the cache's lock.
+    fn store(&self, inflated: &[u8]) {
+        let to_cache = self.cache.filter(|_| !inflated.is_empty());
+        let to_store = self.store.as_ref().filter(|s| s.writes());
+        if to_cache.is_none() && to_store.is_none() {
+            return;
+        }
+        let shared: Arc<[u8]> = Arc::from(inflated);
+        if let Some(c) = to_cache {
+            c.put(self.key, shared.clone());
+        }
+        if let Some(s) = to_store {
+            s.offer(self.fd, &self.key, &shared);
+        }
+    }
 }
 
 /// Tells the page hooks what a read did ([`PageHooks::completed`]).
@@ -1979,6 +2190,45 @@ nativ64::win32! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The nice value of the thread that runs `f`, read from that thread.
+    fn nice_after(f: impl FnOnce() + Send) -> i32 {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                f();
+                // SAFETY: a query of the calling thread; errno is cleared first because -1 is a value.
+                unsafe {
+                    *libc::__errno_location() = 0;
+                    libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t)
+                }
+            })
+            .join()
+            .unwrap()
+        })
+    }
+
+    #[test]
+    fn worker_thread_with_low_priority_takes_the_lowest_nice() {
+        let want = nativ64::handles::nice_for(-2, &nativ64::handles::limits());
+        assert_eq!(nice_after(|| prepare_worker_thread(true)), want);
+    }
+
+    #[test]
+    fn worker_thread_with_low_priority_keeps_a_higher_inherited_nice() {
+        let nice = nice_after(|| {
+            // SAFETY: the calling thread's own tid.
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 19) };
+            assert_eq!(nativ64::handles::lower_current_thread_to_lowest(), Ok(19));
+            prepare_worker_thread(true);
+        });
+        assert_eq!(nice, 19);
+    }
+
+    #[test]
+    fn worker_thread_without_low_priority_keeps_its_nice() {
+        let own = nice_after(|| {});
+        assert_eq!(nice_after(|| prepare_worker_thread(false)), own);
+    }
 
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::time::Duration;
@@ -2755,6 +3005,436 @@ mod tests {
             assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
             nativ64::api_ms_win_core_memory::release(base as usize).unwrap();
         }
+    }
+
+    /// The process's inflate cache. Tests give it a fixed bound and do not read the variable.
+    fn cache_on() -> &'static inflate_cache::InflateCache {
+        inflate_cache::global().expect("the inflate cache is on in tests")
+    }
+
+    /// A file of zlib streams; returns the open file object, the streams' (offset, size) and
+    /// their plain bytes.
+    unsafe fn zlib_file(
+        e: &Env,
+        name: &str,
+        salt: u8,
+    ) -> (
+        *mut c_void,
+        Vec<(u64, u32)>,
+        Vec<Vec<u8>>,
+        std::path::PathBuf,
+    ) {
+        let path =
+            std::env::temp_dir().join(format!("nativ64-cache-{name}-{}.bin", std::process::id()));
+        let (mut file, mut at, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..4u32 {
+            let p: Vec<u8> = (0..(3000 + 997 * i))
+                .map(|k| ((k * 31 + i) as u8) ^ salt)
+                .collect();
+            let z = miniz_oxide::deflate::compress_to_vec_zlib(&p, 6);
+            at.push((file.len() as u64, z.len() as u32));
+            file.extend_from_slice(&z);
+            plain.push(p);
+        }
+        std::fs::write(&path, &file).unwrap();
+        let mut f = std::ptr::null_mut();
+        let w = wide(path.to_str().unwrap());
+        assert_eq!(
+            (vt::<FactoryVtbl>(e.factory as *mut c_void).open_file)(
+                e.factory,
+                w.as_ptr(),
+                std::ptr::null(),
+                &mut f
+            ),
+            S_OK
+        );
+        (f, at, plain, path)
+    }
+
+    /// Reads stream `i` of `file` to an address and returns the destination and the result.
+    unsafe fn read_zlib(
+        e: &Env,
+        file: *mut c_void,
+        at: (u64, u32),
+        cap: usize,
+    ) -> (Vec<u8>, HRESULT) {
+        let mut dst = vec![0xEEu8; cap];
+        let r = request(&mut dst, file, OPT_ZLIB, at.0, at.1);
+        let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+        (qv.enqueue_request)(e.queue, &r);
+        (qv.enqueue_status)(e.queue, e.status, 0);
+        submit(e.queue);
+        (
+            dst,
+            (vt::<StatusVtbl>(e.status as *mut c_void).get_hresult)(e.status, 0),
+        )
+    }
+
+    #[test]
+    fn inflate_cache_hit_writes_what_a_miss_writes_to_an_address() {
+        let _serial = serial();
+        let cache = cache_on();
+        unsafe {
+            let e = env();
+            let (file, at, plain, path) = zlib_file(&e, "address", 0);
+            for (i, &a) in at.iter().enumerate() {
+                let cap = plain[i].len() + 100;
+                let (h0, _) = cache.counts();
+                let miss = read_zlib(&e, file, a, cap);
+                let hit = read_zlib(&e, file, a, cap);
+                let (h1, _) = cache.counts();
+                assert_eq!(miss, hit, "stream {i}");
+                assert_eq!(miss.1, S_OK);
+                assert_eq!(&miss.0[..plain[i].len()], &plain[i][..]);
+                assert!(
+                    miss.0[plain[i].len()..].iter().all(|&b| b == 0xEE),
+                    "nothing past the end"
+                );
+                assert!(h1 > h0, "the second read is a hit");
+            }
+            // A buffer too small fails with the same code. A failed read is not stored.
+            let small = read_zlib(&e, file, at[0], 10);
+            assert_eq!(small.1, ERROR_INSUFFICIENT_BUFFER);
+            // A file rewritten in place with the same size and another modification time is a miss
+            // and gives the new bytes.
+            let first = read_zlib(&e, file, at[1], plain[1].len());
+            let (h0, m0) = cache.counts();
+            let again = read_zlib(&e, file, at[1], plain[1].len());
+            assert_eq!(first.0, plain[1]);
+            assert_eq!(again.0, plain[1]);
+            assert_eq!(
+                cache.counts(),
+                (h0 + 1, m0),
+                "the old bytes are served while the file is unchanged"
+            );
+            // Another stream of the same packed size takes the place of stream 1.
+            let (plain2, z2) = (0..plain[1].len())
+                .find_map(|k| {
+                    let mut p = plain[1].clone();
+                    p[k] ^= 0xff;
+                    let z = miniz_oxide::deflate::compress_to_vec_zlib(&p, 6);
+                    (z.len() as u32 == at[1].1).then_some((p, z))
+                })
+                .expect("a stream of the same packed size");
+            let rewrite = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(&rewrite, &z2, at[1].0).unwrap();
+            assert_ne!(plain2, plain[1]);
+            rewrite
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+                .unwrap();
+            let (out, hr) = read_zlib(&e, file, at[1], plain[1].len());
+            let (h1, m1) = cache.counts();
+            assert_eq!(hr, S_OK);
+            assert_eq!(out, plain2);
+            assert_eq!((h1, m1), (h0 + 1, m0 + 1), "a changed file is a miss");
+            (vt::<FileVtbl>(file).close)(file as *mut FileObj);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn read_counts_count_file_bytes_and_cache_hits() {
+        let _serial = serial();
+        let cache = cache_on();
+        unsafe {
+            let e = env();
+            let (file, at, plain, path) = zlib_file(&e, "counts", 5);
+            let before = read_counts();
+            let (_, hr) = read_zlib(&e, file, at[2], plain[2].len());
+            assert_eq!(hr, S_OK);
+            let miss = read_counts();
+            assert!(miss.file_bytes - before.file_bytes >= u64::from(at[2].1), "a miss reads the file");
+            let (_, hr) = read_zlib(&e, file, at[2], plain[2].len());
+            assert_eq!(hr, S_OK);
+            let hit = read_counts();
+            assert!(hit.cache_hits > miss.cache_hits);
+            assert!(hit.cache_hit_bytes - miss.cache_hit_bytes >= plain[2].len() as u64, "a hit counts its bytes");
+            assert_eq!(hit.cache_limit, cache.limit());
+            (vt::<FileVtbl>(file).close)(file as *mut FileObj);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn inflate_cache_hit_writes_what_a_miss_writes_to_pages() {
+        use crate::xmem::PHYSICAL_PAGE;
+        let _serial = serial();
+        cache_on();
+        unsafe {
+            let e = env();
+            let (file, at, plain, path) = zlib_file(&e, "pages", 3);
+            let (mut pages, base) = pages_shown(2);
+            let mut shown = Vec::new();
+            for _ in 0..2 {
+                std::ptr::write_bytes(base, 0, 2 * PHYSICAL_PAGE);
+                let mut r = request(
+                    &mut [],
+                    file,
+                    OPT_ZLIB | OPT_PAGE_DESTINATION,
+                    at[3].0,
+                    at[3].1,
+                );
+                r.destination = pages.as_mut_ptr().cast();
+                r.destination_size = (2 * PHYSICAL_PAGE) as u32;
+                r.page_offset = (PHYSICAL_PAGE - 1000) as u64;
+                let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+                (qv.enqueue_request)(e.queue, &r);
+                (qv.enqueue_status)(e.queue, e.status, 0);
+                submit(e.queue);
+                assert_eq!(
+                    (vt::<StatusVtbl>(e.status as *mut c_void).get_hresult)(e.status, 0),
+                    S_OK
+                );
+                shown.push(std::slice::from_raw_parts(base, 2 * PHYSICAL_PAGE).to_vec());
+            }
+            assert_eq!(shown[0], shown[1]);
+            assert_eq!(
+                &shown[0][PHYSICAL_PAGE - 1000..PHYSICAL_PAGE - 1000 + plain[3].len()],
+                &plain[3][..]
+            );
+            free_shown(&pages, base);
+            (vt::<FileVtbl>(file).close)(file as *mut FileObj);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn inflate_cache_serves_several_queues_at_once() {
+        let _serial = serial();
+        cache_on();
+        let path = unsafe {
+            let e = env();
+            let (file, _, _, path) = zlib_file(&e, "queues", 9);
+            (vt::<FileVtbl>(file).close)(file as *mut FileObj);
+            path
+        };
+        let hs: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || unsafe {
+                    let e = env();
+                    let mut f = std::ptr::null_mut();
+                    let w = wide(path.to_str().unwrap());
+                    assert_eq!(
+                        (vt::<FactoryVtbl>(e.factory as *mut c_void).open_file)(
+                            e.factory,
+                            w.as_ptr(),
+                            std::ptr::null(),
+                            &mut f
+                        ),
+                        S_OK
+                    );
+                    let data = std::fs::read(&path).unwrap();
+                    let mut at = 0usize;
+                    for i in 0..4u32 {
+                        let p: Vec<u8> = (0..(3000 + 997 * i))
+                            .map(|k| ((k * 31 + i) as u8) ^ 9)
+                            .collect();
+                        let len = miniz_oxide::deflate::compress_to_vec_zlib(&p, 6).len();
+                        for _ in 0..20 {
+                            let (out, hr) = read_zlib(&e, f, (at as u64, len as u32), p.len());
+                            assert_eq!(hr, S_OK);
+                            assert_eq!(out, p);
+                        }
+                        at += len;
+                    }
+                    assert_eq!(at, data.len());
+                    (vt::<FileVtbl>(f).close)(f as *mut FileObj);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Sets the process's inflate store for one test and takes it away at the end.
+    struct StoreOn;
+
+    impl StoreOn {
+        fn new(store: inflate_store::Store) -> StoreOn {
+            StoreOn::shared(Arc::new(store))
+        }
+
+        fn shared(store: Arc<inflate_store::Store>) -> StoreOn {
+            inflate_store::set_for_test(Some(store));
+            StoreOn
+        }
+    }
+
+    impl Drop for StoreOn {
+        fn drop(&mut self) {
+            inflate_store::set_for_test(None);
+        }
+    }
+
+    /// A store folder of its own, removed at the end.
+    fn store_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("nativ64-xstore-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Fills a store in `dir` with the reads of `path` at `reads`, as a run's misses would, and
+    /// lets its writer finish.
+    fn fill_store(dir: &std::path::Path, path: &std::path::Path, reads: &[((u64, u32), u32)]) -> u64 {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path).unwrap();
+        let cfg = inflate_store::WriterConfig {
+            free: Box::new(|_| None),
+            ..inflate_store::WriterConfig::with_max(u64::MAX)
+        };
+        let s = Arc::new(inflate_store::Store::open(dir, Some(cfg)).unwrap());
+        assert!(s.start_writer());
+        for &(at, cap) in reads {
+            let k = inflate_cache::key_of(f.as_raw_fd(), at.0, at.1, cap).unwrap();
+            let mut src = vec![0u8; at.1 as usize];
+            std::os::unix::fs::FileExt::read_exact_at(&f, &mut src, at.0).unwrap();
+            let mut out = vec![0u8; cap as usize];
+            if let Ok(n) = inflate(&src, &mut out) {
+                s.offer(f.as_raw_fd(), &k, &Arc::from(&out[..n]));
+            }
+        }
+        assert!(s.flush(std::time::Duration::from_secs(10)));
+        s.written_dropped().0
+    }
+
+    fn writer_cfg() -> inflate_store::WriterConfig {
+        inflate_store::WriterConfig { free: Box::new(|_| None), ..inflate_store::WriterConfig::with_max(u64::MAX) }
+    }
+
+    #[test]
+    fn inflate_store_hit_writes_what_a_miss_writes_to_an_address() {
+        let _serial = serial();
+        unsafe {
+            let e = env();
+            // Two files with the same bytes: the store serves one, the other shows the miss path.
+            let (served, at, plain, served_path) = zlib_file(&e, "store-served", 11);
+            let (plainfile, at2, _, plain_path) = zlib_file(&e, "store-plain", 11);
+            assert_eq!(at, at2);
+            let dir = store_dir("address");
+            // Caps no other read used, so the RAM cache holds none of them.
+            let reads: Vec<_> = at
+                .iter()
+                .zip(&plain)
+                .flat_map(|(&a, p)| [(a, p.len() as u32 + 7), (a, p.len() as u32 + 7000)])
+                .chain([(at[3], 50)])
+                .collect();
+            assert_eq!(fill_store(&dir, &served_path, &reads), 8);
+            let _on = StoreOn::new(inflate_store::Store::open(&dir, None).unwrap());
+            let store = inflate_store::global().unwrap();
+            for &(a, cap) in &reads {
+                let (h0, _) = store.counts();
+                let hit = read_zlib(&e, served, a, cap as usize);
+                let (h1, _) = store.counts();
+                let miss = read_zlib(&e, plainfile, a, cap as usize);
+                assert_eq!(hit, miss, "read at {} cap {cap}", a.0);
+                if hit.1 == S_OK {
+                    assert_eq!(h1, h0 + 1, "a store hit");
+                }
+            }
+            for f in [served, plainfile] {
+                (vt::<FileVtbl>(f).close)(f as *mut FileObj);
+            }
+            for p in [served_path, plain_path] {
+                std::fs::remove_file(p).unwrap();
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_runs_misses_go_to_the_inflate_stores_writer() {
+        let _serial = serial();
+        unsafe {
+            let e = env();
+            let (file, at, plain, path) = zlib_file(&e, "store-writes", 13);
+            let dir = store_dir("writes");
+            let store = Arc::new(inflate_store::Store::open(&dir, Some(writer_cfg())).unwrap());
+            assert!(store.start_writer());
+            let _on = StoreOn::shared(store.clone());
+            let mut keys = Vec::new();
+            for (&a, p) in at.iter().zip(&plain) {
+                let cap = p.len() + 13;
+                let (out, hr) = read_zlib(&e, file, a, cap);
+                assert_eq!(hr, S_OK);
+                assert_eq!(&out[..p.len()], &p[..]);
+                use std::os::fd::AsRawFd;
+                let f = std::fs::File::open(&path).unwrap();
+                keys.push((inflate_cache::key_of(f.as_raw_fd(), a.0, a.1, cap as u32).unwrap(), p.clone()));
+            }
+            assert!(store.flush(std::time::Duration::from_secs(10)));
+            let next = inflate_store::Store::open(&dir, None).unwrap();
+            for (k, p) in &keys {
+                assert_eq!(next.get(k).as_deref(), Some(&p[..]), "the next run is served what this one inflated");
+            }
+            (vt::<FileVtbl>(file).close)(file as *mut FileObj);
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn inflate_store_hit_writes_what_a_miss_writes_to_pages() {
+        use crate::xmem::PHYSICAL_PAGE;
+        let _serial = serial();
+        unsafe {
+            let e = env();
+            let (served, at, plain, served_path) = zlib_file(&e, "store-pages", 12);
+            let (plainfile, _, _, plain_path) = zlib_file(&e, "store-pages-plain", 12);
+            let dir = store_dir("pages");
+            let cap = (2 * PHYSICAL_PAGE) as u32;
+            assert_eq!(fill_store(&dir, &served_path, &[(at[3], cap)]), 1);
+            let _on = StoreOn::new(inflate_store::Store::open(&dir, None).unwrap());
+            let (mut pages, base) = pages_shown(2);
+            let mut shown = Vec::new();
+            for f in [served, plainfile] {
+                std::ptr::write_bytes(base, 0x33, 2 * PHYSICAL_PAGE);
+                let mut r = request(&mut [], f, OPT_ZLIB | OPT_PAGE_DESTINATION, at[3].0, at[3].1);
+                r.destination = pages.as_mut_ptr().cast();
+                r.destination_size = cap;
+                r.page_offset = (PHYSICAL_PAGE - 1000) as u64;
+                assert_eq!(run_one(&r), S_OK);
+                shown.push(std::slice::from_raw_parts(base, 2 * PHYSICAL_PAGE).to_vec());
+            }
+            assert_eq!(inflate_store::global().unwrap().counts(), (1, 1));
+            assert_eq!(shown[0], shown[1]);
+            assert_eq!(&shown[0][PHYSICAL_PAGE - 1000..PHYSICAL_PAGE - 1000 + plain[3].len()], &plain[3][..]);
+            free_shown(&pages, base);
+            for f in [served, plainfile] {
+                (vt::<FileVtbl>(f).close)(f as *mut FileObj);
+            }
+            for p in [served_path, plain_path] {
+                std::fs::remove_file(p).unwrap();
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn store_counts_fold_into_the_huds_read_counts() {
+        let mut c = ReadCounts { file_bytes: 100, cache_hits: 2, cache_misses: 5, cache_hit_bytes: 10, ..ReadCounts::default() };
+        c.cache_limit = 1000;
+        c.cache_used = 400;
+        let mut both = c;
+        add_store_counts(&mut both, (3, 2), 300, (9999, 20000));
+        assert_eq!(
+            both,
+            ReadCounts { file_bytes: 400, cache_limit: 1000, cache_used: 400, cache_hits: 5, cache_misses: 2, cache_hit_bytes: 310 },
+            "the RAM cache's bound stays; misses are the reads neither held"
+        );
+        let mut alone = ReadCounts { file_bytes: 100, ..ReadCounts::default() };
+        add_store_counts(&mut alone, (3, 2), 300, (9999, 20000));
+        assert_eq!(
+            alone,
+            ReadCounts { file_bytes: 400, cache_limit: 20000, cache_used: 9999, cache_hits: 3, cache_misses: 2, cache_hit_bytes: 300 },
+            "the store's cap is the bound"
+        );
+        let mut empty = ReadCounts::default();
+        add_store_counts(&mut empty, (0, 4), 0, (0, 0));
+        assert_eq!((empty.cache_limit, empty.cache_misses), (1, 4), "an empty store still shows its row");
     }
 
     /// Serializes the tests that read the page-list counters exactly or change shared page mappings.
@@ -4090,8 +4770,76 @@ mod tests {
         }
     }
 
+    /// The same contract as [`inflate`], decoded with miniz_oxide: an independent reference.
+    fn reference_inflate(src: &[u8], dst: &mut [u8]) -> Result<usize, HRESULT> {
+        use miniz_oxide::inflate::{decompress_slice_iter_to_slice, TINFLStatus};
+        let zlib = has_zlib_header(src);
+        let run = |dst: &mut [u8], wrapped: bool| {
+            decompress_slice_iter_to_slice(dst, std::iter::once(src), wrapped, false)
+        };
+        let mut res = run(dst, zlib);
+        if zlib && res.is_err() {
+            if let Ok(n) = run(dst, false) {
+                res = Ok(n);
+            }
+        }
+        match res {
+            Ok(n) => Ok(n),
+            Err(TINFLStatus::HasMoreOutput) => Err(ERROR_INSUFFICIENT_BUFFER),
+            Err(_) => Err(ERROR_INVALID_DATA),
+        }
+    }
+
+    #[test]
+    fn inflate_matches_the_reference_decoder() {
+        use miniz_oxide::deflate::{compress_to_vec, compress_to_vec_zlib};
+        const FILL: u8 = 0xA5;
+        let sizes = [0usize, 1, 7, 300, 4096, 100_000, INFLATE_SCRATCH_KEEP + 12_345];
+        for size in sizes {
+            let data: Vec<u8> =
+                (0..size as u32).map(|i| ((i * 7) % 251) as u8 ^ ((i >> 9) as u8)).collect();
+            let zlib = compress_to_vec_zlib(&data, 6);
+            let raw = compress_to_vec(&data, 6);
+            let mut trailing = zlib.clone();
+            trailing.extend_from_slice(&[1, 2, 3, 4]);
+            let mut cases: Vec<(&str, Vec<u8>)> = vec![
+                ("zlib", zlib.clone()),
+                ("raw", raw.clone()),
+                ("trailing", trailing),
+                ("truncated zlib", zlib[..zlib.len() / 2].to_vec()),
+                ("truncated raw", raw[..raw.len() / 2].to_vec()),
+                ("empty", Vec::new()),
+                ("one byte", vec![0x78]),
+            ];
+            let mut bad = zlib.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 0xFF;
+            cases.push(("bad checksum", bad));
+            for (name, src) in &cases {
+                for room in [0usize, 1, size.saturating_sub(1), size, size + 64] {
+                    let mut a = vec![FILL; room];
+                    let mut b = vec![FILL; room];
+                    let got = inflate(src, &mut a);
+                    let want = reference_inflate(src, &mut b);
+                    // A truncated stream with too little room fails for two reasons. The decoders
+                    // report the one they meet first, so only the failure itself is compared.
+                    if name.starts_with("truncated") && room < size {
+                        assert!(got.is_err() && want.is_err(), "{name}, size {size}, room {room}");
+                        continue;
+                    }
+                    assert_eq!(got, want, "{name}, size {size}, room {room}");
+                    if let Ok(n) = got {
+                        assert_eq!(a[..n], data[..n], "{name}, size {size}");
+                        assert!(a[n..].iter().all(|&x| x == FILL), "{name}: write past the end");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn zlib_requests_inflate() {
+        let _serial = serial(); // the inflate cache's counters are exact in its own tests
         use miniz_oxide::deflate::{compress_to_vec, compress_to_vec_zlib};
         unsafe {
             let data: Vec<u8> = (0..30000u32).map(|i| (i / 7 % 251) as u8).collect();

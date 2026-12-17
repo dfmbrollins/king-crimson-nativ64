@@ -505,7 +505,7 @@ def polish(widget: QtWidgets.QWidget) -> None:
 
 
 def icon(kind: str, color: str, size: int = 36) -> QtGui.QIcon:
-    """A small line icon drawn in one colour: play, gear, refresh, clock, save, folder, chart, chip or help."""
+    """A small line icon drawn in one colour: play, gear, refresh, clock, save, folder, chart, chip, script or help."""
     pix = QtGui.QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
     p = QtGui.QPainter(pix)
@@ -587,6 +587,15 @@ def icon(kind: str, color: str, size: int = 36) -> QtGui.QIcon:
             p.drawLine(QtCore.QPointF(x, inner.bottom()), QtCore.QPointF(x, box.bottom()))
             p.drawLine(QtCore.QPointF(box.left(), y), QtCore.QPointF(inner.left(), y))
             p.drawLine(QtCore.QPointF(inner.right(), y), QtCore.QPointF(box.right(), y))
+    elif kind == "script":
+        # A page with a prompt and a line of code.
+        p.drawRoundedRect(box, 3, 3)
+        y = mid.y()
+        left = box.left() + box.width() * 0.22
+        p.drawLine(QtCore.QPointF(left, y - box.height() * 0.18), QtCore.QPointF(left + box.width() * 0.16, y))
+        p.drawLine(QtCore.QPointF(left + box.width() * 0.16, y), QtCore.QPointF(left, y + box.height() * 0.18))
+        p.drawLine(QtCore.QPointF(left + box.width() * 0.28, y + box.height() * 0.2),
+                   QtCore.QPointF(box.right() - box.width() * 0.2, y + box.height() * 0.2))
     elif kind == "help":
         p.drawEllipse(box)
         f = p.font()

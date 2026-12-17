@@ -18,6 +18,8 @@ PCI_IDS = (Path("/usr/share/hwdata/pci.ids"), Path("/usr/share/misc/pci.ids"), P
 
 LAUNCHER_DIR = Path(__file__).resolve().parent.parent  # nativ64/launcher
 REPO_DIR = LAUNCHER_DIR.parent  # the nativ64 checkout
+SHIPPED_SCRIPTS = Path(__file__).with_name("scripts")  # the example scripts
+SCRIPTS_VAR = "NATIV64_SCRIPTS_DIR"  # tells the game the folder of the example scripts
 
 
 def _pci_ids() -> Path:

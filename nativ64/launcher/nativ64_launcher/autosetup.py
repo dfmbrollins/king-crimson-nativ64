@@ -424,3 +424,51 @@ def apply_step(values: dict[str, str], step: int) -> tuple[dict[str, str], int]:
         out["NATIV64_VKX_TEXTURE_QUALITY"] = "low"
         used += 1
     return out, used
+
+
+# Cached textures (the runner's inflate store, inflate_store.py): Auto turns it on where unpacking costs the most,
+# on processors with few cores, and only with room on the disk that holds the store.
+TEXTURE_STORE_MAX_CORES = 8
+TEXTURE_STORE_MIN_FREE = 30 << 30
+
+
+@lru_cache(maxsize=8)
+def physical_cores(cpu_root: Path = Path("/sys/devices/system/cpu"), cpu_count: int | None = None) -> int:
+    """Physical cores: distinct (package, die, core) of the online processors' topology. Without topology,
+    the logical processors halved, or all of them when SMT is reported off."""
+    cores = set()
+    for cpu in cpu_root.glob("cpu[0-9]*"):
+        topo = cpu / "topology"
+
+        def read(name: str) -> str:
+            try:
+                return (topo / name).read_text().strip()
+            except OSError:
+                return ""
+        core = read("core_id")
+        if core:
+            cores.add((read("physical_package_id"), read("die_id"), core))
+    if cores:
+        return len(cores)
+    logical = cpu_count if cpu_count is not None else (os.cpu_count() or 1)
+    try:
+        smt = (cpu_root / "smt" / "active").read_text().strip()
+    except OSError:
+        smt = "1"
+    return logical if smt == "0" else max(1, logical // 2)
+
+
+@dataclass(frozen=True)
+class TextureStoreAuto:
+    on: bool
+    why: str  # "8 cores", "12 cores", "8 cores, only 20 GB free"
+
+
+def texture_store_auto(cores: int, free: int | None) -> TextureStoreAuto:
+    """Auto's choice for cached textures: on with TEXTURE_STORE_MAX_CORES physical cores or fewer, unless the
+    store's disk has less than TEXTURE_STORE_MIN_FREE free (`free` None: not known, not held against it)."""
+    if cores > TEXTURE_STORE_MAX_CORES:
+        return TextureStoreAuto(False, f"{cores} cores")
+    if free is not None and free < TEXTURE_STORE_MIN_FREE:
+        return TextureStoreAuto(False, f"{cores} cores, only {free >> 30} GB free")
+    return TextureStoreAuto(True, f"{cores} cores")

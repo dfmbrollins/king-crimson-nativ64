@@ -9,6 +9,8 @@ was. A choice reaches the runner only through the child's environment:
 - Driver shader caches: `__GL_SHADER_DISK_CACHE_PATH=<folder>/nvidia-glcache` (NVIDIA) and
   `MESA_SHADER_CACHE_DIR=<folder>/mesa-cache` (Mesa).
 - Run logs: the launcher's own `nativ64-run-*` folders and log zips; no variable.
+- Cached textures: `NATIV64_STORAGE_INFLATE_STORE_DIR=<folder>` (the runner's inflate store, its
+  segments `*.seg`; the Cached Textures page turns it on and deletes it).
 - Saves: `NATIV64_SAVE_DIR=<folder>` (nativ64 paths::save_base_from), the folder holding the
   game's saves, photos, its own writes, save keys and save backups. Saves are never copied,
   moved or deleted here: a choice only switches the folder (empty, or the saves already there),
@@ -65,6 +67,8 @@ ROLES = (
          "Compiled pipelines for vkx. Prepare fills it."),
     Role("drivers", "Driver shader caches", "driver-caches",
          "The graphics driver's own shader cache for the game: NVIDIA and Mesa, one folder each."),
+    Role("textures", "Cached textures", "inflated-reads",
+         "Unpacked textures and world data that runs keep (Cached Textures page)."),
     Role("runs", "Run logs", "nativ64-runs",
          "One folder per run (title.log, run.env) and the log zips. History reads them."),
     Role("saves", "Saves", "nativ64-saves",
@@ -188,6 +192,9 @@ def default_vkx_store(env: dict) -> Path | None:
 def default_folder(key: str, paths, env: dict) -> Path | None:
     if key == "vkx_store":
         return default_vkx_store(env)
+    if key == "textures":
+        from .inflate_store import default_dir
+        return default_dir(env)
     if key == "drivers":
         return paths.state / DRIVER_CACHES
     if key == "saves":
@@ -243,6 +250,8 @@ def looks_like(key: str, folder: Path) -> bool:
         return any(n in DRIVER_DIRS for n in names)
     if key == "saves":
         return any(n.endswith(".gamesave") for n in names)
+    if key == "textures":
+        return any(n.endswith(".seg") for n in names)
     return any(n.startswith(RUN_PREFIXES) for n in names)
 
 
@@ -348,6 +357,8 @@ def unit_names(key: str, folder: Path, running: str | None = None) -> list[str]:
         return [n for n in names if n in DRIVER_DIRS]
     if key == "saves":
         return [n for n in names if n.endswith(SAVE_SUFFIXES) or n in SAVE_NAMES]
+    if key == "textures":  # finished segments; an unfinished .seg.tmp and the lock stay behind
+        return [n for n in names if n.endswith(".seg") and not os.path.islink(folder / n)]
     out = []
     for n in names:
         p = folder / n
@@ -479,6 +490,8 @@ def _lock_files(key: str, folder: Path | None) -> list[Path]:
         return [folder / "pipelines.bin.lock", folder / "nativ64.lock"]
     if key == "drivers":
         return [folder / "prepare.lock"]
+    if key == "textures":
+        return [folder / ".lock"]
     return []
 
 

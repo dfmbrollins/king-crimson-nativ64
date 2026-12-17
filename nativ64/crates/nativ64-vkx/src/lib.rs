@@ -353,4 +353,12 @@ mod tests {
         init(&HOST).unwrap();
         shutdown();
     }
+
+    #[test]
+    fn a_notice_before_the_start_is_kept_without_a_renderer() {
+        assert!(abi_version().1 >= 52, "the notice is vkx 0.52");
+        // No device yet: the line is only kept, and a NUL ends it.
+        crate::window::notice_show("Point 3 saved\0 hidden", 1000);
+        crate::window::notice_show("", 0);
+    }
 }

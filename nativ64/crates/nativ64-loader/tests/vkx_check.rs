@@ -272,7 +272,7 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
         "vkx setting:  rules: display off ultrawide 0 preset medium checking 0 reflex 1 viewport 0 dlss_sr 0 rr_capture 0 hudless 0 pretransp 0\n",
         "vkx setting:  frame rate the game's (timing rules off), fov the game's scale 100%\n",
         "vkx setting:  game settings: the preset's\n",
-        "vkx setting:  overlay off at top-left (F9 steps it: off, fps, frame, full), building-shaders line on, background transparency 10%\n",
+        "vkx setting:  overlay off at top-left (F9 steps it: off, bar, fps, frame, full), building-shaders line on, background transparency 10%\n",
     ] {
         assert!(vkx.contains(line), "{line}{vkx}");
     }
@@ -310,7 +310,7 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
         "vkx setting:  rules: display 3440x1440 ultrawide 1 preset ultra checking 0 reflex 1 viewport 1 dlss_sr 1 rr_capture 0 hudless 1 pretransp 0\n",
         "vkx setting:  frame rate 60 fps (timing rules on), fov the game's scale 115%\n",
         "vkx setting:  game settings: motion_blur off, lod_scale 150\n",
-        "vkx setting:  overlay frame at top-right (F9 steps it: off, fps, frame, full), building-shaders line on, background transparency 75%\n",
+        "vkx setting:  overlay frame at top-right (F9 steps it: off, bar, fps, frame, full), building-shaders line on, background transparency 75%\n",
     ] {
         assert!(set.contains(line), "{line}{set}");
     }

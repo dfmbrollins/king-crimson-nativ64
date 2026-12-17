@@ -102,7 +102,7 @@ const BITS: [u32; 5] = [A, X, B, LEFT_SHOULDER, RIGHT_SHOULDER];
 // changes its state, press latches, selection, prompt family or rumble.
 use std::sync::atomic::{AtomicU64, Ordering};
 static PAD_EPOCH: AtomicU64 = AtomicU64::new(0);
-fn pad_activity(a: super::PadState, b: super::PadState) -> bool {
+pub(super) fn pad_activity(a: super::PadState, b: super::PadState) -> bool {
     b.buttons & !a.buttons != 0
         || [
             (a.left_x, b.left_x),

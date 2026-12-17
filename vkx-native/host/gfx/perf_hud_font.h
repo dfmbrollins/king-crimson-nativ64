@@ -8,16 +8,20 @@
 
 namespace host::gfx {
 
-// The HUD's five styles (the generator's style ids). Sizes are at scale 1; Caps has no lower case, Figure and Display
-// only what a number needs.
+// The HUD's five styles of type and its shapes (the generator's style ids). Sizes are at scale 1; Caps has no lower
+// case, Figure and Display only what a number needs.
 enum class HudFont : uint8_t {
     Label,   // 13 px medium: names and units
     Value,   // 13 px semibold: the numbers
     Caps,    // 11 px bold capitals: section heads and the footer
     Figure,  // 17 px semibold figures: the frame time beside the frame rate
     Display, // 42 px semibold figures: the frame rate
+    // Not type: the masks rounded corners are cut from. 'a'..'e' are discs of radius 2, 3, 4, 6 and 10 units, 'B'..'E'
+    // rings of the same outer radius and one hairline thick (none of radius 2). A disc's four quarters are the corners
+    // of a filled rounded rectangle, a ring's those of its outline.
+    Shape,
 };
-inline constexpr uint32_t kHudFonts = 5;
+inline constexpr uint32_t kHudFonts = 6;
 
 struct HudGlyph {
     uint16_t x = 0, y = 0;  // its top-left texel in the atlas

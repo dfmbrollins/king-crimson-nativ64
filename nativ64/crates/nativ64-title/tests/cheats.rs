@@ -19,6 +19,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use common::HASH;
 use nativ64_title::tables::cheats::{self, Action, ITEMS};
+use nativ64_title::tables::cheats::script::Native;
 use nativ64::image_patch::{Patch, PatchSet, Provider};
 use nativ64_gpu::wsi::KeyEvent;
 use nativ64_title::hle::{cheats as hle_cheats, settings};
@@ -42,6 +43,11 @@ const FLAGS_SEEN: u32 = RAN + 0x50;
 const ADDS: u32 = RAN + 0x54;
 const REPLACE_HANDLE_MASK: u32 = RAN + 0x78;
 const FREED: u32 = RAN + 0x58;
+/// Calls of the title's script update (the fake at the table's `script_update_fn`).
+const UPDATES: u32 = RAN + 0x90;
+/// Where the test enters the script job's call of the script update: `sub rsp, 0x28` and a
+/// jump to the call. The call is followed by `add rsp, 0x28; ret`.
+const SCRIPT_JOB: u32 = 0x029E_D200;
 /// The player ped (its handle at +0x9C), the inventory the title's lookup gives, the list the
 /// transaction's listing allocates.
 const PED: u32 = 0x0B06_C300;
@@ -137,6 +143,7 @@ fn code() -> PatchSet {
     c.extend([0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5E, 0xC3]);
     code.push((cf, c));
     code.extend(money_code());
+    code.extend(script_update_code());
     code.extend(t.position_evidence.iter().map(|&(at, bytes)| (at as u32, bytes.to_vec())));
     code.extend(t.speed_evidence.iter().map(|&(at, bytes)| (at as u32, bytes.to_vec())));
     script::seed(&mut code);
@@ -251,11 +258,13 @@ fn image() -> u64 {
                     hooks::vkx_cheats(HASH, base as usize, hooks::REVIEWED_SHA256, true);
                 });
                 let t = loader::take_tally();
-                assert_eq!((t.detours, t.replaced, t.patches, t.refused), (2, 0, 1, 0));
+                // The frame site of the script engine is the second patch, with `scripting` only.
+                let patches = if cfg!(feature = "scripting") { 2 } else { 1 };
+                assert_eq!((t.detours, t.replaced, t.patches, t.refused), (2, 0, patches, 0));
             }),
         );
         let base = img.base();
-        assert!(common::check_placed(base, img.size(), &common::script_site()).is_some());
+        assert!(common::check_placed(base, img.size(), &script::site()).is_some());
         // the image stays mapped for the process: its code is called after this
         std::mem::forget(img);
         // a player: a ped whose handle (+0x9C) is 5
@@ -285,6 +294,14 @@ fn forget_ran() {
 
 fn item(key: &str) -> usize {
     ITEMS.iter().position(|i| i.key == key).unwrap()
+}
+
+/// The rows of the Cheats page above the catalog's: the Lua console with the script engine.
+const TOP_ROWS: usize = if cfg!(feature = "scripting") { 1 } else { 0 };
+
+/// The page's row of the catalog item `key`.
+fn row(key: &str) -> usize {
+    item(key) + TOP_ROWS
 }
 
 fn lock() -> MutexGuard<'static, ()> {
@@ -385,7 +402,7 @@ fn neighbouring_stores_preserve_the_pick_and_clock_draft() {
     let before = hle_cheats::runs();
     press(68);
     press(105);
-    for _ in 0..item("clock_picker") { press(108); }
+    for _ in 0..row("clock_picker") { press(108); }
     unsafe { cell::<[i32; 3]>(table().clock as u32).write_volatile([11, 45, 0]) };
     press(28);
     hle_cheats::request(item("wanted_up")).unwrap();
@@ -418,7 +435,7 @@ fn only_session_restart_expires_same_entity_drafts_and_confirmed_time() {
     let before = hle_cheats::runs();
     press(68);
     press(105);
-    for _ in 0..item("clock_picker") { press(108); }
+    for _ in 0..row("clock_picker") { press(108); }
     for session_restart in [true, false] {
         for stage in 0..3 {
             press(28); // waiting for a sample, editing, or already queued
@@ -525,6 +542,11 @@ fn vkx_cheats_page_is_single_page_and_queues_one_pick_without_loading_larp_setti
     glue::vkx_cheats_open(true); // shown again: stays open
     assert!(settings::is_open());
     for code in [15, 105, 106, 104, 109] { tap(code); }
+    if TOP_ROWS == 1 {
+        let panel = PANEL.lock().unwrap().clone();
+        assert!(panel.contains(">Lua console"), "the console is the first row: {panel}");
+        tap(108);
+    }
     let panel = PANEL.lock().unwrap().clone();
     assert!(panel.starts_with("Single-player cheats") && panel.contains(">Restore health"), "{panel}");
     assert!(!panel.contains("F10") && !panel.contains("F8"));
@@ -552,6 +574,47 @@ fn vkx_cheats_page_is_single_page_and_queues_one_pick_without_loading_larp_setti
     glue::vkx_cheats_key(KeyEvent::Key { code: 108, down: false });
     glue::vkx_cheats_open(false);
     assert!(!settings::is_open() && PANEL.lock().unwrap().is_empty());
+}
+
+/// The script job's call of the title's script update, as the table has it, with the table's
+/// evidence. The update is the table's first bytes, then code of ours that counts the call in
+/// [`UPDATES`] and returns.
+fn script_update_code() -> Vec<(u32, Vec<u8>)> {
+    let t = table();
+    let (call, update) = (t.script_update.rva as u32, t.script_update_fn as u32);
+    let mut code: Vec<(u32, Vec<u8>)> = t.script_update_evidence.iter()
+        .filter(|&&(at, _)| at != t.script_update_fn)
+        .map(|&(at, bytes)| (at as u32, bytes.to_vec()))
+        .collect();
+    // the update: its first bytes (five pushes, sub rsp, 0xA0); lock inc dword [UPDATES];
+    // add rsp, 0xA0; the pops; ret
+    let mut u = t.script_update_evidence.iter().find(|e| e.0 == t.script_update_fn).unwrap().1.to_vec();
+    let at = update + u.len() as u32;
+    u.extend([0xF0, 0xFF, 0x05]);
+    u.extend(rel32(at + 7, UPDATES));
+    u.extend([0x48, 0x81, 0xC4, 0xA0, 0x00, 0x00, 0x00, 0x5B, 0x5F, 0x5E, 0x41, 0x5E, 0x41, 0x5F, 0xC3]);
+    code.push((update, u));
+    // the call, then add rsp, 0x28; ret
+    let mut c = t.script_update.bytes.to_vec();
+    c.extend([0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    code.push((call, c));
+    // the entry of the tests: sub rsp, 0x28; jmp to the call
+    let mut e = vec![0x48, 0x83, 0xEC, 0x28, 0xE9];
+    e.extend(rel32(SCRIPT_JOB + 9, call));
+    code.push((SCRIPT_JOB, e));
+    code
+}
+
+/// The script job of one title frame: the title's script update with the pause flag `paused`,
+/// called as the job calls it.
+fn script_job(paused: u8) {
+    let f: extern "win64" fn(u8) = unsafe { std::mem::transmute(image() + u64::from(SCRIPT_JOB)) };
+    f(paused);
+}
+
+/// The calls of the title's script update so far.
+fn updates() -> u32 {
+    unsafe { cell::<u32>(UPDATES).read_volatile() }
 }
 
 /// The table against the title's executable (version 1.0.2.1): the update's call of its reader,
@@ -586,6 +649,10 @@ fn the_table_is_the_titles() {
     }
     for &(rva, bytes) in t.speed_evidence {
         assert_eq!(at(rva, bytes.len()), bytes, "speed at +{rva:#x}");
+    }
+    assert_eq!(at(t.script_update.rva, 5), t.script_update.bytes);
+    for &(rva, bytes) in t.script_update_evidence {
+        assert_eq!(at(rva, bytes.len()), bytes, "script update at +{rva:#x}");
     }
     for &(rva, bytes) in t.player_evidence {
         assert_eq!(at(rva, bytes.len()), bytes);
@@ -681,17 +748,17 @@ fn changed_image_evidence_refuses_only_the_affected_features() {
     let name = "changed_image_evidence_refuses_only_the_affected_features";
     if let Some(scenario) = common::scenario() {
         let (rva, offset) = match scenario.as_str() {
-            "script guard" => (0x4504480, 15), // last byte beyond displaced prologue
-            "ped ID" => (0x45044ca, 9),
-            "frame ID" => (0x3e85725, 2),
-            "inventory" | "digest" => (0x3e8a2d0, 0),
-            "move" => (0x3c137e5, 2),
-            "waypoint" => (0x44be48a, 2),
+            "script guard" => (script::at(Native::Ped), 15), // last byte beyond displaced prologue
+            "ped ID" => (script::at(Native::Ped), script::ID_AT),
+            "frame ID" => (script::at(Native::Frame), script::ID_AT + 2),
+            "inventory" | "digest" => (script::at(Native::Inventory), 0),
+            "move" => (script::at(Native::SetCoords), 2),
+            "waypoint" => (script::at(Native::WaypointCoords), 2),
             "position" => (0x3501D6, 4),
             "speed" => (0x4e40aa0, 7), // plain vs interpolated physics branch
-            "repair" => (0x4a94170, 13), // negative-argc branch
-            "guid" => (0x3e8a258, 3), // embedded ID
-            "record" => (nativ64_title::tables::cheats::script::HANDLERS[nativ64_title::tables::cheats::script::Native::Item as usize].pdata as u32, 0), // .pdata bounds
+            "repair" => (script::at(Native::Tank), 13), // the register the handler keeps the context in
+            "guid" => (script::at(Native::Guid), script::ID_AT + 3), // embedded ID
+            "record" => (script::pdata_at(Native::Item), 0), // .pdata bounds
             _ => unreachable!(),
         };
         let _image = common::load(&common::title_shaped(), Provider::new(move |patcher| {
@@ -713,7 +780,7 @@ fn changed_image_evidence_refuses_only_the_affected_features() {
                 }
             });
             if matches!(scenario.as_str(), "digest" | "script guard" | "ped ID" | "frame ID") {
-                let site = common::script_site();
+                let site = script::site();
                 assert_eq!(patcher.bytes(site.rva, site.expect.len()).unwrap(), site.expect.as_slice());
                 for key in ["repair_vehicle", "pocket_cash", "bookmarks"] {
                     assert_eq!(hle_cheats::available(item(key)), Err(hle_cheats::Refusal::Unavailable));
@@ -798,7 +865,7 @@ fn clock_draft_previews_both_days_and_only_enter_queues_a_copy() {
     let runs = hle_cheats::runs();
     press(68);
     press(105);
-    for _ in 0..item("clock_picker") { press(108); }
+    for _ in 0..row("clock_picker") { press(108); }
     assert!(text().contains("Pick a clock time  choose time"));
     press(28);
     frame(); // the requested clock snapshot, not a call to the setter
@@ -844,6 +911,7 @@ fn a_held_confirm_is_not_replayed_after_focus_loss_or_a_full_queue() {
     glue::vkx_menu_key(KeyEvent::Focus(true));
     press(68);
     press(105);
+    for _ in 0..TOP_ROWS { press(108); } // the first catalog row
     let enter = |down| glue::vkx_menu_key(KeyEvent::Key { code: 28, down });
     for full in [false, true] {
         let before = hle_cheats::runs();

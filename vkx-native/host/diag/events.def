@@ -522,6 +522,9 @@ EV(shipped_pgo_warning, "shipped.pgo_warning", W, "-",
    "text= gives the capture read error.")
 EV(app_game_event_log, "app.game_event_log", I, "-",
    "Game-event observation line emitted when no host run-log sink is attached.", "-")
+EV(video_intro_skipped, "video.intro_skipped", I, "-",
+   "NATIV64_SKIP_INTRO is on: the first movie (the intro) was put on its last frame after its first frame was decoded",
+   "None: unset NATIV64_SKIP_INTRO to watch the intro movie.")
 EV(video_invalid_record, "video.invalid_record", W, "-",
    "Video event adapter ignored an invalid Bink frame-buffer record.",
    "why=, total_frames= and frame_num= describe the rejected record.")

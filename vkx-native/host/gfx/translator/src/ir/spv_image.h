@@ -482,13 +482,18 @@ struct W {
     }
     // Two f32 to a packed f16 pair rounded toward zero (q65 P1): the device's half-pack is within one unit of the
     // exact value, so a half whose widened value is larger in magnitude than the input steps one unit toward zero.
+    // Widen each packed half via integer bit ops rather than UnpackHalf2x16(h) so NVIDIA cannot fold the round-trip away.
     uint32_t pack_f16_rtz(uint32_t a, uint32_t b) {
         const uint32_t h = g(G_PackHalf2x16, u32, {make(vec(f32, 2), {to_f(a), to_f(b)})});
-        const uint32_t back = g(G_UnpackHalf2x16, vec(f32, 2), {h});
         uint32_t r = h;
         for (uint32_t k = 0; k < 2; k++) {
-            const uint32_t over =
-                cmp(OpFOrdGreaterThan, g(G_FAbs, f32, {ext(f32, back, k)}), g(G_FAbs, f32, {to_f(k ? b : a)}));
+            const uint32_t mh = band(k ? shr(h, 16) : h, c(0x7fffu));
+            const uint32_t my_norm = shl(op(spv::OpIAdd, mh, c(0x1c000u)), 13);
+            const uint32_t my_sub = to_u(fop(spv::OpFMul, m.op(spv::OpConvertUToF, f32, {mh}), cf(0x1p-24f)));
+            uint32_t my = sel(ult(mh, c(0x0400u)), my_sub, my_norm);
+            my = sel(eq(mh, c(0x7c00u)), c(0x7f800000u), my);
+            const uint32_t ax = band(k ? b : a, c(0x7fffffffu));
+            const uint32_t over = land(ule(mh, c(0x7c00u)), cmp(spv::OpUGreaterThan, my, ax));
             r = sel(over, op(spv::OpISub, r, c(k ? 0x10000u : 1u)), r);
         }
         return r;

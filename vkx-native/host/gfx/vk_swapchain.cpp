@@ -1103,6 +1103,8 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
             }
             return;
         }
+        if (ev.type == SDL_EVENT_TEXT_INPUT && config_.on_menu_text && visible && config_.on_menu_text(ev.text.text))
+            return;
         if (config_.on_menu_input && visible) {
             int menu = 0;
             if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP)
@@ -1117,7 +1119,7 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
         //   - Alt+Enter: borderless fullscreen toggle (direct scanout + VRR); F11 goes on to the host, whose
         //     input releases the mouse with it
         //   - F12: native PNG screenshot capture
-        //   - F9 (when not typing in text entry): step the performance HUD (off, fps, frame, full) when the host
+        //   - F9 (when not typing in text entry): step the performance HUD (off, bar, fps, frame, full) when the host
         //     gave on_hud_toggle_hotkey; otherwise, with diag_hotkeys, the capture burst
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
             (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_HIDDEN) == 0) {
@@ -1244,6 +1246,18 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                 SDL_DisableScreenSaver();
         }
     };
+    // The menu's typed text: the window's text input runs while the menu asks for it, and only then.
+    auto follow_menu_text = [&]() {
+        const bool want = config_.menu_text_wanted && config_.menu_text_wanted();
+        if (want == window_state_.menu_text_on)
+            return;
+        window_state_.menu_text_on = want;
+        if (want)
+            SDL_StartTextInput(window_state_.window);
+        else
+            SDL_StopTextInput(window_state_.window);
+    };
+    follow_menu_text();
     // SDL's event queue is one per process, and the host may read its gamepads from the same SDL on its own thread:
     // the window takes every event but the joystick and gamepad ones (0x600..0x6ff), which stay for the host.
     if (wait_timeout_ms > 0)
@@ -1254,6 +1268,7 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                                 std::pair<Uint32, Uint32>{SDL_EVENT_FINGER_DOWN, SDL_EVENT_LAST}})
         while (SDL_PeepEvents(&ev, 1, SDL_GETEVENT, lo, hi) == 1)
             handle_event(ev);
+    follow_menu_text();
     if (config_.after_window_events)
         config_.after_window_events(window_state_.window);
     const uint64_t now_ns = SDL_GetTicksNS();

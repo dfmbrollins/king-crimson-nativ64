@@ -81,15 +81,20 @@ int main() {
     }
     PerfHud hud;
     hud.frame(1, {});
-    for (auto level : {PerfHudLevel::Fps, PerfHudLevel::Frame, PerfHudLevel::Full}) {
+    // The background's quads come first: the glass, then its edge (PerfHud::background; perf_hud_test.cpp has the
+    // layouts' own checks).
+    for (auto level : {PerfHudLevel::Fps, PerfHudLevel::Bar, PerfHudLevel::Frame, PerfHudLevel::Full}) {
         auto panel = hud.build(level, 1920, 1080);
-        check(panel.size() > 5 && panel[0].a == 230 && panel[1].a == 26, "default overlay unchanged");
-        if (panel.size() <= 5) continue;
-        const auto text_alpha = panel[5].a;
+        const auto bg = hud.background();
+        const size_t content = bg.fill + bg.outline + bg.line;
+        check(bg.fill >= 1 && panel.size() > content && panel[0].a == 230, "default overlay unchanged");
+        if (panel.size() <= content) continue;
+        if (bg.outline) check(panel[bg.fill].a == 30, "default overlay edge");
+        const auto text_alpha = panel[content].a;
         for (auto [percent, alpha] : {std::pair{0, 255}, {50, 128}, {100, 0}, {10, 230}}) {
             auto q = hud.build(level, 1920, 1080, PerfHudCorner::TopLeft, percent);
-            check(q[0].a == alpha && q[5].a == text_alpha, "only the panel changes on cached layouts");
-            if (percent == 100) check(q[1].a == 0 && q[4].a == 0, "transparent border");
+            check(q[0].a == alpha && q[content].a == text_alpha, "only the panel changes on cached layouts");
+            if (percent == 100) check(q[bg.fill].a == 0 && q[content - 1].a == 0, "transparent border");
         }
     }
     for (auto height : {720u, 1080u, 2160u}) {

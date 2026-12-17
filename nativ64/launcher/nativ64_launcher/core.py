@@ -16,8 +16,8 @@ from typing import Callable
 
 from . import __version__
 from . import compose as comp
-from . import (autosetup, bus, card_policy, dependencies, game_edits, hardware, history, paths as paths_mod,
-               shader_cache)
+from . import (autosetup, bus, card_policy, dependencies, game_edits, hardware, history, inflate_store,
+               paths as paths_mod, shader_cache)
 from .history import Cache
 from .prepare import PrepareError, PrepareRecord, Preparer
 from .runs import RunError, RunRecord, Runner
@@ -280,6 +280,16 @@ def probe_display_size() -> tuple[int, int] | None:
     return autosetup.game_screen(parse_screens(out))
 
 
+@dataclass
+class TextureStore:
+    """Cached textures for the next run (Core.texture_store)."""
+    folder: Path | None
+    on: bool
+    state: str  # "On (Auto: 8 cores)", "Off", ...
+    source: str  # auto | you | extra
+    max_bytes: int
+
+
 class Core:
     def __init__(self, paths: paths_mod.Paths | None = None, runner: Runner | None = None,
                  table: Table | None = None, preparer: Preparer | None = None):
@@ -405,6 +415,49 @@ class Core:
         else:
             return None
         return base / "nativ64/vkx-pipelines"
+
+    # Physical processor cores, for Auto's cached textures rule (tests set it).
+    cpu_cores: Callable[[], int] = staticmethod(autosetup.physical_cores)
+
+    def texture_store_auto(self, values: dict[str, str] | None = None) -> autosetup.TextureStoreAuto:
+        """Auto's choice for cached textures: the cores, and the free space where the store goes."""
+        del values  # the folder comes from Maintenance > Folders, not a switch (compose calls this: no compose here)
+        where = self.paths.folders.get("textures") or inflate_store.folder(dict(os.environ))
+        return autosetup.texture_store_auto(self.cpu_cores(), inflate_store.free_bytes(where) if where else None)
+
+    def texture_store(self) -> TextureStore:
+        """Cached textures as the next run gets them: the folder, on or off, and where that comes from."""
+        c = self.compose()
+        env = c.environ(os.environ)
+        chosen = (self.store.values().get(inflate_store.VAR) or "").strip()
+        on = inflate_store.is_on(env)
+        if c.source.get(inflate_store.VAR) == "auto" or (not chosen and c.source.get(inflate_store.VAR) is None):
+            auto = self.texture_store_auto()
+            state = f"{'On' if auto.on else 'Off'} (Auto: {auto.why})"
+            source = "auto"
+        else:
+            state = "On" if on else "Off"
+            source = "extra" if c.source.get(inflate_store.VAR) == "extra" else "you"
+        return TextureStore(inflate_store.folder(env), on, state, source, inflate_store.max_bytes(env))
+
+    def delete_texture_store(self, where: Path | None = None) -> int:
+        """Deletes cached textures (the current folder, or `where`); the bytes freed. Refused while a run is up."""
+        if self.run_up():
+            raise PrepareError("Wait for the game to end before deleting cached textures.")
+        where = where or self.texture_store().folder
+        return inflate_store.delete(where) if where else 0
+
+    def last_texture_counts(self) -> inflate_store.RunCounts | None:
+        """The newest run's cached textures counts, from its log (None: no run used them)."""
+        for d in history.run_dirs(self.paths.runs)[:1]:
+            try:
+                with open(d / "title.log", "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    f.seek(max(0, f.tell() - (4 << 20)))
+                    return inflate_store.run_counts(f.read().decode("utf-8", "replace"))
+            except OSError:
+                return None
+        return None
 
     def vkx_note(self) -> str:
         """One line when the runner answers but was built without vkx, for the Play page and the run's notes. A
@@ -623,6 +676,11 @@ class Core:
             c.source[start_var] = "launcher"
             if start_var in c.unset:
                 c.unset.remove(start_var)
+        # Cached textures on Auto (the switch's own default): on for few cores and room on the disk.
+        var = inflate_store.VAR
+        if not (values.get(var) or "").strip() and c.source.get(var) is None and self.texture_store_auto(values).on:
+            c.set[var] = "1"
+            c.source[var] = "auto"
         provider = c.set.get("NATIV64_VKX_UPSCALER")
         if provider in {"xess", "d4r"} and c.source.get("NATIV64_VKX_UPSCALER") != "extra" and (
                 provider not in self.external_upscalers(c.card)):
@@ -762,17 +820,19 @@ class Core:
         return comp.differences(composed.for_base(os.environ),
                                 self.default_compose(composed.run_dir).for_base(os.environ))
 
-    def play(self, once: dict[str, str] | None = None, keep_input: tuple[str, ...] = ()) -> RunRecord:
+    def play(self, once: dict[str, str] | Callable[[str], dict[str, str]] | None = None,
+             keep_input: tuple[str, ...] = ()) -> RunRecord:
         """Starts the game. `once` adds variables to this run only (the Save keys guide's
-        capture path, the benchmark); they are not saved anywhere. `keep_input` names the
-        scripted-input variables of `once` the run keeps (the benchmark's input socket)."""
+        capture path, the benchmark, the script console); they are not saved anywhere. It can
+        be a function of the run folder. `keep_input` names the scripted-input variables of
+        `once` the run keeps (the benchmark's input socket)."""
         make = self.run_compose()
         if once:
             plain = make
 
             def make(run_dir: str) -> comp.Composed:
                 c = plain(run_dir)
-                for key, value in once.items():
+                for key, value in (once(run_dir) if callable(once) else once).items():
                     c.set[key] = value
                     c.source[key] = "engine"
                     if key in c.unset:

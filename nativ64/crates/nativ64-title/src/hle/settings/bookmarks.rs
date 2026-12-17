@@ -1,4 +1,6 @@
 //! Host coordinates only. Loading a broken file never gives permission to replace it.
+//! The same file format and code keep the bookmarks ([`Position`]) and the camera points
+//! (`super::camera_points`): `next=N`, then one `id=values` line per entry.
 
 use crate::hle::cheats::Position;
 use std::fs::File;
@@ -9,14 +11,52 @@ use std::path::Path;
 const LIMIT: usize = 64;
 const BYTES: u64 = 16 * 1024;
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Book {
-    source: Option<Vec<u8>>, // None means there was no file at load time.
-    next: u64,
-    pub entries: Vec<(u64, Position)>,
+/// An entry of a [`Book`]: the comma-separated values after `id=`.
+pub(super) trait Record: Copy + PartialEq + std::fmt::Debug {
+    /// The entry of the values of a line, or `None` for a broken line.
+    fn read(fields: &[&str]) -> Option<Self>;
+    /// The values of the line, without the newline.
+    fn write(&self, out: &mut Vec<u8>) -> io::Result<()>;
+    /// Whether the entry can go into the file.
+    fn valid(&self) -> bool;
 }
 
-impl Default for Book {
+/// A finite number of a line, or `None`.
+pub(super) fn finite(text: &str) -> Option<f64> {
+    text.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+impl Record for Position {
+    fn read(fields: &[&str]) -> Option<Self> {
+        let [x, y, z, rest @ ..] = fields else { return None };
+        let heading = match rest {
+            [] => None,
+            [h] => Some(h.parse::<f32>().ok().filter(|n| (0.0..=std::f32::consts::TAU).contains(n))?),
+            _ => return None,
+        };
+        Some(Position { xyz: [finite(x)?, finite(y)?, finite(z)?], heading })
+    }
+    fn write(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        let [x, y, z] = self.xyz;
+        write!(out, "{x:e},{y:e},{z:e}")?;
+        if let Some(h) = self.heading {
+            write!(out, ",{h:e}")?;
+        }
+        Ok(())
+    }
+    fn valid(&self) -> bool {
+        self.xyz.iter().all(|n| n.is_finite())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Book<T: Record = Position> {
+    source: Option<Vec<u8>>, // None means there was no file at load time.
+    next: u64,
+    pub entries: Vec<(u64, T)>,
+}
+
+impl<T: Record> Default for Book<T> {
     fn default() -> Self {
         Self {
             source: None,
@@ -26,7 +66,7 @@ impl Default for Book {
     }
 }
 
-impl Book {
+impl<T: Record> Book<T> {
     pub fn load(path: &Path) -> io::Result<Self> {
         let file = match std::fs::OpenOptions::new()
             .read(true)
@@ -63,28 +103,8 @@ impl Book {
             {
                 return Err(bad());
             }
-            let mut fields = fields.split(',');
-            let mut xyz = [0.0; 3];
-            for v in &mut xyz {
-                *v = fields
-                    .next()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|n| n.is_finite())
-                    .ok_or_else(bad)?;
-            }
-            let heading = fields
-                .next()
-                .map(|v| {
-                    v.parse::<f32>()
-                        .ok()
-                        .filter(|n| (0.0..=std::f32::consts::TAU).contains(n))
-                        .ok_or_else(bad)
-                })
-                .transpose()?;
-            if fields.next().is_some() {
-                return Err(bad());
-            }
-            entries.push((id, Position { xyz, heading }));
+            let fields: Vec<&str> = fields.split(',').collect();
+            entries.push((id, T::read(&fields).ok_or_else(bad)?));
         }
         Ok(Self { next, entries, source: Some(text.into_bytes()) })
     }
@@ -100,18 +120,9 @@ impl Book {
         let result = (|| {
             let mut bytes = Vec::new();
             writeln!(bytes, "next={}", updated.next)?;
-            for &(
-                id,
-                Position {
-                    xyz: [x, y, z],
-                    heading,
-                },
-            ) in &updated.entries
-            {
-                write!(bytes, "{id}={x:e},{y:e},{z:e}")?;
-                if let Some(h) = heading {
-                    write!(bytes, ",{h:e}")?;
-                }
+            for (id, entry) in &updated.entries {
+                write!(bytes, "{id}=")?;
+                entry.write(&mut bytes)?;
                 writeln!(bytes)?;
             }
             file.write_all(&bytes)?;
@@ -133,17 +144,17 @@ impl Book {
         result
     }
 
-    pub fn add(&mut self, path: &Path, position: Position) -> io::Result<u64> {
+    pub fn add(&mut self, path: &Path, entry: T) -> io::Result<u64> {
         if self.entries.len() >= LIMIT
             || self.next == u64::MAX
-            || !position.xyz.iter().all(|n| n.is_finite())
+            || !entry.valid()
         {
             return Err(io::Error::other("bookmark limit or invalid position"));
         }
         let mut updated = self.clone();
         let id = updated.next;
         updated.next += 1;
-        updated.entries.push((id, position));
+        updated.entries.push((id, entry));
         self.commit(path, updated, File::sync_all)?;
         Ok(id)
     }
@@ -171,7 +182,7 @@ mod tests {
         let path = dir.join("book.ini");
         let original = b"next=2\n1=1,2,3\n";
         std::fs::write(&path, original).unwrap();
-        let mut book = Book::load(&path).unwrap();
+        let mut book = Book::<Position>::load(&path).unwrap();
         let before = book.clone();
         let mut edited = book.clone();
         edited.entries.clear();
@@ -191,9 +202,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bookmark-presence-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("book.ini");
-        let mut missing = Book::load(&path).unwrap();
+        let mut missing = Book::<Position>::load(&path).unwrap();
         std::fs::write(&path, "next=1\n").unwrap();
-        let mut existing = Book::load(&path).unwrap();
+        let mut existing = Book::<Position>::load(&path).unwrap();
         let p = Position { xyz: [0.; 3], heading: None };
         assert!(missing.add(&path, p).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"next=1\n");
@@ -208,8 +219,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bookmark-roundtrip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cheats-bookmarks.ini");
-        let mut book = Book::load(&path).unwrap();
-        assert_eq!(book, Book::default());
+        let mut book = Book::<Position>::load(&path).unwrap();
+        assert_eq!(book, Book::<Position>::default());
         let id = book
             .add(
                 &path,
@@ -219,9 +230,9 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(Book::load(&path).unwrap(), book);
+        assert_eq!(Book::<Position>::load(&path).unwrap(), book);
         book.delete(&path, id).unwrap();
-        let mut reopened = Book::load(&path).unwrap();
+        let mut reopened = Book::<Position>::load(&path).unwrap();
         assert!(reopened.entries.is_empty());
         assert_eq!(
             reopened
@@ -243,11 +254,11 @@ mod tests {
             "next=2\n1=1,2,3\n1=4,5,6",
         ] {
             std::fs::write(&path, corrupt).unwrap();
-            assert!(Book::load(&path).is_err());
+            assert!(Book::<Position>::load(&path).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
         }
         std::os::unix::fs::symlink(&path, dir.join("link")).unwrap();
-        assert!(Book::load(&dir.join("link")).is_err());
+        assert!(Book::<Position>::load(&dir.join("link")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

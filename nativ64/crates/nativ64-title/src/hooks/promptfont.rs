@@ -1,9 +1,11 @@
-//! Glyph outlines from a TrueType font of the host, for the key caps' labels and the
-//! PlayStation shoulders' lettering. larp read them from Segoe UI through GDI; here the font
-//! files are read: `NATIV64_VKX_PROMPT_FONT=<file>` if set, then DejaVu Sans Bold, Noto Sans Bold
-//! and Liberation Sans Bold where Arch and Debian put them, and DejaVu Sans for the signs
-//! (Enter, Backspace) a bold face may lack. A character is taken from the first font that
-//! has it. Fonts with TrueType outlines (`glyf`) only; a font that does not read is skipped.
+//! Glyph outlines from a TrueType font, for the key caps' labels and the PlayStation
+//! shoulders' lettering. larp read them from Segoe UI through GDI; here the font is
+//! `NATIV64_VKX_PROMPT_FONT=<file>` if set, then DejaVu Sans Bold built into the runner
+//! (printable ASCII, the four arrows, Enter and Backspace: every label character). The host's
+//! own fonts are not looked up: distributions keep them in different folders, and a player
+//! with none of the expected paths kept the stock pictures. A character is taken from the
+//! first font that has it. Fonts with TrueType outlines (`glyf`) only; a font that does not
+//! read is skipped.
 //!
 //! What is read: `head` (units per em, `loca`'s format), `cmap` (formats 4 and 12 of the
 //! Unicode subtables), `hhea` and `hmtx` (advances), `loca` and `glyf` (simple glyphs, and
@@ -13,23 +15,16 @@
 use crate::formats::gfx::{Contour, Edge};
 use crate::tables::prompts::{EmPoint, Glyph};
 
-/// The fonts tried, in order, after `NATIV64_VKX_PROMPT_FONT`.
-const CANDIDATES: [&str; 8] = [
-    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-];
+/// DejaVu Sans Bold cut to the label characters (`assets/fonts`, licence beside it).
+const BUILT_IN: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans-Bold-prompts.ttf");
+/// The built-in font's name in the log.
+const BUILT_IN_NAME: &str = "DejaVu Sans Bold (built in)";
 /// The largest font file read.
 const LARGEST_FONT_BYTES: u64 = 64 << 20;
 /// How deep composite glyphs may nest.
 const DEEPEST_COMPOSITE: u32 = 4;
 
-/// The host's fonts the labels are drawn with.
+/// The fonts the labels are drawn with.
 pub struct Fonts {
     faces: Vec<Ttf>,
 }
@@ -55,21 +50,30 @@ impl Fonts {
     pub fn open() -> Fonts {
         let own = std::env::var("NATIV64_VKX_PROMPT_FONT").ok().filter(|p| !p.trim().is_empty());
         let mut faces = Vec::new();
-        let mut seen = Vec::new();
-        for path in own.iter().map(String::as_str).chain(CANDIDATES) {
-            let Ok(canonical) = std::fs::canonicalize(path) else { continue };
-            if seen.contains(&canonical) {
+        let mut names = Vec::new();
+        for path in own.iter() {
+            let Ok(canonical) = std::fs::canonicalize(path) else {
+                title_log!("prompts: NATIV64_VKX_PROMPT_FONT names no file, skipped");
                 continue;
-            }
-            seen.push(canonical.clone());
+            };
+            // The file name only: a font the player names may sit under their home folder.
+            let name = canonical.file_name().map_or_else(|| "a font".into(), |name| name.to_string_lossy().into_owned());
             match read_face(&canonical) {
-                Some(face) => faces.push(face),
-                None => tracing::info!(path, "prompts: not a TrueType font this reader takes, skipped"),
+                Some(face) => {
+                    faces.push(face);
+                    names.push(name);
+                }
+                None => title_log!("prompts: {name} is not a TrueType font this reader takes, skipped"),
             }
         }
-        if faces.is_empty() {
-            tracing::warn!("prompts: no font found for the labels (NATIV64_VKX_PROMPT_FONT names one): the icons keep their pictures");
+        match Ttf::parse(BUILT_IN.to_vec()) {
+            Some(face) => {
+                faces.push(face);
+                names.push(BUILT_IN_NAME.into());
+            }
+            None => title_log!("prompts: the built-in font does not read"),
         }
+        title_log!("prompts: label fonts {}", names.join(", "));
         Fonts { faces }
     }
 
@@ -545,15 +549,11 @@ mod tests {
         assert!(Ttf::parse(cut).is_none());
     }
 
-    /// The host's fonts (where this machine has them; nothing is checked without one) give
-    /// every label character, each within reach of its advance.
+    /// The built-in font alone gives every label character, each within reach of its advance,
+    /// whatever fonts the machine has.
     #[test]
-    fn the_host_fonts_outline_every_label_character() {
-        let fonts = Fonts::open();
-        if fonts.faces.is_empty() {
-            eprintln!("no host font: nothing checked");
-            return;
-        }
+    fn the_built_in_font_outlines_every_label_character() {
+        let fonts = Fonts { faces: vec![Ttf::parse(BUILT_IN.to_vec()).expect("the built-in font reads")] };
         for character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abceilmnprstaS\u{2190}\u{2191}\u{2192}\u{2193}\u{21B5}\u{232B}".chars() {
             let glyph = fonts.glyph(character).unwrap_or_else(|| panic!("{character}"));
             assert!(!glyph.contours.is_empty() && glyph.advance_ems > 0.1, "{character}");

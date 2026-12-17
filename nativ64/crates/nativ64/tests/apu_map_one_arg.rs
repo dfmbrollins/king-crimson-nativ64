@@ -1,4 +1,5 @@
-//! `NATIV64_APU_MAP_ONE_ARG=1`: `ApuMapVirtualAddress` is called with one pointer, as the title
+//! `NATIV64_APU_MAP_ONE_ARG` unset (the default since 2026-12-17; `1` reads the same):
+//! `ApuMapVirtualAddress` is called with one pointer, as the title
 //! calls it, and answers the 32-bit device address in eax (0 when the memory did not come from
 //! `ApuAlloc`). The leftovers in the second and third argument registers are not read, and the
 //! title's buffer is not written. The switch is read once per process, so this is a test binary
@@ -11,8 +12,8 @@ use nativ64::acphal::{ApuAlloc, ApuFree, ApuMapApuAddress, ApuMapVirtualAddress}
 
 #[test]
 fn one_pointer_in_device_address_out() {
-    // SAFETY (of `set_var`): this test binary has one test and sets it before any thread.
-    std::env::set_var("NATIV64_APU_MAP_ONE_ARG", "1");
+    // SAFETY (of `remove_var`): this test binary has one test and clears it before any thread.
+    std::env::remove_var("NATIV64_APU_MAP_ONE_ARG");
     unsafe {
         let (mut va, mut apu) = (null_mut::<c_void>(), 0u32);
         assert_eq!(ApuAlloc(&mut va, &mut apu, 0x8000, 0x800, 1), 0);

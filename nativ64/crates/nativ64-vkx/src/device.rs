@@ -116,10 +116,11 @@ pub struct Config {
 }
 
 /// The performance overlay on vkx's presented picture (`vkx.h` 0.19). F9 on the window steps the
-/// level: off, fps, frame, full, off.
+/// level: off, bar, fps, frame, full, off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hud {
-    /// 0 off, 1 the frame rate, 2 frame timing, 3 everything (`VKX_HUD_*`).
+    /// 0 off, 1 the frame rate, 2 frame timing, 3 everything, 4 the bar across the top of the
+    /// picture (`VKX_HUD_*`; the bar is `vkx.h` 0.51, see [`hud_level_for`]).
     pub level: u32,
     /// 0 top left, 1 top right, 2 bottom left, 3 bottom right.
     pub corner: u32,
@@ -136,8 +137,20 @@ impl Default for Hud {
     }
 }
 
-/// The overlay's names: its levels and corners as the launcher writes them.
-pub const HUD_LEVELS: [&str; 4] = ["off", "fps", "frame", "full"];
+/// The overlay's names: its levels and corners as the launcher writes them, in `VKX_HUD_*` order
+/// (the bar came last and has the highest number; [`HUD_CYCLE`] is the order F9 steps in).
+pub const HUD_LEVELS: [&str; 5] = ["off", "fps", "frame", "full", "bar"];
+/// The order F9 steps the levels in, as the run's lines say it.
+pub const HUD_CYCLE: &str = "off, bar, fps, frame, full";
+/// `VKX_HUD_BAR`, and the vkx ABI minor that has it.
+pub const HUD_BAR: u32 = 4;
+const HUD_BAR_ABI_MINOR: u32 = 51;
+
+/// The level to start a library of ABI minor `abi_minor` at: the bar needs 0.51, and an older
+/// library would take it as off, so it gets the frame rate's panel (level 1) instead.
+pub fn hud_level_for(level: u32, abi_minor: u32) -> u32 {
+    if level == HUD_BAR && abi_minor < HUD_BAR_ABI_MINOR { 1 } else { level }
+}
 pub const HUD_CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 /// `NATIV64_VKX_HDR`'s values, in vkx.h's `VKX_HDR_*` order.
 pub const HDR_MODES: [&str; 3] = ["auto", "on", "off"];
@@ -526,6 +539,10 @@ pub fn start(config: &Config) -> Result<(), String> {
     if config.hud.transparency > 100 || (config.hud.transparency != 10 && crate::abi_version().1 < 37) {
         return Err("overlay transparency requires 0..100 and vkx ABI 0.37 or newer".into());
     }
+    if hud_level_for(config.hud.level, crate::abi_version().1) != config.hud.level {
+        // Not worth refusing the run over: the nearest level this library has.
+        eprintln!("nativ64-vkx: the top bar overlay needs vkx ABI 0.51 or newer; starting with FPS instead");
+    }
     if config.diagnostics.recording_flags & 0x3e00000 != 0 && crate::abi_version().1 < 38 {
         return Err("RTX 30/40 push probes require vkx ABI 0.38 or newer".into());
     }
@@ -642,7 +659,7 @@ pub fn start(config: &Config) -> Result<(), String> {
         dlss_nr: config.dlss.nr as u32,
         dlss_preset: config.dlss.preset,
         dlss_nr_dll: nr_dll.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        hud_level: config.hud.level,
+        hud_level: hud_level_for(config.hud.level, crate::abi_version().1),
         hud_corner: config.hud.corner,
         hud_transparency_plus_one: config.hud.transparency + 1,
         vsync: config.vsync,

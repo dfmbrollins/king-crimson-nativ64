@@ -317,6 +317,7 @@ struct WindowState {
     float last_hdr_fall_nits = 400.0f;
     uint64_t last_mouse_activity_ns = 0; // main thread only: idle cursor auto-hide
     bool cursor_hidden_by_host = false;  // main thread only
+    bool menu_text_on = false;           // the window's text input, started for the menu (main thread only)
     bool was_relative_mouse = false;     // main thread only: relative->cursor transitions
     bool fullscreen_said = false;        // the fullscreen flag gfx.window_state last reported (pumping thread)
     uint32_t display_said = 0;           // the SDL_DisplayID gfx.window_state last reported (pumping thread)

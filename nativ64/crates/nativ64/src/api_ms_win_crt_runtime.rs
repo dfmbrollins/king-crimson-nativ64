@@ -494,6 +494,7 @@ thread_local! {
 }
 
 fn exit_process(code: i32) -> ! {
+    crate::before_exit::run();
     crate::gameinput::stop_before_exit();
     unsafe { libc::exit(code) }
 }

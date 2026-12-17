@@ -470,6 +470,49 @@ pub fn nice_for(p: i32, l: &PriorityLimits) -> i32 {
     }
 }
 
+/// The Windows priority of the lowest level the title uses (`THREAD_PRIORITY_LOWEST`).
+const PRIORITY_LOWEST: i32 = -2;
+
+/// Whether the variable asks to run the storage worker threads at the title's lowest
+/// priority (`NATIV64_STORAGE_LOW_PRIORITY=1`).
+pub fn storage_low_priority_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `NATIV64_STORAGE_LOW_PRIORITY`, read once. Unset: the storage threads keep the priority
+/// of their creator.
+pub fn storage_low_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        storage_low_priority_requested(
+            std::env::var("NATIV64_STORAGE_LOW_PRIORITY")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Sets the nice value of the calling thread to the one of the title's lowest priority
+/// ([`nice_for`]). A thread that inherited a higher nice value keeps it: the system refuses to
+/// lower the value without a privilege. Returns the value of the thread, or the `errno` of the
+/// refused call. Threads that the caller starts later inherit the value.
+pub fn lower_current_thread_to_lowest() -> Result<i32, i32> {
+    let nice = nice_for(PRIORITY_LOWEST, &limits());
+    // SAFETY: a query of the calling thread, which exists, so -1 is a nice value and no error.
+    let current = unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t) };
+    if current >= nice {
+        return Ok(current);
+    }
+    // SAFETY: the calling thread's own tid; the call changes only that thread.
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, nice) };
+    if rc == 0 {
+        Ok(nice)
+    } else {
+        // SAFETY: reads the calling thread's errno.
+        Err(unsafe { *libc::__errno_location() })
+    }
+}
+
 /// Counts of what the mapping did, for its log lines.
 static PRIORITY_SET: AtomicU32 = AtomicU32::new(0);
 static PRIORITY_REFUSED: AtomicU32 = AtomicU32::new(0);
@@ -1211,6 +1254,14 @@ mod priority_tests {
         // Lowering is clamped at 19.
         let l = limits_of(17, 0);
         assert_eq!(nice_for(-2, &l), 19);
+    }
+
+    #[test]
+    fn storage_low_priority_value() {
+        assert!(storage_low_priority_requested(Some("1")));
+        assert!(!storage_low_priority_requested(Some("0")));
+        assert!(!storage_low_priority_requested(Some("")));
+        assert!(!storage_low_priority_requested(None));
     }
 
     #[test]

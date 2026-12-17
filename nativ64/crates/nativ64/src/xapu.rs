@@ -154,13 +154,13 @@ pub struct XApuResult {
     pub input: *mut c_void,
 }
 
-/// `NATIV64_XAPU_WORKER=1` (read once): `XApuEnqueueCommand` only queues the command, as on the
-/// console, and a worker thread of ours (one per connection, never calling title code) carries
-/// the commands out in order and posts their results. Unset, every command is carried out
-/// inside the enqueue call, under the connection's lock, as before.
+/// `NATIV64_XAPU_WORKER` (read once; on unless `0`, since 2026-12-17): `XApuEnqueueCommand` only
+/// queues the command, as on the console, and a worker thread of ours (one per connection, never
+/// calling title code) carries the commands out in order and posts their results. `0`: every
+/// command is carried out inside the enqueue call, under the connection's lock, as before.
 pub fn worker_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_XAPU_WORKER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NATIV64_XAPU_WORKER").is_none_or(|v| v != "0"))
 }
 
 #[derive(Default)]
@@ -1052,6 +1052,8 @@ mod tests {
     use crate::lookup;
     use std::ptr::{null, null_mut};
 
+    /// A connection that carries its commands out inside the enqueue call
+    /// (`NATIV64_XAPU_WORKER=0`), whatever the export's default.
     unsafe fn connect(
         streams: u32,
         per_stream: u32,
@@ -1070,7 +1072,7 @@ mod tests {
             ready: 0,
         };
         let mut h = null_mut();
-        assert_eq!(XApuConnect(&input, &mut out, &mut h), S_OK);
+        assert_eq!(super::connect(&input, &mut out, &mut h, false), S_OK);
         (h, out)
     }
 

@@ -9,9 +9,10 @@ One run of the title with the current settings, measured from outside:
   start_bench_control), with a brightness check that names black or flat pictures;
 - the run log's facts and problems (vkx events by id, fatal lines, the card and swapchain lines).
 
-The measured window starts after a warm-up from the first present (trigger "auto", the title
-screen when nothing is pressed), or when the player starts a Shift+F7 recording in the game
-(trigger "shift-f7": load a save, stand where you want, press Shift+F7). The run is then stopped
+In the game a Lua script measures (bench_script.py): default_benchmark.lua after the way into the
+game, or at once when the player starts a Shift+F7 recording (trigger "shift-f7": load a save,
+stand where you want, press Shift+F7). The title screen has no world for a script: there the
+launcher measures a window after a warm-up from the first present. The run is then stopped
 and report.json, report.md and a zip are written under <state>/benchmarks. The zip has the
 user's name masked as --zip-logs does, and no saves.
 
@@ -39,12 +40,12 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import WINDOW_TITLE
-from .paths import mask_user, play_saves
+from . import WINDOW_TITLE, autosetup, bench_script, console
+from .paths import SHIPPED_SCRIPTS, mask_user, play_saves
 from .performance import MAGIC, RING
 from .ziplogs import masked
 
-FORMAT = "nativ64-bench-1"
+FORMAT = "nativ64-bench-2"
 TRIGGERS = ("auto", "shift-f7")
 # A vkx event line: "SEV +SECONDS.MICROS fFRAME THREAD EVENT-ID [n=N] key=value ..."
 EVENT = re.compile(r"^([FEWI]) \+(\d+\.\d+) +f(\S*) +(\S+) +(\S+)(.*)$")
@@ -53,6 +54,23 @@ KV = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S*)')
 FATAL = re.compile(r"device lost|VK_ERROR_DEVICE_LOST|panicked at|Segmentation fault|core dumped|"
                    r"^nativ64-run: (?!built without)|GPU hang|NVRM: Xid", re.I)
 RECORDING = "vkx: recording frame times"
+# nativ64-run's line when the cheat hook is in place (a script run turns it on).
+CHEATS_LINE = "vkx: single-player cheats on the F10 settings menu's Cheats page"
+# The launcher's output size (switches.toml "Resolution", read by vkx settings.rs).
+RESOLUTION_VAR = "NATIV64_VKX_RESOLUTION"
+# --bench-resolution: each side at least this, and at most 16384, the largest image side that
+# Vulkan drivers of current cards allow.
+SIDE_MIN, SIDE_MAX = 320, 16384
+
+
+def parse_resolution(text: str) -> tuple[int, int]:
+    """`WIDTHxHEIGHT` for --bench-resolution; ValueError with the reason."""
+    size = autosetup.output_size(text or "")
+    if not size:
+        raise ValueError(f"{text!r} is not WIDTHxHEIGHT, for example 2560x1440")
+    if not all(SIDE_MIN <= v <= SIDE_MAX for v in size):
+        raise ValueError(f"{text!r}: each side must be {SIDE_MIN} to {SIDE_MAX}")
+    return size
 
 
 # ---------------------------------------------------------------------------------------------
@@ -616,6 +634,8 @@ class LogReader:
             f.facts["cpu_line"] = text[len("nativ64: "):]
         elif text.startswith(RECORDING):
             f.recording_started = True
+        elif text.startswith(CHEATS_LINE):
+            f.facts["cheats"] = True
         elif text.startswith("exit "):
             f.exit = text[5:].strip()
         if FATAL.search(text) and len(f.fatal) < 40:
@@ -655,7 +675,6 @@ def has_game_save(base: Path) -> bool:
 # nativ64 gameinput.rs button bits (the GDK gamepad layout)
 BUTTONS = {"MENU": 0x1, "VIEW": 0x2, "A": 0x4, "B": 0x8, "X": 0x10, "Y": 0x20, "UP": 0x40, "DOWN": 0x80,
            "LEFT": 0x100, "RIGHT": 0x200, "LB": 0x400, "RB": 0x800}
-AXES = {"LX": 0, "LY": 1, "RX": 2, "RY": 3}
 
 
 class InputDriver:
@@ -697,10 +716,6 @@ class InputDriver:
         time.sleep(hold)
         return self._send(bytes(bits), f"release {name}")
 
-    def stick(self, axis: str, value: float) -> bool:
-        v = max(-127, min(127, round(value * 127)))
-        return self._send(bytes([0x40 + AXES[axis], v & 0xff]), f"stick {axis} {value:+.2f}")
-
     def close(self):
         self._stop.set()
         for s in (self.conn, self.server):
@@ -724,8 +739,18 @@ class InputDriver:
 #   log:REGEX[:T]    wait (up to T s) for a log line matching REGEX
 #   steady:S[:T]     wait (up to T s) until frames ran S s with no gap of 5 s or more (a load ends in one)
 #   watch:S[:E]      wait S seconds, a screenshot every E s (10)
+#   control[:T]      wait (up to T s) until the title says, CONTROL_HOLD s without a break, that the local
+#                    player plays and no player switch runs
 # Each press is preceded by a screenshot (nav-NN.png) so the report shows what was pressed on.
-DEFAULT_NAV = "lit:300,wait:5,press:A,wait:10,lit:120,press:A,steady:45:900"
+DEFAULT_NAV = "lit:300,wait:5,press:A,wait:10,lit:120,press:A,control:900"
+# The Lua line of control: IS_PLAYER_PLAYING of the local player (its argument 0, read in the title's code) and not
+# IS_PLAYER_SWITCH_IN_PROGRESS. Before the world exists the runtime refuses the line at once and calls nothing.
+CONTROL_LINE = "lua return native(0x93551a734004ca67, false) and not native(0xad6886e212df34e0)"
+# The title can say "playing" for a moment while the load still fades in: control holds this long without a break.
+CONTROL_HOLD = 3.0
+# Time between two questions, and the longest wait for one answer (the answer comes at the next script tick).
+CONTROL_POLL = 0.5
+CONTROL_ASK = 2.0
 # A pause in the frames this long is a load (or a stall), not a slow frame: steady starts again after it.
 STEADY_GAP = 5.0
 
@@ -757,6 +782,8 @@ def parse_nav(text: str) -> list[NavStep]:
             first, _, second = rest.partition(":")
             steps.append(NavStep(kind, second, float(first)))
             float(second or 0)
+        elif kind == "control":
+            steps.append(NavStep("control", limit=float(rest or 600)))
         elif kind == "log":
             pattern, _, limit = rest.rpartition(":") if re.search(r":\d+(\.\d+)?$", rest) else (rest, "", "")
             re.compile(pattern)
@@ -764,6 +791,26 @@ def parse_nav(text: str) -> list[NavStep]:
         else:
             raise ValueError(f"unknown step {raw!r}")
     return steps
+
+
+def wait_for_control(ask, limit: float, wait, clock=time.monotonic) -> str:
+    """Asks `ask()` (ok, answer) until the answer is "true" for CONTROL_HOLD s without a break, up to `limit` s;
+    `wait(s)` sleeps and is true to stop. "" when control holds, else the reason."""
+    started, since, last = clock(), None, ""
+    while True:
+        ok, said = ask()
+        last, now = said.strip(), clock()
+        if ok and last == "true":
+            since = now if since is None else since
+            if now - since >= CONTROL_HOLD:
+                return ""
+        else:
+            since = None
+        if now - started > limit:
+            return f"the player was not in play for {CONTROL_HOLD:g} s without a break within {limit:.0f} s " \
+                   f"(last answer: {last or 'none'})"
+        if wait(CONTROL_POLL):
+            return "stopped"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -830,12 +877,16 @@ class Nav:
                             break
                         n += 1
                         self._shot(f"nav-{n:02d}-watch")
+                elif step.kind == "control":
+                    why = wait_for_control(lambda: b.command(CONTROL_LINE, CONTROL_ASK), step.limit, self._stop.wait)
+                    if why and why != "stopped":
+                        self.failed = f"step {i + 1}: {why}"
                 elif step.kind == "steady":
-                    limit = float(step.arg or 600)
-                    while not (time.monotonic() - max(started, b.gap_end) >= step.limit
+                    seconds, limit = step.limit, float(step.arg or 600)
+                    while not (time.monotonic() - max(started, b.gap_end) >= seconds
                                and time.monotonic() - b.last_new < 2):
                         if time.monotonic() - started > limit or self._stop.wait(0.5):
-                            self.failed = f"step {i + 1}: frames never ran {step.limit:.0f} s after a gap"
+                            self.failed = f"step {i + 1}: frames never ran {seconds:.0f} s after a gap"
                             break
                 elif step.kind == "log":
                     pattern, seen = re.compile(step.arg, re.I), len(self.log.recent)
@@ -858,8 +909,8 @@ class Nav:
 @dataclass
 class Options:
     seconds: float = 60.0  # the measured window
-    warmup: float = 30.0  # from the first present to the window (trigger auto)
-    shots: int = 3  # screenshots inside the window (and one at first frame + 3 s)
+    warmup: float = 30.0  # from the way into the game (title scene: the first present) to the window
+    turn: float = 6.0  # degrees per second that default_benchmark.lua turns the camera; positive turns right
     trigger: str = "auto"
     first_frame_timeout: float = 900.0  # a cold pipeline store can build for minutes
     trigger_timeout: float = 1800.0
@@ -870,8 +921,11 @@ class Options:
     prepare: bool = False  # run a Prepare first when the shaders are not ready, and time it
     scene: str = "auto"  # game: scripted into play on a copy of the saves; title: no input; auto: game if a save
     nav: str = DEFAULT_NAV
-    pan: float = 0.6  # right stick x during the window (game scene); the title's deadzone is about 0.24
     nav_stall: float = 300.0  # loading a save may show no frame for minutes
+    resolution: str = ""  # WIDTHxHEIGHT for this run only (--bench-resolution); the saved settings stay
+    keep_intro: bool = False  # the game scene skips the intro movie (NATIV64_SKIP_INTRO) unless this is set
+    script: Path | None = None  # --bench-script: a Lua script in place of default_benchmark.lua
+    script_limit: float = bench_script.SCRIPT_TIMEOUT  # seconds that --bench-script may run before it is stopped
     # Set from another thread to stop: the run is stopped and the report still written ("cancelled").
     cancel: threading.Event = field(default_factory=threading.Event)
 
@@ -879,7 +933,7 @@ class Options:
 class Bench:
     def __init__(self, core, opts: Options, say=print, progress=None):
         """`progress(dict)`, about twice a second while the title runs: state (first-frame, nav,
-        warmup, measure, done), elapsed_s since the launch, phase_s in the state, window_s (the
+        warmup, measure, script, done), elapsed_s since the launch, phase_s in the state, window_s (the
         window's length), fps_last_s (presents in the last second)."""
         self.core, self.opts, self.say, self.progress = core, opts, say, progress
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -892,16 +946,19 @@ class Bench:
         self.notes: list[str] = []
         self.gap_end = 0.0  # when frames came back after a 2 s gap (a load or a stall ended)
         self.last_new = 0.0
+        self.resolution: dict = {}
+        self.script: bench_script.ScriptRun | None = None
+        self.commands = 0
 
     # -- helpers
     def rel(self, t: float | None) -> float | None:
         return None if t is None else round(t - self.t0, 3)
 
-    def request_shot(self, name: str) -> None:
-        ctl = self.dir / "ctl"
-        ctl.mkdir(parents=True, exist_ok=True)
+    def request_shot(self, name: str) -> dict:
+        ctl = console.private_folder(self.dir / "ctl")
         (ctl / f"{name}.req").write_text("", encoding="ascii")
-        self.shots.append({"name": name, "asked": time.monotonic()})
+        self.shots.append(entry := {"name": name, "asked": time.monotonic()})
+        return entry
 
     def collect_shots(self) -> None:
         for s in self.shots:
@@ -913,6 +970,19 @@ class Bench:
             except (OSError, ValueError):
                 continue
             s.update(code=int(code), photo_ms=float(ms), answered=time.monotonic())
+
+    def shot_now(self, name: str, timeout: float = 8) -> None:
+        """Asks for a screenshot and returns once it is taken (or after `timeout`)."""
+        entry = self.request_shot(name)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and "code" not in entry:
+            time.sleep(0.1)
+            self.collect_shots()
+
+    def command(self, text: str, timeout: float = console.TIMEOUT) -> tuple[bool, str]:
+        """A command through the control folder: (True, text) for ok; (False, reason)."""
+        self.commands += 1
+        return console.send_command(self.dir / "ctl", f"cmd-{self.commands:04d}", text, timeout)
 
     # -- the run
     def run(self) -> int:
@@ -959,6 +1029,10 @@ class Bench:
             return 2
         once = bench_variables(self.dir)
         keep: tuple[str, ...] = ()
+        self.resolution = self.requested_output(composed.environ(os.environ))
+        if opts.resolution:  # this run only: the output size and a window of that size
+            size = self.resolution["requested"]
+            once.update({RESOLUTION_VAR: size, "NATIV64_WINDOW_SIZE": size})
         self.driver = None
         self.nav_steps = parse_nav(opts.nav) if opts.scene != "title" else []
         source = play_saves(composed.environ(os.environ), core.paths.game)
@@ -972,6 +1046,16 @@ class Bench:
             self.say("--bench-scene game needs a save of play on this machine: play once by hand and save")
             return 1
         self.scene = scene
+        # A script measures in the world: after the way into the game, or after the Shift+F7 press.
+        self.scripted = scene == "game" or opts.trigger == "shift-f7"
+        if opts.script and scene != "game":
+            self.cleanup()
+            self.say("--bench-script needs the game scene: play once by hand and save, then run it again")
+            return 1
+        if self.scripted:
+            once[console.CHEATS_VAR] = "1"  # the title runs scripts in the cheat hook
+            self.notes.append("the cheat hook was on for this run: it runs the benchmark script")
+            self.copy_script()
         if scene == "game":
             copy = self.dir / "saves"
             copied = save_copy(source, copy)
@@ -980,6 +1064,8 @@ class Bench:
             self.driver = InputDriver(sock_dir / "input.sock")
             once.update({"NATIV64_SAVE_DIR": str(copy), "NATIV64_INPUT_SOCKET": str(self.driver.path)})
             keep = ("NATIV64_INPUT_SOCKET",)
+            if not opts.keep_intro:  # the benchmark needs no intro movie; the boot splash and its compiles stay
+                once["NATIV64_SKIP_INTRO"] = "1"
         self.say(f"scene: {scene}")
         self.t0 = time.monotonic()
         started_wall = time.time()
@@ -1064,6 +1150,10 @@ class Bench:
                         self.phases["first_present"] = now - self.t0
                         self.say(f"first frame after {now - self.t0:.1f} s")
                         shot_plan.append((now + 3, "first"))
+                        if self.scripted and (why := self.check_script()):
+                            self.outcome = "no-scripts"
+                            self.notes.append(why)
+                            break
                         if self.scene == "game":
                             state = "nav"
                             self.nav = Nav(self, log)
@@ -1085,31 +1175,35 @@ class Bench:
                         break
                     if self.nav.done:
                         self.phases["in_game"] = now - self.t0
-                        state, window = "warmup", (now + opts.warmup, now + opts.warmup + opts.seconds)
-                        self.say(f"in the game after {now - self.t0:.0f} s: warming up {opts.warmup:.0f} s, "
-                                 f"then measuring {opts.seconds:.0f} s")
+                        self.say(f"in the game after {now - self.t0:.0f} s")
+                        state = self.start_script(warmup=opts.warmup, turn=opts.turn)
                 elif state == "trigger":
                     if log.facts.recording_started:
-                        window = (now, now + opts.seconds)
-                        state = "warmup"
-                        self.say(f"Shift+F7 seen: measuring {opts.seconds:.0f} s")
+                        self.say("Shift+F7 seen")
+                        state = self.start_script(warmup=0, turn=0)  # the player stands where they want
                     elif now - self.phases["first_present"] - self.t0 > opts.trigger_timeout:
                         self.outcome = "no-trigger"
                         break
+                elif state == "script":
+                    if self.script.failed:
+                        self.outcome = "script-failed"
+                        self.notes.append(f"the script stopped: {self.script.failed}")
+                        break
+                    if self.script.done and now >= self.script.finished_at + 1.5:  # the ring's last checkpoint
+                        self.phases["script_end"] = self.script.finished_at - self.t0
+                        self.outcome, state = "completed", "done"
+                # The title scene has no world for a script: the launcher times its window.
                 if state == "warmup" and now >= window[0]:
                     state = "measure"
                     self.phases["window_start"] = window[0] - self.t0
-                    if self.driver and opts.pan:
-                        self.driver.stick("RX", opts.pan)
-                    step = opts.seconds / (opts.shots + 1) if opts.shots else 0
-                    shot_plan += [(window[0] + step * (i + 1), f"window-{i + 1}") for i in range(opts.shots)]
-                if state == "measure" and now >= window[1] and self.driver and opts.pan:
-                    self.driver.stick("RX", 0)
                 if state == "measure" and now >= window[1] + 1.5:  # the ring's last checkpoint
                     self.phases["window_end"] = window[1] - self.t0
                     self.outcome = "completed"
                     state = "done"
-                stall = opts.nav_stall if state == "nav" else opts.stall
+                # A teleport of a script can show no frame for as long as loading a save. Inside a measured
+                # section nothing loads: a pause there is a stall after the short limit.
+                measuring = state == "script" and self.script is not None and self.script.open is not None
+                stall = opts.nav_stall if state in ("nav", "script") and not measuring else opts.stall
                 if first is not None and last_new and now - last_new > stall and state != "done":
                     self.outcome = "stalled"
                     self.request_shot("stalled")
@@ -1121,7 +1215,7 @@ class Bench:
                         self.request_shot(name)
                 if state == "done" and (not shot_plan) and all("code" in s for s in self.shots):
                     break
-                if state == "done" and now > window[1] + 15:
+                if state == "done" and now > (window[1] if window else self.script.finished_at) + 15:
                     break
                 time.sleep(0.25)
         except KeyboardInterrupt:
@@ -1129,6 +1223,8 @@ class Bench:
         finally:
             if getattr(self, "nav", None):
                 self.nav.stop()
+            if self.script:
+                self.script.stop()
             if core.runner.running(rec) and not opts.keep_running:
                 self.wait_shots(6)
                 core.runner.stop(rec)
@@ -1145,6 +1241,83 @@ class Bench:
             self.collect_shots()
             self.cleanup()
         return self.finish(rec, log.facts, presents, tele, window)
+
+    def script_file(self):
+        """The script of this run: --bench-script, else the shipped default_benchmark.lua (never a file of
+        that name in the current folder)."""
+        return self.opts.script or str(SHIPPED_SCRIPTS / bench_script.DEFAULT)
+
+    def start_script(self, warmup: float, turn: float) -> str:
+        """Starts the script on its own thread with the benchmark's values in bench.options; the next state.
+        The default script may run its warm-up and window on top of the default limit."""
+        o = self.opts
+        events = bench_script.EventReader(self.dir / bench_script.EVENTS_FILE)
+        limit = o.script_limit if o.script else bench_script.SCRIPT_TIMEOUT + warmup + o.seconds
+        self.script = bench_script.ScriptRun(self.script_file(), self.command, events.read, self.shot_now, limit,
+                                             options={"seconds": o.seconds, "warmup": warmup, "turn": turn}).start()
+        self.say(f"script {Path(self.script_file()).name}")
+        return "script"
+
+    def script_window(self) -> tuple[float, float] | None:
+        """The section "window" of the script (default_benchmark.lua): the report's window."""
+        section = next((x for x in (self.script.sections if self.script else []) if x.name == "window"), None)
+        return (section.start, section.end) if section else None
+
+    def check_script(self) -> str:
+        """At the first frame: the runner can run scripts. The reason with the fix if not, else an empty string."""
+        ok, said = self.command("check")
+        if not ok:
+            return f"this nativ64-run cannot run the benchmark script: {said}. Build a current nativ64-run " \
+                   "with the default features"
+        if "script=yes" not in said.split():
+            # The answer is no for a build without the cargo feature, and while the cheat hook is not in place.
+            return "this nativ64-run cannot run the benchmark script (check answered script=no): build it with " \
+                   "the default features, which include the cargo feature scripting"
+        return ""
+
+    def copy_script(self) -> None:
+        """The script file goes into the report folder (scripts/), as it was at the start."""
+        source = bench_script.check(self.script_file(), self.opts.script_limit)
+        (self.dir / "scripts").mkdir(exist_ok=True)
+        shutil.copyfile(source, self.dir / "scripts" / source.name)
+        self.notes.append(f"script {source.name} copied to the report folder (scripts/{source.name})")
+
+    def script_report(self, frames: list[tuple], to_us, tele: "Telemetry") -> dict:
+        """Each section of the script with the window statistics, the overall row, and the script's events."""
+        run, sections = self.script, []
+        for s in (run.sections if run else []):
+            start, end = to_us(s.start), to_us(s.end)
+            if start is None:
+                continue
+            stats = window_stats(frames, start, end)
+            stats["telemetry"] = _telemetry_summary(tele.rows, s.start - self.t0, s.end - self.t0)
+            sections.append({"name": s.name, "start_s": self.rel(s.start), "seconds": round(s.end - s.start, 3),
+                             "stats": stats})
+        return {"file": mask_user(str(self.script_file())), "sections": sections,
+                "overall": bench_script.overall(sections), "events": run.count if run else 0,
+                "shots": run.shots if run else [], "notes": run.notes if run else [],
+                "ended": run.ended if run else None, "error": run.error if run else None,
+                "failed": run.failed if run else None}
+
+    def requested_output(self, values: dict) -> dict:
+        """The output size the run asks for and where it comes from: --bench-resolution, else the
+        launcher's Resolution, else the screen size the launcher knows (Core.auto_output)."""
+        if self.opts.resolution:
+            size, source = parse_resolution(self.opts.resolution), "flag"
+        else:
+            size = self.core.auto_output(values)
+            source = "launcher" if autosetup.output_size(values.get(RESOLUTION_VAR, "")) else "screen" if size else None
+        return {"requested": f"{size[0]}x{size[1]}" if size else None, "source": source}
+
+    def output_check(self, facts: LogFacts) -> dict:
+        """Requested output, real output (the swapchain) and render size (the upscaler's input), and
+        whether the real output is the size --bench-resolution asked for (None: nothing was asked)."""
+        real = (facts.facts.get("swapchain") or {}).get("extent")
+        m = re.search(r"created at (\d+x\d+)", facts.facts.get("dlss") or "")
+        render = m.group(1) if m else None if facts.facts.get("dlss") else real
+        asked = self.resolution.get("requested") if self.opts.resolution else None
+        return {**self.resolution, "real_output": real, "render": render,
+                "matches": None if not (asked and real) else asked == real}
 
     def cleanup(self) -> None:
         """The input socket and the save copy go: no save is ever in a benchmark folder or zip."""
@@ -1229,25 +1402,36 @@ class Bench:
                 entry["file"] = f"shots/{png.name}"
                 entry.update(shot_stats(png))
             shots.append(entry)
+        section = self.script_window()
+        if section:
+            window = section
+            self.phases.update(window_start=section[0] - self.t0, window_end=section[1] - self.t0)
         win = None
         if window and "window_start" in self.phases and presents.origin is not None:
             start, end = to_us(window[0]), to_us(window[1])
-            shots_us = [to_us(s["asked"]) for s in self.shots if s["name"].startswith("window")]
-            win = window_stats(frames, start, end, shots_us)
+            win = window_stats(frames, start, end, [to_us(s["asked"]) for s in self.shots])
             win["telemetry"] = _telemetry_summary(tele.rows, window[0] - self.t0, window[1] - self.t0)
         elif window and "window_start" in self.phases:
             win = log_window(facts.fps_series, window[0] - self.t0 - self.log_offset(facts),
                              window[1] - self.t0 - self.log_offset(facts))
             win["telemetry"] = _telemetry_summary(tele.rows, window[0] - self.t0, window[1] - self.t0)
+        if win is not None:
+            win["measured_by"] = "script" if section else "launcher"
         whole = window_stats(frames, frames[0][0], frames[-1][0] + 1) if frames else None
         # Pictures of the measured scene only: the first lit polls and the first frame are often black.
         black = [s for s in shots if s.get("verdict") in ("black", "dark", "flat")
-                 and (s["name"].startswith("window-") or s["name"].endswith("-in-game"))]
+                 and (s["name"].startswith("script-") or s["name"].endswith("-in-game"))]
         verdict = self.outcome
         if self.outcome == "completed" and black:
             verdict = "completed-with-dark-screenshots"
         if self.outcome == "completed" and any(k.startswith("E ") for k in facts.events):
             verdict = "completed-with-errors" if verdict == "completed" else verdict
+        output = self.output_check(facts)
+        if output["matches"] is False:
+            self.notes.append(f"requested output {output['requested']}, real output {output['real_output']}: "
+                              "this run is not at the requested size")
+            if verdict == "completed":  # a worse verdict (errors, dark screenshots) stays
+                verdict = "completed-at-other-size"
         report = {
             "format": FORMAT, "verdict": verdict, "outcome": self.outcome,
             "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "label": self.opts.label,
@@ -1257,7 +1441,7 @@ class Bench:
             "scene": getattr(self, "scene", None),
             "nav": getattr(getattr(self, "nav", None), "trace", None),
             "input": [(self.rel(t), what) for t, what in self.driver.log] if getattr(self, "driver", None) else [],
-            "window": win, "whole_run": whole,
+            "window": win, "whole_run": whole, "resolution": output,
             # per_second's "s" counts from vkx's history start, this many seconds after the launch.
             "ring_origin_s": self.rel(presents.origin),
             "per_second": per_second(frames),
@@ -1269,6 +1453,8 @@ class Bench:
             "system": json.loads((d / "system.json").read_text(encoding="utf-8")),
             "notes": self.notes,
         }
+        if self.script:
+            report["script"] = self.script_report(frames, to_us, tele)
         if not frames:
             report["notes"].append("no presents were read from vkx's performance history; per-second rates "
                                    "come from the log's metrics.frames only")
@@ -1336,12 +1522,18 @@ def markdown(r: dict, short: bool = False) -> str:
                      f"last lit {pic['last'].get('lit', '?')}")
     if "dlss" in log["facts"]:
         lines.append(f"- DLSS: {log['facts']['dlss']}")
+    res = r.get("resolution")
+    if res:
+        lines.append(f"- Resolution: requested {res.get('requested') or 'none'} ({res.get('source') or 'window'}), "
+                     f"real output {res.get('real_output') or '?'}, render {res.get('render') or '?'}"
+                     + ("; NOT the requested size" if res.get("matches") is False else ""))
     ph = r["phases_s"]
     lines.append(f"- First frame after {_fmt(ph.get('first_present'), ' s')}; exit {log.get('exit') or 'n/a'}")
     w = r.get("window")
     if w and w.get("frame_ms"):
         fm = w["frame_ms"]
-        lines += ["", f"## Measured window ({w['seconds']:.0f} s)", "",
+        by = ", measured by the script" if w.get("measured_by") == "script" else ""
+        lines += ["", f"## Measured window ({w['seconds']:.0f} s{by})", "",
                   f"- {_fmt(w['fps_rendered'])} fps rendered ({_fmt(w['fps_presented'])} presented), "
                   f"1% low {_fmt(w['low_1pct_fps'])}, 0.1% low {_fmt(w['low_01pct_fps'])}",
                   f"- Frame ms: p50 {fm['p50']}, p95 {fm['p95']}, p99 {fm['p99']}, max {fm['max']}",
@@ -1361,6 +1553,19 @@ def markdown(r: dict, short: bool = False) -> str:
                   f"{_fmt(w.get('gpu_ms_worst_second'))} ms"]
     elif w is not None:
         lines += ["", f"## Measured window: too few frames ({w.get('rendered', 0)} rendered)"]
+    sc = r.get("script")
+    if sc:
+        lines += ["", f"## Script {Path(sc['file']).name}", ""]
+        if sc.get("failed"):
+            lines += [f"- Stopped: {sc['failed']}", ""]
+        lines += ["| section | seconds | fps | 1% low | p99 ms | hitches |", "|---|---|---|---|---|---|"]
+        for x in sc.get("sections") or []:
+            st = x.get("stats") or {}
+            lines.append(f"| {x['name']} | {_fmt(x.get('seconds'))} | {_fmt(st.get('fps_rendered'))} | "
+                         f"{_fmt(st.get('low_1pct_fps'))} | {_fmt((st.get('frame_ms') or {}).get('p99'))} | "
+                         f"{_fmt(st.get('hitches'))} |")
+        if sc.get("notes"):
+            lines += ["", *[f"- {n}" for n in sc["notes"]]]
     lines += ["", "## Screenshots", ""]
     for shot in r["shots"]:
         lines.append(f"- {shot['name']} at {_fmt(shot['asked_s'], ' s')}: {shot.get('verdict', 'not written')}"
@@ -1411,19 +1616,55 @@ def load_report(path: Path) -> dict:
 
 
 def compare(paths: list[Path]) -> str:
-    rows = [("report", "verdict", "card", "driver", "output", "fps", "1% low", "p50 ms", "p99 ms", "hitches",
-             "gpu util", "first frame s")]
+    rows = [["report", "verdict", "card", "driver", "output", "render", "cheats", "measured", "fps", "1% low",
+             "p50 ms", "p99 ms", "hitches", "gpu util", "first frame s"]]
+    sections = [["report", "section", "fps", "1% low", "p99 ms"]]
     for p in paths:
         r = load_report(p)
-        w = r.get("window") or {}
+        # A script run has no single window: its row is the mean over its sections.
+        w = r.get("window") or (r.get("script") or {}).get("overall") or {}
+        for x in (r.get("script") or {}).get("sections") or []:
+            st = x.get("stats") or {}
+            sections.append([p.name, x["name"], _fmt(st.get("fps_rendered")), _fmt(st.get("low_1pct_fps")),
+                             _fmt((st.get("frame_ms") or {}).get("p99"))])
         gpu = r["log"]["facts"].get("gpu") or {}
         util = next((v["mean"] for k, v in (w.get("telemetry") or {}).items() if k.endswith("_util_pct")
                      and not k.endswith("mem_util_pct")), None)
         fm = w.get("frame_ms") or {}
-        rows.append((p.name, r["verdict"], gpu.get("name", "?"), gpu.get("driver", "?"),
+        rows.append([p.name, r["verdict"], gpu.get("name", "?"), gpu.get("driver", "?"),
                      (r["log"]["facts"].get("swapchain") or {}).get("extent", "?"),
+                     (r.get("resolution") or {}).get("render") or "?",
+                     # A report without the key "resolution" does not record the cheat hook: "?".
+                     ("on" if r["log"]["facts"].get("cheats") else "off") if "resolution" in r else "?",
+                     measured_by(r),
                      _fmt(w.get("fps_rendered")), _fmt(w.get("low_1pct_fps")), _fmt(fm.get("p50")),
                      _fmt(fm.get("p99")), _fmt(w.get("hitches")), _fmt(util),
-                     _fmt(r["phases_s"].get("first_present"))))
+                     _fmt(r["phases_s"].get("first_present"))])
+    # A value of another size or hook state than the first report's is marked: such rows do not compare.
+    marked = False
+    for row in rows[2:]:
+        for i in MARKED_COLUMNS:
+            if row[i] != rows[1][i] and "?" not in (row[i], rows[1][i]):
+                row[i], marked = f"{row[i]}*", True
+    text = _table(rows) + ("* differs from the first report: these runs do not compare\n" if marked else "")
+    return text + ("\n" + _table(sections) if len(sections) > 1 else "")
+
+
+# compare()'s columns of the output size, the render size, the cheat hook and the way of measuring.
+MARKED_COLUMNS = (4, 5, 6, 7)
+
+
+def measured_by(r: dict) -> str:
+    """How a report's window was measured: "script", "launcher" (a timed window), or "stick" for a
+    report whose window has no such key and whose game scene held the right stick."""
+    w = r.get("window") or {}
+    if w.get("measured_by"):
+        return w["measured_by"]
+    if r.get("script"):
+        return "script"
+    return "stick" if r.get("scene") == "game" and (r.get("options") or {}).get("pan") else "launcher"
+
+
+def _table(rows: list[list]) -> str:
     widths = [max(len(str(row[i])) for row in rows) for i in range(len(rows[0]))]
     return "\n".join("  ".join(str(c).ljust(widths[i]) for i, c in enumerate(row)).rstrip() for row in rows) + "\n"

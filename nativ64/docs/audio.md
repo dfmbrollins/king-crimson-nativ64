@@ -38,10 +38,11 @@ played). `NATIV64_DSP=0` makes the DSP calls the stubs they were before 2026-11-
 `VICTORY_DSP_CONVOLVE=0` keeps the calls and leaves the convolution out (silence).
 `VICTORY_DSP_GAIN=<number>` scales the convolution (default 2).
 
-Switches added on 2026-11-30 for the console's behaviour, all off by default, each described below:
-`NATIV64_APU_MAP_ONE_ARG=1` (`ApuMapVirtualAddress` as the console's, without which this
-title's XMA voices decode nothing), `NATIV64_ACP_MESSAGES=1` (HAL messages as the console's),
-`NATIV64_XAPU_WORKER=1` (Opus decoded off the title's thread), `NATIV64_XMA_CROSS=1` (a frame
+Switches added on 2026-11-30 for the console's behaviour, each described below. Two are on by
+default since 2026-12-17 (`0` turns them off): `NATIV64_APU_MAP_ONE_ARG` (`ApuMapVirtualAddress`
+as the console's, without which this title's XMA voices decode nothing) and `NATIV64_XAPU_WORKER`
+(Opus decoded off the title's thread). The rest are off by default: `NATIV64_ACP_MESSAGES=1`
+(HAL messages as the console's), `NATIV64_XMA_CROSS=1` (a frame
 cut by the end of an input read on into the other), `NATIV64_XMA_UPDATES=1` (XMA update
 commands 14, 19, 20, 27), `NATIV64_THREAD_PRIORITY=1` or `rt` (priorities applied within the
 process's limits) and `NATIV64_AUDIO_LATE_POLICY=1` (grace from the device's buffer, late
@@ -140,7 +141,7 @@ shared. "VI" and "XCL" below name them.
   form its XMA contexts got 0 (or an error code) as their addresses and never decoded a frame
   ("xma voices N frames 0" in every run), and the address was written over the first four
   bytes of the buffer when the leftover registers looked like an address and size.
-  `NATIV64_APU_MAP_ONE_ARG=1` selects the console's form. The first eight calls are logged
+  `NATIV64_APU_MAP_ONE_ARG` (on by default; `0` keeps the older form) selects the console's form. The first eight calls are logged
   with their three argument registers either way.
 - `ApuFree`: void in VI, HRESULT in XCL. Chosen HRESULT (a void caller ignores it).
 - `ApuIsVirtualAddressValid(va, x)`: XCL always true, VI checks the heap and treats x as alignment.
@@ -181,7 +182,7 @@ shared. "VI" and "XCL" below name them.
   unaligned. Without libopus (`libopus.so.0` absent) a process writes silence as before, and
   one line is logged. That all happens inside `XApuEnqueueCommand`, on the title's thread and
   under the connection's lock, with an allocation per packet; on the console the enqueue only
-  queues. `NATIV64_XAPU_WORKER=1` does that: the enqueue copies the command (the title may
+  queues. `NATIV64_XAPU_WORKER` (on by default, `0` turns it off) does that: the enqueue copies the command (the title may
   reuse its struct at once) and a worker thread of the connection ("nativ64 xapu") carries
   the commands out in order and posts the results, so they come out in command order and
   sample for sample the same. A result is then missing for a moment after the enqueue

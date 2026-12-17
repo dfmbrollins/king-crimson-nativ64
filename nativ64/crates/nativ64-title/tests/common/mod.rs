@@ -21,6 +21,8 @@ pub const BUILD: (u32, u32) = nativ64_title::glue::BUILD;
 /// The title's `.rdata` and `.data` starts, as the earlier integration's tests lay its image out.
 pub const RDATA: u32 = 0x05f4_1000;
 pub const DATA: u32 = 0x067e_2000;
+/// The title's exception (unwind) table: RVA and length. The script native scan reads it.
+pub const PDATA: (u32, u32) = (0x0abc_f000, 0x0036_cbac);
 
 /// The write-combined heap's size the capacities set writes (`hooks::WC_HEAP`, private there).
 pub const WC_HEAP: u64 = 0xF000_0000;
@@ -115,6 +117,9 @@ fn build(size: u32, rdata: u32, data: u32) -> Vec<u8> {
 pub fn title_shaped() -> Vec<u8> {
     let mut f = build(BUILD.1, RDATA, DATA);
     put32(&mut f, 0x88, BUILD.0);
+    // the exception directory: data directory 3 of the optional header at 0x98
+    put32(&mut f, 0x98 + 112 + 3 * 8, PDATA.0);
+    put32(&mut f, 0x98 + 112 + 3 * 8 + 4, PDATA.1);
     f
 }
 
@@ -191,13 +196,6 @@ pub fn range_sites() -> [Site; 2] {
 pub fn cheats_site() -> Site {
     let t = nativ64_title::tables::cheats::table(HASH).unwrap();
     call("cheats", "the cheat input update's call of its reader", t.tick.rva, t.tick.bytes)
-}
-
-/// Only the digest-reviewed image (not the synthetic package provider) gets this detour.
-pub fn script_site() -> Site {
-    use nativ64_title::tables::cheats::script::{DISPLACED, HANDLERS};
-    Site { set: "cheats", name: "PLAYER_PED_ID".into(), rva: HANDLERS[0].entry as u32,
-        expect: DISPLACED.to_vec(), kind: Kind::Detour(vec![]) }
 }
 
 /// The sites of the set `set` alone.

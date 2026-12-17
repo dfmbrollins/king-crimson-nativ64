@@ -123,19 +123,19 @@ pub(crate) fn device_bytes(apu: u32, len: usize) -> Option<*mut u8> {
     (off as u64 + len as u64 <= r.size as u64).then_some((r.va + off as usize) as *mut u8)
 }
 
-/// `NATIV64_APU_MAP_ONE_ARG=1` (read once): `ApuMapVirtualAddress` takes the console's single
-/// pointer and returns the 32-bit device address, 0 for memory `ApuAlloc` did not hand out.
-/// Unset, it keeps the older `(&apu, va, size) -> HRESULT` form.
+/// `NATIV64_APU_MAP_ONE_ARG` (read once; on unless `0`, since 2026-12-17): `ApuMapVirtualAddress`
+/// takes the console's single pointer and returns the 32-bit device address, 0 for memory
+/// `ApuAlloc` did not hand out. The title's XMA voices decode nothing without it. `0` keeps the
+/// older `(&apu, va, size) -> HRESULT` form.
 fn map_one_arg() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("NATIV64_APU_MAP_ONE_ARG").is_some_and(|v| v == "1");
-        if on {
-            eprintln!(
-                "nativ64: audio: apu: ApuMapVirtualAddress takes one pointer and returns the \
-                 device address (NATIV64_APU_MAP_ONE_ARG=1)"
-            );
-        }
+        let on = std::env::var_os("NATIV64_APU_MAP_ONE_ARG").is_none_or(|v| v != "0");
+        eprintln!(
+            "nativ64: audio: apu: ApuMapVirtualAddress {} (NATIV64_APU_MAP_ONE_ARG={})",
+            if on { "takes one pointer and returns the device address" } else { "keeps the older (&apu, va, size) form" },
+            if on { "on" } else { "0" }
+        );
         on
     })
 }
@@ -601,7 +601,7 @@ win32! {
         if va.is_null() || !heap_free(va as usize) { E_INVALIDARG } else { S_OK }
     }
     // The console's form is (va) -> 32-bit device address, 0 outside every ApuAlloc block
-    // (NATIV64_APU_MAP_ONE_ARG=1). Unset: the older (&apu, va, size) -> HRESULT, where the first
+    // (NATIV64_APU_MAP_ONE_ARG, the default). `0`: the older (&apu, va, size) -> HRESULT, where the first
     // argument is an out-pointer and memory outside the blocks gets a mapping of its own. Both
     // answers come back in eax.
     Native fn ApuMapVirtualAddress(first: *mut c_void, va: *mut c_void, size: u32) -> u32 {
@@ -699,9 +699,10 @@ pub(crate) mod tests {
         (va, apu)
     }
 
-    /// The export with `NATIV64_APU_MAP_ONE_ARG` unset (tests never set it): the older form.
+    /// The older form the export takes with `NATIV64_APU_MAP_ONE_ARG=0`
+    /// (tests/apu_map_older_form.rs calls it through the export).
     unsafe fn map3(apu: *mut u32, va: *mut c_void, size: u32) -> HRESULT {
-        ApuMapVirtualAddress(apu.cast(), va, size) as HRESULT
+        map_out_pointer(apu, va, size)
     }
 
     #[test]

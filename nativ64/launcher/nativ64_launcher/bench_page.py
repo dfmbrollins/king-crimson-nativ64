@@ -29,6 +29,7 @@ STAGES = {
     "nav": "Getting into the game",
     "warmup": "Warm-up",
     "measure": "Measuring",
+    "script": "Running the script",
     "done": "Done",
 }
 VERDICTS = {
@@ -43,6 +44,9 @@ VERDICTS = {
     "no-trigger": "Shift+F7 was never pressed",
     "stalled": "The picture froze",
     "prepare-failed": "The Prepare did not finish",
+    "completed-at-other-size": "Completed, but not at the requested size",
+    "script-failed": "The script stopped (see the notes)",
+    "no-scripts": "This nativ64-run cannot run the benchmark script (see the notes)",
     "interrupted": "Interrupted",
     "unreadable": "Unreadable report",
 }
@@ -50,7 +54,7 @@ SCENES = (("auto", "Automatic"), ("game", "In game (loads your latest save)"), (
 SCENE_NAMES = {"game": "In game", "title": "Title screen"}
 SCENE_HINTS = {
     "auto": "In game when this machine has a save of play, otherwise the title screen.",
-    "game": ("Plays itself into your latest save, then turns the camera while it measures. It plays on a "
+    "game": ("Plays itself into your latest save, then a script turns the camera while it measures. It plays on a "
              "copy of your saves, so the real ones are never touched. Needs a save of play: play once "
              "and save first."),
     "title": "Measures the title screen. No input is sent to the game.",
@@ -139,7 +143,8 @@ def nav_summary(r: dict) -> str:
 
 def report_row(r: dict, path: Path) -> dict:
     """One benchmark as a history row: what the table and the chart show."""
-    w = r.get("window") or {}
+    # A script run has no single window: its row is the mean over its sections.
+    w = r.get("window") or (r.get("script") or {}).get("overall") or {}
     facts = (r.get("log") or {}).get("facts") or {}
     gpu = facts.get("gpu") or {}
     fm = w.get("frame_ms") or {}
@@ -433,27 +438,28 @@ class BenchPage(QtWidgets.QWidget):
         # Advanced: the camera turn while measuring and the input script that gets into the game.
         self.advanced_btn = QtWidgets.QPushButton("Advanced")
         self.advanced_btn.setCheckable(True)
-        self.pan = QtWidgets.QDoubleSpinBox()
-        self.pan.setRange(-1.0, 1.0)
-        self.pan.setSingleStep(0.1)
-        self.pan.setDecimals(2)
-        self.pan.setValue(float(module.Options.pan))
-        self.pan.setToolTip("The right stick while measuring, from -1 (full turn left) to 1 (full turn right). "
-                            "0 keeps the camera still; the game ignores values closer to 0 than about 0.24.")
-        self.pan.setMinimumWidth(90)
+        self.turn = QtWidgets.QDoubleSpinBox()
+        self.turn.setRange(-360.0, 360.0)
+        self.turn.setSingleStep(1.0)
+        self.turn.setDecimals(1)
+        self.turn.setSuffix(" °/s")
+        self.turn.setValue(float(module.Options.turn))
+        self.turn.setToolTip("How fast the camera turns while measuring, in degrees per second. Positive "
+                             "turns right, negative left, 0 keeps the camera still.")
+        self.turn.setMinimumWidth(90)
         self.nav = QtWidgets.QLineEdit(module.Options.nav)
         self.nav.setFont(fixed_font())
         self.nav.setCursorPosition(0)
         self.nav.setToolTip("The steps the benchmark plays to get from the title into your save, separated by "
                             "commas, for example lit:300 (wait up to 300 s for a lit picture), wait:5, press:A "
-                            "and steady:45:900 (45 s of steady frames within 900 s).")
+                            "and control:900 (wait up to 900 s until the game hands control to the player).")
         self.nav_reset = QtWidgets.QPushButton("Reset")
         self.nav_reset.clicked.connect(lambda: (self.nav.setText(module.Options.nav), self.nav.setCursorPosition(0)))
         self.advanced = QtWidgets.QWidget()
         adv = QtWidgets.QGridLayout(self.advanced)
         adv.setContentsMargins(0, 0, 0, 0)
         adv.addWidget(Label("Camera turn"), 0, 0)
-        adv.addWidget(self.pan, 0, 1)
+        adv.addWidget(self.turn, 0, 1)
         adv.addWidget(Label("Input script"), 1, 0)
         adv.addWidget(self.nav, 1, 1, 1, 2)
         adv.addWidget(self.nav_reset, 1, 3)
@@ -635,7 +641,7 @@ class BenchPage(QtWidgets.QWidget):
         return self.module.Options(seconds=float(self.seconds.value()), warmup=float(self.warmup.value()),
                                    trigger=self.trigger.currentData(), label=self.label.text().strip(),
                                    prepare=self.prepare.isChecked(), scene=self.scene.currentData(),
-                                   pan=float(self.pan.value()), nav=self.nav.text().strip() or self.module.Options.nav)
+                                   turn=float(self.turn.value()), nav=self.nav.text().strip() or self.module.Options.nav)
 
     def running(self) -> bool:
         return self.worker is not None and self.worker.running()
@@ -664,7 +670,7 @@ class BenchPage(QtWidgets.QWidget):
         reason = "" if running else busy_reason(self.core, self.run_up)
         self.run_btn.setEnabled(not running and not reason)
         self.stop_btn.setEnabled(running and not self.stopping)
-        for w in (self.label, self.seconds, self.trigger, self.prepare, self.pan, self.nav, self.nav_reset):
+        for w in (self.label, self.seconds, self.trigger, self.prepare, self.turn, self.nav, self.nav_reset):
             w.setEnabled(not running)
         self.warmup.setEnabled(not running and not self.by_hand())
         self.scene.setEnabled(not running and not self.by_hand())

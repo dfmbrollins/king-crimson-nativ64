@@ -30,11 +30,16 @@ nativ64 = { path = "../nativ64" }
 nativ64-gpu = { path = "../nativ64-gpu" }
 tracing = "0.1.44"
 libc = "0.2"
+memchr = "2"
+# The Lua script engine; only with the feature `scripting`.
+nativ64-script = { path = "../nativ64-script", optional = true }
 
 [dev-dependencies]
 miniz_oxide = "0.9"
 # The loader's TEB for a thread in `loader`'s tests.
-nativ64-loader = { path = "../nativ64-loader" }
+nativ64-loader = { path = "../nativ64-loader", default-features = false }
 
 [features]
+# Lua scripting: pulls in the script engine crate (mlua with vendored Lua 5.4).
+scripting = ["dep:nativ64-script"]
 owner-durables = ["nativ64/owner-durables"]

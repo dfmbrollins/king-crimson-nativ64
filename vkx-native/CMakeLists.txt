@@ -350,6 +350,16 @@ add_executable(vkx_dispatch_guard_test tests/dispatch_guard_test.cpp ${CMAKE_CUR
 add_dependencies(vkx_dispatch_guard_test vkx_glsl)
 target_include_directories(vkx_dispatch_guard_test PRIVATE ${H} ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR}/glsl)
 target_link_libraries(vkx_dispatch_guard_test PRIVATE vkx)
+
+# f32 to f16 toward zero (the translator's pack_f16_rtz) on every Vulkan device present; llvmpipe alone with
+# VK_DRIVER_FILES.
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/f16_rtz_comp.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -mfmt=num ${CMAKE_CURRENT_SOURCE_DIR}/tests/f16_rtz.comp
+            -o ${CMAKE_CURRENT_BINARY_DIR}/f16_rtz_comp.inc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/f16_rtz.comp)
+add_executable(vkx_f16_rtz_device_test tests/f16_rtz_device_test.cpp ${CMAKE_CURRENT_BINARY_DIR}/f16_rtz_comp.inc)
+target_include_directories(vkx_f16_rtz_device_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(vkx_f16_rtz_device_test PRIVATE Vulkan::Vulkan)
 add_executable(vkx_motion_fg_test tests/motion_fg_test.cpp)
 target_include_directories(vkx_motion_fg_test PRIVATE ${H})
 target_link_libraries(vkx_motion_fg_test PRIVATE vkx)
@@ -483,6 +493,17 @@ if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_present_diag_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
+# The performance HUD's layouts (perf_hud.h): the levels and F9's order, the bar, every level inside the picture at
+# every size. No device, and not the library: the HUD's arithmetic alone.
+add_executable(vkx_perf_hud_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/perf_hud_test.cpp ${G}/perf_hud.cpp
+               ${G}/perf_hud_font.cpp)
+target_include_directories(vkx_perf_hud_test PRIVATE ${H} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+# The HUD drawn to PNG files on the CPU, for looking at a layout change (tools/perf_hud_render.cpp). Built on request:
+#   ninja vkx_perf_hud_render && ./vkx_perf_hud_render OUT_DIR
+add_executable(vkx_perf_hud_render EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tools/perf_hud_render.cpp
+               ${G}/perf_hud.cpp ${G}/perf_hud_font.cpp)
+target_include_directories(vkx_perf_hud_render PRIVATE ${H} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
 # PresentX interface failures with test Vulkan entry points, no device.
 add_executable(vkx_interface_plane_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/interface_plane_test.cpp)
 target_include_directories(vkx_interface_plane_test PRIVATE ${G}/translator/include ${CMAKE_CURRENT_SOURCE_DIR}/shim/app ${H}/app)
@@ -491,6 +512,14 @@ target_link_libraries(vkx_interface_plane_test PRIVATE vkx)
 # Keys held when vkx's window gets the keyboard (abi/held_at_focus.h). No window.
 add_executable(vkx_window_keys_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/window_keys_test.cpp)
 target_include_directories(vkx_window_keys_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/abi)
+
+# The host's line over the game (abi/host_notice.h): duration, replacement, length limit, place. No device.
+add_executable(vkx_host_notice_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_notice_test.cpp)
+target_include_directories(vkx_host_notice_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/abi ${H})
+target_link_libraries(vkx_host_notice_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_host_notice_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
 
 # The F10 settings menu's model (abi/settings_menu.h): pages, scrolling, the live generator row, saves. No window.
 add_executable(vkx_settings_menu_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/settings_menu_test.cpp)
@@ -522,7 +551,7 @@ add_executable(vkx_streamed_texture_hooks_test ${VKX_HT}/test_streamed_texture_h
 add_executable(vkx_abi_canary_test ${VKX_HT}/test_abi_canary.cpp ${VKX_HT}/test_abi_canary_trampoline.S)
 set(VKX_GRAPHICS_HANDLER_TESTS rt_pool_hooks texture_readback_hooks texture_commit_hooks range_e_publish_gpu_flag
     vehicle_glass_vb_publish boot_pipeline_drain sr_spatial_filter_fullres rt_local_shadows_resolve ultrawide_layout
-    video_events)
+    video_events video_intro_skip)
 set(VKX_HANDLER_TESTS vkx_game_events_test vkx_streamed_texture_hooks_test vkx_abi_canary_test)
 foreach(n ${VKX_GRAPHICS_HANDLER_TESTS})
     add_executable(vkx_${n}_test ${VKX_HT}/test_${n}.cpp)

@@ -208,6 +208,11 @@ int main() {
         // Issue 23 on 1.7.0: a stale header whose payload crosses an unbound page, on the same refit.
         check(rage_meshlet_ib_build_empty(payload, true) && !rage_meshlet_ib_build_empty(payload, false),
               "payload on an unbound page builds empty only on a refit");
+        // Issue 17 on 1.7.5: a header of garbage on a bound page (a payload far past its range).
+        RageMeshletIbInfo garbage{};
+        garbage.implausible_header = true;
+        check(rage_meshlet_ib_build_empty(garbage, true) && !rage_meshlet_ib_build_empty(garbage, false),
+              "an impossible header builds empty only on a refit");
         check(!rage_meshlet_ib_build_empty(other, true), "other probe failures still stop");
     }
     {

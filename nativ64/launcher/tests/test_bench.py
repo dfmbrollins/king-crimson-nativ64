@@ -214,9 +214,39 @@ class ScriptedTest(unittest.TestCase):
             (base / "game.gamesave" / "u" / "^settings^profile^settings.sav").write_bytes(b"x")
             self.assertFalse(bench.has_game_save(base))
 
+    def test_control_waits_for_play_without_a_break(self):
+        def run(answers, limit=60.0):
+            now = [0.0]
+            asked = iter(answers)
+
+            def ask():
+                return next(asked, (True, "true"))
+
+            def wait(s):
+                now[0] += s
+                return False
+            return bench.wait_for_control(ask, limit, wait, clock=lambda: now[0]), now[0]
+        # Refused while the world loads, then play: done once it held CONTROL_HOLD s.
+        loading = [(False, "Not run: no current player or the world changed. Pick again.")] * 20
+        why, t = run(loading + [(True, "true")] * 20)
+        self.assertEqual(why, "")
+        self.assertAlmostEqual(t, 20 * bench.CONTROL_POLL + bench.CONTROL_HOLD)
+        # Play, taken away by a fade, then play again: the hold starts again.
+        why, t = run([(True, "true")] * 4 + [(True, "false")] + [(True, "true")] * 20)
+        self.assertEqual(why, "")
+        self.assertAlmostEqual(t, 5 * bench.CONTROL_POLL + bench.CONTROL_HOLD)
+        # Never: the reason names the time and the last answer.
+        why, _ = run([(True, "false")] * 1000, limit=30)
+        self.assertIn("within 30 s", why)
+        self.assertIn("last answer: false", why)
+
     def test_nav_steps_parse_and_refuse_unknown_ones(self):
-        steps = bench.parse_nav("lit:60,wait:2.5,press:a:0.5,log:loading done:30,log:in game,steady:20:600,watch:60")
-        self.assertEqual([s.kind for s in steps], ["lit", "wait", "press", "log", "log", "steady", "watch"])
+        steps = bench.parse_nav("lit:60,wait:2.5,press:a:0.5,log:loading done:30,log:in game,steady:20:600,watch:60,"
+                                "control,control:90")
+        self.assertEqual([s.kind for s in steps], ["lit", "wait", "press", "log", "log", "steady", "watch", "control",
+                                                   "control"])
+        self.assertEqual((steps[-2].limit, steps[-1].limit), (600.0, 90.0))
+        self.assertEqual(bench.parse_nav(bench.DEFAULT_NAV)[-1].kind, "control")
         self.assertEqual((steps[5].limit, steps[5].arg), (20.0, "600"))
         self.assertEqual((steps[2].arg, steps[2].limit), ("A", 0.5))
         self.assertEqual((steps[3].arg, steps[3].limit), ("loading done", 30.0))
@@ -238,13 +268,11 @@ class ScriptedTest(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertTrue(d.press("A", 0))
-            self.assertTrue(d.stick("RX", 0.3))
-            self.assertTrue(d.stick("RX", -1))
             c.settimeout(2)
             data = b""
-            while len(data) < 6:
+            while len(data) < 2:
                 data += c.recv(16)
-            self.assertEqual(data, bytes([0x82, 0x02, 0x42, 38, 0x42, 0x81]))
+            self.assertEqual(data, bytes([0x82, 0x02]))
             d.close()
             c.close()
             self.assertFalse(d.path.exists())
@@ -307,6 +335,97 @@ class SystemTest(unittest.TestCase):
         self.assertNotIn(os.uname().nodename, text)
         self.assertNotIn(os.path.basename(os.path.expanduser("~")), text.replace("\"user\"", ""))
         self.assertEqual(info["session"]["XDG_SESSION_TYPE"], "wayland")
+
+
+def fake_core(root, environ):
+    """A core for Bench.run up to the title's start: core.play raises, so nothing starts."""
+    from nativ64_launcher.core import Core
+    core = mock.MagicMock()
+    core.run_up.return_value = False
+    core.preparer.running.return_value = False
+    core.preparer.readiness.return_value = "ready"
+    core.paths.home = root
+    core.display_size = None
+    core.auto_output = lambda values: Core.auto_output(core, values)
+    composed = core.compose.return_value.for_base.return_value
+    composed.lines.return_value, composed.header = [], []
+    composed.environ.return_value = environ
+    core.play.side_effect = RuntimeError("stop before the title")
+    return core
+
+
+def start_bench(test, environ, saves=None, **options):
+    """Bench.run with a fake core: the bench, the run's added variables and kept input names."""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    root = Path(tmp.name)
+    core = fake_core(root, environ)
+    with mock.patch.object(bench, "system_info", return_value={"cards": []}), \
+            mock.patch.object(bench, "play_saves", return_value=saves or root / "saves"), \
+            mock.patch.object(bench, "performance_dir", return_value=root / "perf"):
+        b = bench.Bench(core, bench.Options(out=root / "out", **options), say=lambda text: None)
+        with test.assertRaisesRegex(RuntimeError, "stop before"):
+            b.run()
+    test.assertEqual(core.store.mock_calls, [], "the saved settings are not touched")
+    return b, core.play.call_args.kwargs["once"], core.play.call_args.kwargs["keep_input"]
+
+
+class ResolutionTest(unittest.TestCase):
+    def test_the_flag_is_checked(self):
+        self.assertEqual(bench.parse_resolution(" 2560x1440 "), (2560, 1440))
+        for bad in ("", "2560", "2560x", "axb", "100x100", "20000x1080", "-1x5"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                bench.parse_resolution(bad)
+
+    def test_flag_then_launcher_then_screen(self):
+        b, once, _ = start_bench(self, {"NATIV64_VKX_RESOLUTION": "2560x1440"}, scene="title",
+                                 resolution="3840x2160")
+        self.assertEqual(b.resolution, {"requested": "3840x2160", "source": "flag"})
+        self.assertEqual((once["NATIV64_VKX_RESOLUTION"], once["NATIV64_WINDOW_SIZE"]), ("3840x2160", "3840x2160"))
+        b, once, _ = start_bench(self, {"NATIV64_VKX_RESOLUTION": "2560x1440"}, scene="title")
+        self.assertEqual(b.resolution, {"requested": "2560x1440", "source": "launcher"})
+        self.assertNotIn("NATIV64_WINDOW_SIZE", once)
+        b, _, _ = start_bench(self, {}, scene="title")
+        self.assertEqual(b.resolution, {"requested": None, "source": None})
+
+    def test_requested_real_and_render_sizes(self):
+        b = bench.Bench(mock.MagicMock(), bench.Options(resolution="3840x2160"), say=lambda t: None)
+        b.resolution = {"requested": "3840x2160", "source": "flag"}
+        facts = bench.LogFacts()
+        facts.facts = {"swapchain": {"extent": "3440x1440"}, "dlss": "DLSS started [sr], created at 2288x960 [sr]"}
+        self.assertEqual(b.output_check(facts), {"requested": "3840x2160", "source": "flag", "real_output": "3440x1440",
+                                                 "render": "2288x960", "matches": False})
+        facts.facts = {"swapchain": {"extent": "3840x2160"}}
+        self.assertEqual(b.output_check(facts)["render"], "3840x2160")
+        self.assertTrue(b.output_check(facts)["matches"])
+
+    def test_compare_marks_another_output_or_render_size(self):
+        def report(extent, render):
+            return {"verdict": "completed", "window": {}, "phases_s": {}, "resolution": {"render": render},
+                    "log": {"facts": {"gpu": {"name": "Card"}, "swapchain": {"extent": extent}}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name, r in (("a", report("3440x1440", "2288x960")), ("b", report("3440x1440", "2288x960")),
+                            ("c", report("3840x2160", "2560x1440"))):
+                (Path(tmp) / name).mkdir()
+                (Path(tmp) / name / "report.json").write_text(json.dumps(r), encoding="utf-8")
+                paths.append(Path(tmp) / name)
+            text = bench.compare(paths)
+        self.assertIn("3840x2160*", text)
+        self.assertIn("2560x1440*", text)
+        self.assertEqual(text.count("*"), 3)  # two marks and the footnote
+
+
+class IntroTest(unittest.TestCase):
+    def test_a_game_benchmark_skips_the_intro_unless_asked_and_the_title_scene_keeps_it(self):
+        with mock.patch.object(bench, "has_game_save", return_value=True):
+            _, once, _ = start_bench(self, {}, scene="game")
+            self.assertEqual(once["NATIV64_SKIP_INTRO"], "1")
+            _, once, _ = start_bench(self, {}, scene="game", keep_intro=True)
+            self.assertNotIn("NATIV64_SKIP_INTRO", once)
+        _, once, _ = start_bench(self, {}, scene="title")
+        self.assertNotIn("NATIV64_SKIP_INTRO", once)
 
 
 if __name__ == "__main__":

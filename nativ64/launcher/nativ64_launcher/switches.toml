@@ -316,10 +316,11 @@ var = "NATIV64_VKX_HUD"
 group = "window"
 page = "display"
 label = "Performance overlay"
-description = "vkx's statistics drawn over the game: the frame rate, frame timing, or everything (card memory, draw calls, shaders). F9 in the game steps through Off, FPS, Frame timing and Full. This picks the one a run starts with."
+description = "vkx's statistics drawn over the game: a bar across the top of the screen, the frame rate, frame timing, or everything (card memory, draw calls, shaders, storage). F9 in the game steps through Off, Top bar, FPS, Frame timing and Full. This picks the one a run starts with."
 default = "off"
 choices = [
   { value = "off", label = "Off" },
+  { value = "bar", label = "Top bar" },
   { value = "fps", label = "FPS" },
   { value = "frame", label = "Frame timing" },
   { value = "full", label = "Full" },
@@ -330,7 +331,7 @@ var = "NATIV64_VKX_HUD_CORNER"
 group = "window"
 page = "display"
 label = "Overlay corner"
-description = "The corner of the picture the performance overlay and the shader-building line sit in."
+description = "The corner of the picture the performance overlay and the shader-building line sit in. Top bar is always at the top, and the corner then places only the shader-building line."
 default = "top-left"
 choices = [
   { value = "top-left", label = "Top left" },
@@ -734,12 +735,12 @@ group = "console"
 page = "developer"
 section = "Console"
 label = "Sound: XMA voices (music and most effects)"
-description = "Fixes the address call that the game's music and most sound effects need."
+description = "Fixes the address call that the game's music and most sound effects need. Off goes back to the older call."
 default = ""
 experiment = true
 choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
+  { value = "", label = "On", aliases = ["1"] },
+  { value = "0", label = "Off" },
 ]
 
 [[switch]]
@@ -748,12 +749,12 @@ group = "console"
 page = "developer"
 section = "Console"
 label = "Sound: Opus decoding on its own thread"
-description = "Decodes Opus sound on a thread of its own, as the console does."
+description = "Decodes Opus sound on a thread of its own, as the console does. Off decodes it inside the game's call."
 default = ""
 experiment = true
 choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
+  { value = "", label = "On", aliases = ["1"] },
+  { value = "0", label = "Off" },
 ]
 
 [[switch]]
@@ -811,6 +812,20 @@ page = "developer"
 section = "Console"
 label = "Thread priorities the game asks for"
 description = "Gives the game's threads the priorities it asks for."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_LOW_PRIORITY"
+group = "console"
+page = "developer"
+section = "Console"
+label = "Low priority for file loading"
+description = "Runs the file loading threads at the game's lowest priority. It can help on processors with few cores. Loading can take longer."
 default = ""
 experiment = true
 choices = [
@@ -1811,4 +1826,52 @@ default = "off"
 choices = [
   { value = "off", label = "Off" },
   { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_CACHE_MB"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Storage read cache"
+description = "Uses up to this much RAM to keep unpacked game data, which can shorten repeated loads. Do not use it with little free RAM. Off uses none. Choose a size or type a number of MB."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1024", label = "1 GB" },
+  { value = "2048", label = "2 GB" },
+  { value = "4096", label = "4 GB" },
+  { value = "8192", label = "8 GB" },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_INFLATE_STORE"
+group = "engine"
+page = "developer"
+section = "Cached textures"
+label = "Cached textures"
+description = "Keeps the unpacked texture and world data on disk as the game reads it, so later loads copy it instead of unpacking it again. Auto turns it on for processors with 8 cores or fewer when the drive has 30 GB free. The Cached Textures page shows the folder and size, and deletes the cache."
+default = ""
+choices = [
+  { value = "", label = "Auto" },
+  { value = "1", label = "On", aliases = ["on"] },
+  { value = "0", label = "Off", aliases = ["off"] },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_INFLATE_STORE_MAX_GB"
+group = "engine"
+page = "developer"
+section = "Cached textures"
+label = "Cached textures size limit"
+description = "The cache stops growing at this size, in GB. A run also stops writing when the drive would have less than 10 GB free. 0 keeps the cache as it is and only reads it."
+default = ""
+free = true
+choices = [
+  { value = "", label = "200 GB" },
+  { value = "50", label = "50 GB" },
+  { value = "100", label = "100 GB" },
+  { value = "400", label = "400 GB" },
+  { value = "0", label = "Read only" },
 ]

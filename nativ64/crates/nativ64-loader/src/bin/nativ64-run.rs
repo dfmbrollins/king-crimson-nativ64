@@ -104,6 +104,10 @@ fn start_window_backend() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // The process's name, which the launcher finds the runner by (its Stop, the single-run check, the hang
+    // watcher). Under the AppImage the runner starts through the bundled loader, so the kernel names it
+    // `ld-linux-x86-64` unless the runner names itself.
+    set_process_name();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The engines this runner can start (the launcher asks before offering vkx): one line.
     if args == ["--check", "--engines"] || args == ["--engines"] {
@@ -651,9 +655,10 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     {
         let h = vkx_settings().hud;
         eprintln!(
-            "nativ64-vkx: performance overlay {} at {}: F9 steps it (off, fps, frame, full); building-shaders line {}; background transparency {}%",
+            "nativ64-vkx: performance overlay {} at {}: F9 steps it ({}); building-shaders line {}; background transparency {}%",
             nativ64_vkx::device::HUD_LEVELS[h.level as usize],
             nativ64_vkx::device::HUD_CORNERS[h.corner as usize],
+            nativ64_vkx::device::HUD_CYCLE,
             if h.compile_notice { "on" } else { "off" }, h.transparency
         );
     }
@@ -673,13 +678,24 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
             return ExitCode::from(2);
         }
         eprintln!("vkx: single-player cheats on the F10 settings menu's Cheats page");
+        // Typed text in the keyboard's layout (vkx 0.53), for the Lua console and the coordinates.
+        if nativ64_vkx::window::set_menu_text(nativ64_title::glue::vkx_cheats_text)
+            && nativ64_title::glue::set_vkx_text(nativ64_vkx::window::menu_text_input)
+        {
+            eprintln!("vkx: the Cheats page takes typed text from the window");
+        }
     }
+    // A script's line over the game (`notice` in Lua).
+    nativ64_title::glue::set_notice(nativ64_vkx::window::notice_show);
     // The gamepad's Start and View together open the same menu.
     if nativ64_vkx::window::set_pad_menu() {
         eprintln!("nativ64-vkx: the F10 settings menu opens with the pad's Start and View together");
     }
     nativ64::windowing::set_backend(nativ64_vkx::window::backend());
-    match img.run_main() {
+    let ended = img.run_main();
+    // The title's main returned: the same end-of-run work as its `exit`.
+    nativ64::before_exit::run();
+    match ended {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             eprintln!("nativ64-run: {path}: {e}");
@@ -694,10 +710,30 @@ fn bench_shot_name(stem: &str) -> bool {
     (1..=64).contains(&stem.len()) && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// The text of a request file: a regular file (not a link) of at most a script and its verb.
+#[cfg(feature = "vkx")]
+fn bench_request_text(req: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = nativ64_title::hle::cheats::remote::SCRIPT_LIMIT as u64 + 4096;
+    let meta = std::fs::symlink_metadata(req).ok()?;
+    if !meta.file_type().is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(req).ok()?.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= LIMIT).then_some(text)
+}
+
+/// How long the control thread waits for the title's answer to a command. The title answers at its
+/// next script tick, which runs every frame in play; this also covers a slow frame.
+#[cfg(feature = "vkx")]
+const BENCH_COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// `nativ64-launcher --bench` (launcher `bench.py`): with NATIV64_BENCH_DIR set, a file `<name>.req`
 /// in its `ctl` folder asks for the next shown frame as `shots/<name>.png`; `ctl/<name>.done` then
 /// holds take_photo's code (0 written, 1 no frame in time, -2 not read back) and the milliseconds the
-/// photo took. Polled every 100 ms; nothing runs without the variable.
+/// photo took. A `.req` that holds text is a command (`hle::cheats::remote`): `.done` then
+/// holds `ok <text>` or `refused <reason>`. Polled every 100 ms; nothing runs without the variable.
 #[cfg(feature = "vkx")]
 fn start_bench_control() {
     use std::path::PathBuf;
@@ -709,7 +745,22 @@ fn start_bench_control() {
         eprintln!("nativ64-bench: no screenshot requests: {}: {e}", dir.display());
         return;
     }
+    // A request can hold Lua: only this user may write the folder.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)) {
+            eprintln!("nativ64-bench: no screenshot requests: {}: {e}", ctl.display());
+            return;
+        }
+    }
     eprintln!("nativ64-bench: screenshot requests from {}", ctl.display());
+    // A script's events go to `events.jsonl` in the benchmark folder, in the same loop.
+    let events = dir.join("events.jsonl");
+    if let Err(e) = std::fs::write(&events, "") {
+        eprintln!("nativ64-bench: no script events: {}: {e}", events.display());
+    } else {
+        nativ64_title::hle::cheats::events::enable();
+    }
     let spawned = std::thread::Builder::new().name("nativ64-bench".into()).spawn(move || loop {
         let mut asked: Vec<String> = std::fs::read_dir(&ctl)
             .into_iter()
@@ -723,16 +774,42 @@ fn start_bench_control() {
             .collect();
         asked.sort();
         for stem in asked {
-            let _ = std::fs::remove_file(ctl.join(format!("{stem}.req")));
-            let started = std::time::Instant::now();
-            let code = nativ64_vkx::device::take_photo(&shots.join(format!("{stem}.png")), 5000);
-            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let req = ctl.join(format!("{stem}.req"));
+            let text = bench_request_text(&req);
+            let _ = std::fs::remove_file(&req);
+            let Some(text) = text else {
+                eprintln!("nativ64-bench: {stem}: not a regular file or too large, ignored");
+                continue;
+            };
+            let answer = if text.trim().is_empty() {
+                let started = std::time::Instant::now();
+                let code = nativ64_vkx::device::take_photo(&shots.join(format!("{stem}.png")), 5000);
+                // A script that asked for this picture waits for this record.
+                nativ64_title::hle::cheats::events::photo_done(&stem, code as i32);
+                format!("{code} {:.1}\n", started.elapsed().as_secs_f64() * 1000.0)
+            } else {
+                let answer = match nativ64_title::hle::cheats::remote::command(text.trim(), BENCH_COMMAND_WAIT) {
+                    Ok(said) => format!("ok {said}"),
+                    Err(why) => format!("refused {why}"),
+                };
+                // A script file is in the text: the log shows its first line only.
+                let asked = text.trim();
+                let first = asked.lines().next().unwrap_or("");
+                // The launcher asks `check` while the game loads: that answer is not logged.
+                if asked != "check" {
+                    eprintln!("nativ64-bench: {first}{}: {answer}", if first.len() < asked.len() { " (more lines)" } else { "" });
+                }
+                answer + "\n"
+            };
             let tmp = ctl.join(format!("{stem}.tmp"));
-            let wrote = std::fs::write(&tmp, format!("{code} {ms:.1}\n"))
+            let wrote = std::fs::write(&tmp, answer)
                 .and_then(|_| std::fs::rename(&tmp, ctl.join(format!("{stem}.done"))));
             if let Err(e) = wrote {
                 eprintln!("nativ64-bench: {stem}: cannot answer: {e}");
             }
+        }
+        if let Err(e) = nativ64_title::hle::cheats::events::append_to(&events) {
+            eprintln!("nativ64-bench: script events not written: {e}");
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     });
@@ -942,4 +1019,11 @@ mod tests {
             assert_eq!(failed, candidates);
         }
     }
+}
+
+/// Names this process `nativ64-run` (its main thread's name, the one `/proc/<pid>/stat` shows).
+fn set_process_name() {
+    const NAME: &[u8] = b"nativ64-run\0";
+    // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes.
+    unsafe { libc::prctl(libc::PR_SET_NAME, NAME.as_ptr() as libc::c_ulong, 0, 0, 0) };
 }

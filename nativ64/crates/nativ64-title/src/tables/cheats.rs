@@ -250,7 +250,41 @@ pub struct Table {
     pub transition_evidence: &'static [(usize, &'static [u8])],
     pub position_evidence: &'static [(usize, &'static [u8])],
     pub speed_evidence: &'static [(usize, &'static [u8])],
+    /// The frame site of the script engine (cargo feature `scripting`): the call of the
+    /// title's script update (`(paused: u8)`, nothing returned that the caller reads) in the
+    /// job that runs the script threads. The hook calls the update, then writes the held
+    /// per-frame values (`hle::cheats::script::own`). See `SCRIPT_UPDATE_EVIDENCE`.
+    pub script_update: CallSite,
+    /// The script update that the call names.
+    pub script_update_fn: usize,
+    /// Code that shows what the call is. All of it is compared before the call is replaced.
+    pub script_update_evidence: &'static [(usize, &'static [u8])],
 }
+
+/// The path from the title frame to the script update.
+///
+/// The title frame calls the timer update (0x22264D0), then the update list (0x21B6CA0). One
+/// entry of the list is the script system's update (0xB1AE10). It runs the job graph of the
+/// scripts when the frame counter changed. The job 0x29ECFF0 calls the script update (0x3DEC110)
+/// once. The script update calls the update of each live script thread on the calling OS thread.
+/// So the call runs once per title frame, after every script thread of the frame.
+const SCRIPT_UPDATE_EVIDENCE: &[(usize, &[u8])] = &[
+    // The script system's update: mov eax, [frame counter]; cmp eax, [counter at the last
+    // run]; jne (run the job graph).
+    (0xB1_AE5D, &[0x8B, 0x05, 0xE1, 0x40, 0x0A, 0x0A, 0x3B, 0x05, 0x4F, 0x72, 0xE4, 0x05, 0x75, 0x42]),
+    // The graph's set-up gives the job its function: lea rax, [title+0x29ECFF0].
+    (0x29E_B96D, &[0x48, 0x8D, 0x05, 0x7C, 0x16, 0x00, 0x00]),
+    // The job before the call: mov rax, [script graph]; lea rsi, [rsi+0xB28];
+    // mov cl, [rax+0x6F6] (the pause flag of this run).
+    (0x29E_D083, &[0x48, 0x8B, 0x05, 0x66, 0x7F, 0x1D, 0x05, 0x48, 0x8D, 0xB6, 0x28, 0x0B, 0x00, 0x00, 0x8A, 0x88, 0xF6, 0x06,
+                   0x00, 0x00]),
+    // The script update: push r15; push r14; push rsi; push rdi; push rbx; sub rsp, 0xA0.
+    (0x3DE_C110, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00]),
+    // Its loop: mov rax, [script thread list]; mov rdi, [rax+r15*8].
+    (0x3DE_C174, &[0x48, 0x8B, 0x05, 0xDD, 0xB6, 0x00, 0x06, 0x4A, 0x8B, 0x3C, 0xF8]),
+    // The thread's update: mov rax, [rdi]; mov rcx, rdi; mov edx, ebx; call [rax+0x18].
+    (0x3DE_C232, &[0x48, 0x8B, 0x07, 0x48, 0x89, 0xF9, 0x89, 0xDA, 0xFF, 0x50, 0x18]),
+];
 
 /// A title function the page calls: where it is and its first whole
 /// instructions (compared before it is ever called).
@@ -359,6 +393,10 @@ pub const TABLES: &[Table] = &[Table {
     ],
     position_evidence: speed::POSITION,
     speed_evidence: speed::EVIDENCE,
+    // call title+0x3DEC110 (the script update)
+    script_update: CallSite { rva: 0x29E_D097, bytes: [0xE8, 0x74, 0xF0, 0x3F, 0x01] },
+    script_update_fn: 0x3DE_C110,
+    script_update_evidence: SCRIPT_UPDATE_EVIDENCE,
     money: Some(Money {
         // and ecx, 0x1FFFF; cmp ecx, 0x1FFFF
         is_player: Call { rva: 0x4DA_28F0, entry: &[0x81, 0xE1, 0xFF, 0xFF, 0x01, 0x00, 0x81, 0xF9, 0xFF, 0xFF, 0x01, 0x00] },
@@ -552,9 +590,9 @@ mod tests {
                 Action::HoursForward(h) => assert!((1..24).contains(&h), "{}", i.key),
                 Action::ClockTo(h) => assert!(h < 24, "{}", i.key),
                 Action::ClockPicker => assert!(!t.clock_forward_entry.is_empty()),
-                Action::SavePosition => assert!(script::HANDLERS.iter().any(|b| b.native == script::Native::SetCoords)),
-                Action::RepairVehicle => assert!(script::HANDLERS.iter().any(|b| b.native == script::Native::Fixed)),
-                Action::ReadCash => assert!(script::HANDLERS.iter().any(|b| b.native == script::Native::Item)),
+                Action::SavePosition => assert!(script::OWN.iter().any(|b| b.native == script::Native::SetCoords)),
+                Action::RepairVehicle => assert!(script::OWN.iter().any(|b| b.native == script::Native::Fixed)),
+                Action::ReadCash => assert!(script::OWN.iter().any(|b| b.native == script::Native::Item)),
                 Action::Money(n) => {
                     assert!(t.money.is_some(), "{}", i.key);
                     assert!(n > 0 && n <= 1 << 24, "{}: exact as an f32", i.key);
@@ -580,6 +618,10 @@ mod tests {
     fn the_tables_entries_are_whole_and_in_the_dispatch_range() {
         for t in TABLES {
             assert_eq!(call_target(t.tick.rva, t.tick.bytes), Some(t.reader));
+            assert_eq!(call_target(t.script_update.rva, t.script_update.bytes), Some(t.script_update_fn));
+            // The evidence holds the call's context and the start of the function it names.
+            let has = |rva: usize| t.script_update_evidence.iter().any(|&(at, _)| at == rva);
+            assert!(has(t.script_update_fn) && has(t.script_update.rva - 20));
             assert!(t.clock_forward_entry.len() >= 5);
             for c in t.cheats {
                 assert!(c.index < 16, "the dispatch table has 16 entries");

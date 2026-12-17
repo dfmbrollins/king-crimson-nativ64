@@ -4,6 +4,7 @@
 
 pub mod cheats;
 pub mod hooks;
+pub mod natives;
 pub mod pad;
 pub mod prompts;
 

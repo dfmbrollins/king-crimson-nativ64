@@ -16,6 +16,13 @@
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("nativ64-title supports Linux x86_64 only");
 
+/// One line in the run log: stderr, which the launcher keeps as `title.log`, prefixed like the
+/// crate's other lines. `nativ64-run` installs no `tracing` subscriber, so this crate's
+/// `tracing` events (the prompts, cheats, hook and allocator results) never reached a log.
+macro_rules! title_log {
+    ($($arg:tt)*) => { eprintln!("nativ64-title: {}", format_args!($($arg)*)) };
+}
+
 pub mod dsp;
 pub mod formats;
 pub mod tables;

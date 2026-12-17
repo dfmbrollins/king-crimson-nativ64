@@ -27,7 +27,7 @@
 //! player's Rain is forced, [`RainHold`] holds the particles' override at 1.0 and lets it go
 //! when the forced type changes; [`RainState`] logs every input of that chain once.
 
-use super::{Cells, Context, Handler};
+use super::{Bindings, Native as Bound};
 
 /// What the player can pick: a label and the type names it may go by in the title's data. The
 /// title's base types come first: forced `am_rain` (an `am_` variant, as PengVIn's menu names
@@ -129,6 +129,11 @@ const ALIAS_COUNT: usize = 0xab4_5ed4;
 const ALIASES: usize = 0xab4_5ed8;
 /// The forced weather's type index, -1 while the schedule's weather runs.
 const FORCED: usize = 0xab4_61cc;
+/// The timed blend (+0x2370eb0): its target type index (-1 while none runs), its progress and
+/// whether it forces the target at its end.
+const BLEND_TARGET: usize = 0xab4_61b0;
+const BLEND_PROGRESS: usize = 0xab4_61bc;
+const BLEND_FORCES: usize = 0xab4_61c5;
 
 /// `len` bytes at `at` of this process, or None when they are not mapped (the title's heap).
 fn read(at: usize, out: &mut [u8]) -> bool {
@@ -166,6 +171,22 @@ pub(crate) fn known(base: usize) -> Option<Known> {
 pub(crate) fn forced(base: usize) -> Option<usize> {
     let v = read_u32(base + FORCED)? as i32;
     usize::try_from(v).ok()
+}
+
+/// The title's timed blend to a weather type, which forces that type at its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Blend {
+    pub target: usize,
+    /// From 0 at the start to 1 at the end.
+    pub progress: f32,
+}
+
+/// The blend that runs now. The blend back to the schedule does not count: it forces no type.
+pub(crate) fn blending(base: usize) -> Option<Blend> {
+    let target = usize::try_from(read_u32(base + BLEND_TARGET)? as i32).ok()?;
+    let mut forces = [0u8; 1];
+    (read(base + BLEND_FORCES, &mut forces) && forces[0] != 0)
+        .then_some(Blend { target, progress: read_f32(base + BLEND_PROGRESS)? })
 }
 
 /// Writes `value` at `at` of this process; false when it is not mapped.
@@ -277,23 +298,15 @@ impl RainState {
     }
 }
 
-/// What the hold does on a script tick.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Hold {
-    /// Nothing held.
-    Idle,
-    /// The held Rain is still the forced type: the override stays on.
-    Keep,
-    /// The forced type changed (Live, another pick, a script, a load): the override goes off.
-    Release,
-}
-
-/// [`Hold`] for a Rain held at type index `held` while the title forces `forced`.
-pub(crate) fn hold(held: Option<usize>, forced: Option<usize>) -> Hold {
-    match held {
-        None => Hold::Idle,
-        Some(i) if forced == Some(i) => Hold::Keep,
-        Some(_) => Hold::Release,
+/// The override for a Rain held at type index `rain`, or None when the title no longer uses it.
+/// The level follows a blend to the Rain or away from it.
+pub(crate) fn rain_level(rain: usize, forced: Option<usize>, blend: Option<Blend>) -> Option<f32> {
+    let (from, to) = (forced == Some(rain), blend.map(|b| (b.target == rain, b.progress)));
+    match (from, to) {
+        (true, None | Some((true, _))) => Some(RAIN_ON),
+        (true, Some((false, progress))) => Some(RAIN_ON - progress),
+        (false, Some((true, progress))) => Some(progress),
+        (false, _) => None,
     }
 }
 
@@ -310,21 +323,31 @@ pub(crate) struct RainHold {
 }
 
 impl RainHold {
-    /// After `pick` was applied: hold the override for Rain's forced type, else let it go now.
+    /// After `pick` was applied: hold the override for Rain's type, else let it go now. A blend
+    /// away from a held Rain keeps the hold until its end.
     pub(crate) fn picked(&mut self, base: usize, pick: Weather, done: &Done) {
-        let is_rain = matches!(pick, Weather::Forced(c) if CHOICES[c].0 == "Rain") && matches!(done, Done::Set { .. });
-        self.held = if is_rain { forced(base) } else { None };
-        write_f32(base + rain::OVERRIDE, if self.held.is_some() { RAIN_ON } else { RAIN_OFF });
+        let is_rain = matches!(pick, Weather::Forced(c) if CHOICES[c].0 == "Rain");
+        self.held = match done {
+            Done::Set { .. } if is_rain => forced(base),
+            Done::Started { .. } if is_rain => blending(base).map(|b| b.target),
+            Done::Started { .. } => self.held,
+            _ => None,
+        };
+        write_f32(base + rain::OVERRIDE, self.level(base).unwrap_or(RAIN_OFF));
         self.report = matches!(pick, Weather::Forced(_)).then_some((RAIN_REPORT_AFTER, pick.label()));
+    }
+
+    fn level(&self, base: usize) -> Option<f32> {
+        rain_level(self.held?, forced(base), blending(base))
     }
 
     /// On each script tick: the override kept on (a particles' restart sets it to -1) or let go,
     /// and the report when it is due.
     pub(crate) fn tick(&mut self, base: usize) {
-        match hold(self.held, forced(base)) {
-            Hold::Idle => {}
-            Hold::Keep => { write_f32(base + rain::OVERRIDE, RAIN_ON); }
-            Hold::Release => {
+        match self.level(base) {
+            Some(level) => { write_f32(base + rain::OVERRIDE, level); }
+            None if self.held.is_none() => {}
+            None => {
                 write_f32(base + rain::OVERRIDE, RAIN_OFF);
                 eprintln!("nativ64-title: weather: rain override off, the forced type is now {}",
                           forced(base).map_or("none".into(), |i| i.to_string()));
@@ -345,64 +368,46 @@ impl RainHold {
     }
 }
 
-/// A script VM handler the weather calls: its entry, the bytes it starts with, its id's
-/// `mov rcx, imm64` in the cold block and its .pdata entry, all checked before it is bound
-/// (as `crate::tables::cheats::script::Binding`).
-pub(crate) struct Native {
-    pub name: &'static str,
-    pub entry: usize,
-    pub argc: usize,
-    pub prefix: &'static [u8],
-    pub id_offset: usize,
-    pub id: u64,
-    pub pdata: usize,
-    pub end: u32,
-}
-
-impl Native {
-    pub(crate) fn matches(&self, mut holds: impl FnMut(usize, &[u8]) -> bool) -> bool {
-        holds(self.entry, self.prefix)
-            && holds(self.entry + self.id_offset - 2, &[0x48, 0xb9])
-            && holds(self.entry + self.id_offset, &self.id.to_le_bytes())
-            && holds(self.pdata, &(self.entry as u32).to_le_bytes())
-            && holds(self.pdata + 4, &self.end.to_le_bytes())
-    }
-}
-
-pub(crate) const SET_WEATHER_TYPE: Native = Native {
-    name: "SET_WEATHER_TYPE", entry: 0x3e9_20d0, argc: 7,
-    prefix: b"\x56\x57\x48\x83\xec\x38\x83\x79\x10\x00\x48\x89\xce\x78\x5e",
-    id_offset: 0x72, id: 0x01f6_a4a5_a6e8_b0e5, pdata: 0xadd_3408, end: 0x3e9_214f,
-};
-
-pub(crate) const CLEAR_WEATHER_TYPE_PERSIST: Native = Native {
-    name: "CLEAR_WEATHER_TYPE_PERSIST", entry: 0x3e8_3470, argc: 0,
-    prefix: b"\x56\x48\x83\xec\x20\x83\x79\x10\x00\x78\x21",
-    id_offset: 0x31, id: 0xece1_b516_27a2_01a3, pdata: 0xadd_18fc, end: 0x3e8_34ae,
-};
-
-/// Calls handler `n` of the image at `base` with `input`.
-///
-/// # Safety
-/// On the title's script thread (the script tick), `n` matched in this image.
-pub(super) unsafe fn call(base: usize, n: &Native, input: &[u64]) {
-    assert_eq!(input.len(), n.argc);
-    let mut args = Cells([0; 9]);
-    args.0[..input.len()].copy_from_slice(input);
-    let mut ret = Cells([0; 4]);
-    let mut ctx = Context { args: args.0.as_mut_ptr(), ret: ret.0.as_mut_ptr(), argc: input.len() as i32, retc: 4 };
-    unsafe { std::mem::transmute::<usize, Handler>(base + n.entry)(&mut ctx) };
-}
-
 /// `SET_WEATHER_TYPE(hash, 1, 1, 0, 0.0, 0, 0)`: forced at once and kept.
 fn set_cells(hash: u32) -> [u64; 7] {
     [u64::from(hash), 1, 1, 0, u64::from(0f32.to_bits()), 0, 0]
+}
+
+/// `SET_WEATHER_TYPE(hash, 0, 0, 1, seconds, 0, 0)`: a blend that forces the type at its end.
+#[cfg(feature = "scripting")]
+fn blend_cells(hash: u32, seconds: f32) -> [u64; 7] {
+    [u64::from(hash), 0, 0, 1, u64::from(seconds.to_bits()), 0, 0]
+}
+
+/// Starts the title's blend to `choice`, which takes `seconds` above 0.
+///
+/// # Safety
+/// As [`apply`].
+#[cfg(feature = "scripting")]
+pub(super) unsafe fn blend(base: usize, natives: &Bindings, choice: usize, seconds: f32) -> Done {
+    let label = CHOICES[choice].0;
+    let Some(known) = known(base) else { return Done::NoTypes };
+    let Some((_, hash, index)) = known.resolve(choice) else { return Done::Unknown { label } };
+    natives.call(Bound::SetWeather, &blend_cells(hash, seconds));
+    if blending(base).is_some_and(|b| b.target == index) { Done::Started { label } } else { Done::Unconfirmed { label } }
+}
+
+/// Forces the type with `hash` through `SET_WEATHER_TYPE`, as [`apply`] does.
+///
+/// # Safety
+/// As [`apply`].
+#[cfg(feature = "scripting")]
+pub(super) unsafe fn force(natives: &Bindings, hash: u32) {
+    natives.call(Bound::SetWeather, &set_cells(hash));
 }
 
 /// What a pick did, for the log and the menu.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Done {
     Set { label: &'static str, name: &'static str },
+    /// A blend to the weather runs.
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    Started { label: &'static str },
     Live,
     Unknown { label: &'static str },
     Unconfirmed { label: &'static str },
@@ -413,6 +418,7 @@ impl Done {
     pub(crate) fn text(&self) -> String {
         match self {
             Done::Set { label, .. } => format!("Weather set to {label}."),
+            Done::Started { label } => format!("Weather changes to {label}."),
             Done::Live => "Weather handed back to the game.".into(),
             Done::Unknown { label } => format!("{label}: the game has no weather by that name."),
             Done::Unconfirmed { label } => format!("{label}: the game did not take it."),
@@ -421,21 +427,28 @@ impl Done {
     }
 }
 
-/// Applies `pick` in the image at `base`.
+/// Applies `pick` in the image at `base` through its proven handlers.
 ///
 /// # Safety
-/// As [`call`]'s, both handlers matched.
-pub(crate) unsafe fn apply(base: usize, pick: Weather) -> Done {
+/// On the title's script thread (the script tick), both handlers proven.
+pub(super) unsafe fn apply(base: usize, natives: &Bindings, pick: Weather) -> Done {
     match pick {
         Weather::Live => {
-            unsafe { call(base, &CLEAR_WEATHER_TYPE_PERSIST, &[]) };
+            // A running blend forces its target later, and ClearWeather does not end it. Forcing the
+            // present type does.
+            if blending(base).is_some()
+                && let (Some(known), Some(now)) = (known(base), read_u32(base + rain::PREV))
+                && let Some(&hash) = known.types.get(now as usize) {
+                natives.call(Bound::SetWeather, &set_cells(hash));
+            }
+            natives.call(Bound::ClearWeather, &[]);
             Done::Live
         }
         Weather::Forced(choice) => {
             let label = CHOICES[choice].0;
             let Some(known) = known(base) else { return Done::NoTypes };
             let Some((name, hash, index)) = known.resolve(choice) else { return Done::Unknown { label } };
-            unsafe { call(base, &SET_WEATHER_TYPE, &set_cells(hash)) };
+            natives.call(Bound::SetWeather, &set_cells(hash));
             if forced(base) == Some(index) { Done::Set { label, name } } else { Done::Unconfirmed { label } }
         }
     }
@@ -496,6 +509,21 @@ mod tests {
     }
 
     #[test]
+    fn the_rain_follows_a_blend_to_it_and_away_from_it() {
+        let (rain, fog) = (4, 5);
+        let to = |target, progress| Some(Blend { target, progress });
+        assert_eq!(rain_level(rain, Some(rain), None), Some(1.0));
+        assert_eq!(rain_level(rain, None, to(rain, 0.25)), Some(0.25));
+        assert_eq!(rain_level(rain, Some(fog), to(rain, 0.5)), Some(0.5));
+        assert_eq!(rain_level(rain, Some(rain), to(fog, 0.25)), Some(0.75));
+        assert_eq!(rain_level(rain, Some(rain), to(rain, 0.5)), Some(1.0));
+        // The end of the blend away, another pick or a load.
+        assert_eq!(rain_level(rain, Some(fog), None), None);
+        assert_eq!(rain_level(rain, None, to(fog, 0.5)), None);
+        assert_eq!(rain_level(rain, None, None), None);
+    }
+
+    #[test]
     fn the_forced_call_is_instant_and_kept() {
         assert_eq!(set_cells(0x1234), [0x1234, 1, 1, 0, 0, 0, 0]);
     }
@@ -522,55 +550,6 @@ mod tests {
         // An unreadable heap pointer is no list, not a fault.
         image[TYPES..TYPES + 8].copy_from_slice(&8u64.to_le_bytes());
         assert_eq!(known(image.as_ptr() as usize), None);
-    }
-
-    #[test]
-    fn natives_match_their_own_bytes() {
-        use std::collections::BTreeMap;
-        for n in [&SET_WEATHER_TYPE, &CLEAR_WEATHER_TYPE_PERSIST] {
-            let mut image = BTreeMap::new();
-            let mut put = |at: usize, b: &[u8]| for (i, &v) in b.iter().enumerate() { image.insert(at + i, v); };
-            put(n.entry, n.prefix);
-            put(n.entry + n.id_offset - 2, &[0x48, 0xb9]);
-            put(n.entry + n.id_offset, &n.id.to_le_bytes());
-            put(n.pdata, &(n.entry as u32).to_le_bytes());
-            put(n.pdata + 4, &n.end.to_le_bytes());
-            let holds = |m: &BTreeMap<usize, u8>, at: usize, b: &[u8]| b.iter().enumerate().all(|(i, v)| m.get(&(at + i)) == Some(v));
-            assert!(n.matches(|at, b| holds(&image, at, b)), "{}", n.name);
-            image.insert(n.entry + n.id_offset, n.id as u8 ^ 1);
-            assert!(!n.matches(|at, b| holds(&image, at, b)), "{}", n.name);
-        }
-    }
-
-    /// Both handlers against the title's executable (`NATIV64_TITLE_EXE`, else the workspace's
-    /// copy), and the PE timestamp of the build they were read in.
-    #[test]
-    #[ignore = "reads the title's executable: cargo test -- --ignored"]
-    fn natives_are_the_titles() {
-        let path = std::env::var_os("NATIV64_TITLE_EXE").filter(|p| !p.is_empty()).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../title.exe").into()
-        });
-        let data = std::fs::read(path).expect("the title's executable");
-        let pe = nativ64_loader::Pe::parse(&data).unwrap();
-        let at = |rva: usize, len: usize| -> Option<&[u8]> {
-            let rva = rva as u32;
-            let s = pe.sections.iter().find(|s| rva >= s.virtual_address && rva < s.virtual_address + s.raw_size)?;
-            let o = (s.raw_offset + rva - s.virtual_address) as usize;
-            data.get(o..o + len)
-        };
-        let lfanew = u32::from_le_bytes(data[0x3c..0x40].try_into().unwrap()) as usize;
-        assert_eq!(u32::from_le_bytes(data[lfanew + 8..lfanew + 12].try_into().unwrap()), 1_794_606_036);
-        for n in [&SET_WEATHER_TYPE, &CLEAR_WEATHER_TYPE_PERSIST] {
-            assert!(n.matches(|rva, b| at(rva, b.len()) == Some(b)), "{}", n.name);
-        }
-    }
-
-    #[test]
-    fn rain_is_held_while_its_type_stays_forced() {
-        assert_eq!(hold(None, Some(8)), Hold::Idle);
-        assert_eq!(hold(Some(8), Some(8)), Hold::Keep);
-        assert_eq!(hold(Some(8), None), Hold::Release, "Live or a load");
-        assert_eq!(hold(Some(8), Some(3)), Hold::Release, "another type forced");
     }
 
     #[test]
@@ -623,6 +602,40 @@ mod tests {
         assert_eq!(h.held, None);
         h.picked(base, Weather::Live, &Done::Live);
         assert_eq!((h.held, h.report), (None, None), "Live has no report");
+    }
+
+    #[test]
+    fn a_blend_holds_the_rain_until_its_end() {
+        let mut image = rain_image();
+        let base = image.as_ptr() as usize;
+        let mut blend = |forced: i32, target: i32, progress: f32| {
+            image[FORCED..FORCED + 4].copy_from_slice(&forced.to_le_bytes());
+            image[BLEND_TARGET..BLEND_TARGET + 4].copy_from_slice(&target.to_le_bytes());
+            image[BLEND_PROGRESS..BLEND_PROGRESS + 4].copy_from_slice(&progress.to_le_bytes());
+            image[BLEND_FORCES] = 1;
+        };
+        let level = || read_f32(base + rain::OVERRIDE).unwrap();
+        let mut h = RainHold::default();
+        // The title blends to Rain (type 8) and forces it at the end.
+        blend(-1, 8, 0.0);
+        h.picked(base, Weather::Forced(4), &Done::Started { label: "Rain" });
+        assert_eq!((h.held, level()), (Some(8), 0.0));
+        blend(-1, 8, 0.5);
+        h.tick(base);
+        assert_eq!(level(), 0.5);
+        blend(8, -1, 0.0);
+        h.tick(base);
+        assert_eq!((h.held, level()), (Some(8), RAIN_ON));
+        // The blend from Rain to Fog (type 5).
+        blend(8, 5, 0.0);
+        h.picked(base, Weather::Forced(5), &Done::Started { label: "Fog" });
+        assert_eq!((h.held, level()), (Some(8), RAIN_ON));
+        blend(8, 5, 0.75);
+        h.tick(base);
+        assert_eq!(level(), 0.25);
+        blend(5, -1, 0.0);
+        h.tick(base);
+        assert_eq!((h.held, level()), (None, RAIN_OFF));
     }
 
     #[test]

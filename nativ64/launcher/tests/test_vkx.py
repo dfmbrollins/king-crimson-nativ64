@@ -284,7 +284,7 @@ class Compose(EngineHome):
                 self.c.load_preset(p.name)
                 env = self.c.compose(RUN).environ({})
                 self.assertEqual(env[var], "on")
-                self.assertEqual(env["NATIV64_XAPU_WORKER"], "1")
+                self.assertNotEqual(env.get("NATIV64_XAPU_WORKER"), "0")  # on by default
                 self.assertEqual(env["NATIV64_AUDIO_BUFFER_MS"], "40")
 
     def test_breadcrumbs(self):

@@ -55,13 +55,7 @@ unsafe extern "win64" fn slot_ensure_locked(this: usize, size: u32, slot: usize)
             let watermark = ((base + 0x908_F02E) as *const u16).read();
             let head_a = ((base + 0x908_F030) as *const u16).read();
             let head_b = ((base + 0x908_F032) as *const u16).read();
-            tracing::info!(
-                capacity,
-                watermark,
-                head_a,
-                head_b,
-                "range allocator geometry"
-            );
+            title_log!("range allocator geometry: capacity {capacity} watermark {watermark} heads {head_a}/{head_b}");
         });
         // Includes both size reads, all four self-locking helpers, and the consuming tail call.
         let result = ensure(this, size, slot);
@@ -84,10 +78,10 @@ pub unsafe fn place(base: usize) {
             slot_ensure_locked as *const () as usize,
             &ORIGINAL,
         ) {
-            tracing::warn!("range allocator: slot ensure not locked: {e}");
+            title_log!("range allocator: slot ensure not locked: {e}");
         }
         if let Err(e) = loader::patch(base + FREE_NODE.rva, FREE_NODE.old, FREE_NODE.new) {
-            tracing::warn!("range allocator: free-node check not patched: {e}");
+            title_log!("range allocator: free-node check not patched: {e}");
         }
     }
 }

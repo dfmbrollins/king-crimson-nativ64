@@ -35,9 +35,10 @@
 //! - The game's own settings on top of the preset ([`PRESET_FIELDS`], `NATIV64_VKX_GI_QUALITY` ...
 //!   `NATIV64_VKX_LOD_SCALE`): their `--gi-quality` ... `--lod-scale`.
 //!
-//! - `NATIV64_VKX_HUD` (`off`, `fps`, `frame`, `full`) and `NATIV64_VKX_HUD_CORNER`
-//!   (`top-left` ...): the performance overlay's level at the start and its corner (vkx.h 0.19);
-//!   F9 on the window steps the level. `NATIV64_VKX_BUILD_NOTICE` `off`: no "Building shaders"
+//! - `NATIV64_VKX_HUD` (`off`, `fps`, `bar`, `frame`, `full`) and `NATIV64_VKX_HUD_CORNER`
+//!   (`top-left` ...): the performance overlay's level at the start and its corner (vkx.h 0.19;
+//!   `bar`, a strip across the top whatever the corner, is 0.51); F9 on the window steps the
+//!   level in that order. `NATIV64_VKX_BUILD_NOTICE` `off`: no "Building shaders"
 //!   line while the driver compiles (on by default).
 //!
 //! No counterpart (larp's only): `LARP_SHARPENING` (DLSS has no sharpening; the game's own
@@ -47,7 +48,7 @@
 //! `NATIV64_VKX_REFLEX` controls the NVIDIA driver mode. Keep the frame marker rule even
 //! with Reflex off: the same hook drives the host frame cap without the driver.
 
-use crate::device::{BREADCRUMB_MODES, Dlss, HDR_MODES, HUD_CORNERS, HUD_LEVELS, Hud, VSYNC_MODES};
+use crate::device::{BREADCRUMB_MODES, Dlss, HDR_MODES, HUD_CORNERS, HUD_CYCLE, HUD_LEVELS, Hud, VSYNC_MODES};
 use crate::patches::Switches;
 use std::ffi::{CString, c_char};
 
@@ -1074,7 +1075,7 @@ impl Settings {
                 sw.fov_scale_pct
             ),
             format!(
-                "overlay {} at {} (F9 steps it: off, fps, frame, full), building-shaders line {}, background transparency {}%",
+                "overlay {} at {} (F9 steps it: {HUD_CYCLE}), building-shaders line {}, background transparency {}%",
                 HUD_LEVELS[self.hud.level as usize],
                 HUD_CORNERS[self.hud.corner as usize],
                 if self.hud.compile_notice { "on" } else { "off" }, self.hud.transparency
@@ -1742,7 +1743,20 @@ mod tests {
             ("NATIV64_VKX_BUILD_NOTICE", "off"),
         ]);
         assert_eq!(s.hud, Hud { level: 3, corner: 3, transparency: 75, compile_notice: false });
-        assert!(s.lines().iter().any(|l| l == "overlay full at bottom-right (F9 steps it: off, fps, frame, full), building-shaders line off, background transparency 75%"));
+        assert!(s.lines().iter().any(|l| l == "overlay full at bottom-right (F9 steps it: off, bar, fps, frame, full), building-shaders line off, background transparency 75%"));
+        // Every level by name, at vkx.h's numbers: the bar is the newest and the highest.
+        for (name, level) in [("off", 0), ("fps", 1), ("frame", 2), ("full", 3), ("bar", 4)] {
+            assert_eq!(env(&[("NATIV64_VKX_HUD", name)]).hud.level, level, "{name}");
+        }
+        let s = env(&[("NATIV64_VKX_HUD", "bar"), ("NATIV64_VKX_HUD_CORNER", "bottom-left")]);
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+        assert!(s.lines().iter().any(|l| l.starts_with("overlay bar at bottom-left (F9 steps it: off, bar, fps, frame, full)")));
+        // A library from before the bar would take it as off: it starts at the frame rate.
+        use crate::device::{HUD_BAR, hud_level_for};
+        assert_eq!((hud_level_for(HUD_BAR, 50), hud_level_for(HUD_BAR, 51), hud_level_for(HUD_BAR, 60)), (1, 4, 4));
+        for level in 0..4 {
+            assert_eq!((hud_level_for(level, 19), hud_level_for(level, 51)), (level, level));
+        }
         for value in ["0", "25", "50", "100"] {
             assert_eq!(env(&[("NATIV64_VKX_HUD_TRANSPARENCY", value)]).hud.transparency.to_string(), value);
         }

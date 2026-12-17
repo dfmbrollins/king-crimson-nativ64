@@ -15,8 +15,14 @@ libc = "0.2"
 nativ64-title = { path = "../nativ64-title", optional = true }
 # The Vulkan renderer (vkx-native's archive, VKX_NATIVE_LIB_DIR); the runner needs it.
 nativ64-vkx = { path = "../nativ64-vkx", optional = true }
+# The Lua script engine; only with the feature `scripting`.
+nativ64-script = { path = "../nativ64-script", optional = true }
 
 [features]
+default = ["scripting"]
+# Lua scripting: pulls in the script engine crate (mlua with vendored Lua 5.4). On by default;
+# `--no-default-features --features vkx` builds a runner without Lua.
+scripting = ["dep:nativ64-script", "nativ64-title?/scripting"]
 # The runner's engine: vkx, with the title's hook sets beside it. Off for the loader's own tests,
 # which need no vkx archive.
 vkx = ["dep:nativ64-vkx", "dep:nativ64-title"]

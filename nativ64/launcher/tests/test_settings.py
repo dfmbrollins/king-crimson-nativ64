@@ -28,14 +28,16 @@ class Table(unittest.TestCase):
         self.assertTrue(all(s.page in dict(table.pages) for s in table.switches))
         developer = {s.id for s in table.switches if s.page == "developer"}
         self.assertEqual(developer, set("""NATIV64_CONSOLE_MODE NATIV64_VKX_DSP_CONVOLVE
-            NATIV64_APU_MAP_ONE_ARG NATIV64_XAPU_WORKER NATIV64_THREAD_PRIORITY
+            NATIV64_APU_MAP_ONE_ARG NATIV64_XAPU_WORKER NATIV64_THREAD_PRIORITY NATIV64_STORAGE_LOW_PRIORITY
             NATIV64_VKX_CHECKING NATIV64_VKX_FAULT_HISTORY
             NATIV64_VKX_FAULT_CHECKPOINTS NATIV64_VKX_BREADCRUMBS NATIV64_VKX_PERFORMANCE_HISTORY NATIV64_VKX_CAPTURE
             NATIV64_VKX_PUSH_HISTORY NATIV64_VKX_NV_DIAGNOSTICS NATIV64_VKX_COMPUTE_REEMIT
             NATIV64_VKX_NULL_TABLE_GUARD NATIV64_VKX_REEMIT NATIV64_VKX_INDIRECT_GUARD
             NATIV64_VKX_DESCRIPTOR_GUARD NATIV64_VKX_HEAP_WATCH NATIV64_VKX_NO_UPDATE_COMPACTION
             NATIV64_VKX_LOOP_GUARD NATIV64_VKX_SAMPLER_FAULTS NATIV64_VKX_INDIRECT_SENTINEL
-        NATIV64_VKX_DLSS_COMPUTE NATIV64_VKX_TEXTURE_LOD_BIAS""".split()))
+        NATIV64_VKX_DLSS_COMPUTE NATIV64_VKX_TEXTURE_LOD_BIAS
+        NATIV64_STORAGE_CACHE_MB NATIV64_STORAGE_INFLATE_STORE
+        NATIV64_STORAGE_INFLATE_STORE_MAX_GB""".split()))
         self.assertEqual(table.by_id("NATIV64_VKX_PROVEN_PATHS").page, "graphics")
 
     def test_slow_options_and_defaults_from_2026_12_15(self):
@@ -214,11 +216,11 @@ class VictoryFile(TempHome):
     def test_non_victory_choices_go_to_the_own_file(self):
         core = Core(self.paths)
         core.store.set("NATIV64_WINDOW", "fullscreen")
-        core.store.set("NATIV64_XAPU_WORKER", "1")
+        core.store.set("NATIV64_XAPU_WORKER", "0")
         self.assertFalse(self.paths.victory_settings.exists())
-        self.assertEqual(core.store.own().values, {"NATIV64_WINDOW": "fullscreen", "NATIV64_XAPU_WORKER": "1"})
+        self.assertEqual(core.store.own().values, {"NATIV64_WINDOW": "fullscreen", "NATIV64_XAPU_WORKER": "0"})
         core.store.set("NATIV64_WINDOW", "")
-        self.assertEqual(core.store.own().values, {"NATIV64_XAPU_WORKER": "1"})
+        self.assertEqual(core.store.own().values, {"NATIV64_XAPU_WORKER": "0"})
 
     def test_saved_legacy_engine_and_switches_are_ignored(self):
         self.fake_runner()
@@ -467,6 +469,19 @@ class InGameMenuPages(unittest.TestCase):
         self.assertEqual(len(rows), sum(len(p.switches) for p in table.ingame_pages))
         choices = sum(len(sw.choices) for p in table.ingame_pages for sw in p.switches)
         self.assertEqual(sum(1 for f in lines if f[0] == "choice"), choices)
+
+    def test_the_performance_overlay_offers_the_top_bar_in_f9s_order(self):
+        from nativ64_launcher.settings import ingame_menu
+        table = load_table()
+        sw = table.by_var("NATIV64_VKX_HUD")
+        self.assertEqual([(c.value, c.label) for c in sw.choices],
+                         [("off", "Off"), ("bar", "Top bar"), ("fps", "FPS"), ("frame", "Frame timing"),
+                          ("full", "Full")])
+        self.assertEqual(sw.default, "off")
+        # The in-game menu (F10) gets the same choices, and a run can start at the bar.
+        text = ingame_menu(table, {"NATIV64_VKX_HUD": "bar"})
+        self.assertIn("row\tNATIV64_VKX_HUD\tPerformance overlay\tbar\n", text)
+        self.assertIn("choice\tbar\tTop bar\n", text)
 
     def test_every_page_round_trips_through_ingame_conf(self):
         import os

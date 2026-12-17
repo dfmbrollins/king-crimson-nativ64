@@ -92,6 +92,56 @@ pub fn menu_text(text: &str) {
     unsafe { vkx_set_menu_text(text.as_ptr(), text.len() as u32) };
 }
 
+unsafe extern "C" {
+    fn vkx_notice_show(text: *const std::ffi::c_char, duration_ms: u32);
+}
+
+/// Lines over the game (newline between them) for `duration_ms` (vkx 0.52), in place of earlier
+/// ones; an empty text takes them away. A NUL in `text` ends the line there.
+pub fn notice_show(text: &str, duration_ms: u32) {
+    let line = text.split('\0').next().unwrap_or("");
+    let Ok(line) = std::ffi::CString::new(line) else { return };
+    // SAFETY: vkx copies the text during the call.
+    unsafe { vkx_notice_show(line.as_ptr(), duration_ms) };
+}
+
+type PageText = fn(&str) -> bool;
+static PAGE_TEXT: std::sync::OnceLock<PageText> = std::sync::OnceLock::new();
+
+unsafe extern "C" {
+    fn vkx_menu_host_text(text: extern "C" fn(*const std::ffi::c_char, u32)) -> i32;
+    fn vkx_menu_text_input(on: i32);
+}
+
+extern "C" fn page_text(text: *const std::ffi::c_char, bytes: u32) {
+    let Some(f) = PAGE_TEXT.get() else { return };
+    if text.is_null() {
+        return;
+    }
+    // SAFETY: vkx passes `bytes` bytes of UTF-8 that live during the call.
+    let raw = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), bytes as usize) };
+    if let Ok(text) = std::str::from_utf8(raw) {
+        f(text);
+    }
+}
+
+/// The typed text of the host's page (`vkx_menu_host_text`, vkx 0.53): `text` gets it in the
+/// keyboard's layout while [`menu_text_input`] is on. False with an older vkx or a text set already.
+pub fn set_menu_text(text: PageText) -> bool {
+    if crate::abi_version().1 < 53 || PAGE_TEXT.set(text).is_err() {
+        return false;
+    }
+    // SAFETY: `page_text` lives for the whole run.
+    unsafe { vkx_menu_host_text(page_text) == 0 }
+}
+
+/// Asks vkx's window for typed text (`true`) or ends it. vkx turns it on only while its menu
+/// shows the host's page.
+pub fn menu_text_input(on: bool) {
+    // SAFETY: a plain flag; any thread.
+    unsafe { vkx_menu_text_input(i32::from(on)) };
+}
+
 type PageOpen = fn(bool);
 type PageKey = fn(nativ64_gpu::wsi::KeyEvent) -> bool;
 static PAGE: std::sync::OnceLock<(PageOpen, PageKey)> = std::sync::OnceLock::new();

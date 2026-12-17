@@ -2066,6 +2066,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bench_page = BenchPage(core, self.run_up)
         from .hardware_page import HardwarePage
         self.hardware_page = HardwarePage(core)
+        from .textures_page import TexturesPage
+        self.textures_page = TexturesPage(core)
+        from .scripting_page import ScriptingPage
+        self.scripting_page = ScriptingPage(core)
+        self.textures_page.changed.connect(self.settings.refresh)
+        self.settings.changed.connect(self.textures_page.refresh)
         self.tabs = theme.SideNav()
         extras = ()
         from .owner_addons import SWITCH, products_page
@@ -2079,18 +2085,22 @@ class MainWindow(QtWidgets.QMainWindow):
                                    (self.history, "History", "clock", theme.TEAL),
                                    (self.bench_page, "Benchmark", "chart", theme.GREEN),
                                    (self.hardware_page, "Hardware", "chip", theme.ORANGE),
+                                   (self.textures_page, "Cached Textures", "save", theme.GREEN),
                                    (self.saves, "Saves", "save", theme.PURPLE),
-                                   (self.folders, "Folders", "folder", theme.YELLOW),
-                                   (self.files, "Files", "folder", theme.TEAL))),
-                  ("About", ((HelpPage(), "Help", "help", theme.SUBTEXT),)))
+                                   (self.folders, "Folders", "folder", theme.YELLOW))),
+                  ("About", ((self.scripting_page, "Scripting", "script", theme.TEAL),
+                             (HelpPage(), "Help", "help", theme.SUBTEXT))))
         for group, pages in groups:
             self.tabs.add_group(group)
             for page, name, icon, color in pages:
-                if page is self.files and not core.paths.checksums.is_file():
-                    page.setParent(self)
-                    page.hide()
-                    continue
                 self.tabs.addTab(page, name, theme.icon(icon, color))
+        # The game files check sits on the Folders page, under the folders, when a checksum list exists.
+        if core.paths.checksums.is_file():
+            self.files_box = self.folders.add_section("Game files", self.files)
+        else:
+            self.files_box = None
+            self.files.setParent(self)
+            self.files.hide()
 
         self.tabs.currentChanged.connect(self._page_shown)
         self.show_prepare_tools()
@@ -2179,6 +2189,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.bench_page.reload()
         elif self.tabs.currentWidget() is self.hardware_page:
             self.hardware_page.reload()
+        elif self.tabs.currentWidget() is self.textures_page:
+            self.textures_page.refresh()
 
     def closeEvent(self, event):
         if self.bench_page.running():

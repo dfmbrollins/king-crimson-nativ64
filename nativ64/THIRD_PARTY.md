@@ -25,6 +25,74 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 DEALINGS IN THE SOFTWARE.
 ```
 
+## libdeflate (MIT)
+
+`nativ64-gpu` inflates DirectStorage data with libdeflate. The `libdeflater` and
+`libdeflate-sys` crates (Apache-2.0) compile its C source (version 1.27, MIT license, by Eric
+Biggers) and link it statically. Its license:
+
+```
+Copyright 2016 Eric Biggers
+Copyright 2024 Google LLC
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation files
+(the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Software,
+and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Lua (MIT)
+
+`nativ64-script` runs scripts with Lua 5.4. The `mlua` crate (MIT) and its `lua-src` crate (MIT)
+compile Lua's C source (version 5.4.9, by Lua.org, PUC-Rio) and link it statically. The feature
+`scripting` of `nativ64-loader` includes it. Its license, from the end of `lua.h`:
+
+```
+Copyright (C) 1994-2026 Lua.org, PUC-Rio.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+## DejaVu Sans Bold (Bitstream Vera and Arev licenses)
+
+The runner draws the button prompts' labels with a cut of DejaVu Sans Bold that holds only
+the characters the labels use: `crates/nativ64-title/assets/fonts/DejaVuSans-Bold-prompts.ttf`.
+The font's license is `crates/nativ64-title/assets/fonts/DejaVu-LICENSE` (release packages:
+`licenses/DejaVu-LICENSE.txt`). The cut is a modified version of the Font Software, under the
+same terms.
+
 ## Weather fixes and weather picker (GPL-3.0-or-later)
 
 The weather fixes in `crates/nativ64-title/src/hooks/titlefixes.rs` (the clear, the time

@@ -145,9 +145,9 @@ impl Input {
     }
 
     /// Wheel notches (positive away from the player): taken only while captured, with the PC
-    /// map.
+    /// map or while a script grabs the input (`gameinput::grab`).
     pub(super) fn wheel(&self, notches: i32) -> bool {
-        self.captured && self.pc.is_some() && notches != 0
+        self.captured && (self.pc.is_some() || gameinput::grab::grabbed()) && notches != 0
     }
 
     pub(super) fn key(&mut self, code: u32, down: bool) -> Want {

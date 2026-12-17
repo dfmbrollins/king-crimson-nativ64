@@ -94,7 +94,7 @@ static WARNED: AtomicU8 = AtomicU8::new(0);
 fn warn_once(warning: Warning) {
     let bit = 1 << warning as u8;
     if WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        tracing::warn!(?warning, "prompts: the icon movie keeps its gamepad pictures");
+        title_log!("prompts: the icon movie keeps its gamepad pictures ({warning:?})");
     }
 }
 
@@ -312,7 +312,7 @@ fn redrawn(style: Style, original: Box<[u8]>) -> Option<&'static [u8]> {
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
-            tracing::info!(bytes = redrawn.len(), ?style, "prompts: button labels drawn");
+            title_log!("prompts: button labels drawn ({style:?}, {} bytes)", redrawn.len());
             return Some(redrawn);
         }
         Err(Refusal::NotIconMovie) => return None,
@@ -370,7 +370,7 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        tracing::info!(style = ?title.style, "prompts: the title loaded the redrawn icon movie");
+        title_log!("prompts: the title loaded the redrawn icon movie ({:?})", title.style);
     }
 }
 

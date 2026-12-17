@@ -772,6 +772,7 @@ fn end_after(grace: std::time::Duration) {
             .spawn(move || {
                 std::thread::sleep(grace);
                 eprintln!("nativ64: the title kept running after its window was closed: ending it");
+                crate::before_exit::run();
                 crate::gameinput::stop_before_exit();
                 // SAFETY: _exit only ends the process.
                 unsafe { libc::_exit(0) }

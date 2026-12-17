@@ -1,43 +1,35 @@
 //! God mode and vehicle god mode, two switches of the Cheats page. On the script tick the title's
-//! own `SET_ENTITY_INVINCIBLE` (handler +0x3c14370: the entity's two cells and a flag) makes the
+//! own `SET_ENTITY_INVINCIBLE` (our `Native::Invincible`: the entity's two cells and a flag) makes the
 //! player, or the vehicle the player is using, invincible, again every few ticks so that a new
 //! player (a death, a switch) or another vehicle gets it too. Turning a switch off makes what it
 //! held mortal again. The idea and the cadence are PengVIn's mod menu (GPL-3.0); the handler's
-//! bytes, id and unwind entry were read again in the title.
+//! id and cells were read again in the title.
 
 use super::moves::Entity;
-use super::weather::{Native, call};
 use super::{Bindings, Native as Bound};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-pub(crate) const SET_ENTITY_INVINCIBLE: Native = Native {
-    name: "SET_ENTITY_INVINCIBLE", entry: 0x3c1_4370, argc: 3,
-    prefix: b"\x56\x57\x48\x83\xec\x38\x83\x79\x10\x00\x48\x89\xce\x78\x39",
-    id_offset: 0x4d, id: 0x3bd9_0347_5a3c_78c9, pdata: 0xadb_b168, end: 0x3c1_43ca,
-};
 
 /// Script ticks between two calls for the player, and for the vehicle.
 const PLAYER_TICKS: u32 = 60;
 const VEHICLE_TICKS: u32 = 10;
 
-/// The image's base once the handler matched.
-static BASE: OnceLock<usize> = OnceLock::new();
+/// The handler is proven in the image.
+static BOUND: AtomicBool = AtomicBool::new(false);
 pub(crate) static GOD: AtomicBool = AtomicBool::new(false);
 pub(crate) static VEHICLE_GOD: AtomicBool = AtomicBool::new(false);
 
-/// Binds the handler if it is the expected one.
-pub(super) fn bind(base: usize, holds: impl FnMut(usize, &[u8]) -> bool) {
-    if SET_ENTITY_INVINCIBLE.matches(holds) {
-        let _ = BASE.set(base);
+/// Binds the handler if it is proven.
+pub(super) fn bind(proven: bool) {
+    if proven {
+        BOUND.store(true, Ordering::Release);
         eprintln!("nativ64-title: cheats: god mode and vehicle god mode available");
     } else {
-        eprintln!("nativ64-title: cheats: god mode not available, the title's SET_ENTITY_INVINCIBLE is not the expected code");
+        eprintln!("nativ64-title: cheats: god mode not available, the title's SET_ENTITY_INVINCIBLE is not proven");
     }
 }
 
 pub(super) fn bound() -> bool {
-    BASE.get().is_some()
+    BOUND.load(Ordering::Acquire)
 }
 
 /// Flips a switch; whether it is on now.
@@ -99,7 +91,6 @@ impl Keeper {
 
 /// The world through the bound handlers, on the script tick.
 pub(super) struct Title<'a> {
-    pub(super) base: usize,
     pub(super) bindings: &'a Bindings,
 }
 
@@ -112,14 +103,8 @@ impl World for Title<'_> {
         self.bindings.has(Bound::Exists) && self.bindings.call(Bound::Exists, &[a, b])[0] != 0
     }
     fn invincible(&self, Entity([a, b]): Entity, on: bool) {
-        // SAFETY: the script tick; the handler matched at install.
-        unsafe { call(self.base, &SET_ENTITY_INVINCIBLE, &[a, b, u64::from(on)]) };
+        self.bindings.call(Bound::Invincible, &[a, b, u64::from(on)]);
     }
-}
-
-/// The base to call through, while bound.
-pub(super) fn base() -> Option<usize> {
-    BASE.get().copied()
 }
 
 #[cfg(test)]
@@ -179,30 +164,5 @@ mod tests {
         let s = AtomicBool::new(false);
         assert!(toggle(&s));
         assert!(!toggle(&s));
-    }
-
-    #[test]
-    #[ignore = "reads the title's executable: cargo test -- --ignored"]
-    fn handler_is_the_titles() {
-        let path = std::env::var_os("NATIV64_TITLE_EXE").filter(|p| !p.is_empty()).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../title.exe").into()
-        });
-        let data = std::fs::read(path).expect("the title's executable");
-        let pe = nativ64_loader::Pe::parse(&data).unwrap();
-        let holds = |rva: usize, bytes: &[u8]| {
-            let rva = rva as u32;
-            pe.sections.iter().find(|s| rva >= s.virtual_address && rva < s.virtual_address + s.raw_size).is_some_and(|s| {
-                let o = (s.raw_offset + rva - s.virtual_address) as usize;
-                data.get(o..o + bytes.len()) == Some(bytes)
-            })
-        };
-        assert!(SET_ENTITY_INVINCIBLE.matches(holds));
-    }
-
-    #[test]
-    fn handler_layout() {
-        let n = &SET_ENTITY_INVINCIBLE;
-        assert_eq!(n.prefix.len(), 15);
-        assert!(n.end as usize > n.entry + n.id_offset + 8);
     }
 }

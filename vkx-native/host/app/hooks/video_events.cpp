@@ -436,31 +436,153 @@ void MS wrap_register(void* bink, FrameBuffers* game_fb) {
     finish_register(tr);
 }
 
+// NATIV64_SKIP_INTRO=1 (a benchmark run, which the launcher alone sets) skips the intro movie: the first movie
+// the process opens. Without the switch no additional export is wrapped. The boot splash and its pipeline
+// compiles are not a movie and run as before (boot_pipeline_drain.h).
+// The method follows skuza-oss/vodka pull request 2291 (original by C-GDev); this code is written anew.
+// The title ends a movie when its frame number reaches its frame count. The skip sets that state.
+// The first frame is decoded before the skip. Without it the title shows its zeroed planes as a green image.
+struct BinkHead { // the start of the structure that HBINK points at
+    uint32_t width, height, frames;
+    uint32_t frame_num; // the current frame, from 1
+    uint32_t last_frame_num;
+};
+enum class IntroState { Unknown, FirstFrame, Skipped, Done };
+
+using FnAny = uint64_t MS (*)(void* bink, uint64_t a, uint64_t b, uint64_t c);
+FnAny g_real_wait = nullptr;
+FnAny g_real_should_skip = nullptr;
+FnAny g_real_do_frame_async = nullptr;
+FnAny g_real_pause = nullptr;
+FnAny g_real_set_volume = nullptr;
+
+std::mutex g_intro_mu;
+IntroState g_intro_state = IntroState::Unknown;
+void* g_intro_movie = nullptr;
+std::vector<uint64_t> g_intro_tracks; // sound tracks whose volume the title set
+
+bool skip_intro_on() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("NATIV64_SKIP_INTRO");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+// Returns true when `bink` is the intro movie and its first frame is decoded. Keeps that movie on its last frame.
+bool intro_skipped(void* bink) {
+    if (!skip_intro_on() || !bink)
+        return false;
+    std::lock_guard lk(g_intro_mu);
+    auto* const head = static_cast<BinkHead*>(bink);
+    if (g_intro_state == IntroState::Unknown) { // the first movie of the process is the intro
+        g_intro_state = IntroState::FirstFrame;
+        g_intro_movie = bink;
+    }
+    if (g_intro_state != IntroState::Skipped || bink != g_intro_movie)
+        return false;
+    head->frame_num = head->frames;
+    head->last_frame_num = head->frames;
+    return true;
+}
+
+// Call this after a frame of `bink` is decoded and uploaded.
+void intro_frame_decoded(void* bink) {
+    if (!skip_intro_on())
+        return;
+    std::vector<uint64_t> tracks;
+    {
+        std::lock_guard lk(g_intro_mu);
+        if (g_intro_state != IntroState::FirstFrame || bink != g_intro_movie)
+            return;
+        g_intro_state = IntroState::Skipped;
+        tracks = g_intro_tracks;
+    }
+    if (g_real_pause)
+        g_real_pause(bink, 1, 0, 0);
+    if (g_real_set_volume) {
+        g_real_set_volume(bink, 0, 0, 0);
+        for (const uint64_t track : tracks)
+            g_real_set_volume(bink, track, 0, 0);
+    }
+    DIAG(video_intro_skipped, "frames=%u", static_cast<BinkHead*>(bink)->frames);
+}
+
+void intro_closed(void* bink) {
+    if (!skip_intro_on())
+        return;
+    std::lock_guard lk(g_intro_mu);
+    if (bink == g_intro_movie) {
+        g_intro_state = IntroState::Done;
+        g_intro_movie = nullptr;
+    }
+}
+
+uint64_t MS wrap_wait(void* bink, uint64_t a, uint64_t b, uint64_t c) {
+    return intro_skipped(bink) ? 0 : g_real_wait(bink, a, b, c);
+}
+
+uint64_t MS wrap_should_skip(void* bink, uint64_t a, uint64_t b, uint64_t c) {
+    return intro_skipped(bink) ? 0 : g_real_should_skip(bink, a, b, c);
+}
+
+uint64_t MS wrap_do_frame_async(void* bink, uint64_t a, uint64_t b, uint64_t c) {
+    return intro_skipped(bink) ? 1 : g_real_do_frame_async(bink, a, b, c);
+}
+
+uint64_t MS wrap_pause(void* bink, uint64_t a, uint64_t b, uint64_t c) {
+    return intro_skipped(bink) ? 1 : g_real_pause(bink, a, b, c);
+}
+
+// The title can set a volume before the first frame, so record the tracks. A skipped movie stays silent.
+uint64_t MS wrap_set_volume(void* bink, uint64_t track, uint64_t volume, uint64_t c) {
+    const bool skipped = intro_skipped(bink);
+    if (!skipped) {
+        std::lock_guard lk(g_intro_mu);
+        if (g_intro_state == IntroState::FirstFrame && bink == g_intro_movie)
+            g_intro_tracks.push_back(track);
+    }
+    return g_real_set_volume(bink, track, skipped ? 0 : volume, c);
+}
+
 int32_t MS wrap_do_frame(void* bink) {
+    if (intro_skipped(bink))
+        return 0;
     const int32_t r = g_real_do_frame(bink);
     video_events_on_decoded(bink, /*require_async_pending=*/false);
+    intro_frame_decoded(bink);
     return r;
 }
 
 int32_t MS wrap_async_multi(void* bink, uint32_t* threads, int32_t thread_count) {
+    if (intro_skipped(bink))
+        return 1;
     const int32_t started = g_real_async_multi(bink, threads, thread_count);
     video_events_on_async_begin(bink, started != 0);
     return started;
 }
 
 int32_t MS wrap_async_wait(void* bink, int32_t us) {
+    if (intro_skipped(bink))
+        return 1;
     const int32_t done = g_real_async_wait(bink, us);
-    if (done)
+    if (done) {
         video_events_on_decoded(bink, /*require_async_pending=*/g_real_async_multi != nullptr);
+        intro_frame_decoded(bink);
+    }
     return done;
 }
 
 void MS wrap_next_frame(void* bink) {
+    if (intro_skipped(bink))
+        return;
     g_real_next_frame(bink);
     video_events_on_next_frame(bink);
 }
 
 void MS wrap_goto(void* bink, uint32_t frame, int32_t flags) {
+    if (intro_skipped(bink))
+        return;
     g_real_goto(bink, frame, flags);
     video_events_on_goto(bink);
 }
@@ -468,6 +590,7 @@ void MS wrap_goto(void* bink, uint32_t frame, int32_t flags) {
 void MS wrap_close(void* bink) {
     // BinkClose (Bink2Scarlett.dll +0x2400 -> sub_18000ab50) joins and stops all in-flight async decode worker
     // threads before returning; call it FIRST so no worker can access our cached CPU plane buffers while we free them.
+    intro_closed(bink);
     g_real_close(bink);
     video_events_on_close(bink);
 }
@@ -643,6 +766,18 @@ void* video_events_wrap_import(const char* name, void* real) noexcept {
         return g_real_goto = reinterpret_cast<FnGoto>(real), reinterpret_cast<void*>(&wrap_goto);
     if (n == "BinkClose")
         return g_real_close = reinterpret_cast<FnClose>(real), reinterpret_cast<void*>(&wrap_close);
+    if (!skip_intro_on())
+        return nullptr;
+    if (n == "BinkWait")
+        return g_real_wait = reinterpret_cast<FnAny>(real), reinterpret_cast<void*>(&wrap_wait);
+    if (n == "BinkShouldSkip")
+        return g_real_should_skip = reinterpret_cast<FnAny>(real), reinterpret_cast<void*>(&wrap_should_skip);
+    if (n == "BinkDoFrameAsync")
+        return g_real_do_frame_async = reinterpret_cast<FnAny>(real), reinterpret_cast<void*>(&wrap_do_frame_async);
+    if (n == "BinkPause")
+        return g_real_pause = reinterpret_cast<FnAny>(real), reinterpret_cast<void*>(&wrap_pause);
+    if (n == "BinkSetVolume")
+        return g_real_set_volume = reinterpret_cast<FnAny>(real), reinterpret_cast<void*>(&wrap_set_volume);
     return nullptr;
 }
 // The exports install_video_events requires (it wraps nothing without them).

@@ -39,7 +39,7 @@ pub fn vkx_cheats(blake3_hex: &str, base: usize, digest: [u8; 32], menu: bool) {
 fn install_session_boundary(blake3_hex: &str, base: usize, hook: extern "win64" fn() -> u64) {
     const WITHOUT: &str = "a first run's world starts while its pipelines are still being made";
     let Some(f) = crate::tables::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
-        tracing::warn!("hook: none for this build (frame_render_phases_create): {WITHOUT}");
+        title_log!("hook: none for this build (frame_render_phases_create): {WITHOUT}");
         return;
     };
     // SAFETY: the table is for this exact image (its hash), mapped at
@@ -47,9 +47,9 @@ fn install_session_boundary(blake3_hex: &str, base: usize, hook: extern "win64" 
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook as *const () as usize, &PHASES_CREATE) } {
         Ok(()) => {
             SESSION_BOUNDARY.store(true, Ordering::Release);
-            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (session boundary)", f.rva);
+            title_log!("hook: frame_render_phases_create at title+{:#x} (session boundary)", f.rva);
         }
-        Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+        Err(e) => title_log!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
 
@@ -77,15 +77,15 @@ extern "win64" fn cheat_input_read() {
 pub fn cheats(blake3_hex: &str, base: usize, source_sha256: Option<[u8; 32]>) {
     const WITHOUT: &str = "the settings menu's Cheats page offers nothing";
     if !SESSION_BOUNDARY.load(Ordering::Acquire) {
-        tracing::warn!("hook: session startup is not observed: {WITHOUT}");
+        title_log!("hook: session startup is not observed: {WITHOUT}");
         return;
     }
     let Some(t) = crate::tables::cheats::table(blake3_hex) else {
-        tracing::warn!("hook: none for this build (cheats): {WITHOUT}");
+        title_log!("hook: none for this build (cheats): {WITHOUT}");
         return;
     };
     let Some(reader) = crate::tables::cheats::call_target(t.tick.rva, t.tick.bytes).filter(|&r| r == t.reader) else {
-        tracing::warn!("hook: the cheat table's call does not name its reader: {WITHOUT}");
+        title_log!("hook: the cheat table's call does not name its reader: {WITHOUT}");
         return;
     };
     CHEAT_READER.store(base + reader, Ordering::Release);
@@ -97,8 +97,8 @@ pub fn cheats(blake3_hex: &str, base: usize, source_sha256: Option<[u8; 32]>) {
         Ok(()) => {
             if source_sha256 == Some(super::REVIEWED_SHA256) { unsafe { larp_hle::cheats::script::install(base) }; }
             larp_hle::cheats::placed();
-            tracing::info!("hook: cheat input update at title+{:#x} ({usable} cheats offered)", t.tick.rva);
+            title_log!("hook: cheat input update at title+{:#x} ({usable} cheats offered)", t.tick.rva);
         }
-        Err(e) => tracing::warn!("hook: cheat input update at title+{:#x} not placed: {e}; {WITHOUT}", t.tick.rva),
+        Err(e) => title_log!("hook: cheat input update at title+{:#x} not placed: {e}; {WITHOUT}", t.tick.rva),
     }
 }

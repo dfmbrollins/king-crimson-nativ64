@@ -47,8 +47,7 @@ about = "Native 1920x1080, Medium, no external upscaler or frame generation. A l
 
 [profile.values]
 card = "nvidia"
-# Keep audio decoding off the game thread. The 60 fps cap enables the high-frame-rate timing rules.
-NATIV64_XAPU_WORKER = "1"
+# The 60 fps cap enables the high-frame-rate timing rules.
 NATIV64_VKX_FRAME_RATE = "60"
 NATIV64_VKX_RESOLUTION = "1920x1080"
 
@@ -208,8 +207,7 @@ about = "Native 1920x1080, Medium, no external upscaler or generated frames. Sta
 
 [profile.values]
 card = "amd"
-# Use the common timing and audio baseline.
-NATIV64_XAPU_WORKER = "1"
+# Use the common timing baseline.
 NATIV64_VKX_FRAME_RATE = "60"
 NATIV64_VKX_RESOLUTION = "1920x1080"
 

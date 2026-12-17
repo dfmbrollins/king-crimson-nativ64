@@ -1,11 +1,12 @@
 # nativ64 for Linux
 
-**Version 1.7.5** runs an Xbox Series title directly on Linux. You supply the unpacked
+**Version 1.8.0** runs an Xbox Series title directly on Linux. You supply the unpacked
 game files. You don't need Wine, Proton, a VM or a source build.
 
-**Settings: Auto picks your graphics settings.** Press Play and the launcher chooses settings
-that fit your card. Run Prepare once after updating from 1.7.1. **GeForce RTX 30 and 40
-series support is alpha.**
+**Lua scripting.** Scripts set the time and the weather, move the player, fly cameras and run
+benchmarks, and the F10 menu has a Lua console. The launcher's About > Scripting page explains
+it. Run Prepare once after updating from 1.7.5. **GeForce RTX 30 and 40 series support is
+alpha.**
 Please send [diagnostic logs](#reporting-a-problem), even if your run succeeds.
 
 ## Requirements
@@ -21,7 +22,7 @@ We recommend 16 GB of VRAM and 32 GB of system RAM.
   line works without PySide6.
 
 If the window won't open, run `./run.sh --self-check` from the unpacked folder. With the
-AppImage, use `./nativ64-linux-1.7.5-x86_64.AppImage --self-check` instead. This checks
+AppImage, use `./nativ64-linux-1.8.0-x86_64.AppImage --self-check` instead. This checks
 dependencies and lists detected graphics cards without reading game files.
 
 ## Quick start

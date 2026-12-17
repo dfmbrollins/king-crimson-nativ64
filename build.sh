@@ -330,6 +330,7 @@ stage_rest() {
     cp "$ROOT/nativ64/LICENSE-MIT" "$STAGE/licenses/nativ64-MIT.txt"
     cp "$ROOT/nativ64/LICENSE-APACHE" "$STAGE/licenses/nativ64-Apache-2.0.txt"
     cp "$ROOT/nativ64/THIRD_PARTY.md" "$STAGE/licenses/nativ64-THIRD_PARTY.md"
+    cp "$ROOT/nativ64/crates/nativ64-title/assets/fonts/DejaVu-LICENSE" "$STAGE/licenses/DejaVu-LICENSE.txt"
     cp "$BUILD"/licenses/* "$STAGE/licenses/" 2>/dev/null || true
 }
 

@@ -149,9 +149,21 @@ class FoldersPage(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(intro)
         lay.addLayout(self.grid)
+        self.stretch_at = lay.count()
         lay.addStretch(1)
         lay.addLayout(bar)
         self.refresh()
+
+    def add_section(self, title: str, widget: QtWidgets.QWidget) -> QtWidgets.QGroupBox:
+        """Another tool shown on this page under the folders (the game files check), in its own box."""
+        box = QtWidgets.QGroupBox(title)
+        inner = QtWidgets.QVBoxLayout(box)
+        inner.addWidget(widget)
+        lay = self.layout()
+        lay.insertWidget(self.stretch_at, box, 1)
+        lay.takeAt(self.stretch_at + 1)  # the stretch: the box takes the room now
+        self.stretch_at += 1
+        return box
 
     # What each row shows
 
@@ -166,6 +178,10 @@ class FoldersPage(QtWidgets.QWidget):
             folder = self.core.vkx_pipeline_cache()
             var = "NATIV64_VKX_PIPELINE_CACHE"
             extra = c.source.get(var) == "extra"
+        elif key == "textures":
+            from .inflate_store import DIR_VAR
+            folder = self.core.texture_store().folder
+            extra = c.source.get(DIR_VAR) == "extra"
         elif key == "drivers":
             folder = paths.driver_caches
             extra = any(c.source.get(v) == "extra" for v in ("__GL_SHADER_DISK_CACHE_PATH", "MESA_SHADER_CACHE_DIR"))

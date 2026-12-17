@@ -68,6 +68,9 @@
 //! read, so nothing piles up for later, and once let go a reading is as without the hold (a
 //! button held across the end counts as pressed then, as in larp).
 //!
+//! While a Lua script grabs the input ([`grab`]), every reading is a pad at rest in the same
+//! way, and the script reads the host pad, the keys and the mouse.
+//!
 //! Readings are stamped at the poll that observes a combined state change. Short unmasked
 //! pad presses between polls coalesce into one tap per button; Next can traverse both its
 //! press and release at the same timestamp. The last 4096 readings are retained. Reading callbacks are stored and never fire; other
@@ -81,6 +84,7 @@
 //! it does nothing, as before.
 
 pub mod bindings;
+pub mod grab;
 mod host;
 #[cfg(test)]
 pub(crate) use host::stop_requested;
@@ -200,8 +204,14 @@ pub fn set_input_held(held: fn() -> bool) -> bool {
     INPUT_HELD.set(held).is_ok()
 }
 
+/// Whether the title reads a pad at rest now: a hold of the host ([`set_input_held`]) or a
+/// script's grab ([`grab`]).
+pub fn title_input_held() -> bool {
+    input_held()
+}
+
 fn input_held() -> bool {
-    INPUT_HELD.get().is_some_and(|f| f())
+    INPUT_HELD.get().is_some_and(|f| f()) || grab::grabbed()
 }
 
 /// The keyboard buttons a reading carries: `held`, less those held at some reading while the
@@ -236,8 +246,10 @@ pub fn set_keyboard_axes(axes: KeyAxes) {
 }
 
 /// The keys (evdev codes) and the mouse buttons (while captured) held: for [`mnk`], which
-/// reads them at every reading. Kept only while it is on.
+/// reads them at every reading. Kept only while it is on. A script's grab ([`grab`]) gets them
+/// too.
 pub fn set_keys_held(keys: &[u32], mouse: &[u32]) {
+    grab::keys(keys, mouse);
     if mnk::enabled() {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         held.0 = keys.to_vec();
@@ -251,6 +263,7 @@ static HELD: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
 /// backend holds the pointer captured. `MouseStick` has the conversion. With [`mnk`] on, the
 /// motion is the camera's instead.
 pub fn add_mouse_motion(dx: f64, dy: f64) {
+    grab::motion(dx, dy);
     mouse_event(|kbm| {
         if mnk::enabled() {
             kbm.motion.add_motion(dx, dy);
@@ -266,6 +279,7 @@ pub fn add_mouse_motion(dx: f64, dy: f64) {
 /// bindings file's `wheel_invert` turns them around. Dropped while the host has the mouse or
 /// holds the input.
 pub fn add_wheel(steps: i32) {
+    grab::wheel(steps);
     if steps != 0 {
         mouse_event(|kbm| {
             let steps = if kbm.look.wheel_invert { -steps } else { steps };

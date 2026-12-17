@@ -292,12 +292,14 @@ bool probe_rage_meshlet_ib(memory::GpuMemory& gm, uint64_t ib_va, uint32_t reque
     const uint32_t vertex_refs = hdr[2];
     if (clusters == 0 || triangles == 0 || vertex_refs == 0) {
         out.zero_header = rage_meshlet_header_is_zero(count_flags, triangles, vertex_refs);
+        out.implausible_header = !out.zero_header;
         why = "invalid RAGE meshlet IB header at " + format_hex(ib_va) + " (w0=" + format_hex(count_flags) +
               " clusters=" + std::to_string(clusters) + " triangles=" + std::to_string(triangles) +
               " vertex_refs=" + std::to_string(vertex_refs) + ")";
         return false;
     }
     if (requested_prims > triangles) {
+        out.implausible_header = true;
         why = "RAGE meshlet IB at " + format_hex(ib_va) + " declares " + std::to_string(triangles) +
               " triangles, fewer than descriptor's " + std::to_string(requested_prims);
         return false;
@@ -307,6 +309,7 @@ bool probe_rage_meshlet_ib(memory::GpuMemory& gm, uint64_t ib_va, uint32_t reque
         12ull + uint64_t(clusters) * 16ull + uint64_t(triangles) * 4ull + uint64_t(vertex_refs) * 2ull;
     const uint64_t exact_bytes = align_up(payload_bytes, 4ull);
     if (rem < exact_bytes) {
+        out.implausible_header = true;
         why = "RAGE meshlet IB at " + format_hex(ib_va) + " truncated: format requires " + std::to_string(exact_bytes) +
               " bytes (payload=" + std::to_string(payload_bytes) + ", clusters=" + std::to_string(clusters) +
               ", triangles=" + std::to_string(triangles) + ", vertex_refs=" + std::to_string(vertex_refs) +
@@ -947,8 +950,8 @@ RtOpResult RtManager::record_blas_batch_locked(VkCommandBuffer cmd, const RtOpPa
                         const bool mib_ok = probe_rage_meshlet_ib(gm, t.index_buffer_va, prims, mib, mib_why);
                         if (!mib_ok && rage_meshlet_ib_build_empty(mib, want_update)) {
                             // A zeroed header names no triangles, and a refit whose index buffer (header or
-                            // payload) is on an unbound page names a buffer the game no longer keeps (issues 23 and
-                            // 17). Build this geometry
+                            // payload) is on an unbound page, or whose header cannot describe it, names a buffer
+                            // the game no longer keeps (issues 23 and 17). Build this geometry
                             // empty: the changed signature turns a refit into a full build, so the other
                             // geometries keep their new positions.
                             static std::atomic<uint32_t> logged_zero{0};
@@ -959,6 +962,7 @@ RtOpResult RtManager::record_blas_batch_locked(VkCommandBuffer cmd, const RtOpPa
                                      "action=empty_geometry text=%s",
                                      mib.zero_header     ? "meshlet_ib_zero_header" :
                                      mib.unbound_payload ? "meshlet_ib_unbound_payload_refit" :
+                                     mib.implausible_header ? "meshlet_ib_implausible_header_refit" :
                                                            "meshlet_ib_unbound_refit",
                                      static_cast<unsigned long long>(desc.dest_va), gi, prims,
                                      static_cast<unsigned long long>(t.index_buffer_va), int(current_op_is_refit),

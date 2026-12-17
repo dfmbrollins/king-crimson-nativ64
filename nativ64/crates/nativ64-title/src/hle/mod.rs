@@ -3,4 +3,5 @@
 //! Copies of larp-hle's files (GPL-3.0-or-later), larp's settings pages and renderer left out.
 
 pub mod cheats;
+pub mod natives;
 pub mod settings;

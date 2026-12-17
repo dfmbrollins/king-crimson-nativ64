@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) fn load_book(s: &mut State) {
     if s.book.is_none() {
-        let path = s.path.with_file_name("cheats-bookmarks.ini");
+        let path = s.path.with_file_name(super::super::BOOKMARK_FILE);
         s.book = Some(
             crate::hle::settings::bookmarks::Book::load(&path)
                 .map_err(|e| format!("Bookmark file not read: {e}")),
@@ -23,13 +23,14 @@ fn save_position_item() -> usize {
 enum Choice {
     Save,
     Waypoint,
+    Coordinates,
     Undo,
     Go(u64, cheats::Position),
     Delete(u64),
 }
 
 fn choices(book: &crate::hle::settings::bookmarks::Book) -> impl Iterator<Item = Choice> + '_ {
-    [Choice::Save, Choice::Waypoint, Choice::Undo]
+    [Choice::Save, Choice::Waypoint, Choice::Coordinates, Choice::Undo]
         .into_iter()
         .chain(
             book.entries
@@ -38,11 +39,29 @@ fn choices(book: &crate::hle::settings::bookmarks::Book) -> impl Iterator<Item =
         )
 }
 
+/// The note that asks for the coordinates.
+const TYPE_HINT: &str = "Type x, y [, z [, heading]]. Without z the player goes to the ground.";
+
 pub(super) fn act_on_bookmarks(s: &mut State, at: usize, act: u32) {
     s.menu.note = None;
+    if let Some(text) = &s.menu.typing {
+        if act & BACK != 0 {
+            s.menu.typing = None;
+        } else if act & CONFIRM != 0 {
+            match super::coordinates::parse(text) {
+                Ok(pick) => {
+                    s.menu.typing = None;
+                    queue_move(s, pick);
+                }
+                Err(why) => s.menu.note = Some(why),
+            }
+        }
+        return;
+    }
     if act & BACK != 0 {
         if s.menu.delete_id.take().is_none() {
             s.menu.bookmark_row = None;
+            cheats::script::watch(cheats::script::Watch::Off);
         }
         return;
     }
@@ -53,7 +72,7 @@ pub(super) fn act_on_bookmarks(s: &mut State, at: usize, act: u32) {
     let at = at.min(n - 1);
     if let Some(id) = s.menu.delete_id {
         if act & CONFIRM != 0 {
-            let path = s.path.with_file_name("cheats-bookmarks.ini");
+            let path = s.path.with_file_name(super::super::BOOKMARK_FILE);
             s.menu.note = Some(match book.delete(&path, id) {
                 Ok(()) => format!("Deleted bookmark #{id}."),
                 Err(e) => format!("Not deleted: {e}"),
@@ -76,6 +95,10 @@ pub(super) fn act_on_bookmarks(s: &mut State, at: usize, act: u32) {
             }
             Choice::Delete(id) => s.menu.delete_id = Some(id),
             Choice::Waypoint => queue_move(s, cheats::script::Move::Waypoint),
+            Choice::Coordinates => {
+                s.menu.typing = Some(String::new());
+                s.menu.note = Some(TYPE_HINT.into());
+            }
             Choice::Go(_, p) => queue_move(s, cheats::script::Move::Saved(p)),
             Choice::Undo => queue_move(s, cheats::script::Move::Undo),
         }
@@ -100,11 +123,11 @@ fn coordinates(p: cheats::Position) -> String {
 /// The title thread has finished reading. Only the copied coordinates reach the file.
 pub(super) fn position_sampled(s: &mut State, xyz: Option<cheats::Position>) {
     load_book(s);
-    s.last_position = xyz;
+    if xyz.is_some() { s.menu.live = xyz; }
     let note = match (xyz, s.book.as_mut()) {
         (None, _) => "Player position not ready, try again.".into(),
         (Some(p), Some(Ok(book))) => {
-            match book.add(&s.path.with_file_name("cheats-bookmarks.ini"), p) {
+            match book.add(&s.path.with_file_name(super::super::BOOKMARK_FILE), p) {
                 Ok(id) => format!("Saved bookmark #{id}."),
                 Err(e) => format!("Not saved: {e}"),
             }
@@ -122,13 +145,10 @@ pub(super) fn bookmarks_panel(s: &State, at: usize) -> Panel {
         title_row(),
         row(Band::Plain, vec![span(1, "Bookmarks", Tone::Heading)]),
     ];
-    let last = s
-        .last_position
-        .map(coordinates)
-        .unwrap_or_else(|| "none".into());
+    let here = s.menu.live.map(coordinates).unwrap_or_else(|| "waiting for the game".into());
     rows.push(row(
         Band::Plain,
-        vec![span(1, format!("Last position read: {last}"), Tone::Text)],
+        vec![span(1, format!("Position: {here}"), Tone::Text)],
     ));
     rows.push(rule());
     if let Some(Ok(book)) = &s.book {
@@ -141,6 +161,11 @@ pub(super) fn bookmarks_panel(s: &State, at: usize) -> Panel {
             let label = match choice {
                 Choice::Save => format!("Save current position  {status}"),
                 Choice::Waypoint => if cheats::script::Pick::Move(cheats::script::Move::Waypoint).verified() { "Teleport to waypoint" } else { "Teleport to waypoint  not available" }.into(),
+                Choice::Coordinates => match &s.menu.typing {
+                    Some(text) => format!("Go to coordinates: {text}_"),
+                    None if cheats::script::Pick::Move(cheats::script::Move::Typed(cheats::Position { xyz: [0.0; 3], heading: None })).verified() => "Go to coordinates".into(),
+                    None => "Go to coordinates  not available".into(),
+                },
                 Choice::Undo => if cheats::script::Pick::Move(cheats::script::Move::Undo).verified() { "Undo last teleport" } else { "Undo last teleport  not available" }.into(),
                 Choice::Go(id, p) => {
                     format!("Teleport to #{id}  {}", coordinates(p))
@@ -159,21 +184,19 @@ pub(super) fn bookmarks_panel(s: &State, at: usize) -> Panel {
     if let Some(id) = s.menu.delete_id {
         rows.push(row(
             Band::Plain,
-            vec![span(
-                1,
-                format!("Delete #{id}? Enter to delete, Esc to cancel."),
-                Tone::Later,
-            )],
+            vec![span(1, delete_prompt(id), Tone::Later)],
         ));
     } else {
         rows.push(row(
             Band::Plain,
             vec![span(1, s.menu.note.as_deref().unwrap_or(""), Tone::Later)],
         ));
-        rows.push(row(
-            Band::Plain,
-            vec![span(1, "Up/Down select  Enter select  Esc back", Tone::Dim)],
-        ));
+        let hints = if s.menu.typing.is_some() {
+            "Digits, minus, point, comma or space  Backspace delete  Enter go  Esc cancel"
+        } else {
+            "Up/Down select  Enter select  Esc back"
+        };
+        rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     }
     Panel {
         columns: COLUMNS,

@@ -405,6 +405,28 @@ class Moving(Base):
             fo.plan("vkx_store", self.root / "new", self.paths, self.env)
 
 
+class Textures(Base):
+    def test_cached_textures_move_like_the_other_caches(self):
+        from nativ64_launcher import inflate_store as st
+        store = fo.default_folder("textures", self.paths, self.env)
+        self.assertEqual(store, Path(self.env["XDG_CACHE_HOME"]) / "nativ64" / "inflated-reads")
+        self.files(store, {"a-1-2-0.seg": b"s" * 5000, "b-1-2-0.seg": b"t" * 300, "c-1-2-0.seg.tmp": b"u"})
+        (store / ".lock").write_bytes(b"")
+        self.assertTrue(fo.looks_like("textures", store))
+        self.assertEqual(fo.unit_names("textures", store), ["a-1-2-0.seg", "b-1-2-0.seg"],
+                         "an unfinished segment and the lock stay behind")
+        dest = self.root / "disk2"
+        dest.mkdir()
+        p = fo.plan("textures", dest, self.paths, self.env)
+        self.assertEqual((p.target, p.count), (dest, 2))
+        fo.execute(p, fo.COPY, self.paths)
+        self.reload()
+        self.assertEqual(self.paths.folders["textures"], dest)
+        self.assertEqual(sorted(os.listdir(dest)), ["a-1-2-0.seg", "b-1-2-0.seg"])
+        env = compose.compose(self.paths, load_table(), {"card": "nvidia"}, "", RUN).environ({})
+        self.assertEqual(env[st.DIR_VAR], str(dest), "the run gets the chosen folder")
+
+
 class Page(Base):
     @classmethod
     def setUpClass(cls):

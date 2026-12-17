@@ -660,6 +660,9 @@ impl Host {
         let mut gate = std::mem::take(&mut self.menu);
         let mut menu = super::padmenu::Global;
         let observe = |pending: &mut Published, time: u64, pad: PadState| {
+            if super::menumouse::pad_activity(pending.pad, pad) {
+                super::grab::used(super::grab::Device::Pad);
+            }
             super::menumouse::observe_pad(pending.pad, pad);
             pending.observe(time, pad);
         };

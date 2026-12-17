@@ -9,7 +9,8 @@ import sys
 import time
 from pathlib import Path
 
-from . import WINDOW_TITLE, bench, compose, dependencies, desktop, history, paths, saves, ziplogs
+from . import (WINDOW_TITLE, bench, bench_script, compose, console, dependencies, desktop, history, paths, places,
+               saves, scripts, ziplogs)
 from .core import Core, PAD_PREFERENCE, find_runner, picker_rows, run_header
 from .larp_saves import FAMILY_PATHS, Importer
 from .save_export import Exporter
@@ -27,6 +28,37 @@ def parser() -> argparse.ArgumentParser:
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--print-env", action="store_true", help="print the environment of the next run")
     g.add_argument("--play", action="store_true", help="start a play run with the current settings")
+    ap.add_argument("--script-console", action="store_true",
+                    help="with --play: give the run a control folder and the cheat hook, so that --lua can "
+                         "send it lines")
+    g.add_argument("--lua", metavar="LINE",
+                   help="run one Lua line in the running game and print its answer (a run of --play "
+                        "--script-console, or a --bench run that measures with a script)")
+    g.add_argument("--script-start", metavar="FILE",
+                   help="start a Lua script file in the running game (a run of --play --script-console); it "
+                        "replaces a running script of the same file. A bare name is a file of the current folder, or else a "
+                        "script that ships with the launcher")
+    ap.add_argument("--script-arg", action="append", default=[], metavar="KEY=VALUE",
+                    help="with --script-start: a start value, the script's args.KEY (a number when VALUE is one); "
+                         "repeat it for more values")
+    g.add_argument("--script-reload", nargs="?", const="", metavar="FILE",
+                   help="read the script file again and run the new text (default: the last started file)")
+    g.add_argument("--script-names", metavar="FILE",
+                   help="load a name file (lines with a name and a native's id) into the running game: each name "
+                        "becomes a Lua function for --lua and for scripts")
+    g.add_argument("--script-stop", nargs="?", const="", metavar="FILE",
+                   help="stop the script FILE, or every running script")
+    g.add_argument("--script-status", action="store_true",
+                   help="file, running or stopped or failed, threads, mean and highest cost per frame, last error")
+    g.add_argument("--script-log", action="store_true", help="print the lines that scripts printed, and their errors")
+    g.add_argument("--script-watch", metavar="FILE",
+                   help="start the script file, then reload it after each change and print its lines (end with Ctrl-C)")
+    g.add_argument("--places", nargs="?", const="lua", choices=places.FORMATS, metavar="FORMAT",
+                   help="print the places saved in the game, read from its cheats-bookmarks.ini: lua (default) "
+                        "gives one table line per place for a script, json a list; the heading is in degrees")
+    g.add_argument("--camera-points", nargs="?", const="lua", choices=places.FORMATS, metavar="FORMAT",
+                   help="print the camera points that scripts saved (camera.save_point), read from camera-points.ini: "
+                        "lua (default) gives the point list of camera.path, json a list; angles in degrees")
     g.add_argument("--bench", action="store_true",
                    help="vkx benchmark: play with the current settings, measure a window of frames, take "
                         "screenshots, stop the run and write a report and a zip under <state>/benchmarks")
@@ -34,22 +66,33 @@ def parser() -> argparse.ArgumentParser:
                    help="benchmark reports side by side (folders, zips or report.json files)")
     ap.add_argument("--bench-seconds", type=float, default=60.0, metavar="S", help="with --bench: the measured window (60)")
     ap.add_argument("--bench-warmup", type=float, default=30.0, metavar="S",
-                    help="with --bench: seconds from the first frame to the window, trigger auto (30)")
-    ap.add_argument("--bench-shots", type=int, default=3, metavar="N",
-                    help="with --bench: screenshots inside the window, besides the one at the first frame (3)")
+                    help="with --bench: seconds from the way into the game (title scene: the first frame) to the "
+                         "window, trigger auto (30)")
     ap.add_argument("--bench-trigger", choices=("auto", "shift-f7"), default="auto",
                     help="with --bench: auto starts the window after the warm-up (the title screen if nothing is "
                          "pressed); shift-f7 waits until you press Shift+F7 in the game")
     ap.add_argument("--bench-prepare", action="store_true",
                     help="with --bench: run a Prepare first when the shaders are not ready, and report its time")
     ap.add_argument("--bench-scene", choices=("auto", "game", "title"), default="auto",
-                    help="with --bench: game plays itself into the latest save (on a copy of the saves) and pans "
-                         "the camera; title measures the title screen; auto: game when this machine has a save (auto)")
+                    help="with --bench: game plays itself into the latest save (on a copy of the saves) and runs "
+                         "a benchmark script; title measures the title screen; auto: game when this machine has a save (auto)")
     ap.add_argument("--bench-nav", metavar="STEPS",
                     help="with --bench: the steps into the game, comma separated: lit[:T], wait:S, "
                          "press:BUTTON[:HOLD], log:REGEX[:T] (default: bench.DEFAULT_NAV)")
-    ap.add_argument("--bench-pan", type=float, default=0.6, metavar="X",
-                    help="with --bench, game scene: right stick x held during the window, -1..1 (0.6; 0 stands still)")
+    ap.add_argument("--bench-turn", type=float, default=bench.Options.turn, metavar="DEG_PER_S",
+                    help="with --bench, game scene: degrees per second that the camera turns during the window; "
+                         "positive turns right, 0 stands still (6: one full turn in 60 s)")
+    ap.add_argument("--bench-keep-intro", action="store_true",
+                    help="with --bench, game scene: show the intro movie (a benchmark skips it by default)")
+    ap.add_argument("--bench-resolution", default="", metavar="WxH",
+                    help="with --bench: the output size for this run only (default: the Resolution setting)")
+    ap.add_argument("--bench-script", type=Path, metavar="FILE",
+                    help="with --bench, game scene: after the way into the game, run a Lua script that measures "
+                         "its own sections (bench.measure, bench.shot, bench.note; needs a nativ64-run built "
+                         "with the feature scripting). A bare name is a file of the current folder, or else a "
+                         "script that ships with the launcher")
+    ap.add_argument("--bench-script-limit", type=float, default=bench_script.SCRIPT_TIMEOUT, metavar="S",
+                    help="with --bench-script: stop a script that has not ended after this many seconds (600)")
     ap.add_argument("--bench-label", default="", metavar="TEXT", help="with --bench: a name for the report folder")
     ap.add_argument("--bench-out", type=Path, metavar="DIR", help="with --bench: the folder for reports")
     ap.add_argument("--bench-first-frame-timeout", type=float, default=900.0, metavar="S",
@@ -185,12 +228,25 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         ap.error("manage saves separately from changing settings")
     if a.import_saves is not None and stores:
         ap.error("import saves separately from changing settings")
-    bench_opts = [o for o in ("bench_seconds", "bench_warmup", "bench_shots", "bench_trigger", "bench_label",
-                              "bench_out", "bench_first_frame_timeout", "bench_prepare", "bench_scene", "bench_nav", "bench_pan")
+    bench_opts = [o for o in ("bench_seconds", "bench_warmup", "bench_trigger", "bench_label",
+                              "bench_out", "bench_first_frame_timeout", "bench_prepare", "bench_scene", "bench_nav", "bench_turn",
+                              "bench_resolution", "bench_keep_intro", "bench_script", "bench_script_limit")
                   if getattr(a, o) != ap.get_default(o)]
     if bench_opts and not a.bench:
         ap.error("--" + bench_opts[0].replace("_", "-") + " requires --bench")
+    if a.bench_script_limit != ap.get_default("bench_script_limit") and not a.bench_script:
+        ap.error("--bench-script-limit requires --bench-script")
+    if a.script_arg and a.script_start is None:
+        ap.error("--script-arg requires --script-start")
+    bad_args = [arg for arg in a.script_arg if not scripts.START_ARG.fullmatch(arg)]
+    if bad_args:
+        ap.error(f"--script-arg {bad_args[0]!r} is not KEY=VALUE with a Lua name as KEY and no spaces")
+    if a.script_console and not a.play:
+        ap.error("--script-console requires --play")
     action = any([a.bench, a.bench_compare, a.print_env, a.play, a.prepare, a.stop, a.history, a.presets, a.check,
+                  a.lua is not None, a.script_start is not None, a.script_reload is not None, a.script_names is not None, a.script_stop is not None,
+                  a.script_status, a.script_log, a.script_watch is not None, a.places is not None,
+                  a.camera_points is not None,
                   a.list_pads, a.detect_controllers, a.install_desktop_entry,
                   a.zip_logs is not None, a.import_saves is not None, save_action])
     core = core or Core(paths.load(game=a.game_dir))
@@ -326,15 +382,37 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
             return 1
         return 0
     if a.bench:
-        opts = bench.Options(seconds=a.bench_seconds, warmup=a.bench_warmup, shots=max(0, a.bench_shots),
+        opts = bench.Options(seconds=a.bench_seconds, warmup=a.bench_warmup, turn=a.bench_turn,
                              trigger=a.bench_trigger, label=a.bench_label, out=a.bench_out,
                              first_frame_timeout=a.bench_first_frame_timeout, prepare=a.bench_prepare,
-                             scene=a.bench_scene, nav=a.bench_nav or bench.DEFAULT_NAV, pan=a.bench_pan)
+                             scene=a.bench_scene, nav=a.bench_nav or bench.DEFAULT_NAV,
+                             resolution=a.bench_resolution, keep_intro=a.bench_keep_intro, script=a.bench_script,
+                             script_limit=a.bench_script_limit)
         try:
             bench.parse_nav(opts.nav)
         except (ValueError, re.error) as e:
             print(f"--bench-nav: {e}", file=err)
             return 2
+        try:  # the values that the benchmark script gets in bench.options
+            bench_script.options_prefix({"seconds": opts.seconds, "warmup": opts.warmup, "turn": opts.turn})
+        except ValueError as e:
+            print(f"--bench: {e}", file=err)
+            return 2
+        if opts.resolution:
+            try:
+                bench.parse_resolution(opts.resolution)
+            except ValueError as e:
+                print(f"--bench-resolution: {e}", file=err)
+                return 2
+        if opts.script:
+            if opts.scene == "title" or opts.trigger != "auto":
+                print("--bench-script: needs the game scene and the auto trigger", file=err)
+                return 2
+            try:
+                bench_script.check(opts.script, opts.script_limit)
+            except ValueError as e:
+                print(f"--bench-script: {e}", file=err)
+                return 2
         try:
             return bench.Bench(core, opts, say=lambda text: print(text, file=out, flush=True)).run()
         except (RunError, PrepareError, OSError) as e:
@@ -344,12 +422,54 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         for w in core.compose().warnings:
             print(mask_user(f"warning: {w}"), file=err)
         try:
-            rec = core.play()
+            rec = core.play(console.console_variables if a.script_console else None)
         except RunError as e:
             print(mask_user(f"not started: {e}"), file=out)
             return 1
         print(rec.dir, file=out)
         return 0
+    listings = ((a.places, places.places_file, places.read, places.render, "the places file holds no place"),
+                (a.camera_points, places.points_file, places.read_points, places.render_points,
+                 "the camera points file holds no point"))
+    for fmt, file_of, reader, render, empty in listings:
+        if fmt is None:
+            continue
+        try:
+            found = reader(file_of(core.paths))
+        except places.PlacesError as e:
+            print(mask_user(str(e)), file=err)
+            return 1
+        if not found:
+            print(empty, file=err)
+        if found or fmt == "json":
+            print(render(found, fmt), file=out)
+        return 0
+    if a.lua is not None:
+        code, said = console.send_lua(core, a.lua)
+        print(said, file=out if code == 0 else err)
+        return code
+    if a.script_watch is not None:
+        try:
+            return scripts.watch(core, a.script_watch, out, err)
+        except KeyboardInterrupt:
+            return 0
+    script_call = (
+        (a.script_start is not None, lambda: scripts.start(core, a.script_start, a.script_arg)),
+        (a.script_reload is not None, lambda: scripts.reload(core, a.script_reload or None)),
+        (a.script_names is not None, lambda: scripts.names(core, a.script_names)),
+        (a.script_stop is not None, lambda: scripts.stop(core, a.script_stop)),
+        (a.script_status, lambda: scripts.status(core)),
+    )
+    for wanted, call in script_call:
+        if wanted:
+            code, said = call()
+            print(said, file=out if code == 0 else err)
+            return code
+    if a.script_log:
+        code, lines = scripts.log_since(core)
+        for _, text in lines:
+            print(text, file=out if code == 0 else err)
+        return code
     if a.prepare:
         try:
             core.prepare()

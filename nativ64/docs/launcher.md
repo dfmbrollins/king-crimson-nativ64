@@ -26,11 +26,12 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.7.5`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.8.0`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The window has a sidebar on the left. Under Game are Play and Settings. Under
-Maintenance are Prepare, History, Saves, and Files when a checksum list is installed.
+Maintenance are Prepare, History, Benchmark, Hardware, Cached Textures, Saves and Folders.
+The game files check sits on the Folders page when a checksum list is installed.
 Help, under About, shows the launcher version, licences and project link. The header
 shows the page name and a pill with the run state: Stopped, Running, or Preparing.
 
@@ -299,7 +300,7 @@ turns the launcher's settings into vkx's device setup and its rule switches.
 | Split geometry (`NATIV64_VKX_SPLIT_GEOMETRY`), Split geometry lists (`NATIV64_VKX_SPLIT_LISTS`) | Experimental, Auto by default. Runs six heavy geometry-pass programs in two parts so more of their work is in flight on the GPU. vkx learns which programs are safe to split from the shaders it runs and keeps that in the pipeline cache, so the first run after a Prepare splits little and later runs split most. Auto and On are the same. Program lists (`storefree.txt`, `nobufwrite.txt`) are optional and only make it stricter: they come from the lists folder, or a `split-geometry` folder beside a custom shader folder. The run log says which it used |
 | Ray tracing pool overlap (`NATIV64_VKX_RT_POOL_UNALIAS`) | Experimental, Auto by default. Ray-tracing buffers the GPU may use at the same time stop sharing memory, so the graphics and compute queues wait on each other less. It only takes sharing away, never adds it, and costs video memory: about 300 MB at 3440x1440. Auto turns it on for cards with 16 GB of video memory or more and off for 12 GB and smaller cards, which are already short of memory. The run log records the choice (`kind=pool_overlap`) |
 | Hold frames at scene cuts (`NATIV64_VKX_FG_CUT_HOLD`) | Experimental, on by default. With ANR frame generation, ANR marks a frame it judges a scene cut, and the rendered frame is shown in place of the generated ones, so no frame blends two shots. The check and the copy run on the GPU |
-| In game: F9, F10, F11 | F9 steps the performance overlay through Off, FPS, Frame timing and Full, as Performance overlay does. F10 opens the settings menu described below, and Esc or F10 closes it. On a controller, Start and View pressed together open and close it. F11 releases the mouse, and Alt+Enter switches fullscreen |
+| In game: F9, F10, F11 | F9 steps the performance overlay through Off, Top bar, FPS, Frame timing and Full, as Performance overlay does. F10 opens the settings menu described below, and Esc or F10 closes it. On a controller, Start and View pressed together open and close it. F11 releases the mouse, and Alt+Enter switches fullscreen |
 | Frame-rate cap | The game's frame-rate limit, paced through Reflex. Above 30 it also turns on the shared port's high frame-rate fixes: the game clock keeps its carried milliseconds, and motion, AI, rope, water and lighting steps follow time |
 | Window, Window size, Screen | Fullscreen, or the window's size. A named screen means full screen on it |
 | DSP sound level, DSP sound computed | nativ64's sound: XMA decoding and DSP convolutions ported from larp |
@@ -388,6 +389,9 @@ so leave them off for play.
   compute queue while the next frame starts. It is for testing only: with Ray Reconstruction it
   flashes and draws squares, and it was slower on an RTX 5090. With frame generation on, DLSS
   stays on the graphics queue.
+- **Storage read cache** (`NATIV64_STORAGE_CACHE_MB`, off) keeps unpacked game data in RAM, up to
+  the size you choose and at most half the memory. **Cached textures** keeps it on disk instead.
+  See "Cached Textures page".
 - **Texture LOD bias** (`NATIV64_VKX_TEXTURE_LOD_BIAS`, off) samples textures that have mipmaps
   sharper than the game asks for. Auto uses the upscaler's render scale, about -0.58 at 67% and -1
   at 50%, and adds nothing without an upscaler. It is for testing foliage that flickers below full
@@ -428,17 +432,24 @@ The camera hook that applies the field of view also turns on with an ultrawide o
 DLSS ray reconstruction or DLSS frame generation, as the shared port does.
 
 Display > Window and overlays has vkx's performance overlay, drawn over the game in the corner
-set by Overlay corner. F9 in the game steps it through Off, FPS, Frame timing and Full. Performance overlay picks the
+set by Overlay corner. F9 in the game steps it through Off, Top bar, FPS, Frame timing and Full. Performance overlay picks the
 level a run starts at.
+**Top bar** is one thin strip across the top of the screen, whatever Overlay corner says. It
+shows the frame rate, frame time, 1% low, a small frame-time graph, card memory, RAM, the
+upscaler and frame generation. A wider screen adds the output mode, draw calls and disk reads.
+A narrow window keeps the first few.
 **Perf HUD background transparency** ranges from 0% (opaque) to 100% (no background or
 border). The default is 10%. Text and graphs stay visible at every setting. Full shows
-card memory by use, draw calls, dispatches and the shaders built. Every level but FPS ends with
-a line that starts with the nativ64 version, such as V1.7.1, followed by the card. A launcher
+card memory by use, draw calls, dispatches, the shaders built and the storage figures. Full
+uses two columns in a window too short for one. Frame timing and Full end with
+a line that starts with the nativ64 version, such as V1.7.1, followed by the card. Top bar
+puts the version at its right end when it fits. A launcher
 run from a git checkout adds the commit (V1.7.1+A7B3C9F). A screenshot of the overlay then
 says which build it came from, and the same value is in run.env as `NATIV64_VERSION`. Its game, render and GPU time
 split and its streaming rate stay blank under vkx, which keeps no frame ledger and does not do
 the package reads. While vkx builds shaders, a line in that corner reads "Building shaders: N in
-progress, M done" and goes 2 seconds after the last build finishes. It shows even with the
+progress, M done" and goes 2 seconds after the last build finishes. With Top bar it sits
+under the bar. It shows even with the
 overlay off; Shader building line turns it off. Both are drawn on the game's own frames, so
 neither shows during the black screen at the start, when the game draws nothing yet. The run log
 says which level and corner a run started with.
@@ -792,18 +803,21 @@ because the benchmark judges each one by brightness.
 On a machine with a save, the benchmark plays itself into the game. It copies the save folder
 into the benchmark folder and points the run at the copy, so the game's autosaves land there
 and your saves are never written. Then it presses A on the account picker and on the title
-screen, which continues the latest save, and waits until frames have run for 45 s without a
-pause of 5 s or more. It measures a 60 s window after a 30 s warm-up while holding the right stick
-to the right (0.6), so the camera keeps turning and the game's idle camera never starts. The
-character stays where the save left it. The
-scene is wherever your latest save is, so two machines only compare well with the same save.
+screen, which continues the latest save, and waits until the game says that the player plays. Then the Lua script `default_benchmark.lua` measures a 60 s window after
+a 30 s warm-up while the camera turns right at 6 degrees per second, so the game's idle camera
+never starts. The character stays where the save left it. The scene is wherever your latest save
+is, so two machines only compare well with the same save.
 
 Without a save of play the benchmark never presses anything, so it can't answer the first-start
 screens or agree to the Terms for you. It measures the title screen instead and says why. Play
 once by hand and save, and the next benchmark plays itself. `--bench-scene title` always
 measures the title screen. To measure a place of your choice, run `--bench --bench-scene title
---bench-trigger shift-f7`, load a save, go there and press Shift+F7. The window starts at that
-press.
+--bench-trigger shift-f7`, load a save, go there and press Shift+F7. The press starts the same
+script with no warm-up and no turn.
+
+In the game a script measures, so the run needs a `nativ64-run` with the default features (they
+include the cargo feature `scripting`) and turns the cheat hook on for that run. A runner without
+it, or one too old to answer, stops before the measurement with the verdict `no-scripts`.
 
 The folder holds:
 
@@ -815,35 +829,79 @@ The folder holds:
 - `presents.csv` with every present of the run.
 - `telemetry.csv`, one row a second: GPU load, clocks, VRAM, temperature and power (NVIDIA
   through `nvidia-smi`, AMD through sysfs), CPU load and clock, and the game's CPU and memory.
-- `shots/`, a screenshot 3 s after the first frame and three more inside the window. The
-  report checks each one's brightness and flags black, dark or flat pictures.
+- `shots/`, a screenshot 3 s after the first frame and the script's pictures (`script-*.png`),
+  one before and one after the window. The report flags black, dark or flat pictures.
 - `system.json`: CPU, memory, each card's PCIe link and BAR size, drivers, Vulkan devices,
   kernel, distribution, desktop session, the run's settings and whether shaders were prepared.
 - The run's `title.log` and `run.env`. The report lists fatal and error events by name,
   warnings by count, and any line about a stop or a lost device.
 
 Options with their defaults: `--bench-seconds 60` sets the window, `--bench-warmup 30` the
-warm-up and `--bench-shots 3` the screenshots inside the window. `--bench-label TEXT` adds to
+warm-up and `--bench-turn 6` the camera turn in degrees per second (negative turns left, 0 stands
+still). The script gets them in the table `bench.options`. `--bench-label TEXT` adds to
 the folder name, `--bench-out DIR` picks another folder, and `--bench-first-frame-timeout 900`
 gives up when no frame shows. `--bench-prepare` runs a Prepare first when the shaders are not
-ready and reports how long it took. `--bench-pan X` sets the right stick during the window
-(-1 to 1, 0 stands still).
+ready and reports how long it took.
+
+A benchmark of the game scene skips the intro movie (`NATIV64_SKIP_INTRO=1` for that run). The
+boot splash and its shader compiles stay. `--bench-keep-intro` shows the movie.
+
+`--bench-resolution WIDTHxHEIGHT` sets the output size and the window size for one run. Your
+settings do not change. The report names the requested output, the real output (the swapchain)
+and the render size (the upscaler's input). When the real output is not the requested size, for
+example a size larger than the monitor or a tiled window, the verdict is
+`completed-at-other-size`.
 
 `--bench-nav STEPS` replaces the way into the game, for a machine whose menus differ. Steps are
 comma separated: `lit:T` waits up to T s for a picture that isn't black, `wait:S` waits,
 `press:BUTTON[:HOLD]` presses A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LB or RB,
 `steady:S:T` waits up to T s until frames have run S s with no pause of 5 s or more,
-`watch:S:E` waits S s with a screenshot every E s, and `log:REGEX:T` waits for a log line. The default is
-`lit:300,wait:5,press:A,wait:10,lit:120,press:A,steady:45:900`. Before each press the
+`watch:S:E` waits S s with a screenshot every E s, `log:REGEX:T` waits for a log line, and `control:T` waits up
+to T s until the game says for 3 s without a break that the player plays and no player switch runs. The default is
+`lit:300,wait:5,press:A,wait:10,lit:120,press:A,control:900`. Before each press the
 benchmark takes a screenshot (`shots/nav-*.png`), so the report shows what each press landed on.
 
 The exit code is 0 when the window was measured. It is 2 when the run ended early, showed no
-new frame for 30 s (300 s while getting into the game), never showed one, or didn't get into
+new frame for 30 s (300 s while getting into the game or between a script's measured
+sections), never showed one, or didn't get into
 the game; the report names which.
 
 `--bench-compare` prints one line per report, so runs from different machines or settings
-line up: verdict, card, driver, output size, fps, 1% low, p50 and p99 frame time, hitches, GPU
-load and time to first frame.
+line up: verdict, card, driver, output and render size, cheat hook, how the window was measured
+(script, launcher, or stick for older reports), fps, 1% low, p50 and p99 frame time, hitches, GPU
+load and time to first frame. It marks a value of the first four that differs from the first
+report. A table of the script sections follows.
+
+#### A script as the route: `--bench-script FILE`
+
+`--bench --bench-script FILE` runs your Lua script in place of `default_benchmark.lua`. The script
+places the player, sets the time and the weather, and
+measures its own sections with `bench.measure`. `bench.shot` takes a picture between sections.
+The library is in [scripting.md](scripting.md). The launcher ships `five_places.lua`: five
+places, each with 20 s standing still, a full turn to the right and a full turn to the left. With
+`free_camera_tour.lua` a camera drives around a city block through the traffic: the same drive in
+clear weather, in fog, with twice the traffic, in clear weather again and in rain.
+
+It needs the game scene. A bare file name is a file of the current folder, else a shipped script. The launcher copies the script to `scripts/` in the
+report folder. The report has each section with the numbers of the window. Its history row is
+the mean over the sections. A script error, a script without a measured section, or a script
+that runs longer than `--bench-script-limit S` (default 600) gives the verdict `script-failed`.
+
+### Saved places: `--places [lua|json]`
+
+`--places` prints the places saved in the game, read from `cheats-bookmarks.ini` in
+`~/.local/state/nativ64-launcher`. `lua` (default) gives one table line per place, in the form of
+`five_places.lua`, with the heading in degrees (the same value as `player.heading()`). `json` gives a list
+of objects with `id`, `x`, `y`, `z` and `heading` (`null` for a place without heading). The option only
+reads the file. A missing or broken file gives a message and exit code 1.
+
+`--script-arg KEY=VALUE` (repeatable) with `--script-start` sends start values; the script reads them as
+`args.KEY`.
+
+`--camera-points [lua|json]` prints `camera-points.ini` from the same folder in the same way: `lua` gives
+the point list of `camera.path` with `vector3(...)`, `json` a list with `id`, `at`, `rot` and `fov`.
+
+Each run gets `NATIV64_SCRIPTS_DIR`, the folder of the shipped example scripts.
 
 ## Play, Stop and Check
 
@@ -951,7 +1009,7 @@ The Benchmark page under Maintenance runs the same benchmark as `--bench` (see
 - Automatic plays into the game when this machine has a save of play, and measures the title
   screen otherwise.
 - In game (loads your latest save) plays itself into the game on a copy of your saves, as
-  described under [Benchmark](#benchmark-vkx), and turns the camera while it measures. It needs
+  described under [Benchmark](#benchmark-vkx), and a script turns the camera while it measures. It needs
   a save of play. On an RTX 5060 a run like this takes about 3.5 minutes from start to report.
 - Title screen sends no input and measures the title screen.
 
@@ -959,12 +1017,12 @@ The Benchmark page under Maintenance runs the same benchmark as `--bench` (see
 Shift+F7 in the game" leaves the playing to you: load a save, go where you want to measure and
 press Shift+F7. The window starts at that press, and Where and Warm-up don't apply. Tick
 "Prepare first if the shaders aren't ready" to run a Prepare before the game starts.
-**Advanced** shows the camera turn while measuring (the right stick, -1 to 1, the same as
-`--bench-pan`) and the input script that gets into the game (the same steps as `--bench-nav`).
+**Advanced** shows the camera turn while measuring (degrees per second, the same as
+`--bench-turn`) and the input script that gets into the game (the same steps as `--bench-nav`).
 Reset puts the default script back.
 
 Run benchmark starts the game with your current settings. The line beside the buttons shows the
-stage (first frame, getting into the game, warm-up, measuring, done), the time so far and the
+stage (first frame, getting into the game, running the script or warm-up and measuring, done), the time so far and the
 latest frame rate. The box below shows what the benchmark reports. Stop closes the game early,
 and the run still writes a report, with the verdict Cancelled. Run benchmark is off while the
 game runs from the Play page or a Prepare is running.
@@ -1008,6 +1066,58 @@ integrated graphics, a list at the top picks which one the page shows. The one P
 marked. The launcher keeps the last report and asks again when you change the graphics card or install a
 new runner. Refresh asks again now. Copy report puts the raw text on the clipboard. Preview issue
 report adds the last report, so a bug report says what the card offered.
+
+## Cached Textures page
+
+The game streams most textures and world data as zlib-compressed reads, and the runner unpacks
+each one every time the game loads it. With cached textures on, each run writes what it unpacked
+to a cache on disk. Later loads copy the cached bytes instead of unpacking them again. Nothing
+needs preparing. The cache fills as you play, and the next load of the same data uses it, in the
+same run or the next.
+
+**Cached textures** (`NATIV64_STORAGE_INFLATE_STORE`) is Auto by default. Auto turns it on when
+the processor has 8 physical cores or fewer and the cache's drive has at least 30 GB free. With
+more cores, unpacking costs little and the cache only takes disk space. The page says where the
+setting comes from, for example "On (Auto: 8 cores)" or "Off (Auto: 6 cores, only 20 GB free)".
+Choosing On or Off overrides Auto. The switch and the size limit also appear under Settings > Developer.
+
+**Folder** shows where the cache is: `~/.cache/nativ64/inflated-reads` by default, or
+`$XDG_CACHE_HOME/nativ64/inflated-reads` when that variable is set. To put it on another drive, use
+the Cached textures row of the [Folders page](#folders-page), which can copy the cache there first.
+
+**Size limit** (`NATIV64_STORAGE_INFLATE_STORE_MAX_GB`) is 200 GB by default. A run stops writing for
+the rest of the session when the cache would pass the limit, or when its drive would have less than
+10 GB free. **Read only** (0) uses the cache without adding to it.
+
+Unpacked data is bigger than the packed reads. Samples of the package files unpacked to between 1.8
+and 4.8 times their size, most near 3. If you read all 57 GB of game data, the cache would hold
+roughly 110 GB. A play session reads much less.
+
+The page also shows the cache's size, its file count, the free space on its drive, and the last
+run's counts: reads served from the cache, reads written, and reads dropped. **Delete cached
+textures…** removes the cache after you confirm. It refuses while the game runs.
+
+How a run writes:
+
+- A thread at the lowest CPU and disk priority writes the cache, so loading never waits for it. The
+  run holds up to 256 MB of unpacked reads for that thread. When that is full, the run drops the
+  read and counts it, and a later run caches it.
+- The thread adds reads to a file per package file and closes it after 60 seconds, at 1 GB, or when
+  the game quits. Only closed files serve reads. Stopping the game from the launcher or a crash
+  loses the open files, up to the last minute of reads, and the next run removes them.
+- Each read has a checksum. The runner doesn't use a damaged or short read and unpacks it as
+  before. When a game update changes a package file, its cached reads stop matching, and the next
+  run deletes them. When one package file has 8 cache files, an idle run merges them into one.
+- Only one run writes a cache at a time. A second run on the same folder only reads it.
+
+Every 10 seconds the run log has an `inflate store:` line with the cache's size, hits, misses, reads
+written, megabytes waiting to be written, dropped reads and damaged entries. At the end of a run
+another line gives the totals. In the performance overlay's storage figures, cache hits count as
+cache hits and as disk reads. With the RAM read cache off, the cache row shows the cache's size
+against its limit.
+
+Cached textures help most when the processor limits loading and the cache is on a fast SSD. A cached
+read is larger than the packed one, so on a slow drive it can load slower than unpacking.
 
 ## Saves page
 
@@ -1257,13 +1367,14 @@ an outdated converter, rebuild the [runner](#graphics-engine).
 
 ## Folders page
 
-This page shows where four groups of files live. You can move the three cache and log groups to
+This page shows where five groups of files live. You can move the caches and the run logs to
 another folder or drive, and choose which folder the game uses for its saves:
 
 | Row | Default | What a run gets |
 | --- | --- | --- |
 | vkx pipeline cache | `~/.cache/nativ64/vkx-pipelines` | `NATIV64_VKX_PIPELINE_CACHE=<folder>` |
 | Driver shader caches | `~/.local/state/nativ64-launcher/larp-cache` | `__GL_SHADER_DISK_CACHE_PATH=<folder>/nvidia-glcache` or `MESA_SHADER_CACHE_DIR=<folder>/mesa-cache` |
+| Cached textures | `~/.cache/nativ64/inflated-reads` | `NATIV64_STORAGE_INFLATE_STORE_DIR=<folder>` |
 | Run logs | `~/.local/state/nativ64-launcher` | Nothing. The launcher makes the `nativ64-run-*` folders and log zips there |
 | Saves | `~/.local/share/nativ64` | `NATIV64_SAVE_DIR=<folder>` |
 
@@ -1273,7 +1384,7 @@ variables wins over this page. Remove the line there to choose a folder here.
 
 **Choose…** asks for a folder, then shows a review before anything happens. If the folder you
 pick already holds other files, the launcher uses a new folder inside it (`vkx-pipelines`,
-`driver-caches` or `nativ64-runs`). The review offers:
+`driver-caches`, `inflated-reads` or `nativ64-runs`). The review offers:
 
 - **Copy the files there, then switch.** The launcher copies the files, reads every copy back
   and compares it with the original (SHA-256), and only then switches to the new folder. Cancel
@@ -1303,13 +1414,13 @@ Play and Prepare stop with a message instead of writing somewhere else. The choi
 the same variables as before. **Delete shader cache and rebuild** on the Prepare page clears the
 driver caches in the folder chosen here.
 
-## Files page
+### Game files check
 
-This page checks the game files against a checksum list at
+The Folders page also checks the game files against a checksum list at
 `~/.local/state/nativ64-launcher/checksums/xbox-1.0.2.1.txt`. Each line is
 `<sha256> <bytes> <path>`, with the path relative to the game folder. Lines starting with
 `#` are comments. The launcher reads backslashes in paths as `/`. If the list is missing,
-the Files page is hidden. The list stays on your computer and is not part of the repository.
+the Folders page doesn't show the check. The list stays on your computer and is not part of the repository.
 
 - **Quick check** compares names and sizes, and takes a moment.
 - **Full check** computes the SHA-256 of every file. It runs in the background at idle I/O

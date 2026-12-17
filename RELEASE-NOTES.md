@@ -1,5 +1,93 @@
 # Release notes
 
+## 1.8.0
+
+### Lua scripting
+
+**Lua scripts can set the time and the weather, move the player, fly cameras along paths, thin
+out traffic, read the pad and run benchmarks.** When a script ends, fails or is stopped, the
+game undoes its changes to the camera, the clock, the weather, the traffic and the player.
+
+- **A Lua console in the F10 menu.** Turn on **Settings > Sound and game > Cheats**, open F10
+  and go to the Cheats page. **Lua console** is its first row. Type a line such as
+  `world.time(22, 30)` or `return player.position()` and press Enter. The page shows what the
+  line printed and returned, or the error. Typing follows your keyboard layout. `help` lists
+  the library, `help("world")` one part of it and `help("world.weather")` one function.
+- **Scripts** on the same page starts and stops the `.lua` files in your scripts folder and the
+  examples that come with the launcher. **Freeroam camera** flies a free camera with the
+  keyboard and mouse or a pad and saves camera points, and **Camera points** plays them back as
+  one path.
+- **From a terminal**, start the game with `./run.sh --play --script-console`, then send it
+  scripts from a second terminal with `./run.sh --script-start show.lua`. `--script-stop`,
+  `--script-watch`, `--script-status`, `--script-log` and `--lua 'LINE'` stop, restart on save,
+  report and run one line. With the AppImage, use its file name in place of `./run.sh`.
+- **Up to 8 scripts can run at once.** Each script holds whichever of the camera, clock,
+  weather, traffic, player and pad it changes, and a second script that asks for the same one
+  gets an error. All scripts share 4 ms of each frame, and a script stuck in a loop is stopped.
+- **The weather can change gradually.** `world.weather("rain", { seconds = 20 })` blends into
+  rain over 20 seconds.
+- **Benchmarks can follow a script.** `./run.sh --bench --bench-script five_places.lua` visits
+  five places and measures each one standing still and turning.
+- **Scripting** is a new page under **About** in the launcher. It explains the console, the
+  command-line options and how to write a script, and it has buttons that open your scripts
+  folder and the examples. The source tree's `nativ64/docs/scripting.md` describes the whole
+  library.
+
+### Cached textures
+
+- **Runs keep the textures they unpack on disk.** The game ships its textures compressed and
+  unpacks them while it plays. With **Cached textures** on, each run writes what it unpacked
+  to a folder, and later runs read from that folder instead of unpacking again. The folder
+  fills as you play. It stops at 200 GB, or when less than 10 GB of the disk is free.
+- **Cached Textures** is a new page in the launcher's left-hand list. Auto turns it on for
+  processors with 8 cores or fewer when the disk has 30 GB free. Your own choice on that page
+  wins. You can move the folder under **Maintenance > Folders**.
+- **Unpacking is faster.** nativ64 now unpacks with libdeflate. On a Ryzen 7 7800X3D that
+  doubled the unpacking speed, from 415 to 831 MB/s. Two optional storage switches are on the
+  Developer page: a RAM cache of unpacked reads and a low priority for the storage threads.
+
+### Performance overlay
+
+- **F9 starts with a bar across the top of the screen.** It now steps through off, bar, fps,
+  frame and full.
+- **With frame generation on, the rate the game renders always sits beside the rate you
+  see**, at every level. The Frame Gen row shows only the amount and the technique.
+- The panels are glass with no coloured line, a **Storage** section shows disk reads and the
+  read cache, and the Full level uses two columns on short screens.
+
+### Fixes
+
+- **White shapes around the sun on GeForce RTX 30 cards are gone** (#40). NVIDIA's compiler on
+  Ampere cards simplified one of vkx's number conversions away, so very bright values turned
+  into infinity and the lens flare drew them as solid white. The new conversion doesn't depend
+  on that step. It may also fix the coloured flashes in tire smoke on RTX 40 cards (#36):
+  please tell us if you still see them.
+- **Button prompts follow a PlayStation controller on every distribution** (#38). The labels
+  were drawn with a font that Fedora and some other distributions keep in a different folder.
+  When it wasn't found, the prompts stayed Xbox. nativ64 now carries its own copy of the font.
+- **Stop in the launcher ends the game when you run the AppImage** (#37).
+- **The game no longer stops after a long session when vkx meets character geometry it can't
+  read** (#17). It builds that piece empty for one update instead.
+- **Two sound fixes are now on by default.** One restores the game's music and most sound
+  effects for players who heard none. The other decodes Opus sound on a thread of its own, as
+  the console does. Both were switches you had to turn on. They stay on the Developer page if
+  you need to turn them off.
+
+### Launcher
+
+- **Run Prepare once after updating.** vkx's shader translator changed, so the shader cache
+  from 1.7.5 is rebuilt. The Play page says so.
+- The game files check moved from its own page to a **Game files** box on **Maintenance >
+  Folders**.
+- For benchmarks, `--bench-turn` replaces `--bench-pan`, and `--bench-shots` is gone.
+
+### Credits
+
+Thanks to DES for Lua scripting, running several scripts at once, weather blends and the
+faster unpacking with libdeflate, and to yanek for finding and fixing the white shapes around
+the sun (#40, PR #42). Thanks to lunarpolitiks for the reports on button prompts (#38), the
+Stop button (#37) and tire smoke (#36), and to Tr3s for the long-session logs (#17).
+
 ## 1.7.5
 
 ### Settings: Auto picks your graphics settings

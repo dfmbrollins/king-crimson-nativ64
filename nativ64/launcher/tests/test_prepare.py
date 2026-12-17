@@ -152,6 +152,32 @@ class Lines(unittest.TestCase):
         self.assertTrue(procs.is_prepare_any(["/x/nativ64-run", "--prepare-child", "shaders"]))
         self.assertFalse(procs.is_prepare(["/x/nativ64-run", "--prepare-child", "shaders"]))
         self.assertEqual(procs.args_of(["/usr/bin/python3.14", "/t/fkp", "--prepare"]), ["/t/fkp", "--prepare"])
+        # The AppImage starts the runner through its bundled loader (issue 37).
+        loaded = ["/tmp/.mount_x/rt/lib/ld-linux-x86-64.so.2", "--library-path", "/tmp/.mount_x/rt/lib",
+                  "--argv0", "/tmp/.mount_x/bin/nativ64-run", "/tmp/.mount_x/bin/nativ64-run.bin", "--prepare"]
+        self.assertEqual(procs.args_of(loaded), ["/tmp/.mount_x/bin/nativ64-run.bin", "--prepare"])
+        self.assertTrue(procs.is_prepare(procs.args_of(loaded)))
+        self.assertFalse(procs.is_prepare_any(procs.args_of(loaded[:5] + [loaded[5], "--timeout", "0"])))
+
+    def test_a_runner_started_through_the_loader_is_found_by_name(self):
+        import shutil, subprocess, time
+        loader = next((p for p in ("/usr/lib/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2")
+                       if os.path.exists(p)), None)
+        sleep = shutil.which("sleep")
+        if not loader or not sleep:
+            self.skipTest("no x86-64 loader")
+        child = subprocess.Popen([loader, "--argv0", "/x/sleep", sleep, "30"])
+        try:
+            deadline = time.monotonic() + 5
+            while procs.read(child.pid) is None or procs.read(child.pid).comm != "ld-linux-x86-64":
+                if time.monotonic() > deadline:
+                    self.skipTest("the loader kept its program's name")
+                time.sleep(0.02)
+            self.assertIn(child.pid, [p.pid for p in procs.named("sleep")])
+            self.assertNotIn(child.pid, [p.pid for p in procs.named("other")])
+        finally:
+            child.kill()
+            child.wait()
 
 
 class Stamp(TempHome):

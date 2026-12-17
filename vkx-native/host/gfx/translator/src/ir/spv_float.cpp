@@ -697,18 +697,26 @@ struct FloatEmit {
     // exact value, so a half whose widened value is larger in magnitude than the input steps one unit toward zero.
     // Infinity, NaN and zero never step; an overflow to infinity steps to the largest finite half; f16 denormals are
     // kept; NaN follows Rule 1 (any f16 NaN).
+    // Widen each packed half via integer bit ops rather than UnpackHalf2x16(h): NVIDIA's SPIR-V compiler folds
+    // UnpackHalf2x16(PackHalf2x16(v)) back to v, turning |back| > |x| into constant false and letting finite inputs
+    // >= 65520 overflow to +Inf instead of clamping RTZ to 65504 (0x7bff).
     uint32_t pack_f16_rtz(uint32_t a, uint32_t b, bool exact_a = false, bool exact_b = false) {
         const uint32_t v2 = m.op(spv::OpCompositeConstruct, t_v2f(), {to_f(a), to_f(b)});
         const uint32_t h = x.glsl(G_PackHalf2x16, u32, {v2});
         if (fast_math() >= 1 || (exact_a && exact_b))
             return h;
-        const uint32_t back = x.glsl(G_UnpackHalf2x16, t_v2f(), {h});
         uint32_t r = h;
         for (uint32_t k = 0; k < 2; k++) {
             if (k ? exact_b : exact_a)
                 continue;
-            const uint32_t fx = to_f(k ? b : a), y = m.op(spv::OpCompositeExtract, f32, {back, k});
-            const uint32_t over = cmp(OpFOrdGreaterThan, fabs_(y), fabs_(fx));
+            const uint32_t raw_h = k ? bin(spv::OpShiftRightLogical, h, c(16)) : h;
+            const uint32_t mh = bin(spv::OpBitwiseAnd, raw_h, c(0x7fffu));
+            const uint32_t my_norm = bin(spv::OpShiftLeftLogical, bin(spv::OpIAdd, mh, c(0x1c000u)), c(13));
+            const uint32_t my_sub = to_u(fop(spv::OpFMul, m.op(spv::OpConvertUToF, f32, {mh}), m.c_f32(0x1p-24f)));
+            uint32_t my = sel(cmp(spv::OpULessThan, mh, c(0x0400u)), my_sub, my_norm);
+            my = sel(cmp(spv::OpIEqual, mh, c(0x7c00u)), c(0x7f800000u), my);
+            const uint32_t ax = bin(spv::OpBitwiseAnd, k ? b : a, c(0x7fffffffu));
+            const uint32_t over = land(cmp(spv::OpULessThanEqual, mh, c(0x7c00u)), cmp(spv::OpUGreaterThan, my, ax));
             r = sel(over, bin(spv::OpISub, r, c(k ? 0x10000u : 1u)), r);
         }
         return r;

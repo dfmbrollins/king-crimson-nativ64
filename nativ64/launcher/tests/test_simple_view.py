@@ -205,7 +205,8 @@ class SimpleWindow(TempHome):
         self.assertIs(self.w.tabs.currentWidget(), page)
         self.assertEqual(self.w.tabs.tabText(0), "Play")
         self.assertEqual([self.w.tabs.tabText(i) for i in range(self.w.tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Hardware", "Saves", "Folders", "Help"])
+                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Hardware", "Cached Textures", "Saves", "Folders",
+                          "Scripting", "Help"])
         self.assertEqual(self.w.page_title.text(), "Play")
         page.shader_details.click()
         self.assertIs(self.w.tabs.currentWidget(), self.w.prepare_page)
@@ -226,6 +227,7 @@ class SimpleWindow(TempHome):
         page.log_toggle.click()
         self.assertFalse(page.log.isHidden())
         self.assertEqual(self.w.tabs.indexOf(self.w.files), -1)
+        self.assertIsNone(self.w.files_box, "no checksum list: no game files check on Folders")
 
     def test_title_file_check_and_recheck_before_actions(self):
         from unittest.mock import patch
@@ -264,12 +266,16 @@ class SimpleWindow(TempHome):
         self.assertNotIn("card", self.core_.store.own().values)
         self.assertTrue(card.currentText().startswith("Automatic:"))
 
-    def test_files_tab_with_a_list(self):
+    def test_files_check_on_folders_with_a_list(self):
         self.paths.checksums.parent.mkdir(parents=True)
         self.paths.checksums.touch()
         window = gui.MainWindow(self.core_)
         try:
-            self.assertNotEqual(window.tabs.indexOf(window.files), -1)
+            self.assertEqual(window.tabs.indexOf(window.files), -1, "no Files page of its own")
+            self.assertIsNotNone(window.files_box)
+            self.assertTrue(window.folders.isAncestorOf(window.files), "the check sits on the Folders page")
+            names = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+            self.assertNotIn("Files", names)
         finally:
             self.close(window)
 

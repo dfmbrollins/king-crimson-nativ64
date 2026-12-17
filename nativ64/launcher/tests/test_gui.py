@@ -353,7 +353,7 @@ class Window(TempHome):
                     self.assertGreaterEqual(b.width(), b.sizeHint().width(), (nav.tabText(i), b.text()))
 
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.7.5")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.8.0")
 
     def test_choose_game_folder_writes_config_and_rechecks(self):
         game = self.root / "picked"
@@ -371,7 +371,8 @@ class Window(TempHome):
         self.assertIsNone(self.w.menuWidget())  # menuBar() would create one.
         tabs = self.w.tabs
         self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Hardware", "Saves", "Folders", "Help"])
+                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Hardware", "Cached Textures", "Saves", "Folders",
+                          "Scripting", "Help"])
         tabs.setCurrentIndex(tabs.count() - 1)
         labels = tabs.currentWidget().findChildren(QtWidgets.QLabel)
         text = "\n".join(label.text() for label in labels)

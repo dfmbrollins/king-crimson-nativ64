@@ -292,12 +292,12 @@ class Page(TempHome):
         p.label.setText("first-try")
         p.scene.setCurrentIndex(p.scene.findData("game"))
         p.advanced_btn.setChecked(True)
-        p.pan.setValue(0.4)
+        p.turn.setValue(12.0)
         ended = []
         p.finished.connect(ended.append)
         p.start()
-        self.assertEqual((p.worker.bench.opts.scene, p.worker.bench.opts.pan, p.worker.bench.opts.label),
-                         ("game", 0.4, "first-try"))
+        self.assertEqual((p.worker.bench.opts.scene, p.worker.bench.opts.turn, p.worker.bench.opts.label),
+                         ("game", 12.0, "first-try"))
         self.assertTrue(pump(lambda: p.worker.last_progress.get("state") == "measure"))
         self.assertTrue(p.stop_btn.isEnabled())
         self.assertFalse(p.run_btn.isEnabled())

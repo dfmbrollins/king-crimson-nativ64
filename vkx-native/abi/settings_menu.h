@@ -396,15 +396,12 @@ struct Line {
     uint8_t style = 0; // as host::gfx::HudRow: 0 a row, 1 selected, 2 a quiet note, 3 a value in the warning colour
 };
 
-// The page strip: every page's label, the current one in brackets.
-inline std::string strip(const Menu& m) {
-    std::string s;
-    for (size_t i = 0; i < m.pages.size(); ++i) {
-        if (i)
-            s += "   ";
-        s += int(i) == m.page ? "[" + m.pages[i].label + "]" : m.pages[i].label;
-    }
-    return s;
+// The page strip: every page's label, in order. The panel marks the current one (Menu::page).
+inline std::vector<std::string> tabs(const Menu& m) {
+    std::vector<std::string> out;
+    for (const Page& p : m.pages)
+        out.push_back(p.label);
+    return out;
 }
 
 // The host's text (vkx_set_menu_text: newline-separated rows, '>' marks the selected one, its first row the host's
@@ -445,7 +442,6 @@ inline std::vector<Line> host_lines(std::string_view text) {
 // The panel's lines for the menu as it stands; `host_text` is the host page's.
 inline std::vector<Line> view(const Menu& m, std::string_view host_text) {
     std::vector<Line> out;
-    out.push_back({strip(m), "", 2});
     if (m.pages.empty())
         return out;
     const Page& p = m.pages[size_t(m.page)];

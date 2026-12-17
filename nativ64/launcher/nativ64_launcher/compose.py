@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import WINDOW_TITLE, card_policy, cards
-from .paths import CARDS, DRIVER_CACHES, Paths
+from .paths import CARDS, DRIVER_CACHES, SCRIPTS_VAR, SHIPPED_SCRIPTS, Paths
 from .settings import Table, new_name
 
 INPUT_VARS = ("NATIV64_INPUT_SCRIPT", "NATIV64_INPUT_SOCKET")
@@ -249,6 +249,8 @@ def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_
     put("NATIV64_RUN", str(paths.runner_binary), "engine")
     # vkx is the only engine; a runner from before larp went still needs to be told.
     put("NATIV64_D3D12", "vkx", "engine")
+    # The game runs as a plain child process of the launcher, so it sees the same folder.
+    put(SCRIPTS_VAR, str(SHIPPED_SCRIPTS), "engine")
     # The release bundles the DLSS feature libraries (SR/FG/RR) in lib/dlss beside the nativ64
     # folder. Use them when the player has not set a search path: most Linux installs have no
     # system model folder, so DLSS would otherwise find nothing. DLSS 5's nvngx_dlssnr.dll is a
@@ -283,6 +285,13 @@ def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_
         put(SAVE_DIR_VAR, str(saves), "folders")
         if not saves.is_dir():
             c.errors.append(f"The saves folder {saves} is missing. Connect its drive, "
+                            "or choose another folder in Maintenance > Folders.")
+    textures = paths.folders.get("textures")
+    if textures:
+        from .inflate_store import DIR_VAR
+        put(DIR_VAR, str(textures), "folders")
+        if not textures.parent.is_dir():
+            c.errors.append(f"The cached textures folder {textures} is missing. Connect its drive, "
                             "or choose another folder in Maintenance > Folders.")
     store = paths.folders.get("vkx_store")
     if store:

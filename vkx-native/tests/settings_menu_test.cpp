@@ -146,8 +146,11 @@ int main() {
         auto lines = sm::view(m, "");
         m.page = 2;
         lines = sm::view(m, "Single-player cheats\n>Money     +1,000,000\nGod mode     Off\nRuns once per press.");
-        check("host_lines", lines.size() == 5 && lines[1].style == 1 && lines[1].label == "Money" &&
-                                lines[1].value == "+1,000,000" && lines[3].style == 2);
+        check("host_lines", lines.size() == 4 && lines[0].style == 1 && lines[0].label == "Money" &&
+                                lines[0].value == "+1,000,000" && lines[2].style == 2);
+        const auto strip = sm::tabs(m);
+        check("tabs_are_the_page_labels", strip.size() == m.pages.size() && strip[0] == m.pages[0].label &&
+                                              strip.back() == "Cheats");
     }
     {
         // A save writes the rows changed in this session, into what the file had.

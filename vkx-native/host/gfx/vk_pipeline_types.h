@@ -231,6 +231,10 @@ struct VkBackendConfig {
     // window: kind 0 a key (SDL scancode), 1 a mouse event. 0: not the menu's, 1: consumed (the game never sees it),
     // 2: consumed and the menu just opened (the window lets go of the keys the game holds).
     int (*on_menu_input)(int kind, uint32_t scancode, bool down, bool repeat) = nullptr;
+    // Whether the menu wants typed text now: the window's text input runs only then. Null: never.
+    bool (*menu_text_wanted)() = nullptr;
+    // Typed text (UTF-8) of a visible window, before the game sees it. True: the menu took it. Null: none.
+    bool (*on_menu_text)(const char* text) = nullptr;
     // Optional hook invoked when PresentX changes the game content size or normalized [0, 1] letterbox/pillarbox
     // viewport rectangle inside the swapchain/window. Null: none.
     void (*on_present_viewport)(uint32_t src_w, uint32_t src_h, float vp_x0, float vp_y0, float vp_w,

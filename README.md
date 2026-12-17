@@ -5,12 +5,11 @@ services the game expects and renders through Vulkan. You don't need Wine, Proto
 at runtime. You do need your own unpacked game files. This repository contains no game files
 or instructions for obtaining or decrypting them.
 
-**1.7.5 picks your graphics settings for you.** With **Settings: Auto**, the new default, you
-press Play and the launcher chooses settings that fit your card's model, video memory and
-screen. Run Prepare once after updating. This release also starts on NVIDIA 595 drivers, keeps
-some video memory free for the driver, fixes the Low and Series S presets and XeSS on PCs with
-an Intel GPU, opens the F10 menu from a controller and adds a Hardware page. See
-[the release notes](RELEASE-NOTES.md#settings-auto-picks-your-graphics-settings).
+**1.8.0 adds Lua scripting.** Scripts set the time and the weather, move the player, fly
+cameras and run benchmarks, and the F10 menu has a Lua console. Runs can keep the textures
+they unpack on disk, the performance overlay gets a bar across the top, and the white shapes
+around the sun on RTX 30 cards are gone. Run Prepare once after updating. See
+[the release notes](RELEASE-NOTES.md#180).
 
 **vkx runs on AMD Radeon and NVIDIA GeForce.** Radeon users can start at native resolution or
 try FSR, XeSS and experimental DLSS preset M.
@@ -39,9 +38,9 @@ Recommended for most systems. It includes glibc, Python, PySide6, Qt and the Vul
 You still need your system's graphics driver. Install FUSE 3 for normal startup.
 
 ```sh
-sha256sum -c nativ64-linux-1.7.5-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.7.5-x86_64.AppImage
-./nativ64-linux-1.7.5-x86_64.AppImage
+sha256sum -c nativ64-linux-1.8.0-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.8.0-x86_64.AppImage
+./nativ64-linux-1.8.0-x86_64.AppImage
 ```
 
 Without FUSE, add `--appimage-extract-and-run` to the last command. Startup takes longer
@@ -54,9 +53,9 @@ loader, Python 3.11 or newer and PySide6 for the launcher window. Check glibc wi
 `ldd --version`. If it's older, use the AppImage or build from source.
 
 ```sh
-sha256sum -c nativ64-linux-1.7.5-x86_64.tar.zst.sha256
-tar --zstd -xf nativ64-linux-1.7.5-x86_64.tar.zst
-cd nativ64-linux-1.7.5-x86_64
+sha256sum -c nativ64-linux-1.8.0-x86_64.tar.zst.sha256
+tar --zstd -xf nativ64-linux-1.8.0-x86_64.tar.zst
+cd nativ64-linux-1.8.0-x86_64
 ./run.sh
 ```
 
@@ -90,7 +89,7 @@ shader cache and prepare again** on Prepare clears vkx's compiled pipelines and 
 then rebuilds every pipeline your runs have recorded.
 
 If the launcher won't open, run `./run.sh --self-check` or
-`./nativ64-linux-1.7.5-x86_64.AppImage --self-check`. This checks the package and lists
+`./nativ64-linux-1.8.0-x86_64.AppImage --self-check`. This checks the package and lists
 detected cards without reading game files. You only need one GPU vendor.
 
 ## Requirements
@@ -209,7 +208,7 @@ Load the profile or turn on **Neural rendering** in **Settings > Graphics > vkx*
 
 | Key in vkx | Action |
 | --- | --- |
-| **F9** | Cycle the performance overlay. Its footer shows the nativ64 version. At the Full level it also shows your card and driver. |
+| **F9** | Cycle the performance overlay: off, a bar across the top, fps, frame and full. Its footer shows the nativ64 version. At the Full level it also shows your card and driver. |
 | **F10** | Open or close the in-game settings menu. With Cheats on, its last page holds the cheats. On a controller, press Start and View together. |
 | **F11** | Release the mouse. Click the game window to capture it again. |
 | **Alt+Enter** | Switch between fullscreen and a window. |
@@ -306,6 +305,21 @@ Fog from the start of each game you load. The default, Live, leaves the weather 
 forecast. Missions can still change it. With Cheats on, the cheats menu has a **Weather** row:
 Left and Right choose, Enter sets it, and Live hands the weather back to the forecast.
 
+### Scripting
+
+Lua scripts can set the time and the weather, move the player, fly cameras along paths, thin
+out traffic, read the pad and run benchmarks. When a script ends, fails or is stopped, the game
+undoes its changes.
+
+With Cheats on, the first row of the F10 Cheats page is the **Lua console**. Type a line of Lua
+and press Enter. `help` lists the library, `help("world")` one part and `help("world.weather")`
+one function. The **Scripts** row starts the files in your scripts folder and the examples.
+
+From a terminal, start the game with `./run.sh --play --script-console` and send it a script
+from a second terminal with `./run.sh --script-start show.lua`. The launcher's **About >
+Scripting** page lists every option and explains how to write a script. The source tree's
+`nativ64/docs/scripting.md` describes the whole library.
+
 ### Owned products
 
 The **Owned products** page starts empty. Enter Store product IDs for add-ons you own,
@@ -367,7 +381,7 @@ screenshots and your owned product list. Review it before attaching it yourself.
 ## Command-line options
 
 These examples use the tarball or a staged source build. With the AppImage, replace
-`./run.sh` with `./nativ64-linux-1.7.5-x86_64.AppImage`.
+`./run.sh` with `./nativ64-linux-1.8.0-x86_64.AppImage`.
 
 | Command | What it does |
 | --- | --- |

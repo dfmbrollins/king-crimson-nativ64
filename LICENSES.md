@@ -32,6 +32,10 @@ texts are in the tarball's `licenses/` folder):
 - the Rust crates of `Cargo.lock`, each under its own licence (MIT or Apache-2.0 for most)
 - the GCC C++ runtime (`libstdc++`, `libgcc_s`), GPL-3.0 with the GCC Runtime Library
   Exception
+- libdeflate 1.27 (MIT) and Lua 5.4.9 (MIT), compiled from their crates' C sources and linked
+  into the runner. Their license texts are in `licenses/nativ64-THIRD_PARTY.md`
+- a cut of DejaVu Sans Bold for the button prompts' labels, built into the runner, under the
+  Bitstream Vera and Arev font licenses (`licenses/DejaVu-LICENSE.txt`)
 
 Up to 1.7.0 the release also carried the larp renderer, vkd3d-proton, dxil-spirv, larp's
 replacement shaders and DXC's library. Since 1.7.1 it carries none of them.

@@ -70,7 +70,7 @@ class TheFile(unittest.TestCase):
             v = snap["values"]
             self.assertFalse(snap["extra"], name)
             self.assertEqual(v["NATIV64_VKX_FRAME_RATE"], "60", name)
-            self.assertEqual(v["NATIV64_XAPU_WORKER"], "1", name)
+            self.assertNotEqual(v.get("NATIV64_XAPU_WORKER", ""), "0", name)  # Opus worker: on by default
             self.assertNotIn("NATIV64_VKX_INTERFACE_PLANE", v, name)
             sr = v.get("NATIV64_VKX_UPSCALER", "off")
             dlss = v.get("NATIV64_VKX_DLSS_FG", "off")

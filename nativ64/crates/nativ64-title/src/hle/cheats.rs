@@ -21,7 +21,12 @@
 
 mod speed;
 pub(crate) mod script;
+pub use script::natives;
+#[cfg(feature = "scripting")]
+pub use script::lua::{HostThread, host_thread as lua_host_thread, started as lua_started};
 pub mod edit;
+pub mod events;
+pub mod remote;
 
 use speed::{VehicleSpeed, set_vehicle_speed};
 pub use speed::vehicle_speed_text;
@@ -105,10 +110,13 @@ struct World {
     queue: Queue,
     script: std::collections::VecDeque<(u64, script::Pick)>,
     meter: speed::Meter,
+    /// A script's clock set ([`request_clock_from_script`]): the world and the minute of the day.
+    clock_command: Option<(u64, u16)>,
 }
 
 static WORLD: Mutex<World> = Mutex::new(World {
     generation: 0, player: None, loading: false, sample: false, queue: Queue::new(), script: script::queue(), meter: speed::Meter::new(),
+    clock_command: None,
 });
 
 fn world() -> MutexGuard<'static, World> {
@@ -126,6 +134,9 @@ impl World {
         let dropped = !self.queue.is_empty() || !self.script.is_empty();
         self.script.clear();
         self.queue = Queue::new();
+        self.clock_command = None;
+        #[cfg(feature = "scripting")]
+        remote::expire(old);
         (old, dropped)
     }
 
@@ -250,7 +261,7 @@ pub unsafe fn hooked(table: &'static Table, base: usize, reviewed: bool) -> usiz
     let n = usable.iter().filter(|u| u.is_ok()).count();
     for (item, ok) in ITEMS.iter().zip(&usable) {
         if let Err(why) = ok {
-            tracing::warn!("cheats: {}: {}", item.key, why.text());
+            title_log!("cheats: {}: {}", item.key, why.text());
         }
     }
     let units = speed::Units::setting(std::env::var("NATIV64_SPEEDOMETER").ok().as_deref());
@@ -319,6 +330,33 @@ pub(crate) fn sample_clock() -> Result<u64, Refusal> {
 pub(crate) fn request_time(item: usize, generation: u64, pick: ClockPick) -> Result<(), Refusal> {
     available(item)?;
     world().enqueue(generation, item, Some(pick))
+}
+
+/// The clock picker's item, the one a script's clock set runs as.
+fn clock_picker() -> Option<usize> {
+    ITEMS.iter().position(|i| i.action == Action::ClockPicker)
+}
+
+/// A script sets the clock to `minute` of the day at the title thread's next update, with the
+/// clock picker's checks and setter. A later set replaces a set that did not run yet.
+#[cfg(feature = "scripting")]
+pub(crate) fn request_clock_from_script(minute: u16) -> Result<(), Refusal> {
+    available(clock_picker().ok_or(Refusal::Unavailable)?)?;
+    let mut w = world();
+    let generation = w.ready()?;
+    w.clock_command = Some((generation, minute));
+    Ok(())
+}
+
+/// The title's clock now: hour, minute and second. The script thread reads the three cells
+/// while the title thread can move them, so a read can see a minute that just rolled over.
+#[cfg(feature = "scripting")]
+pub(crate) fn clock_now() -> Option<(i32, i32, i32)> {
+    available(clock_picker()?).ok()?;
+    let h = HOOKED.get()?;
+    let p = (h.base + h.table.clock) as *const i32;
+    // SAFETY: three i32 of the checked build's clock (`hooked` compared the image).
+    Some(unsafe { (p.read_volatile(), p.add(1).read_volatile(), p.add(2).read_volatile()) })
 }
 
 /// How many items have run since the start.
@@ -400,6 +438,7 @@ pub fn tick() {
     let generation = w.generation;
     let sample = std::mem::take(&mut w.sample) && player.is_some();
     let req = w.queue.pop().filter(|r| r.generation == generation);
+    let clock_command = w.clock_command.take().filter(|c| c.0 == generation);
     drop(w);
     drop(dispatch);
     if let Some((old, dropped)) = changed { super::settings::world_invalidated(old, dropped); }
@@ -417,6 +456,18 @@ pub fn tick() {
     if sample { super::settings::clock_sampled(generation, clock()); }
     if let (Some(req), Some(expected)) = (req, player) {
         run_pick(h, expected, req, clock);
+    }
+    if let Some((_, minute)) = clock_command {
+        let now = clock();
+        let ran = match (player, clock_picker(), ClockPick::preview(minute, now)) {
+            (Some(expected), Some(item), Some(pick)) =>
+                run_pick(h, expected, Request { generation, item, clock: Some(pick) }, || now),
+            _ => false,
+        };
+        if !ran {
+            eprintln!("nativ64-title: a script's clock set to {:02}:{:02} did not run: the title's clock or player is not ready",
+                      minute / 60, minute % 60);
+        }
     }
     if let Some(expected) = player && let Some(dollars) = edit::take(generation) {
         let result = match h.table.money.as_ref().filter(|_| money_usable(h)) {
@@ -443,39 +494,41 @@ fn money_usable(h: &Hooked) -> bool {
 /// Whether the launcher's cash edit can raise the balance in this process.
 pub(crate) fn edit_money_usable() -> bool { HOOKED.get().is_some_and(money_usable) }
 
-fn run_pick(h: &Hooked, expected: Player, req: Request, clock: impl FnOnce() -> (i32, i32, i32)) {
+/// Runs a dequeued pick on the title thread. True if it ran.
+fn run_pick(h: &Hooked, expected: Player, req: Request, clock: impl FnOnce() -> (i32, i32, i32)) -> bool {
     let i = req.item;
     let item = &ITEMS[i];
     if h.usable[i].is_err() {
-        return;
+        return false;
     }
     // A replacement since dequeue also expires any backlog and the editor.
     let changed_after_dequeue = || {
         let mut w = world();
-        if w.generation != req.generation { return; }
+        if w.generation != req.generation { return false; }
         let (old, _) = w.invalidate();
         drop(w);
         super::settings::world_invalidated(old, true);
+        false
     };
     // Take DISPATCH after any clock preview, not while preparing it. The session
     // hook takes the same lock, so the checked generation lasts through the call.
     let lock_dispatch = || DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
     match item.action {
-        Action::SavePosition | Action::ReadCash | Action::RepairVehicle => return, // script queue only
+        Action::SavePosition | Action::ReadCash | Action::RepairVehicle => return false, // script queue only
         Action::Money(dollars) => {
-            let Some(m) = h.table.money.as_ref() else { return };
+            let Some(m) = h.table.money.as_ref() else { return false };
             // SAFETY: on the title thread, the image compared at `hooked`, its player.
             let _guard = lock_dispatch();
             let Some(given) = (unsafe { give_money(h, m, req.generation, expected, dollars) }) else {
                 return changed_after_dequeue();
             };
             if !given {
-                tracing::info!("cheats: {} not run: the player ped has no inventory now", item.key);
-                return;
+                title_log!("cheats: {} not run: the player ped has no inventory now", item.key);
+                return false;
             }
         }
         Action::Title(index) => {
-            let Some(c) = h.table.cheat(index) else { return };
+            let Some(c) = h.table.cheat(index) else { return false };
             // SAFETY: the title's cheat function of this index, its code compared at
             // `hooked`; it takes nothing and returns nothing, and runs on the title thread
             // where the title's own dispatch calls it.
@@ -488,11 +541,11 @@ fn run_pick(h: &Hooked, expected: Player, req: Request, clock: impl FnOnce() -> 
             let (hour, minute, second) = if let Some(pick) = req.clock {
                 if !pick.still_matches(now) {
                     super::settings::clock_moved();
-                    return;
+                    return false;
                 }
                 pick.time()
             } else {
-                let Some(time) = crate::tables::cheats::clock_after(now, action) else { return };
+                let Some(time) = crate::tables::cheats::clock_after(now, action) else { return false };
                 time
             };
             // SAFETY: the title's clock setter, its code compared at `hooked`, with its
@@ -503,7 +556,8 @@ fn run_pick(h: &Hooked, expected: Player, req: Request, clock: impl FnOnce() -> 
         }
     }
     RUN.fetch_add(1, Ordering::Relaxed);
-    tracing::info!("cheats: ran {} ({})", item.key, item.label);
+    title_log!("cheats: ran {} ({})", item.key, item.label);
+    true
 }
 
 #[cfg(test)]

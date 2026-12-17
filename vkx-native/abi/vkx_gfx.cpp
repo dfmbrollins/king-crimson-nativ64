@@ -413,6 +413,8 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
         vkx::hud_configure(VKX_HUD_OFF, VKX_HUD_TOP_LEFT, true);
     cfg.vk.on_hud_toggle_hotkey = &vkx::hud_next_level; // F9 overlay
     cfg.vk.on_menu_input = &vkx::settings_menu_input;   // F10 settings menu
+    cfg.vk.menu_text_wanted = &vkx::settings_menu_text_wanted;
+    cfg.vk.on_menu_text = &vkx::settings_menu_text;
     if (config->struct_size >= offsetof(VkxStartConfig, pipeline_capture_tag) + sizeof(config->pipeline_capture_tag)) {
         // A prebuild's device only builds into the store: the used pipelines are not restored (the shared port's
         // main sets prewarm_used_pipelines = !is_prebuild).

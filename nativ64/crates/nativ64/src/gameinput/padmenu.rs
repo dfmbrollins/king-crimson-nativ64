@@ -2,7 +2,8 @@
 //!
 //! Start and View (Back/Select) pressed together open the menu, and close it again. While it is
 //! open the d-pad or the left stick moves (held, it repeats), LB and RB change the page, A is
-//! Enter and B is Escape, and the title sees a pad at rest. A button held when the menu opens
+//! Enter, B is Escape, X is Delete (a host page deletes an entry with it), and the title sees a
+//! pad at rest. A button held when the menu opens
 //! or closes stays released for the title until let go, so neither the chord nor the B that
 //! closes the menu reaches the game.
 //!
@@ -17,7 +18,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::{PadState, A, B, DOWN, LEFT, LEFT_SHOULDER, MENU, RIGHT, RIGHT_SHOULDER, UP, VIEW};
+use super::{PadState, A, B, DOWN, LEFT, LEFT_SHOULDER, MENU, RIGHT, RIGHT_SHOULDER, UP, VIEW, X};
 
 /// How long Start or View waits for the other button of the chord.
 pub(super) const CHORD: Duration = Duration::from_millis(150);
@@ -36,6 +37,7 @@ const STICK_OFF: f32 = 0.4;
 pub(super) mod usage {
     pub const ENTER: u32 = 40;
     pub const ESCAPE: u32 = 41;
+    pub const DELETE: u32 = 76;
     pub const F10: u32 = 67;
     pub const PAGE_UP: u32 = 75;
     pub const PAGE_DOWN: u32 = 78;
@@ -46,13 +48,14 @@ pub(super) mod usage {
 }
 
 /// The pad's controls in the menu, and the key each one types.
-const KEYS: [(u32, u32); 8] = [
+const KEYS: [(u32, u32); 9] = [
     (UP, usage::UP),
     (DOWN, usage::DOWN),
     (LEFT, usage::LEFT),
     (RIGHT, usage::RIGHT),
     (A, usage::ENTER),
     (B, usage::ESCAPE),
+    (X, usage::DELETE),
     (LEFT_SHOULDER, usage::PAGE_UP),
     (RIGHT_SHOULDER, usage::PAGE_DOWN),
 ];
@@ -371,7 +374,7 @@ mod tests {
     #[test]
     fn the_menu_gets_the_pads_keys_and_the_title_a_pad_at_rest() {
         let mut r = Run::new(Fake { follows: true, ..Fake::default() });
-        r.press(0, MENU | VIEW | X_HELD);
+        r.press(0, MENU | VIEW | super::super::Y); // a button that is no menu key
         r.press(10, 0);
         let moving = PadState { buttons: 0, left_x: 0.9, left_y: 0.0, right_x: 0.5, left_trigger: 1.0, ..PadState::default() };
         assert_eq!(r.at(20, moving), PadState::default());
@@ -388,6 +391,16 @@ mod tests {
         assert_eq!(ups, 6);
     }
     const X_HELD: u32 = super::super::X;
+
+    #[test]
+    fn x_is_delete_for_the_menu_and_not_the_titles() {
+        let mut r = Run::new(Fake { follows: true, ..Fake::default() });
+        r.press(0, MENU | VIEW);
+        r.press(10, 0);
+        assert_eq!(r.press(20, X_HELD), 0);
+        assert_eq!(r.press(30, 0), 0);
+        assert_eq!(r.downs(), [usage::DELETE]);
+    }
 
     #[test]
     fn b_closes_the_menu_and_does_not_reach_the_title() {

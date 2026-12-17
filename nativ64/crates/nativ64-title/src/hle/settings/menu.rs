@@ -7,6 +7,13 @@
 use std::time::{Duration, Instant};
 
 mod bookmarks;
+#[cfg(feature = "scripting")]
+mod console;
+mod coordinates;
+#[cfg(feature = "scripting")]
+mod free_camera;
+#[cfg(feature = "scripting")]
+mod scripts;
 use bookmarks::{act_on_bookmarks, bookmarks_panel, load_book};
 
 use crate::hle::cheats;
@@ -24,6 +31,8 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
+/// Deletes the selected entry, after a confirmation (the Camera points page's points).
+pub const DELETE: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -31,6 +40,8 @@ const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
 const COLUMNS: u16 = 76;
+/// The most bytes of the page's text: vkx's limit (`vkx_set_menu_text`).
+const MENU_BYTES: usize = 4096;
 /// Rows shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
@@ -97,6 +108,108 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (a refused change).
     note: Option<String>,
+    /// The text of the Bookmarks row "Go to coordinates" while the user types it.
+    typing: Option<String>,
+    /// The position of the player, refreshed while the Bookmarks subpage is open.
+    live: Option<cheats::Position>,
+    /// The Scripts subpage, while it is open.
+    #[cfg(feature = "scripting")]
+    scripts: Option<scripts::Page>,
+    /// The Camera points subpage, while it is open.
+    #[cfg(feature = "scripting")]
+    free_camera: Option<free_camera::Page>,
+    /// Whether the freeroam camera runs, as the script engine said last.
+    camera_running: bool,
+    /// The Lua console: its output and history stay while the menu is closed.
+    #[cfg(feature = "scripting")]
+    console: Option<console::Page>,
+    /// The Lua console subpage is open.
+    #[cfg(feature = "scripting")]
+    console_open: bool,
+    /// The window's text input is on, as this page asked last ([`TEXT_INPUT`]).
+    text_on: bool,
+}
+
+/// Turns the window's text input on or off (vkx 0.53). Without it, the digits come from the key
+/// positions ([`text_input`]).
+static TEXT_INPUT: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Sets the switch of the window's text input. False if one is set already.
+pub fn set_text_input(switch: fn(bool)) -> bool {
+    TEXT_INPUT.set(switch).is_ok()
+}
+
+/// Whether a row or a subpage waits for typed text now.
+fn wants_text(s: &State) -> bool {
+    #[cfg(feature = "scripting")]
+    if console::takes_text(s) {
+        return s.menu.open;
+    }
+    s.menu.open && s.menu.typing.is_some()
+}
+
+/// Asks the window for text input while a row waits for it, and ends it after.
+fn follow_text(s: &mut State) {
+    let want = wants_text(s);
+    if want != s.menu.text_on {
+        s.menu.text_on = want;
+        if let Some(switch) = TEXT_INPUT.get() {
+            switch(want);
+        }
+    }
+}
+
+/// The line that asks to confirm the deletion of entry `id` (a bookmark or a camera point).
+fn delete_prompt(id: u64) -> String {
+    format!("Delete #{id}? Enter to delete, Esc to cancel.")
+}
+
+/// A key of typed text: a character, or the removal of the last character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKey { Char(char), Backspace }
+
+/// A key of typed text for the row that waits for text. True if the page took it. Without a
+/// row that waits for text, the page ignores the key.
+pub fn text_input(key: TextKey) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut().filter(|s| s.menu.open) else { return false };
+    let took = take_text(s, key);
+    if took {
+        show(s);
+    }
+    took
+}
+
+/// Text that the window's text input made (vkx 0.53): each character as a [`TextKey`]. True if
+/// the page took it.
+pub fn text_typed(text: &str) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut().filter(|s| s.menu.open) else { return false };
+    let mut took = false;
+    for c in text.chars() {
+        took |= take_text(s, TextKey::Char(c));
+    }
+    if took {
+        show(s);
+    }
+    took
+}
+
+/// One key of typed text for the row or subpage that waits for it.
+fn take_text(s: &mut State, key: TextKey) -> bool {
+    #[cfg(feature = "scripting")]
+    if console::takes_text(s) {
+        console::typed(s, key);
+        return true;
+    }
+    let Some(text) = s.menu.typing.as_mut() else { return false };
+    match key {
+        TextKey::Char(c) if coordinates::accepts(c) && text.chars().count() < coordinates::INPUT_LIMIT => text.push(c),
+        TextKey::Char(_) => return true,
+        TextKey::Backspace => { text.pop(); }
+    }
+    s.menu.note = None;
+    true
 }
 
 pub(super) fn cheats_only(send: fn(&str)) -> Menu {
@@ -105,7 +218,21 @@ pub(super) fn cheats_only(send: fn(&str)) -> Menu {
 
 /// Whether the menu is shown (mouse and keyboard lets the mouse go while it is).
 pub fn is_open() -> bool {
-    state().as_ref().is_some_and(|s| s.menu.open)
+    OPEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A copy of `Menu::open`, so that [`is_open`] takes no lock. The title thread asks it in its
+/// script tick (`nativ64::gameinput::grab`).
+static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn set_open(s: &mut State, open: bool) {
+    s.menu.open = open;
+    OPEN.store(open, std::sync::atomic::Ordering::Release);
+}
+
+/// A new page is closed.
+pub(super) fn closed_page() {
+    OPEN.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// The menu's share of a poll of the input: `held`, the actions held now,
@@ -122,8 +249,10 @@ pub fn input(held: u32, anything: bool) -> bool {
         if s.menu.open {
             close(s);
         } else {
-            s.menu.open = true;
+            set_open(s, true);
             s.menu.swallow = false;
+            #[cfg(feature = "scripting")]
+            free_camera::refresh_running(s);
             show(s);
             drop(guard);
             nativ64::gameinput::host_menu_opened();
@@ -163,7 +292,16 @@ pub fn input(held: u32, anything: bool) -> bool {
 fn close(s: &mut State) {
     s.menu.bookmark_row = None;
     s.menu.delete_id = None;
-    s.menu.open = false;
+    s.menu.typing = None;
+    #[cfg(feature = "scripting")]
+    {
+        s.menu.scripts = None;
+        s.menu.free_camera = None;
+        s.menu.console_open = false;
+    }
+    cheats::script::watch(cheats::script::Watch::Off);
+    set_open(s, false);
+    follow_text(s);
     s.menu.clock = None;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -191,6 +329,23 @@ const WEATHER_ROW: usize = usize::MAX;
 /// The god mode rows, after the weather's (`cheats::script::god`).
 const GOD_ROW: usize = usize::MAX - 1;
 const VEHICLE_GOD_ROW: usize = usize::MAX - 2;
+/// The row that opens the Scripts subpage, after the god mode rows in the ID range. Only a
+/// build with the cargo feature `scripting` shows it.
+const SCRIPTS_ROW: usize = usize::MAX - 3;
+/// The row that starts or ends the freeroam camera, beside the Scripts row.
+const SPAWN_ROW: usize = usize::MAX - 4;
+const SPAWN_ABOUT: &str = "Fly the freeroam camera with the keyboard and mouse or a pad and save camera points. \
+                           The controls show for a few seconds at the start.";
+/// The row that opens the Camera points subpage, below the Spawn row.
+const POINTS_ROW: usize = usize::MAX - 5;
+/// The row that opens the Lua console, the first row of the page.
+const CONSOLE_ROW: usize = usize::MAX - 6;
+const CONSOLE_ABOUT: &str = "Type a line of Lua and run it, as the launcher's --lua does. The line runs in the \
+                             script that started last; its changes end with that script.";
+const POINTS_ABOUT: &str = "The saved camera points: start the freeroam camera at a point, delete a point, or play \
+                            the points as one path.";
+const SCRIPTS_ABOUT: &str = "Starts a Lua script file from the folder scripts beside the bookmark file, \
+                             or a shipped example. The engine undoes the changes of a script when it ends.";
 
 const GOD_ABOUT: &str = "Keeps you from taking damage, again after a death or a character switch.";
 const VEHICLE_GOD_ABOUT: &str = "Keeps the vehicle you are using from taking damage. A vehicle you leave for another gets its damage back.";
@@ -212,10 +367,25 @@ fn on_off(switch: &std::sync::atomic::AtomicBool) -> &'static str {
 fn visible_cheats() -> Vec<usize> {
     let mut rows: Vec<usize> = crate::tables::cheats::ITEMS.iter().enumerate()
         .filter_map(|(id, item)| (item.action != Action::SavePosition || cheats::available(id).is_ok()).then_some(id)).collect();
+    #[cfg(feature = "scripting")]
+    let catalog = rows.len();
     if cheats::script::weather_available() { rows.push(WEATHER_ROW); }
     let (god, vehicle_god) = cheats::script::god_available();
     if god { rows.push(GOD_ROW); }
     if vehicle_god { rows.push(VEHICLE_GOD_ROW); }
+    // The Scripts row comes just before the other subpage, the Bookmarks row, or else after
+    // the catalog's rows.
+    #[cfg(feature = "scripting")]
+    {
+        let items = crate::tables::cheats::ITEMS;
+        let at = rows.iter().position(|&id| items.get(id).is_some_and(|i| i.action == Action::SavePosition));
+        let at = at.unwrap_or(catalog);
+        rows.insert(at, POINTS_ROW);
+        rows.insert(at, SPAWN_ROW);
+        rows.insert(at, SCRIPTS_ROW);
+        // The Lua console is the first row.
+        rows.insert(0, CONSOLE_ROW);
+    }
     rows
 }
 
@@ -245,6 +415,12 @@ fn act_on_weather(s: &mut State, act: u32) -> bool {
 
 fn act_on_cheats(s: &mut State, act: u32) {
     if let Some(row) = s.menu.bookmark_row { return act_on_bookmarks(s, row, act); }
+    #[cfg(feature = "scripting")]
+    if s.menu.console_open { return console::act(s, act); }
+    #[cfg(feature = "scripting")]
+    if s.menu.scripts.is_some() { return scripts::act(s, act); }
+    #[cfg(feature = "scripting")]
+    if s.menu.free_camera.is_some() { return free_camera::act(s, act); }
     let list = visible_cheats();
     let n = list.len();
     let at = s.menu.cursor.min(n - 1);
@@ -290,9 +466,27 @@ fn act_on_cheats(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor = (at + 1) % n;
     } else if act & CONFIRM != 0 {
+        #[cfg(feature = "scripting")]
+        if id == SCRIPTS_ROW {
+            return scripts::open(s);
+        }
+        #[cfg(feature = "scripting")]
+        if id == CONSOLE_ROW {
+            return console::open(s);
+        }
+        #[cfg(feature = "scripting")]
+        if id == SPAWN_ROW {
+            return free_camera::spawn_or_end(s);
+        }
+        #[cfg(feature = "scripting")]
+        if id == POINTS_ROW {
+            return free_camera::open(s);
+        }
         if crate::tables::cheats::ITEMS[id].action == Action::SavePosition {
             load_book(s);
             s.menu.bookmark_row = Some(0);
+            s.menu.live = None;
+            cheats::script::watch(cheats::script::Watch::Position);
         } else if crate::tables::cheats::ITEMS[id].action == Action::ClockPicker && cheats::available(id).is_ok() {
             match cheats::sample_clock() {
                 Ok(generation) => s.menu.clock = Some(ClockDraft { generation, phase: ClockPhase::Waiting }),
@@ -340,6 +534,12 @@ fn title_row() -> Row {
 /// The Cheats page's panel.
 fn cheats_panel(s: &State) -> Panel {
     if let Some(at) = s.menu.bookmark_row { return bookmarks_panel(s, at); }
+    #[cfg(feature = "scripting")]
+    if let Some(page) = s.menu.console.as_ref().filter(|_| s.menu.console_open) { return console::panel(page, s.menu.note.as_deref()); }
+    #[cfg(feature = "scripting")]
+    if let Some(page) = &s.menu.scripts { return scripts::panel(page, s.menu.note.as_deref()); }
+    #[cfg(feature = "scripting")]
+    if let Some(page) = &s.menu.free_camera { return free_camera::panel(page, s.menu.note.as_deref(), s.menu.delete_id); }
     let items = crate::tables::cheats::ITEMS;
     let list = visible_cheats();
     let at = s.menu.cursor.min(list.len() - 1);
@@ -362,7 +562,20 @@ fn cheats_panel(s: &State) -> Panel {
             continue;
         };
         let selected = top + slot == at;
-        let (label, value, tone) = if row_id == WEATHER_ROW {
+        let (label, value, tone) = if [SCRIPTS_ROW, CONSOLE_ROW, SPAWN_ROW, POINTS_ROW].contains(&row_id) {
+            let (label, open) = match row_id {
+                SCRIPTS_ROW => ("Scripts", "open"),
+                CONSOLE_ROW => ("Lua console", "open"),
+                POINTS_ROW => ("Camera points", "open"),
+                _ if s.menu.camera_running => ("Freeroam camera", "running"),
+                _ => ("Freeroam camera", "start"),
+            };
+            if cheats::script::lua_available() {
+                (label, open.to_owned(), Tone::Now)
+            } else {
+                (label, "not available".to_owned(), Tone::Fixed)
+            }
+        } else if row_id == WEATHER_ROW {
             ("Weather", format!("< {} >", weather_draft(s).label()), Tone::Value)
         } else if let Some((label, switch, _)) = god_switch(row_id) {
             (label, on_off(switch).to_owned(), Tone::Value)
@@ -380,7 +593,11 @@ fn cheats_panel(s: &State) -> Panel {
     }
     rows.push(rule());
     const WEATHER_ABOUT: &str = "Holds the chosen weather until you pick Live, which hands it back to the game's own forecast.";
-    let about = if id == WEATHER_ROW { WEATHER_ABOUT }
+    let about = if id == SCRIPTS_ROW { SCRIPTS_ABOUT }
+        else if id == CONSOLE_ROW { CONSOLE_ABOUT }
+        else if id == SPAWN_ROW { SPAWN_ABOUT }
+        else if id == POINTS_ROW { POINTS_ABOUT }
+        else if id == WEATHER_ROW { WEATHER_ABOUT }
         else if let Some((_, _, about)) = god_switch(id) { about }
         else { items[id].about };
     let mut about = wrap(about, (COLUMNS - 2) as usize);
@@ -388,7 +605,15 @@ fn cheats_panel(s: &State) -> Panel {
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let detail = if id == WEATHER_ROW {
+    let detail = if id == SCRIPTS_ROW {
+        "Enter opens the list of script files.".to_owned()
+    } else if id == CONSOLE_ROW {
+        "Enter opens the console. Type with the keyboard; Esc comes back here.".to_owned()
+    } else if id == SPAWN_ROW {
+        "Enter starts the freeroam camera and closes the menu; while it runs, Enter ends it.".to_owned()
+    } else if id == POINTS_ROW {
+        "Enter opens the list of saved camera points.".to_owned()
+    } else if id == WEATHER_ROW {
         "Left/Right choose, Enter sets it at the game's next update. Missions can still change it.".to_owned()
     } else if god_switch(id).is_some() {
         "Enter switches it on or off. It stays as set until the game closes. Single player only.".to_owned()
@@ -513,7 +738,26 @@ pub(crate) fn script_done(generation: u64, result: cheats::script::Outcome) {
     match result {
         cheats::script::Outcome::Position(p) => bookmarks::position_sampled(s, p),
         cheats::script::Outcome::Note(note) if s.menu.open => {
+            #[cfg(feature = "scripting")]
+            {
+                scripts::refresh(s);
+                free_camera::refresh(s);
+            }
             s.menu.note = Some(note); show(s);
+        }
+        cheats::script::Outcome::Live(p) if s.menu.open && s.menu.bookmark_row.is_some() => {
+            s.menu.live = p; show(s);
+        }
+        #[cfg(feature = "scripting")]
+        cheats::script::Outcome::Console(answer) => {
+            console::answered(s, answer);
+            if s.menu.open { show(s); }
+        }
+        #[cfg(feature = "scripting")]
+        cheats::script::Outcome::Refresh if s.menu.open && (s.menu.scripts.is_some() || s.menu.free_camera.is_some()) => {
+            scripts::refresh(s);
+            free_camera::refresh(s);
+            show(s);
         }
         _ => {}
     }
@@ -528,7 +772,8 @@ pub(crate) fn clock_moved() {
 }
 
 /// The page's lines, sent to vkx's menu from the next present.
-fn show(s: &State) {
+fn show(s: &mut State) {
+    follow_text(s);
     let output = panel(s);
     let Some(send) = s.menu.send else { return };
     let mut lines = String::from("Single-player cheats");
@@ -540,6 +785,8 @@ fn show(s: &State) {
             lines.extend(span.text.chars().take(100).map(|c| if c.is_control() { ' ' } else { c }));
         }
     }
+    // vkx shows no page for a text above 4096 bytes.
+    lines.truncate(lines.floor_char_boundary(MENU_BYTES));
     send(&lines);
 }
 

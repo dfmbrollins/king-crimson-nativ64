@@ -11,7 +11,7 @@ extern "C" {
 
 /* The ABI version this library implements; nativ64 refuses a library whose major differs. */
 #define VKX_ABI_MAJOR 0
-#define VKX_ABI_MINOR 49
+#define VKX_ABI_MINOR 53 /* 0.53: vkx_menu_host_text, typed text for the host's menu page */
 
 /* (major << 16) | minor. */
 uint32_t vkx_abi_version(void);
@@ -197,11 +197,12 @@ typedef struct VkxStartConfig {
     uint32_t dlss_sr, dlss_fg, dlss_rr, dlss_nr, dlss_preset;
     const char* dlss_nr_dll;
     /* 0.19. The performance HUD on the presented picture (never in a frame the game reads): hud_level VKX_HUD_* to
-     * start at, hud_corner VKX_HUD_TOP_LEFT..BOTTOM_RIGHT. F9 on vkx's window steps the level: off, fps, frame, full,
-     * off. A 0.18 caller starts with it off; F9 still works. compile_notice: a line "Building shaders: N in progress,
-     * M done" in the HUD's corner while the driver compiles pipelines (until 2 s after the last), at any level (the
-     * full level names them in its panel instead): 0 the default (shown), 1 shown, 2 hidden. It is drawn on presents
-     * only: while the title presents nothing, nothing shows it. */
+     * start at, hud_corner VKX_HUD_TOP_LEFT..BOTTOM_RIGHT. F9 on vkx's window steps the level: off, bar (0.51), fps,
+     * frame, full, off. A 0.18 caller starts with it off; F9 still works. A library older than 0.51 takes
+     * VKX_HUD_BAR as off. compile_notice: a line "Building shaders: N in progress, M done" in the HUD's corner (under
+     * the bar when that is the level) while the driver compiles pipelines (until 2 s after the last), at any level
+     * (the full level names them in its panel instead): 0 the default (shown), 1 shown, 2 hidden. It is drawn on
+     * presents only: while the title presents nothing, nothing shows it. */
     uint32_t hud_level, hud_corner;
     uint32_t compile_notice;
     /* 0.21. prebuild non-zero: the device of a prebuild (vkx_prebuild_shipped): the pipelines earlier runs used are not
@@ -366,11 +367,15 @@ typedef struct VkxDlssStatus {
 } VkxDlssStatus;
 int32_t vkx_dlss_probe(uint32_t width, uint32_t height, VkxDlssStatus* out);
 
-/* 0.19: the performance HUD. Levels: off, the frame rate, frame timing, everything. */
+/* 0.19: the performance HUD. Levels: off, the frame rate, frame timing, everything: each a panel in hud_corner.
+ * 0.51: the bar, one strip across the top of the picture whatever the corner (frame rate, frame time, 1% low, a small
+ * frame-time graph, card memory, the upscaler; as many figures as the picture's width holds). The numbers are not the
+ * order F9 steps in: off, bar, fps, frame, full. */
 #define VKX_HUD_OFF 0
 #define VKX_HUD_FPS 1
 #define VKX_HUD_FRAME 2
 #define VKX_HUD_FULL 3
+#define VKX_HUD_BAR 4
 #define VKX_HUD_TOP_LEFT 0
 #define VKX_HUD_TOP_RIGHT 1
 #define VKX_HUD_BOTTOM_LEFT 2
@@ -383,12 +388,26 @@ typedef struct VkxHudState {
     uint32_t compile_notice;  /* 1 shown while compiles run, 0 hidden */
     uint32_t compiling;       /* compiles under way at the last present */
 } VkxHudState;
-/* set_level VKX_HUD_* sets the level (as F9 would; -1 leaves it); out (may be null) gets the state. 0, or -1 for a
- * short struct_size. Any thread. */
+/* set_level VKX_HUD_* sets the level (as F9 would; -1, or a level this library does not have, leaves it); out (may be
+ * null) gets the state. 0, or -1 for a short struct_size. Any thread. */
 int32_t vkx_hud(int32_t set_level, VkxHudState* out);
 /* Copy the host's UTF-8 menu snapshot. Newline separates rows; '>' marks a selected row.
  * Pass zero bytes to hide. No callbacks into the host from the display thread. */
 void vkx_set_menu_text(const char* text, uint32_t bytes);
+/* 0.50. The host's file reads for the full HUD's STORAGE rows, as running counts since the start. The host pushes them
+ * (at most a few times a second, from any thread); the HUD turns them into rates. Before the first push the rows stay
+ * hidden. cache_limit 0: the host has no read cache, and its row stays hidden. */
+typedef struct VkxHudStorage {
+    uint32_t struct_size;     /* sizeof(VkxHudStorage), set by the caller */
+    uint64_t file_bytes;      /* bytes read from the game's files */
+    uint64_t cache_limit;     /* the read cache's bound in bytes, 0 for no cache */
+    uint64_t cache_used;      /* what it holds now */
+    uint64_t cache_hits;      /* reads it served */
+    uint64_t cache_misses;    /* reads it did not hold */
+    uint64_t cache_hit_bytes; /* bytes it served */
+} VkxHudStorage;
+/* 0, or -1 for a short struct_size. */
+int32_t vkx_hud_storage(const VkxHudStorage* in);
 
 
 /* ---------------------------------------------------------------- 0.21: the prebuild
@@ -681,6 +700,23 @@ int32_t vkx_menu_is_open(void);
  * no window. Writes at most out_len - 1 bytes and a NUL; returns the full length, or -1 when there is no Vulkan or no
  * such card (out then holds why). Static; works before vkx_init. */
 int32_t vkx_hardware_report(const char* device_name, char* out, uint64_t out_len);
+
+/* 0.52: lines of the host over the game (a script's message; newline between lines), on a small panel in the corner
+ * across from the performance overlay's (top and bottom, left and right swapped), at every overlay level, clear of the
+ * compile notice. They replace earlier lines and end after duration_ms; NULL, an empty text or 0 ms takes them away.
+ * The text is UTF-8, copied during the call and cut after 12 lines or 2048 bytes; a panel larger than the picture is
+ * not drawn. Any thread. */
+void vkx_notice_show(const char* text, uint32_t duration_ms);
+
+/* 0.53: typed text for the host's page of the F10 menu (vkx_menu_host_page). vkx_menu_host_text sets the callback
+ * that gets the text of the window's text input: UTF-8 in the keyboard layout, also from an input method, at most
+ * 256 bytes per call, on the window thread. The window's text input runs while the host asked for text with
+ * vkx_menu_text_input(1) and the menu shows the host's page; vkx_menu_text_input(0) ends it. The page's key
+ * callback still gets every key, the letters too. vkx_menu_host_text: once per run; 0, -1 without a callback, -2
+ * when one is set already. vkx_menu_text_input: any thread. */
+typedef void (*VkxMenuPageText)(const char* text, uint32_t bytes);
+int32_t vkx_menu_host_text(VkxMenuPageText text);
+void vkx_menu_text_input(int32_t on);
 
 #ifdef __cplusplus
 }

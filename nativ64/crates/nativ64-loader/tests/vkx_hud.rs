@@ -47,7 +47,7 @@ fn the_overlay_draws_at_each_level_on_presents() {
     let mut drawn = s.presents_drawn;
     // Each level draws on every present; off draws nothing (and nothing compiles here, so no
     // building line either).
-    for (level, name) in [(3, "full"), (2, "frame"), (1, "fps")] {
+    for (level, name) in [(3, "full"), (2, "frame"), (4, "bar"), (1, "fps")] {
         let s = nativ64_vkx::device::hud(Some(level));
         assert_eq!(s.level, level);
         assert_eq!(present(8), 8, "{name}: presents");
