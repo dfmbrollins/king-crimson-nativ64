@@ -330,6 +330,12 @@ impl Host for Tee<'_> {
     fn own_needs_host(&self, name: &str) -> bool {
         self.inner.own_needs_host(name)
     }
+    fn native_known(&self, id: u64) -> Result<(), Refusal> {
+        self.inner.native_known(id)
+    }
+    fn bindings(&self) -> &'static [crate::Binding] {
+        self.inner.bindings()
+    }
 }
 
 /// The engine with the life cycle of its script file.
@@ -362,6 +368,11 @@ impl Control {
     /// Make the Lua global `name` for the own function `name` of the host ([`Engine::define_own`]).
     pub fn define_own(&mut self, name: &str) {
         self.engine.define_own(name);
+    }
+
+    /// Write no log line for the absent bindings ([`Engine::quiet_absent`]).
+    pub(crate) fn quiet_absent(&mut self) {
+        self.engine.quiet_absent();
     }
 
     /// Load a name file ([`Engine::load_names`]).

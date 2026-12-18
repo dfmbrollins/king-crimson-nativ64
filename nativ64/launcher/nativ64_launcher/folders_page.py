@@ -160,6 +160,9 @@ class FoldersPage(QtWidgets.QWidget):
         inner = QtWidgets.QVBoxLayout(box)
         inner.addWidget(widget)
         lay = self.layout()
+        # An empty row between the folders and the box.
+        lay.insertSpacing(self.stretch_at, self.fontMetrics().lineSpacing())
+        self.stretch_at += 1
         lay.insertWidget(self.stretch_at, box, 1)
         lay.takeAt(self.stretch_at + 1)  # the stretch: the box takes the room now
         self.stretch_at += 1

@@ -58,6 +58,42 @@ class PresentTiming {
         return mode != VK_PRESENT_MODE_IMMEDIATE_KHR && mode != VK_PRESENT_MODE_MAILBOX_KHR && pending < capacity;
     }
     static uint64_t to_domain_time(VkTimeDomainKHR td, uint64_t mono_ns, int64_t offset_ns = 0) noexcept;
+
+    // Whether a timed present on a fixed-refresh display asks for PRESENT_AT_NEAREST_REFRESH_CYCLE. Mesa's WSI takes
+    // half a refresh off the target when it is set (wsi_common_wayland.c, wsi_common_x11.c; gamescope does the same),
+    // and our targets already sit three quarters of a refresh before their slot (display_schedule.cpp), so on Mesa a
+    // frame ready early went out a refresh before its slot. Mesa drivers get no flag; the others keep it.
+    static constexpr bool snaps_to_nearest_refresh(VkDriverId driver) noexcept {
+        switch (driver) {
+        case VK_DRIVER_ID_MESA_RADV:
+        case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
+        case VK_DRIVER_ID_MESA_LLVMPIPE:
+        case VK_DRIVER_ID_MESA_TURNIP:
+        case VK_DRIVER_ID_MESA_V3DV:
+        case VK_DRIVER_ID_MESA_PANVK:
+        case VK_DRIVER_ID_MESA_VENUS:
+        case VK_DRIVER_ID_MESA_DOZEN:
+        case VK_DRIVER_ID_MESA_NVK:
+        case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
+        case VK_DRIVER_ID_MESA_HONEYKRISP:
+        case VK_DRIVER_ID_MESA_KOSMICKRISP:
+        case VK_DRIVER_ID_MESA_GFXSTREAM:
+            return false;
+        default:
+            return true;
+        }
+    }
+    // The flags of a present: the nearest-refresh snap only on a paced present to a fixed-refresh display, and only
+    // when the driver keeps it (above); VRR scans out at the exact target.
+    static constexpr VkPresentTimingInfoFlagsEXT target_flags(bool pace_target, bool is_vrr,
+                                                              bool nearest_refresh) noexcept {
+        return (pace_target && !is_vrr && nearest_refresh)
+                   ? VkPresentTimingInfoFlagsEXT(VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT)
+                   : 0u;
+    }
+    // Set once from the device's driver (vk_device_create.cpp) before the first present.
+    void set_nearest_refresh(bool on) noexcept { nearest_refresh_ = on; }
+    bool nearest_refresh() const noexcept { return nearest_refresh_; }
     void configure_domain_for_test(VkTimeDomainKHR domain, int64_t offset_ns,
                                    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR, bool is_vrr = false) noexcept {
         domain_ = domain;
@@ -98,6 +134,7 @@ class PresentTiming {
     uint64_t presents_since_attach_ = 0;
     uint32_t pending_reports_ = 0;
     bool is_vrr_ = false;
+    bool nearest_refresh_ = true;
     bool last_queried_ = false;
 
     // Storage for chain(), valid until the next chain() call (single-owner gfx_present).

@@ -148,11 +148,15 @@ struct VkBackendConfig {
     // Video memory the GPU memory component may hold before it evicts and returns free blocks. 0: steered by the
     // live VK_EXT_memory_budget headroom (memory::kLiveVramBudget).
     uint64_t memory_vram_budget = 0;
+    // false: never read new card mappings in before their first copy (memory::Options::rebar_prefault turns off too;
+    // GFX_REBAR_PREFAULT=0).
+    bool memory_rebar_prefault = true;
 
     // ------------------------------------------------ device features
     // Opt-in native Vulkan NVIDIA NGX DLSS Super Resolution & Frame Generation. 100% OFF by default (zero NGX init or
     // extra extensions).
     bool anti_lag = false, motion_fg = false, amd_fg = false, intel_fg = false;
+    AntiLagPacer anti_lag_pacer = AntiLagPacer::Auto; // with anti_lag (vk_config.h)
     uint32_t fsr = 0;
     float fsr_scale = 0;
     int (*anr_worker)(void (*)(void*, const uintptr_t*), void*, void* (*)(const char*)) = nullptr;
@@ -208,6 +212,9 @@ struct VkBackendConfig {
     // SDL_PollEvent returns, on the main thread, before the device's own handling. Null: none.
     void (*on_window_event)(const SDL_Event*) = nullptr;
     bool (*keep_cursor_visible)() = nullptr;
+    // vkx: true while the host wants the desktop cursor shown over the window (vkx_window_show_cursor), over
+    // cursor_policy. Null: never.
+    bool (*host_cursor_shown)() = nullptr;
     // Optional clean-exit hook invoked on the main thread when the user closes the window (SDL_EVENT_QUIT or
     // SDL_EVENT_WINDOW_CLOSE_REQUESTED). Null: ignore close requests.
     void (*on_window_close)() = nullptr;
@@ -250,6 +257,9 @@ void apply_standalone_env(VkBackendConfig& cfg);
 // as a key (HID usage) and never to the game, whether the menu takes it or not. False before the window's events
 // are up.
 bool push_menu_pad_key(uint32_t scancode, bool down, bool repeat);
+// GFX_ANTI_LAG_PACER (read whatever read_standalone_env says, an A/B switch over the host's setting): auto, driver or
+// vkx sets anti_lag_pacer and turns anti_lag on; off turns anti_lag off (vk_config.h AntiLagPacer).
+void apply_anti_lag_pacer_env(VkBackendConfig& cfg);
 // Mesa's own MESA_VK_WSI_DEBUG (read whatever read_standalone_env says): set by the player, vkx never changes it.
 bool mesa_wsi_debug_set() noexcept;
 // MESA_VK_WSI_DEBUG=buffer for every Vulkan instance created from here on (Mesa reads it when an instance enumerates

@@ -150,6 +150,8 @@ pub(super) struct Host {
     touch_down: bool,
     /// The renderer's settings menu on the pad ([`super::padmenu`]).
     menu: super::padmenu::Gate,
+    /// The mods' pad filter ([`super::set_pad_filter`]), looked up at each publish.
+    mods: fn() -> Option<super::PadFilter>,
 }
 
 impl Host {
@@ -183,6 +185,7 @@ impl Host {
             touch_for: None,
             touch_down: false,
             menu: Default::default(),
+            mods: super::pad_filter,
         }
     }
     fn refresh(&mut self, diagnostic: bool) -> Vec<String> {
@@ -659,7 +662,10 @@ impl Host {
     fn publish(&mut self, shared: &Mutex<Published>, pending: &mut Published) -> bool {
         let mut gate = std::mem::take(&mut self.menu);
         let mut menu = super::padmenu::Global;
+        // The mods see what passed the menu's gate, and the title what they leave of it.
+        let mods = (self.mods)();
         let observe = |pending: &mut Published, time: u64, pad: PadState| {
+            let pad = super::through_mods(mods, pad);
             if super::menumouse::pad_activity(pending.pad, pad) {
                 super::grab::used(super::grab::Device::Pad);
             }
@@ -675,6 +681,7 @@ impl Host {
         // Reconciling it must not invent a fresh press timestamp.
         let mut emit = |t, p| observe(pending, t, p);
         let level = gate.step(super::now_micros(), drain.pad, Instant::now(), &mut menu, &mut emit);
+        let level = super::through_mods(mods, level);
         self.menu = gate;
         super::menumouse::observe_pad(pending.pad, level);
         pending.pad = level;
@@ -1199,6 +1206,40 @@ mod tests {
         assert_eq!((press.timestamp, press.pad.buttons), (20, A));
         assert_eq!(h.relative(press, true), Ok(Some(current)));
         assert_eq!(current.pad.buttons, 0);
+    }
+    #[test]
+    fn the_mods_see_the_pad_first_and_the_title_gets_what_they_leave() {
+        use super::super::{ModPad, A, B};
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        fn keep_a(pad: &mut ModPad) {
+            SEEN.fetch_or(pad.buttons, Relaxed);
+            pad.buttons &= !A;
+            pad.left_x = 0.0;
+        }
+        let fake = Fake::default();
+        fake.plugged.store(1, Relaxed);
+        let queue = fake.queue.clone();
+        let held = fake.buttons.clone();
+        held.store(A | B, Relaxed);
+        let mut host = Host::with_backend(Mode::Sdl, Selector::default(), Some(Box::new(fake)));
+        host.mods = || Some(keep_a);
+        host.select_inventory(false, &[]);
+        let shared = Arc::new(Mutex::new(Published::default()));
+        let mut pending = Published::default();
+        for b in [A, B] {
+            queue.lock().unwrap().push_back(sdl::Event { which: 1, time: 10, change: sdl::Change::Button(b, true) });
+        }
+        while host.publish(&shared, &mut pending) {}
+        assert_eq!(SEEN.load(Relaxed) & (A | B), A | B);
+        let published = shared.lock().unwrap().pad;
+        assert_eq!(published.buttons & (A | B), B);
+        assert_eq!(published.left_x, 0.0);
+        // Without a filter the title gets the pad as it is.
+        host.mods = || None;
+        held.store(A, Relaxed);
+        queue.lock().unwrap().push_back(sdl::Event { which: 1, time: 20, change: sdl::Change::Button(B, false) });
+        while host.publish(&shared, &mut pending) {}
+        assert_eq!(shared.lock().unwrap().pad.buttons & (A | B), A);
     }
     #[test]
     fn split_drain_cannot_publish_half_a_gated_tap() {

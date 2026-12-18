@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Variadic, VmState};
 
+use crate::Binding;
 use crate::calls::{self, Key};
 use crate::closes;
 use crate::entity;
@@ -52,6 +53,26 @@ local function settle(own, key)
 end
 make_native = function(id) return function(...) settle(false, id) return finish(raw_native(id, ...)) end end
 make_own = function(name) return function(...) settle(true, name) return finish(raw_own(name, ...)) end end
+-- A binding result times `scale`: radians become degrees. `none` makes an entity with the handle
+-- zero nil. A nil result stays nil. An error names the binding and gets the position of the caller.
+local function converted(name, scale, none, ok, ...)
+  if not ok then error(name .. ": " .. (...), 2) end
+  if not scale and not none then return ... end
+  local r = ...
+  if r == nil then return nil end
+  if scale then return r * scale end
+  return none(r)
+end
+-- A binding checks the count of its arguments, then calls its native by id. With a `scale`, it
+-- multiplies the result by `scale`. With `none`, it returns nil for an entity with the handle zero.
+make_binding = function(id, count, name, scale, none) return function(...)
+  local given = select('#', ...)
+  if given ~= count then
+    error(name .. ": wrong count of arguments: " .. count .. " needed, " .. given .. " given", 2)
+  end
+  settle(false, id)
+  return converted(name, scale, none, raw_native(id, ...))
+end end
 -- A raw native called by id gets no undo entry: the engine does not guess one from its name.
 -- Use defer, or an own function of the host, for a change that must be undone.
 native = function(id, ...) settle(false, id) return finish(raw_native(id, ...)) end
@@ -364,11 +385,13 @@ end
 const PRELUDE_NAME: &str = "prelude";
 
 /// A new Lua state with the libraries, the limits and the globals of the engine, then the
-/// natives `natives` and the own functions `owns`. It returns the state and its `tostring`.
+/// natives `natives`, the own functions `owns` and the bindings `bindings`. It returns the state
+/// and its `tostring`.
 pub(crate) fn build(
     shared: &Arc<Shared>,
     natives: &[(String, u64)],
     owns: &[String],
+    bindings: &[&'static Binding],
 ) -> mlua::Result<(Lua, Function)> {
     // Only libraries without access to files, processes or the debug interface.
     let libs = StdLib::COROUTINE | StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH;
@@ -390,10 +413,8 @@ pub(crate) fn build(
         lua.create_function(move |_, ()| Ok(sh.now_ms.load(Ordering::SeqCst) as i64))?,
     )?;
     // help(), help("world"), help("world.weather"): the library's own descriptions.
-    globals.set(
-        "help",
-        lua.create_function(|_, topic: Option<String>| Ok(crate::help::help(topic.as_deref())))?,
-    )?;
+    // `define_bindings` replaces it with one that lists the bindings too.
+    define_help(&lua, Vec::new())?;
     globals.set(
         "vector3",
         lua.create_function(|lua, (x, y, z): (f64, f64, f64)| vector::new_userdata(lua, x, y, z))?,
@@ -405,6 +426,7 @@ pub(crate) fn build(
         define_own(&lua, name)?;
     }
     crate::library::load(&lua)?;
+    define_bindings(&lua, bindings)?;
     Ok((lua, tostring))
 }
 
@@ -628,6 +650,55 @@ pub(crate) fn define_native(lua: &Lua, name: &str, id: u64) -> mlua::Result<()> 
     let make: Function = lua.globals().get("make_native")?;
     let f: Function = make.call(id as i64)?;
     lua.globals().set(name, f)
+}
+
+/// Make the bindings `bindings`: one function per binding, in the Lua table of its binding table.
+/// A binding table with the name of a library table goes into that table. A binding never
+/// replaces a name of the table: a test lists such a clash.
+pub(crate) fn define_bindings(lua: &Lua, bindings: &[&'static Binding]) -> mlua::Result<()> {
+    let make: Function = lua.globals().get("make_binding")?;
+    // A binding with the return `e+` returns nil for an entity with the handle zero: the title
+    // gives that handle for no entity.
+    let none = lua.create_function(|_, v: mlua::Value| {
+        Ok(match entity::of(&v) {
+            Some(e) if e.0 == [0, 0] => mlua::Value::Nil,
+            _ => v,
+        })
+    })?;
+    let mut defined = Vec::with_capacity(bindings.len());
+    for b in bindings {
+        let name = format!("{}.{}", b.table, b.name);
+        // A `degrees` binding converts radians to degrees, the angle unit of the library.
+        let scale = b.degrees.then_some(180.0 / std::f64::consts::PI);
+        let none = (b.ret == "e+").then(|| none.clone());
+        let table = table_global(lua, b.table)?;
+        if table.contains_key(b.name)? {
+            continue;
+        }
+        let f: Function = make.call((b.id as i64, b.count(), name.as_str(), scale, none))?;
+        table.set(b.name, f)?;
+        defined.push(*b);
+    }
+    define_help(lua, defined)
+}
+
+/// The global `help` ([`crate::help::help`]) with the bindings `bindings` after the library.
+fn define_help(lua: &Lua, bindings: Vec<&'static Binding>) -> mlua::Result<()> {
+    let help = lua.create_function(move |_, topic: Option<String>| {
+        Ok(crate::help::help(topic.as_deref(), &bindings))
+    })?;
+    lua.globals().set("help", help)
+}
+
+/// The global table `name`. A new table when the global is nil, an error when it is no table.
+fn table_global(lua: &Lua, name: &str) -> mlua::Result<mlua::Table> {
+    let globals = lua.globals();
+    if let Some(table) = globals.get::<Option<mlua::Table>>(name)? {
+        return Ok(table);
+    }
+    let table = lua.create_table()?;
+    globals.set(name, &table)?;
+    Ok(table)
 }
 
 /// Compile `source` in a Lua state of its own with the limit `memory_bytes`. Nothing runs.

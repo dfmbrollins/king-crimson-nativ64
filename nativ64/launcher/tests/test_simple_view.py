@@ -205,7 +205,7 @@ class SimpleWindow(TempHome):
         self.assertIs(self.w.tabs.currentWidget(), page)
         self.assertEqual(self.w.tabs.tabText(0), "Play")
         self.assertEqual([self.w.tabs.tabText(i) for i in range(self.w.tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Benchmark", "Hardware", "Cached Textures", "Saves", "Folders",
+                         ["Play", "Settings", "Mods", "Prepare", "History", "Benchmark", "Hardware", "Cached Textures", "Saves", "Folders",
                           "Scripting", "Help"])
         self.assertEqual(self.w.page_title.text(), "Play")
         page.shader_details.click()
@@ -311,6 +311,9 @@ class SimpleWindow(TempHome):
         self.assertTrue(wait_for(lambda: (APP.processEvents(), not self.w.history.loading)[1]))
         self.assertIn("Last run: 2026-01-", self.w.run_page.summary.text())
         self.assertIn("closed, 20.0 fps average", self.w.run_page.summary.text())
+        self.assertFalse(self.w.run_page.telemetry_strip.isHidden())
+        self.assertEqual(self.w.run_page.kpi_fps.text(), "20.0")
+        self.assertEqual(self.w.run_page.kpi_ms.text(), "50.0 ms")
         self.assertEqual(self.w.run_page.folder_path, str(run))
         self.w.run_page.log_toggle.click()
         self.assertIn("mock run output", self.w.run_page.log.toPlainText())
@@ -336,3 +339,15 @@ class SimpleWindow(TempHome):
             self.w.play()
         self.w.tick()
         self.assertIn("Runner not installed", self.w.state.text())
+
+    def test_theme_button_cycles_themes_and_persists_selection(self):
+        from nativ64_launcher import theme
+        self.addCleanup(theme.set_theme, APP, "default")
+        self.assertEqual(theme.CURRENT, "default")
+        self.w.theme_btn.click()
+        self.assertEqual(theme.CURRENT, "vice")
+        self.assertEqual((self.paths.own_settings.parent / "theme").read_text().strip(), "vice")
+        self.w.theme_btn.click()
+        self.assertEqual(theme.CURRENT, "amber")
+        self.w.theme_btn.click()
+        self.assertEqual(theme.CURRENT, "default")

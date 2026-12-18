@@ -2,6 +2,7 @@
 
 #include "diag/diag.h"
 #include "gfx/memory/gpu_memory.h"
+#include "gfx/memory/rebar_prefault.h"
 #include "loader/import_registry.h"
 #include "os/self.h"
 #include "os/thread.h"
@@ -681,6 +682,14 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::allocate_block_unlocked(uint8_t sc,
             alloc_cv_.notify_all();
         throw;
     }
+    // A block grown for a placement: its first span, [0, minimum), is copied into on this thread as soon as we
+    // return, so read that much in here, still off mu_ (the rest goes to the grow worker once installed). Even on the
+    // placing thread this is the cheaper order: 64 MiB copied downward into fresh RX 9070 XT memory takes 16,384
+    // faults and 37 ms, read in first 1,024 faults and 2.8 ms plus a 5 ms copy; an upward copy loses about 1 ms
+    // (rebar_prefault.cpp).
+    const bool prefault = blk && cfg_.prefault && !blk->is_sysmem && blk->mapped;
+    if (prefault)
+        (void)prefault_mapping(blk->mapped, std::min(minimum, blk->capacity));
     mu_.lock();
     if (!blk) {
         if (--active_offlock_allocs_ == 0)
@@ -701,6 +710,9 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::allocate_block_unlocked(uint8_t sc,
     install_block_locked(blk);
     if (--active_offlock_allocs_ == 0)
         alloc_cv_.notify_all();
+    // minimum is whole 64 KiB pages, so the walk above ended on a window boundary and the rest starts unmapped.
+    if (prefault && blk->capacity > minimum && initialized_)
+        request_prefault_async(blk, minimum, blk->capacity - minimum);
     return blk;
 }
 
@@ -732,6 +744,13 @@ void ArenaHeap::request_pregrow_async(uint8_t sc, uint64_t gen) {
         return;
     if ((pregrow_queued_mask_ & bit) || ((pregrow_inflight_mask_ & bit) && pregrow_gen_[sc] == gen))
         return;
+    start_pregrow_worker_locked();
+    pregrow_queued_mask_ |= bit;
+    pregrow_gen_[sc] = gen;
+    pregrow_cv_.notify_one();
+}
+
+void ArenaHeap::start_pregrow_worker_locked() {
     const uint32_t me = os::process_id();
     if (!pregrow_thread_.joinable() || pregrow_pid_ != me) {
         if (pregrow_thread_.joinable())
@@ -740,8 +759,14 @@ void ArenaHeap::request_pregrow_async(uint8_t sc, uint64_t gen) {
         pregrow_pid_ = me;
         pregrow_thread_ = std::thread([this] { pregrow_worker_loop(); });
     }
-    pregrow_queued_mask_ |= bit;
-    pregrow_gen_[sc] = gen;
+}
+
+void ArenaHeap::request_prefault_async(const std::shared_ptr<Block>& blk, uint64_t offset, uint64_t bytes) {
+    host::os::CheckedLockGuard plk(pregrow_mu_);
+    if (pregrow_stop_.load(std::memory_order_acquire))
+        return;
+    start_pregrow_worker_locked();
+    prefault_jobs_.push_back({blk, offset, bytes});
     pregrow_cv_.notify_one();
 }
 
@@ -751,6 +776,7 @@ void ArenaHeap::stop_pregrow_worker() {
         host::os::CheckedLockGuard plk(pregrow_mu_);
         pregrow_stop_.store(true, std::memory_order_release);
         pregrow_queued_mask_ = 0;
+        prefault_jobs_.clear();
         if (pregrow_thread_.joinable()) {
             if (pregrow_pid_ == os::process_id())
                 t = std::move(pregrow_thread_);
@@ -771,7 +797,8 @@ void ArenaHeap::wait_pregrow_idle_for_test() {
         return;
     plk.wait(pregrow_idle_cv_, [&]() HOST_REQUIRES(pregrow_mu_) {
         return pregrow_stop_.load(std::memory_order_acquire) ||
-               (pregrow_queued_mask_ == 0 && pregrow_inflight_mask_ == 0);
+               (pregrow_queued_mask_ == 0 && pregrow_inflight_mask_ == 0 && prefault_jobs_.empty() &&
+                !prefault_inflight_);
     });
 }
 
@@ -783,14 +810,18 @@ void ArenaHeap::pregrow_worker_loop() {
     for (;;) {
         uint8_t sc = kSizeClasses;
         uint64_t gen = 0;
+        std::vector<PrefaultJob> jobs;
         {
             host::os::CheckedUniqueLock plk(pregrow_mu_);
             plk.wait(pregrow_cv_, [&]() HOST_REQUIRES(pregrow_mu_) {
-                return pregrow_stop_.load(std::memory_order_acquire) || pregrow_queued_mask_ != 0;
+                return pregrow_stop_.load(std::memory_order_acquire) || pregrow_queued_mask_ != 0 ||
+                       !prefault_jobs_.empty();
             });
             if (pregrow_stop_.load(std::memory_order_acquire))
                 return;
-            for (uint8_t i = 0; i < kSizeClasses; ++i) {
+            jobs.swap(prefault_jobs_);
+            prefault_inflight_ = !jobs.empty();
+            for (uint8_t i = 0; jobs.empty() && i < kSizeClasses; ++i) {
                 const uint8_t bit = static_cast<uint8_t>(1u << i);
                 if (pregrow_queued_mask_ & bit) {
                     pregrow_queued_mask_ &= static_cast<uint8_t>(~bit);
@@ -800,6 +831,21 @@ void ArenaHeap::pregrow_worker_loop() {
                     break;
                 }
             }
+        }
+        if (!jobs.empty()) {
+            // The rest of blocks grown on a placing thread, which may be copying into them meanwhile: reading
+            // ahead of it still turns its faults into ours, 16 pages at a time. A block dropped since is skipped.
+            for (const PrefaultJob& j : jobs) {
+                if (pregrow_stop_.load(std::memory_order_acquire))
+                    break;
+                if (const std::shared_ptr<Block> b = j.block.lock(); b && b->mapped)
+                    (void)prefault_mapping(b->mapped + j.offset, j.bytes);
+            }
+            jobs.clear();
+            host::os::CheckedLockGuard plk(pregrow_mu_);
+            prefault_inflight_ = false;
+            pregrow_idle_cv_.notify_all();
+            continue;
         }
         if (sc < kSizeClasses) {
             bool proceed = false;
@@ -834,6 +880,10 @@ void ArenaHeap::pregrow_worker_loop() {
                         blk = create_block_unlocked(sc, cap, /*dedicated=*/false, AllocPolicy::OptionalVram);
                     }
                 }
+                // Read the new block in here, before it is installed and off mu_: its first copies then take no
+                // fault on the threads that make them.
+                if (blk && cfg_.prefault && !blk->is_sysmem && blk->mapped)
+                    (void)prefault_mapping(blk->mapped, blk->capacity);
                 bool kept = false;
                 {
                     host::os::CheckedLockGuard lk(mu_);

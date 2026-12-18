@@ -1066,6 +1066,10 @@ class Bench:
             keep = ("NATIV64_INPUT_SOCKET",)
             if not opts.keep_intro:  # the benchmark needs no intro movie; the boot splash and its compiles stay
                 once["NATIV64_SKIP_INTRO"] = "1"
+        from .mods import VAR as MODS_VAR
+        if core.paths.vise:
+            once[MODS_VAR] = ""  # a benchmark measures the game, not its mods: VISE stays out
+            self.notes.append("mods (VISE) were not loaded for this run")
         self.say(f"scene: {scene}")
         self.t0 = time.monotonic()
         started_wall = time.time()

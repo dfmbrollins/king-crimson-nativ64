@@ -696,14 +696,14 @@ struct FloatEmit {
     // Round toward zero from any rounding (q65 P1, design section 6): the device's half-pack is within one unit of the
     // exact value, so a half whose widened value is larger in magnitude than the input steps one unit toward zero.
     // Infinity, NaN and zero never step; an overflow to infinity steps to the largest finite half; f16 denormals are
-    // kept; NaN follows Rule 1 (any f16 NaN).
+    // kept; NaN follows Rule 1 (any f16 NaN). A device measured to pack toward zero (RADV) needs no step.
     // Widen each packed half via integer bit ops rather than UnpackHalf2x16(h): NVIDIA's SPIR-V compiler folds
     // UnpackHalf2x16(PackHalf2x16(v)) back to v, turning |back| > |x| into constant false and letting finite inputs
     // >= 65520 overflow to +Inf instead of clamping RTZ to 65504 (0x7bff).
     uint32_t pack_f16_rtz(uint32_t a, uint32_t b, bool exact_a = false, bool exact_b = false) {
         const uint32_t v2 = m.op(spv::OpCompositeConstruct, t_v2f(), {to_f(a), to_f(b)});
         const uint32_t h = x.glsl(G_PackHalf2x16, u32, {v2});
-        if (fast_math() >= 1 || (exact_a && exact_b))
+        if (fast_math() >= 1 || x.opts.device_pack_half_rtz || (exact_a && exact_b))
             return h;
         uint32_t r = h;
         for (uint32_t k = 0; k < 2; k++) {
@@ -900,13 +900,16 @@ struct FloatEmit {
         return to_u(half_to_f32_arith_f(w, hi, ab, ng));
     }
     // Fast Rule-1 f32 -> f16 RNE narrowing for arithmetic/clamped ops (no NaN-payload preservation needed).
+    // PackHalf2x16 rounds as the driver likes: RADV's rounds toward zero, so there the conversion is OpFConvert.
     uint32_t f32_to_f16_arith(uint32_t r32) {
-        if ((fast_math() >= 1 || (native_pc_fp() && x.opts.device_float16_szinp)) && x.opts.device_float16) {
+        const bool fconvert = fast_math() >= 1 ||
+                              ((native_pc_fp() || x.opts.device_pack_half_rtz) && x.opts.device_float16_szinp);
+        if (fconvert && x.opts.device_float16) {
             const uint32_t tf16 = f16_ty(), tu16 = x.t_u16_type();
             const uint32_t h = m.op(OpFConvert, tf16, {to_f(r32)});
             return m.op(spv::OpUConvert, u32, {m.op(spv::OpBitcast, tu16, {h})});
         }
-        if (x.opts.device_float16 && x.opts.device_float16_szinp) {
+        if (x.opts.device_float16 && x.opts.device_float16_szinp && !x.opts.device_pack_half_rtz) {
             const uint32_t v2 = m.op(spv::OpCompositeConstruct, t_v2f(), {to_f(r32), x.cf32(0)});
             return x.glsl(G_PackHalf2x16, u32, {v2});
         }

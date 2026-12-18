@@ -40,6 +40,12 @@ bool prefer_wayland_for_hdr(HdrMode mode) noexcept;
 // NVIDIA Reflex low-latency mode (VK_NV_low_latency2): off/on/boost (DisplayConfig::low_latency defaults to On).
 enum class LowLatencyMode : uint8_t { Off = 0, On = 1, Boost = 2 };
 
+// Which pacer holds the simulation for latency on a card without Reflex, when VkBackendConfig::anti_lag is on.
+// Auto: vkx's own on RADV (q0_pacer.h: Mesa's Anti-Lag times only the queue that presents, and vkx presents from
+// another queue than q0), the driver's VK_AMD_anti_lag on other AMD drivers. Driver: VK_AMD_anti_lag where offered
+// (never with frame generation). Vkx: vkx's own, also with frame generation. GFX_ANTI_LAG_PACER.
+enum class AntiLagPacer : uint8_t { Auto = 0, Driver = 1, Vkx = 2 };
+
 // Auto: the checking build's choice (RuntimeInvariants::configure_for_device).
 enum class InvariantsMode : uint8_t { Auto, Off, Warn, Stop };
 

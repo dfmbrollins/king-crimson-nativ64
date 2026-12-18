@@ -19,6 +19,7 @@ mod checked_ui;
 mod prompts;
 mod promptfont;
 pub mod range_allocator;
+pub mod mods;
 
 pub use self::hooks::vkx_cheats;
 
@@ -168,7 +169,8 @@ pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, revie
     let cheats = cheats_on();
     let weather = weather_requested();
     let edit = edit_requested();
-    let digest = if (cheats || weather || edit) && reviewed { p.source().and_then(source_sha256) } else { None };
+    let mods = mods::loader();
+    let digest = if (cheats || weather || edit || mods.is_some()) && reviewed { p.source().and_then(source_sha256) } else { None };
     loader::with_patcher(p, || {
         if hdr_hold::requested() {
             if reviewed { done("hdr-hold", hdr_hold::install(base), QUIET); }
@@ -186,7 +188,7 @@ pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, revie
         }
         if mouse { install_mouse(base, reviewed, mouse); }
         install_prompts(base, reviewed);
-        if cheats || weather || edit {
+        if cheats || weather || edit || mods.is_some() {
             if let Some(hash) = digest.filter(|d| *d == REVIEWED_SHA256) {
                 vkx_cheats(table_key(), base, hash, cheats);
                 if cheats {
@@ -206,7 +208,15 @@ pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, revie
                 if cheats { skipped("cheats", "source SHA-256 mismatch"); }
                 if weather { skipped("weather", "source SHA-256 mismatch"); }
                 if edit { skipped("save-edit", "source SHA-256 mismatch"); }
+                if mods.is_some() { skipped("mods", "source SHA-256 mismatch"); }
             }
+        }
+        // Last, so a mod's patch that meets one of ours is refused, not the other way round.
+        if let Some(load) = mods && digest == Some(REVIEWED_SHA256) {
+            if !hle::cheats::script::natives().is_some() {
+                eprintln!("nativ64-title: mods: the script tick is not placed: mods load, but run no script code");
+            }
+            load(base);
         }
     });
 }

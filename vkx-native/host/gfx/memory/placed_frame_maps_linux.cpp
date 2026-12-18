@@ -329,6 +329,9 @@ void GpuMemory::Impl::unmap_placed_locked(PlacedBuffer* pb, bool restore_memfd, 
 
 // [lo, hi) (64 KiB aligned, in rs) newly placed: the card's memory holds anything, so the pages get what the frame
 // file held (zeros where it was never written; a hole is not read, which would fill it).
+// Not prefaulted (rebar_prefault.h): the memset walks up, so on amdgpu it already takes one fault per 64 KiB and leaves
+// the copies none, on the same thread a prefault would run on (commit_demand_span's caller, the title's; measured
+// 9.6 ms for 64 MiB as it is, 10.4 ms read in first).
 void GpuMemory::Impl::copy_frame_data_locked(RegionState* rs, uint64_t lo, uint64_t hi) {
     std::memset(reinterpret_cast<void*>(lo), 0, hi - lo);
     const int fd = host::mem::frame_file();

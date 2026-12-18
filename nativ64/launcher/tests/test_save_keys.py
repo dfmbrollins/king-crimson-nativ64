@@ -437,7 +437,7 @@ class Reports(TempHome):
         (run / "keys.log").symlink_to(kf)
         dest, put = ziplogs.write(self.paths)
         names = [n for n, _ in put]
-        self.assertEqual(sorted(names), ["nativ64-run-KEYSAA/run.env", "nativ64-run-KEYSAA/title.log"])
+        self.assertEqual(sorted(names), ["kernel/gpu-driver.log", "nativ64-run-KEYSAA/run.env", "nativ64-run-KEYSAA/title.log"])
         with zipfile.ZipFile(dest) as z:
             for n in z.namelist():
                 self.assertNotIn(KEY, z.read(n))

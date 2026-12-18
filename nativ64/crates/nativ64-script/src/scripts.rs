@@ -77,6 +77,10 @@ impl Scripts {
         let link = Link::new(self.next, self.log.clone(), self.claims.clone());
         self.next += 1;
         let mut c = Control::linked(self.limits.clone(), link);
+        // Only the first control logs the absent bindings: all controls have the same host.
+        if self.next > 1 {
+            c.quiet_absent();
+        }
         for name in &self.owns {
             c.define_own(name);
         }

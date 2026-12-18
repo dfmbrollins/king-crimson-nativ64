@@ -188,7 +188,7 @@ MonoGraphicsOutcome build_or_restore_mono_graphics(XsDevice* dev, PipelineEntry&
         merge_declared_buffer_slots(sc_out.declared_buffer_slots, t[i].declared_buffer_slots);
         gfx_rt_use = combine_pipeline_rt_use(gfx_rt_use, spirv_uses_ray_query(t[i].spirv));
         const bool full_sg = n.stage == ProgramStage::Mesh && t[i].full_subgroups;
-        const uint32_t req_sg = n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0;
+        const uint32_t req_sg = graphics_required_subgroup(n.stage, t[i]);
         p.stages[p.stage_count++] = {n.vk, &t[i].spirv, &t[i].specialisation, full_sg, req_sg, t[i].native_abi};
         sc_out.stages.push_back(
             {n.vk, full_sg, req_sg, t[i].program_id, n.ref->hash_fnv1a, t[i].specialisation, t[i].native_abi});
@@ -719,7 +719,8 @@ VkPipeline build_native_pairing(XsDevice* dev, const GraphicsPipelineDesc& d, co
     hp.stage_count = 0;
     hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_MESH_BIT_EXT, &copy2.spirv, &copy2.specialisation,
                                    copy2.full_subgroups, copy2.required_subgroup_size, !v1lean};
-    hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_FRAGMENT_BIT, &nps.spirv, &nps.specialisation, false, 0, !v1lean};
+    hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_FRAGMENT_BIT, &nps.spirv, &nps.specialisation, false,
+                                   graphics_required_subgroup(ProgramStage::Pixel, nps), !v1lean};
     // the complement (mode 5): the twin's translated pair, its copy-mesh drawing only the groups without a record
     mc.mesh_split = 5;
     ProgramTranslation copy5;
@@ -831,8 +832,8 @@ void build_split_twin(XsDevice* dev, const std::shared_ptr<PipelineEntry>& entry
         hp.desc = &d;
         hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_MESH_BIT_EXT, &copy.spirv, &copy.specialisation,
                                        copy.full_subgroups, copy.required_subgroup_size, copy.native_abi};
-        hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_FRAGMENT_BIT, &ps.spirv, &ps.specialisation, false, 0,
-                                       ps.native_abi};
+        hp.stages[hp.stage_count++] = {VK_SHADER_STAGE_FRAGMENT_BIT, &ps.spirv, &ps.specialisation, false,
+                                       graphics_required_subgroup(ProgramStage::Pixel, ps), ps.native_abi};
         std::string why;
         const auto t0 = std::chrono::steady_clock::now();
         const VkPipeline cp = dev->ctx->create_heap_graphics_pipeline(hp, why, dev->vk_cache, nullptr, "split copy-mesh");
@@ -1520,7 +1521,7 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
                                          &t[i].spirv,
                                          &t[i].specialisation,
                                          n.stage == ProgramStage::Mesh && t[i].full_subgroups,
-                                         n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0,
+                                         graphics_required_subgroup(n.stage, t[i]),
                                          t[i].native_abi};
             if (tc.rect_list_stage) { // the generated stage runs between the vertex and the pixel program
                 if (desc.gs.present() || desc.hs.present())

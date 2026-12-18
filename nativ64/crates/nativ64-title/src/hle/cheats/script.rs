@@ -605,6 +605,10 @@ impl Script {
 
 unsafe extern "win64" fn hook(ctx: *mut Context) {
     let forward = || unsafe { std::mem::transmute::<usize, Handler>(ORIGINAL.load(Ordering::Acquire))(ctx) };
+    // The mods' script code, on this script thread, with the title's frame count.
+    if unsafe { (*ctx).argc } >= 0 && let (Some(observe), Some(b)) = (crate::hooks::mods::observer(), BINDINGS.get()) {
+        observe(b.call(Native::Frame, &[])[0] as u32);
+    }
     if unsafe { (*ctx).argc } >= 0 && let Ok(mut state) = SCRIPT.try_lock() {
         let outcome = if let (Ok(_dispatch), Some(bindings), Some(h)) = (DISPATCH.try_lock(), BINDINGS.get(), HOOKED.get()) {
             state.get_or_insert_with(Script::default).tick(bindings, h)

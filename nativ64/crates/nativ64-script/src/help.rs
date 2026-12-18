@@ -1,9 +1,13 @@
 //! `help` for the console: the parts of the library and the description of each function, from
-//! the same comments as the definition file ([`crate::definitions`]).
+//! the same comments as the definition file ([`crate::definitions`]), and the bindings of the Lua
+//! state.
 
 use std::sync::OnceLock;
 
+use crate::Binding;
+
 /// A function or a value of the library, with its comment.
+#[derive(Clone)]
 struct Entry {
     /// The table or class: `world`, `Camera`. Empty for a global.
     part: String,
@@ -50,9 +54,9 @@ fn parse(text: &str) -> Vec<Entry> {
 }
 
 /// The parts with functions, in the order of the file.
-fn parts() -> Vec<&'static str> {
+fn parts(all: &[Entry]) -> Vec<&str> {
     let mut parts: Vec<&str> = Vec::new();
-    for e in entries() {
+    for e in all {
         if !e.part.is_empty() && !parts.contains(&e.part.as_str()) {
             parts.push(&e.part);
         }
@@ -74,24 +78,36 @@ fn summary(doc: &[String]) -> String {
     text[..end].to_string()
 }
 
-fn overview() -> String {
-    let globals: Vec<&str> = entries().iter().filter(|e| e.part.is_empty()).map(|e| e.name.as_str()).collect();
+fn overview(all: &[Entry]) -> String {
+    let globals: Vec<&str> = all.iter().filter(|e| e.part.is_empty()).map(|e| e.name.as_str()).collect();
     format!(
         "help(\"world\") lists a part, help(\"world.weather\") shows one function.\n\
          Parts: {}\n\
          Globals: {}\n\
          Angles are degrees, distances metres. Changes are undone when the script ends.",
-        parts().join(", "),
+        parts(all).join(", "),
         globals.join(", ")
     )
 }
 
-/// The text of `help(topic)`: the overview, a part's functions, or one function.
-pub(crate) fn help(topic: Option<&str>) -> String {
+/// The text of `help(topic)`: the overview, a part's functions, or one function. `bindings` are
+/// the bindings of the Lua state ([`crate::Host::bindings`]), listed after the library.
+pub(crate) fn help(topic: Option<&str>, bindings: &[&Binding]) -> String {
+    if bindings.is_empty() {
+        return text(topic, entries());
+    }
+    let mut all = entries().to_vec();
+    all.extend(parse(&crate::definitions::binding_stubs(
+        bindings.iter().copied(),
+        &[],
+    )));
+    text(topic, &all)
+}
+
+fn text(topic: Option<&str>, all: &[Entry]) -> String {
     let Some(topic) = topic.map(str::trim).filter(|t| !t.is_empty()) else {
-        return overview();
+        return overview(all);
     };
-    let all = entries();
     // `Camera.move` finds `Camera:move`.
     let one = all.iter().find(|e| e.name == topic || e.name.replacen(':', ".", 1) == topic);
     if let Some(e) = one {
@@ -99,8 +115,8 @@ pub(crate) fn help(topic: Option<&str>) -> String {
         out.extend(e.doc.iter().map(|l| format!("  {l}")));
         return out.join("\n");
     }
-    let part = parts().into_iter().find(|p| *p == topic).or_else(|| {
-        parts().into_iter().find(|p| p.eq_ignore_ascii_case(topic))
+    let part = parts(all).into_iter().find(|p| *p == topic).or_else(|| {
+        parts(all).into_iter().find(|p| p.eq_ignore_ascii_case(topic))
     });
     if let Some(part) = part {
         return all
@@ -118,7 +134,7 @@ pub(crate) fn help(topic: Option<&str>) -> String {
             .collect::<Vec<_>>()
             .join("\n");
     }
-    format!("no help for \"{topic}\". Parts: {}, globals", parts().join(", "))
+    format!("no help for \"{topic}\". Parts: {}, globals", parts(all).join(", "))
 }
 
 #[cfg(test)]
@@ -127,7 +143,7 @@ mod tests {
 
     #[test]
     fn the_overview_lists_the_parts_and_globals() {
-        let text = help(None);
+        let text = help(None, &[]);
         for part in ["camera", "Camera", "world", "player", "road", "input", "bench"] {
             assert!(text.contains(part), "{part}: {text}");
         }
@@ -138,14 +154,14 @@ mod tests {
 
     #[test]
     fn a_part_lists_its_functions_and_a_name_shows_one() {
-        let world = help(Some("world"));
+        let world = help(Some("world"), &[]);
         assert!(world.lines().any(|l| l.starts_with("world.weather(name) forces a weather")), "{world}");
         assert!(!world.contains("player."), "{world}");
-        let weather = help(Some("world.weather"));
+        let weather = help(Some("world.weather"), &[]);
         assert!(weather.starts_with("world.weather(name, options)") && weather.contains("blend"), "{weather}");
-        assert!(help(Some("Camera.move")).starts_with("Camera:move("), "{}", help(Some("Camera.move")));
-        assert!(help(Some("notice")).contains("seconds"));
-        assert!(help(Some("globals")).contains("CreateThread(fn)  Run a function in a new thread."));
-        assert!(help(Some("nothing")).starts_with("no help for \"nothing\""));
+        assert!(help(Some("Camera.move"), &[]).starts_with("Camera:move("), "{}", help(Some("Camera.move"), &[]));
+        assert!(help(Some("notice"), &[]).contains("seconds"));
+        assert!(help(Some("globals"), &[]).contains("CreateThread(fn)  Run a function in a new thread."));
+        assert!(help(Some("nothing"), &[]).starts_with("no help for \"nothing\""));
     }
 }

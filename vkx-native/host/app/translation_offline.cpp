@@ -118,6 +118,8 @@ xlat::Input input_for(std::span<const uint8_t> container, uint64_t hash, uint32_
     in.device_contracts_const_mul = d.contracts_const_mul;
     in.device_f2i_saturates = d.f2i_saturates;
     in.device_log2_edges_exact = d.log2_edges_exact;
+    in.device_pack_half_rtz = d.pack_half_rtz;
+    in.device_shift_add_carry_wrong = d.shift_add_carry_wrong != 0;
     in.caps.minmax_orders_zero = d.minmax_orders_zero;
     in.caps.raw_access_chains = d.raw_access_chains;
     in.device_fma = d.fma;
@@ -267,6 +269,8 @@ Result translate(std::span<const uint8_t> container, uint64_t hash, uint32_t pay
     }
     r.translated = true;
     r.spirv = std::move(o.spirv);
+    r.key[0] = o.key[0];
+    r.key[1] = o.key[1];
     r.desc = format_desc(o.desc);
     return r;
 }

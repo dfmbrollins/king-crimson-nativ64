@@ -3,14 +3,17 @@
 //! The generator reads each `function name.part(args)` and `function Class:part(args)` line of
 //! the library and the comment lines right above it. It writes a stub with that comment. A change
 //! of the library changes the generated file; a test compares it with the file in the repository.
+//! [`definitions_with`] adds the stubs of a host's bindings ([`crate::Host::bindings`]) last, per
+//! table.
 
-use crate::LIBRARY;
+use crate::{Binding, LIBRARY};
 
 /// The globals that the engine itself defines, not the Lua library files.
 const ENGINE_PART: &str = "\
 ---@meta
--- Definitions for editor suggestions. Generated from the library of nativ64-script.
--- Do not edit: run the test `definitions_file_is_current` with NATIV64_UPDATE_DEFINITIONS=1.
+-- Definitions for editor suggestions. Generated from the library of nativ64-script and the
+-- title's bindings. Do not edit: run the nativ64-title test `the_definition_file_is_current`
+-- with NATIV64_UPDATE_DEFINITIONS=1.
 
 ---Run a function in a new thread. It runs until it ends or calls Wait.
 ---@param fn function
@@ -101,8 +104,14 @@ fn items(text: &str) -> Vec<Item> {
     found
 }
 
-/// The generated definition file.
+/// The generated definition file of the library, without bindings.
 pub fn definitions() -> String {
+    definitions_with(&[])
+}
+
+/// The generated definition file of the library and the bindings `bindings`, per table in the
+/// order of the first row of each table.
+pub fn definitions_with(bindings: &[Binding]) -> String {
     let mut out = String::from(ENGINE_PART);
     let mut owners: Vec<String> = Vec::new();
     let mut all = Vec::new();
@@ -136,5 +145,58 @@ pub fn definitions() -> String {
             ));
         }
     }
+    out.push_str(&binding_stubs(bindings.iter(), &owners));
+    out
+}
+
+/// The stubs of the bindings, per table in the order of the first row of each table. A table
+/// that is not in `owners` (the library tables) gets its class line.
+pub(crate) fn binding_stubs<'a>(
+    bindings: impl Iterator<Item = &'a Binding> + Clone,
+    owners: &[String],
+) -> String {
+    let mut out = String::new();
+    let mut tables: Vec<&str> = Vec::new();
+    for b in bindings.clone() {
+        if !tables.contains(&b.table) {
+            tables.push(b.table);
+        }
+    }
+    for table in tables {
+        // A table with the name of a library table adds its stubs to that class.
+        if !owners.iter().any(|o| o == table) {
+            out.push_str(&format!("\n---@class {table}\n{table} = {{}}\n"));
+        }
+        for b in bindings.clone().filter(|b| b.table == table) {
+            out.push_str(&binding_stub(b));
+        }
+    }
+    out
+}
+
+/// The LuaLS type of the value that starts with this cell.
+fn kind(cell: u8) -> &'static str {
+    match cell {
+        b'i' => "integer",
+        b'f' => "number",
+        b'b' => "boolean",
+        b'e' => "any",
+        _ => "vector3",
+    }
+}
+
+/// The stub of a binding, with its doc line and its param names.
+fn binding_stub(b: &Binding) -> String {
+    let list = b.params.join(", ");
+    let name = format!("{}.{}", b.table, b.name);
+    let mut out = format!("\n---{}\n", b.doc);
+    let args = b.args.bytes().filter(|&c| c != b'+').map(kind);
+    for (arg, ty) in b.params.iter().zip(args) {
+        out.push_str(&format!("---@param {arg} {ty}\n"));
+    }
+    for ret in b.ret.bytes().filter(|&c| c != b'+').map(kind) {
+        out.push_str(&format!("---@return {ret}\n"));
+    }
+    out.push_str(&format!("function {name}({list}) end\n"));
     out
 }

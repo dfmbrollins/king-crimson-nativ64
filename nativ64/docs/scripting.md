@@ -105,6 +105,7 @@ for the Lua language server.
 | `input` | `grab`, `read`, `down`, `pressed`, `device`, `inverted` |
 | `bench` | `measure`, `shot`, `note`, `settle` |
 | Natives | `native(id, ...)` |
+| Bindings | `ped`, `entity`, `weapon` and other tables: see [Bindings](#bindings) |
 
 The sandbox has `coroutine`, `table`, `string`, `utf8` and `math`. It has no `io`, `os`,
 `debug` or `require`.
@@ -132,9 +133,49 @@ refuses an unknown one with the reason. A raw call has no undo entry: use `defer
 The catalogue (`crates/nativ64-title/src/tables/natives.rs`) belongs to one build of the title. For
 another build, each handler that does not match is disabled, and the log names the count.
 
-The repository has no list of native names. You can write a name file with one
-`name 0xID` entry per line and load it with `--script-names FILE`. Each name becomes a Lua
-function. See `names.example.tsv` and `named_native.lua`.
+Many natives have names as [bindings](#bindings). To name another native, write a name file
+with one `name 0xID` entry per line and load it with `--script-names FILE`. Each name becomes a
+global Lua function. See `names.example.tsv` and `named_native.lua`.
+
+## Bindings
+
+A binding is a named Lua function that calls one native of the catalogue, for example
+`entity.alpha(entity)` or `vehicle.has_door(vehicle, door)`. The tables belong to the title host:
+each file `crates/nativ64-title/src/hle/cheats/script/lua/bindings/<table>.tsv` fills the Lua
+table `<table>`, and the host hands them to the script engine. A host without tables gets no
+bindings. If the library
+already has a table with that name, such as `camera` or `player`, the bindings sit next to the
+library functions in it. Otherwise the file makes a new table. `help("ped")` lists a table.
+
+A binding checks how many arguments it got, then calls the native by its id. A wrong count or a
+refused call raises an error that starts with the binding's name and points to the calling line.
+A binding has no undo entry.
+
+Angles come back in degrees, like everywhere else in the library. Rows with `degrees` in the
+`convert` column multiply the returned float, or each part of the returned vector, by 180/pi. A
+binding that returns an entity gives nil when there is none, because the title uses handle zero
+for that.
+
+Each row holds the name, id, argument cells, return cells, convert, argument names and one line
+of description. The ids of the bindings live only in these files. If this build of the title does
+not offer a binding's native, the binding is nil, and one log line at the first script start
+gives the count and the names. Tests refuse a file named after a Lua standard table such as
+`math`, a binding name that would replace a library function, and a row that does not match the
+catalogue (same id and cells, code evidence, policy offered).
+
+| Change | Edit in the file |
+| --- | --- |
+| New name | `name` |
+| Other id | `id` |
+| Other cells | `args` or `ret`, and `params`: one name per argument |
+| Radians to degrees | `convert`: `degrees`, for the return `f` or `v+` |
+| Other description | `doc`: one line, at most 100 characters |
+| Native gone | delete the row |
+| New table | a new file, and its line in `TABLES` in `lua/bindings.rs` beside the files |
+
+After each edit, run `cargo test -p nativ64-title --features scripting the_definition_file_is_current`
+with `NATIV64_UPDATE_DEFINITIONS=1`. It rewrites `nativ64.meta.lua` with the library and the
+bindings.
 
 ## Limits
 

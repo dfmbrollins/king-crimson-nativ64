@@ -64,7 +64,8 @@ pub struct Config {
     pub profile_lazy: bool,
     pub no_batch_shader: u64,
     pub fsr: Fsr,
-    pub disable_anti_lag: bool,
+    /// VKX_ANTI_LAG_* (settings.rs anti_lag); 2 and 3 need ABI 0.57 (anti_lag_for).
+    pub anti_lag: u32,
     pub motion_fg: bool,
     pub anr_worker: Option<AnrWorker>,
     pub anr_generated: u32,
@@ -294,7 +295,7 @@ impl Default for Config {
             profile_lazy: false,
             no_batch_shader: 0,
             fsr: Fsr::default(),
-            disable_anti_lag: false,
+            anti_lag: 0,
             motion_fg: false,
             anr_worker: None,
             anr_generated: 0,
@@ -507,6 +508,18 @@ pub fn claim_pipeline_cache(dir: &std::path::Path) -> Result<(std::path::PathBuf
     Ok((dir.join("vk_pipeline_cache.bin"), held))
 }
 
+const ANTI_LAG_PACER_ABI_MINOR: u32 = 57;
+
+/// The StartConfig::disable_anti_lag to send a library of ABI minor `abi_minor`: before 0.57 it reads 2 (the driver's)
+/// and 3 (vkx's pacer) as off, so those go out as 0, on, where vkx picks.
+pub fn anti_lag_for(mode: u32, abi_minor: u32) -> u32 {
+    match mode {
+        0 | 1 => mode,
+        2 | 3 if abi_minor >= ANTI_LAG_PACER_ABI_MINOR => mode,
+        _ => 0,
+    }
+}
+
 fn check_anr(config: &Config, minor: u32) -> Result<(), String> {
     if config.anr_worker.is_some() || config.anr_generated != 0 {
         if minor < 40 || config.anr_worker.is_none() || !(1..=5).contains(&config.anr_generated)
@@ -692,7 +705,7 @@ pub fn start(config: &Config) -> Result<(), String> {
             else if config.intel_fg { 3 }
             else if config.amd_fg { 2 }
             else { u32::from(config.motion_fg) },
-        disable_anti_lag: u32::from(config.disable_anti_lag),
+        disable_anti_lag: anti_lag_for(config.anti_lag, crate::abi_version().1),
         fsr: config.fsr.version,
         fsr_scale: config.fsr.scale,
         fsr_library: fsr_library.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
@@ -1021,6 +1034,19 @@ pub fn info() -> Option<Info> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn anti_lag_pacer_choice_needs_abi_057() {
+        for minor in [56, 57] {
+            assert_eq!(anti_lag_for(0, minor), 0);
+            assert_eq!(anti_lag_for(1, minor), 1);
+        }
+        assert_eq!(anti_lag_for(2, 56), 0, "an older library reads 2 as off: send on");
+        assert_eq!(anti_lag_for(3, 56), 0);
+        assert_eq!(anti_lag_for(2, 57), 2);
+        assert_eq!(anti_lag_for(3, 57), 3);
+        assert_eq!(anti_lag_for(9, 57), 0);
+    }
 
     #[test]
     fn anr_requires_new_abi_valid_multiplier_worker_and_exclusivity() {

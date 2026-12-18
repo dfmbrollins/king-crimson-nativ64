@@ -5,11 +5,12 @@ services the game expects and renders through Vulkan. You don't need Wine, Proto
 at runtime. You do need your own unpacked game files. This repository contains no game files
 or instructions for obtaining or decrypting them.
 
-**1.8.0 adds Lua scripting.** Scripts set the time and the weather, move the player, fly
-cameras and run benchmarks, and the F10 menu has a Lua console. Runs can keep the textures
-they unpack on disk, the performance overlay gets a bar across the top, and the white shapes
-around the sun on RTX 30 cards are gone. Run Prepare once after updating. See
-[the release notes](RELEASE-NOTES.md#180).
+**1.8.5 adds mods.** The launcher includes VISE, a script extender, with its menu and console,
+and the outfit studio Villain Wear. Add Luau scripts and Linux plugins on the new Mods page.
+1.8.5 also gives the launcher a new look with themes, fixes the crashes a few minutes in that
+a full texture cache caused, keeps that cache across reboots on btrfs, and adds 221 Lua
+functions and Radeon latency and shader work. Radeon users: run Prepare once after
+updating. See [the release notes](RELEASE-NOTES.md#185).
 
 **vkx runs on AMD Radeon and NVIDIA GeForce.** Radeon users can start at native resolution or
 try FSR, XeSS and experimental DLSS preset M.
@@ -38,9 +39,9 @@ Recommended for most systems. It includes glibc, Python, PySide6, Qt and the Vul
 You still need your system's graphics driver. Install FUSE 3 for normal startup.
 
 ```sh
-sha256sum -c nativ64-linux-1.8.0-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.8.0-x86_64.AppImage
-./nativ64-linux-1.8.0-x86_64.AppImage
+sha256sum -c nativ64-linux-1.8.5-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.8.5-x86_64.AppImage
+./nativ64-linux-1.8.5-x86_64.AppImage
 ```
 
 Without FUSE, add `--appimage-extract-and-run` to the last command. Startup takes longer
@@ -53,9 +54,9 @@ loader, Python 3.11 or newer and PySide6 for the launcher window. Check glibc wi
 `ldd --version`. If it's older, use the AppImage or build from source.
 
 ```sh
-sha256sum -c nativ64-linux-1.8.0-x86_64.tar.zst.sha256
-tar --zstd -xf nativ64-linux-1.8.0-x86_64.tar.zst
-cd nativ64-linux-1.8.0-x86_64
+sha256sum -c nativ64-linux-1.8.5-x86_64.tar.zst.sha256
+tar --zstd -xf nativ64-linux-1.8.5-x86_64.tar.zst
+cd nativ64-linux-1.8.5-x86_64
 ./run.sh
 ```
 
@@ -89,7 +90,7 @@ shader cache and prepare again** on Prepare clears vkx's compiled pipelines and 
 then rebuilds every pipeline your runs have recorded.
 
 If the launcher won't open, run `./run.sh --self-check` or
-`./nativ64-linux-1.8.0-x86_64.AppImage --self-check`. This checks the package and lists
+`./nativ64-linux-1.8.5-x86_64.AppImage --self-check`. This checks the package and lists
 detected cards without reading game files. You only need one GPU vendor.
 
 ## Requirements
@@ -320,6 +321,20 @@ from a second terminal with `./run.sh --script-start show.lua`. The launcher's *
 Scripting** page lists every option and explains how to write a script. The source tree's
 `nativ64/docs/scripting.md` describes the whole library.
 
+### Mods
+
+The **Mods** page loads mods built on [VISE](https://github.com/letilav0/VISE). The launcher
+includes VISE, built from its source with our Linux port, so there is nothing to download. Turn
+on **Mods**, click **Add mod…** and pick a Luau script (`.luau`), a Linux plugin (`.so`) or a
+mod's `.zip` or `.tar.gz`. Windows plugins (`.asi`) don't load on Linux. Mods run inside the
+game with its access, so add only mods you trust.
+
+In the game, **Insert** opens VISE's menu and overlay, and **`** (the key left of 1) its
+console. The **Villain Wear** row adds [Villain Wear](https://github.com/Villain-GH/Villain-Wear),
+a studio for outfits, hair, face and body (F5 in the game), and optionally its adult add-on
+[NSFWear](https://github.com/Villain-GH/NSFWear). The launcher's guide,
+`nativ64/docs/launcher.md`, has the details.
+
 ### Owned products
 
 The **Owned products** page starts empty. Enter Store product IDs for add-ons you own,
@@ -371,6 +386,8 @@ screenshots and your owned product list. Review it before attaching it yourself.
 | Black menus or missing graphics on RTX 30/40 | Collect [diagnostics](#rtx-30-and-40-series-reports) and attach them to an issue. |
 | `ReBAR placement failed` before the first frame | 1.7.1 and 1.7.5 fix the causes seen on an RTX 3090 with driver 595. Keep full ReBAR enabled if available. If it still happens, open an issue with the log ZIP. |
 | Square shadows | Remove conflicting Extra variables, then report it with your logs. |
+| The whole desktop freezes, often when the game closes, on NVIDIA 620 drivers | This is a bug in NVIDIA's 620 kernel modules. When video memory is nearly full, a failed mapping leaves the driver's bookkeeping wrong, and freeing that memory later can lock up the desktop. The kernel log shows `Failed to insert new mapping node` first, and the Play page says so after such a run. NVIDIA has a fix under review: [open-gpu-kernel-modules pull request 1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542). Settings: Auto or a lighter preset leaves more video memory free, which makes it rarer. The log ZIP carries the driver's kernel messages. |
+| The Cached Textures page shows the open-file limit in orange | Your system allows the game fewer than 8192 open files. The page shows two ways to raise the limit. Until then, the game keeps fewer cached-texture files open. |
 | Hitches on the first visit to a scene | Run Prepare again after playing. A driver may still need to build new pipelines during play. |
 | Stutters with FSR 4 (experimental) | Select FSR 3.1 directly to compare without the model. |
 | Swaying leaves flash with DLSS or FSR 4 (experimental) below 100% render scale | DLSS now uses model E there by default. Use DLAA, FSR 3.1 or a higher render scale. See the [release notes](RELEASE-NOTES.md#dlss-and-fsr-4-are-still-being-refined). |
@@ -381,7 +398,7 @@ screenshots and your owned product list. Review it before attaching it yourself.
 ## Command-line options
 
 These examples use the tarball or a staged source build. With the AppImage, replace
-`./run.sh` with `./nativ64-linux-1.8.0-x86_64.AppImage`.
+`./run.sh` with `./nativ64-linux-1.8.5-x86_64.AppImage`.
 
 | Command | What it does |
 | --- | --- |
@@ -512,5 +529,10 @@ licences. NGX is proprietary. See [LICENSES.md](LICENSES.md) for component terms
 - [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) and
   [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv), which larp used up to 1.7.0.
 - Microsoft's [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler).
+- [VISE](https://github.com/letilav0/VISE) by letilav0, and [Villain Wear](https://github.com/Villain-GH/Villain-Wear)
+  and [NSFWear](https://github.com/Villain-GH/NSFWear) by Villain-GH, which the launcher includes.
+- **DES** for Lua scripting, its function tables and the faster texture unpacking.
+- **kaptan_gofret** for the launcher's look, themes and benchmark comparison in PR #49.
+- **PengVIn** for the Radeon work vkx's Anti-Lag pacer and RADV changes learned from.
 
 Thanks to everyone who tested builds, shared logs and helped narrow down problems across different hardware.

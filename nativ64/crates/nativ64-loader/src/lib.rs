@@ -6,6 +6,9 @@ mod error;
 mod exports;
 pub mod fault;
 mod image;
+pub mod mods;
+pub mod pengvin;
+pub mod vise_overlay;
 pub mod module;
 #[cfg(feature = "vkx")]
 pub mod sdk;

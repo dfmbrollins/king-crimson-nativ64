@@ -210,12 +210,19 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                 present_hud({cur_frame, width, height, uint32_t(clamped_src_rect.right - clamped_src_rect.left),
                              uint32_t(clamped_src_rect.bottom - clamped_src_rect.top)});
         }
-        if (hud_source.atlas &&
-            present_->perf_hud_draw.prepare(*this, ring_slot, hud_source.quads, *hud_source.atlas)) {
-            present_->perf_hud_draw.record(*this, cmd,
-                                           perf_hud_target(image, active_ring_format, ring_cs, width, height,
-                                                           display_hdr_state().paper_white_nits),
-                                           ring_slot);
+        present_->perf_hud_draw.set_target_size(width, height);
+        const PerfHudTarget target =
+            perf_hud_target(image, active_ring_format, ring_cs, width, height, display_hdr_state().paper_white_nits);
+        if ((hud_source.atlas || hud_source.picture) &&
+            present_->perf_hud_draw.prepare(*this, ring_slot, hud_source.quads, hud_source.atlas,
+                                            hud_source.picture)) {
+            present_->perf_hud_draw.record(*this, cmd, target, ring_slot);
+        }
+        // The host's interface over all of it, laid out for this output's size.
+        if (hud_source.ui && hud_source.ui->width == width && hud_source.ui->height == height &&
+            present_->ui_draw.prepare(*this, ring_slot, *hud_source.ui)) {
+            present_->ui_draw.record(*this, cmd, target, present_->perf_hud_draw.target_view(*this, target),
+                                     ring_slot);
         }
     };
 

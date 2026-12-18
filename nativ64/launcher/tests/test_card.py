@@ -279,6 +279,8 @@ class Amd(CardHome):
         changed = {k: v for k, v in amd.set.items() if nv.set.get(k) != v}
         self.assertEqual(changed, {
             "NATIV64_VKX_ANTI_LAG": "on",  # Radeon's own; NVIDIA's runs unset it
+            "NATIV64_VKX_AMDGPU_STEER": "off",  # Radeon's own too (card_policy radeon-checks)
+            "NATIV64_VKX_CARRY_GUARD": "on",
             "NATIV64_GPU": "Radeon RX 9070",
             "MESA_SHADER_CACHE_DIR": str(self.paths.state / "larp-cache" / "mesa-cache"),
             "MESA_SHADER_CACHE_MAX_SIZE": "16G",
@@ -297,6 +299,8 @@ class Amd(CardHome):
         core.store.set(CARD, "amd")
         drivers = self.paths.state / "larp-cache"  # the drivers' caches' folder keeps its name
         self.assertEqual(core.differences(), [
+            "NATIV64_VKX_AMDGPU_STEER=off    [default]",
+            "NATIV64_VKX_CARRY_GUARD=on    [default]",
             "NATIV64_VKX_ANTI_LAG=on    [default]",
             "NATIV64_GPU=Radeon RX 9070    [card]",
             f"MESA_SHADER_CACHE_DIR={drivers / 'mesa-cache'}    [engine]",
@@ -400,6 +404,31 @@ class FindingTheCard(CardHome):
         self.config('card_nvidia = "GeForce"\ncard_amd = " "\n')
         self.assertEqual(self.paths.cards, {"nvidia": "GeForce", "amd": "Navi 48"})
         self.assertEqual(Core(self.paths).card(), "GeForce")
+
+    def test_two_nvidia_cards_auto_and_prepare_follow_the_named_one(self):
+        screens = ("renderD128", "0000:01:00.0", 0x10de, 0x1f08)
+        renders = ("renderD129", "0000:02:00.0", 0x10de, 0x2204)
+        self.fake_machine((screens, renders), where="two-nvidia",
+                          ids=PCI_IDS + "\t1f08  TU106 [GeForce RTX 2060 Rev. A]\n\t2204  GA102 [GeForce RTX 3090]\n")
+        core = Core(self.paths)
+        probed = []
+        core.vram_probe = lambda address: probed.append(address) or 0
+        # No name chosen: the first of two tied cards, as before.
+        self.assertEqual(core.chosen_device("nvidia").address, screens[1])
+        self.config('card_nvidia = "GeForce RTX 3090"\n')
+        core = Core(self.paths)
+        core.vram_probe = lambda address: probed.append(address) or 0
+        self.assertEqual(core.compose().set["NATIV64_GPU"], "GeForce RTX 3090")
+        facts = core.card_facts("nvidia")
+        self.assertEqual((facts.model, facts.vram_mib), ("GeForce RTX 3090", 24576))
+        self.assertEqual(probed[-1], renders[1])
+        core.store.set_many({CARD: "nvidia"})
+        self.assertEqual(core.card_pci_ids(), (0x10de, 0x2204))
+        # A shorter name matches too; the exact model wins over a longer one that contains it.
+        self.config('card_nvidia = "RTX 3090"\n')
+        self.assertEqual(Core(self.paths).chosen_device("nvidia").address, renders[1])
+        self.config('card_nvidia = "NVIDIA GeForce RTX 2060 Rev. A"\n')
+        self.assertEqual(Core(self.paths).chosen_device("nvidia").address, screens[1])
 
     def test_the_integrated_radeon_is_not_the_card(self):
         self.assertEqual(self.paths.detected.amd_addresses("Radeon RX 9070"), ["0000:05:00.0"])

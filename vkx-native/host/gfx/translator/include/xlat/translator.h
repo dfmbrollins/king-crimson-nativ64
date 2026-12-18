@@ -785,6 +785,12 @@ struct Input {
                                              // map NaN -> 0 bit-for-bit like RDNA2 v_cvt_u32_f32 / v_cvt_i32_f32
     bool device_log2_edges_exact = false;    // measured: GLSL Log2 returns -inf on +/-0/+/-denorm, NaN on <0/NaN, +inf
                                              // on +inf (RTX 5080 MUFU.LG2)
+    bool device_pack_half_rtz = false;       // measured: GLSL PackHalf2x16 rounds toward zero (RADV: v_cvt_pkrtz);
+                                             // never taken for round to nearest there, and a toward-zero pack needs
+                                             // no step after it
+    bool device_shift_add_carry_wrong = false; // measured: a scalar add's carry counts the bits its shifted operand
+                                               // dropped (ACO's s_lshlN_add_u32 fold, Mesa 26.3.2): the carries and
+                                               // 64-bit adds with such an operand are rewritten (spv_carry_guard.h)
     bool device_fma = false;     // the target device has VK_KHR_shader_fma (shaderFmaFloat32, plus shaderFmaFloat16
                                  // when device_float16 is enabled): a fused multiply-add is OpFmaKHR, rounded once;
                                  // false keeps GLSL Fma (RADV's rounds twice)

@@ -65,9 +65,13 @@ memory::Options VkDeviceContext::memory_options() {
     if (!config_.diag.mem_watch_ranges.empty())
         o.mem_watch_ranges = config_.diag.mem_watch_ranges;
     o.alias_history = config_.fault.history;
+    o.rebar_prefault = o.rebar_prefault && config_.memory_rebar_prefault;
     o.enable_rt_build_inputs = caps_.native_rt; // what the device negotiated
     if (!o.vram_budget_bytes)
         o.vram_budget_bytes = memory::kLiveVramBudget;
+    // Off by default: on amdgpu the kernel's eviction and GTT figures are reported only, until proven in play.
+    if (const char* e = std::getenv("GFX_AMDGPU_STEER"); e && *e == '1')
+        o.amdgpu_steer = true;
     vram_budget_ = o.vram_budget_bytes;
     return o;
 }
@@ -90,6 +94,7 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
     if (config_.height == 0)
         config_.height = 720;
     apply_standalone_env(config_);
+    apply_anti_lag_pacer_env(config_);
     breadcrumbs_.mode.store(uint8_t(config_.diag.breadcrumb_mode), std::memory_order_relaxed);
     configure_bindless_checks();
     configure_checking_auditors();
@@ -704,12 +709,14 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
         for (unsigned i = 0; i < VK_UUID_SIZE; ++i)
             std::snprintf(uuid + 2 * i, 3, "%02x", unsigned(phys_props_.pipelineCacheUUID[i]));
         DIAG_ALWAYS(gpu_device, "type=translation_probes flushes_denormals=%d contracts_const_mul=%d f2i_saturates=%d "
-                    "log2_edges_exact=%d minmax_orders_zero=%d cache_uuid=%s gpl=%d eds3_fo_dynamic=%d "
-                    "vulkan_memory_model=%d raw_access_chains=%d subgroup_partitioned=%d max_push_data=%u "
+                    "log2_edges_exact=%d minmax_orders_zero=%d pack_half_rtz=%d shift_add_carry_wrong=%u "
+                    "cache_uuid=%s gpl=%d eds3_fo_dynamic=%d vulkan_memory_model=%d raw_access_chains=%d "
+                    "subgroup_partitioned=%d max_push_data=%u "
                     "history=%d checkpoints_requested=%d validation=%d sync_validation=%d mesh_preferred=%u",
                     caps_.flushes_denormals, caps_.contracts_const_mul, caps_.f2i_saturates, caps_.log2_edges_exact,
-                    caps_.minmax_orders_zero, uuid, caps_.gpl, caps_.eds3_fo_dynamic, caps_.vulkan_memory_model_ok,
-                    caps_.raw_access_chains_ok, caps_.subgroup_partitioned_ok, native_buffer_caps().max_push_data_size,
+                    caps_.minmax_orders_zero, caps_.pack_half_rtz, caps_.shift_add_carry_wrong, uuid, caps_.gpl,
+                    caps_.eds3_fo_dynamic, caps_.vulkan_memory_model_ok, caps_.raw_access_chains_ok,
+                    caps_.subgroup_partitioned_ok, native_buffer_caps().max_push_data_size,
                     config_.fault.history, config_.fault.checkpoints, validation_enabled_, sync_validation_enabled_,
                     caps_.mesh_limits.preferred_invocations);
     }
@@ -953,6 +960,7 @@ void VkDeviceContext::shutdown() {
         destroy_nr_resources();
         destroy_rt_local_shadow_unpack_resources();
         present_->perf_hud_draw.destroy(*this);
+        present_->ui_draw.destroy(*this);
         present_->interface_snapshot.reset();
         present_->interface_plane_draw.destroy(*this);
         destroy_present_ring();

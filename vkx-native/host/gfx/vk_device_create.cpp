@@ -1,5 +1,6 @@
 #include "gfx/radeon_fg.h"
 #include "gfx/rtx_compat.h"
+#include "gfx/subgroup_32.h"
 #include "gfx/wayland_game.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -653,7 +654,8 @@ create_instance:
         VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
                                                has_rb2_ext ? &rb2p : nullptr};
         VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, &p13};
-        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
+        VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &p12};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p11};
         vkGetPhysicalDeviceProperties2(phys_, &p2);
         if (phys_props_.vendorID == 0x1002) {
             DIAG_ALWAYS(gpu_device, "type=radeon_limits gpu=\"%s\" pci=0x%04x driver=\"%s\" subgroup_min=%u "
@@ -662,6 +664,8 @@ create_instance:
                         p13.maxSubgroupSize, p13.requiredSubgroupSizeStages, phys_props_.limits.maxComputeSharedMemorySize);
         }
         caps_.quad_divergent_implicit_lod = p12.quadDivergentImplicitLod == VK_TRUE;
+        caps_.subgroup_32_stages = gfx::subgroup_32_stages(p11.subgroupSize, p13.minSubgroupSize, p13.maxSubgroupSize,
+                                                           p13.requiredSubgroupSizeStages);
         caps_.float16_szinp = p12.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE;
         native_buffer_caps_.robust_storage_buffer_alignment =
             has_rb2_ext ? uint32_t(rb2p.robustStorageBufferAccessSizeAlignment) : 0u;
@@ -1148,6 +1152,7 @@ create_instance:
         vkGetPhysicalDeviceProperties2(phys_, &p2);
     }
     const bool is_nv_proprietary = (drv_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY);
+    caps_.drops_flat_on_per_vertex = !is_nv_proprietary;
     const uint32_t nv_major = is_nv_proprietary ? ((phys_props_.driverVersion >> 22) & 0x3FFu) : 0u;
     const bool nv_wsi_ok = !is_nv_proprietary || nv_major >= 595u;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -1333,8 +1338,14 @@ create_instance:
     // Presentation timing (vk_present_timing.h) and swapchain maintenance (vk_swapchain_maint.h), after enabled_ is
     // taken: enabled_ keys the pipeline store, and neither changes any pipeline. Gate on NV >= 595 per vkd3d-proton.
     present_->timing_ok = surface_ && nv_wsi_ok && PresentTiming::supported(phys_, surface_);
-    if (present_->timing_ok)
+    if (present_->timing_ok) {
         present_->timing.enable(dev_exts, f2.pNext);
+        present_->timing.set_nearest_refresh(PresentTiming::snaps_to_nearest_refresh(drv_props.driverID));
+    }
+    if (surface_)
+        DIAG_ALWAYS(gpu_device, "type=present_timing enabled=%d nearest_refresh=%d driver_id=%d",
+                    int(present_->timing_ok), int(present_->timing_ok && present_->timing.nearest_refresh()),
+                    int(drv_props.driverID));
     const bool swapchain_maint_ok =
         surface_ && nv_wsi_ok &&
         present_->swapchain_maint.enable_device(phys_, present_->surface_maint_ext, dev_exts, f2.pNext);
@@ -1527,11 +1538,35 @@ create_instance:
         dev_exts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
         present_->hdr_metadata_ext = true;
     }
+    // Low-latency pacing without Reflex (vk_config.h AntiLagPacer). Mesa 26.3's VK_AMD_anti_lag times only the queues
+    // that present, and vkx presents from another queue than q0, which carries the title's work, so it never sees q0's
+    // backlog: on RADV vkx paces q0 itself (q0_pacer.h) unless the driver's is asked for.
+    const bool fg_on = config_.motion_fg || config_.dlss_fg_mode != DlssFgMode::Off;
+    const bool is_radv = drv_props.driverID == VK_DRIVER_ID_MESA_RADV;
+    Q0Pacer::Kind lag_kind = Q0Pacer::Kind::None;
+    const char* lag_why = "off";
+    if (!surface_) {
+        lag_why = "headless";
+    } else if (config_.anti_lag) {
+        const bool amd = phys_props_.vendorID == 0x1002;
+        const AntiLagPacer want = config_.anti_lag_pacer != AntiLagPacer::Auto ? config_.anti_lag_pacer
+                                  : amd && !is_radv                         ? AntiLagPacer::Driver
+                                                                            : AntiLagPacer::Vkx;
+        // Auto never picks vkx's pacer off AMD; asked for by name it runs on any card without Reflex.
+        if (want == AntiLagPacer::Vkx && (amd || config_.anti_lag_pacer == AntiLagPacer::Vkx)) {
+            lag_kind = Q0Pacer::Kind::Vkx;
+            lag_why = config_.anti_lag_pacer == AntiLagPacer::Vkx ? "asked" : "radv_times_present_queue_only";
+        } else if (want == AntiLagPacer::Driver && amd) {
+            lag_kind = Q0Pacer::Kind::Driver;
+            lag_why = config_.anti_lag_pacer == AntiLagPacer::Driver ? "asked" : "not_radv";
+        } else {
+            lag_why = "not_amd";
+        }
+    }
     // RADV counts swapchain presents, including generated ones. Keep its pacer
     // separate from the software clock used for motion interpolation.
     VkPhysicalDeviceAntiLagFeaturesAMD anti{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
-    if (surface_ && phys_props_.vendorID == 0x1002 && !config_.motion_fg && config_.anti_lag && config_.dlss_fg_mode == DlssFgMode::Off &&
-        has_device_extension(phys_, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+    if (lag_kind == Q0Pacer::Kind::Driver && !fg_on && has_device_extension(phys_, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &anti};
         vkGetPhysicalDeviceFeatures2(phys_, &available);
         if (anti.antiLag) {
@@ -1956,10 +1991,20 @@ create_instance:
     // Reflex is NVIDIA's (VK_NV_low_latency2): asked of another card it only warns that it is missing.
     if (anti.antiLag)
         anti_lag_.attach(device_, reinterpret_cast<PFN_vkAntiLagUpdateAMD>(vkGetDeviceProcAddr(device_, "vkAntiLagUpdateAMD")));
-    if (phys_props_.vendorID == 0x1002 && surface_)
-        DIAG_ALWAYS(gpu_device, "type=amd_anti_lag requested=%d enabled=%d", int(config_.anti_lag), int(anti_lag_.active()));
     low_latency_.init(device_, phys_props_.vendorID == 0x10de ? config_.display.low_latency : LowLatencyMode::Off,
                       low_latency_ext);
+    if (lag_kind == Q0Pacer::Kind::Driver && !anti_lag_.active()) {
+        lag_kind = Q0Pacer::Kind::None;
+        lag_why = fg_on ? "frame_generation" : "not_offered";
+    }
+    if (lag_kind == Q0Pacer::Kind::Vkx && low_latency_.active()) {
+        lag_kind = Q0Pacer::Kind::None; // Reflex paces this card
+        lag_why = "reflex";
+    }
+    q0_pacer_.configure(lag_kind, phys_props_.vendorID == 0x1002 && surface_);
+    if (phys_props_.vendorID == 0x1002 && surface_)
+        DIAG_ALWAYS(gpu_device, "type=amd_anti_lag requested=%d enabled=%d pacer=%s why=%s", int(config_.anti_lag),
+                    int(anti_lag_.active() || lag_kind == Q0Pacer::Kind::Vkx), Q0Pacer::name(lag_kind), lag_why);
     procs_.set_hdr_metadata =
         present_->hdr_metadata_ext
             ? reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(device_, "vkSetHdrMetadataEXT"))

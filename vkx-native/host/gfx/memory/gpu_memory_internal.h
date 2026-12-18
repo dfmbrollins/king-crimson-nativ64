@@ -879,6 +879,7 @@ struct GpuMemory::Impl {
     bool vram_evicting HOST_GUARDED_BY(state_mu) = false;
     static constexpr uint64_t kHeadroomTrigger = 256ull << 20, kHeadroomTarget = 512ull << 20;
     uint64_t reported_paged HOST_GUARDED_BY(state_mu) = 0;   // the paged-out bound last reported
+    uint64_t reported_gtt_short HOST_GUARDED_BY(state_mu) = 0; // the amdgpu GTT shortfall last reported (steering only)
     uint64_t reported_over_ns HOST_GUARDED_BY(state_mu) = 0; // when over budget was last reported
     uint64_t sized_for HOST_GUARDED_BY(state_mu) = 0;        // the budget the page pool was sized for (0: not told)
     uint64_t reported_squeezed_ns HOST_GUARDED_BY(state_mu) = 0;

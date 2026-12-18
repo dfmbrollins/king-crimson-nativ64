@@ -67,6 +67,10 @@ class ArenaHeap {
         // directly from the CPU over live VRAM.
         bool stage_overwrites = false;
         bool stop_on_refusal = false; // a refused span stops the host with a full report (diagnostic option)
+        // Read new card-memory blocks in before their first copy (rebar_prefault.h): pre-grown blocks on the grow
+        // worker before they are installed; a block a placement grows synchronously, the span about to be copied
+        // on the placing thread and the rest on the grow worker. Only for a DEVICE_LOCAL|HOST_VISIBLE mem_type.
+        bool prefault = false;
     };
 
     struct Stats {
@@ -558,6 +562,10 @@ class ArenaHeap {
     void install_block_locked(const std::shared_ptr<Block>& blk) HOST_REQUIRES(mu_);
     void maybe_request_pregrow_locked(uint8_t sc) HOST_REQUIRES(mu_) HOST_EXCLUDES(pregrow_mu_);
     void request_pregrow_async(uint8_t sc, uint64_t gen) HOST_EXCLUDES(pregrow_mu_);
+    void start_pregrow_worker_locked() HOST_REQUIRES(pregrow_mu_);
+    // Prefaults [offset, offset + bytes) of a block the grow worker did not make, on the grow worker.
+    void request_prefault_async(const std::shared_ptr<Block>& blk, uint64_t offset, uint64_t bytes)
+        HOST_EXCLUDES(pregrow_mu_);
     void stop_pregrow_worker() HOST_EXCLUDES(mu_, pregrow_mu_);
     void pregrow_worker_loop() HOST_EXCLUDES(mu_, pregrow_mu_);
     void return_span_locked(Block* b, uint64_t offset, uint64_t bytes) HOST_REQUIRES(mu_);
@@ -595,6 +603,13 @@ class ArenaHeap {
     std::array<uint64_t, kSizeClasses> pregrow_gen_ HOST_GUARDED_BY(pregrow_mu_){};
     std::thread pregrow_thread_ HOST_GUARDED_BY(pregrow_mu_);
     uint32_t pregrow_pid_ HOST_GUARDED_BY(pregrow_mu_) = 0;
+    struct PrefaultJob {
+        std::weak_ptr<Block> block; // a block dropped before its turn is not read
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+    };
+    std::vector<PrefaultJob> prefault_jobs_ HOST_GUARDED_BY(pregrow_mu_);
+    bool prefault_inflight_ HOST_GUARDED_BY(pregrow_mu_) = false;
 
     std::vector<AliasRange> aliases_ HOST_GUARDED_BY(mu_);
     static constexpr size_t kMaxFastAliases = 8;

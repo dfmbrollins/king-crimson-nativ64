@@ -938,6 +938,11 @@ bool fragment_reads_within(XsDevice* dev, const GplCache::PrKey& prk, const GplC
 void upgrade_fs_sidecar_input_words(XsDevice* dev, const StoreKey& ckey, const ProgramTranslation& t);
 void upgrade_fs_sidecar_input_words(XsDevice* dev, const StoreKey& ckey, FsSidecar& sc, const ProgramTranslation& t);
 StoreKey alias_key_for(const StoreKey& console_key, uint64_t translator_version) noexcept;
+// The subgroup size a graphics stage asks for: mesh and pixel translations carry one (translation.cpp asks for 32 where
+// the driver's default subgroup is wider, as RADV's 64), every other stage runs at the driver's size.
+inline uint32_t graphics_required_subgroup(ProgramStage stage, const ProgramTranslation& t) noexcept {
+    return stage == ProgramStage::Mesh || stage == ProgramStage::Pixel ? t.required_subgroup_size : 0;
+}
 // The alias of a graphics library (PR or FS console key): alias_key_for, plus the device's VRS mode when on.
 StoreKey library_alias_key(const StoreKey& library_key, uint64_t translator_version, bool vrs) noexcept;
 

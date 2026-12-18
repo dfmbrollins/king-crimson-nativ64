@@ -110,7 +110,8 @@ bool prebuild_fs_to_store(XsDevice* dev, const GraphicsPipelineDesc& desc, const
         fsd.samples = fsk.samples;
         fsd.sample_shading = fsk.sample_shading;
         fsd.min_sample_shading = desc.vk_multisample_state.minSampleShading;
-        fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0};
+        fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                     graphics_required_subgroup(ProgramStage::Pixel, tps)};
         fsd.stage.native_v1 = tps.native_abi;
         std::string why;
         std::vector<PipelineBinaryBlob> captured;
@@ -231,7 +232,7 @@ bool prebuild_pr_to_store(XsDevice* dev, const GraphicsPipelineDesc& desc, const
                     return;
                 }
             const bool full_sg = n.stage == ProgramStage::Mesh && t[i].full_subgroups;
-            const uint32_t req_sg = n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0;
+            const uint32_t req_sg = graphics_required_subgroup(n.stage, t[i]);
             prd.stages[prd.stage_count++] = {n.vk, &t[i].spirv, &t[i].specialisation, full_sg, req_sg, t[i].native_abi};
             sc_out.stages.push_back({n.vk, full_sg, req_sg, t[i].program_id, n.ref->hash_fnv1a, t[i].specialisation});
             sc_out.stages.back().native_v1 = t[i].native_abi;

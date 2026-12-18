@@ -13,7 +13,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
-from . import WINDOW_TITLE, autosetup, card_policy, checksums, dependencies, history, saves, theme, ziplogs
+from . import WINDOW_TITLE, autosetup, card_policy, checksums, dependencies, desktop, history, saves, theme, ziplogs
 from . import core as core_mod
 from . import prepare as prep
 from .card_policy import dlss_fg_modes
@@ -21,7 +21,7 @@ from .compose import ANR_MODES, VKX_CUSTOM_ONLY, VKX_DLSS_SWITCHES
 from .core import Core, PAD_PREFERENCE, picker_rows
 from .issue_report import ReportDialog
 from .larp_saves import Importer, Title
-from .updates import UpdateCard
+from .updates import StartupCheck, UpdateCard, release_url
 from .save_export import Exporter
 from .save_import_dialog import ExportDialog, ImportDialog, TransferDialog
 from .save_list import SaveList
@@ -51,19 +51,32 @@ class Label(QtWidgets.QLabel):
 
 
 class StatusLabel(Label):
-    """A small coloured pill: green for ok, red for missing, yellow for anything to look at."""
+    """A small coloured tag: seafoam for ok, coral for missing, amber for anything to look at."""
 
-    TINTS = {"ok": (theme.GREEN, "#163325"), "missing": (theme.RED, "#3a1422")}
+    def __init__(self, text: str = "", *args):
+        super().__init__(text, *args)
 
-    def setText(self, text: str) -> None:
-        super().setText(text)
-        key = "ok" if text in {"ok", "saved"} else text
-        color, bg = self.TINTS.get(key, (theme.YELLOW, "#33290c"))
+    def _palette(self, key: str) -> tuple[str, str, str]:
+        if key == "ok":
+            return theme.SIG_MINT, theme.OK_BG, theme.OK_LINE
+        if key == "missing":
+            return theme.SIG_BAD, theme.DANGER_BG, theme.DANGER_LINE
+        return theme.SIG_WARN, theme.WARN_BG, theme.WARN_LINE
+
+    def refresh_style(self) -> None:
+        text = self.text()
         if not text:
             self.setStyleSheet("")
             return
-        self.setStyleSheet(f"color: {color}; background: {bg}; border-radius: 9px; padding: 2px 10px;"
-                           " font-weight: bold")
+        key = "ok" if text in {"ok", "saved"} else text
+        color, bg, border = self._palette(key)
+        self.setStyleSheet(f"color: {color}; background: {bg}; border: 1px solid {border};"
+                           f" font-size: 8.5pt; letter-spacing: 0.3px;"
+                           f" border-radius: {theme.TAG_RADIUS}px; padding: 2px 8px; font-weight: 600")
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.refresh_style()
 
 
 class TextView(QtWidgets.QPlainTextEdit):
@@ -97,8 +110,11 @@ def when(t: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
 
 
+WORKER = "launcher-worker"  # the name of run_in_thread's threads (the tests wait for them)
+
+
 def run_in_thread(fn, *args) -> threading.Thread:
-    t = threading.Thread(target=fn, args=args, daemon=True)
+    t = threading.Thread(target=fn, args=args, daemon=True, name=WORKER)
     t.start()
     return t
 
@@ -488,17 +504,17 @@ class SettingsPage(QtWidgets.QWidget):
                                      if blocked else self.core.table.by_id(smooth).description)
         anti = "NATIV64_VKX_ANTI_LAG"
         combo = self.combos[anti]
-        anti_blocked = blocked and c.card == "amd"
-        if anti_blocked or not combo.isEnabled():
-            # Changing the displayed choice must not write Off into the user's preset.
-            switch = self.core.table.by_id(anti)
-            with QtCore.QSignalBlocker(combo):
-                combo.setItemText(combo.findData("off"), "Off (disabled during frame generation)"
-                                  if anti_blocked else switch.choice_for("off").label)
-                combo.setCurrentIndex(combo.findData("off" if anti_blocked else self.core.store.values()[anti]))
-            combo.setEnabled(not anti_blocked)
-            self.rows[anti][1].setText("Turn off Frame interpolation to restore your saved Anti-Lag setting."
-                                       if anti_blocked else switch.description)
+        # vkx's pacer (what On picks on RADV) keeps pacing while vkx generates frames; the driver's Anti-Lag 2 stops.
+        # Only that choice's text changes, so the saved choice stays as it is.
+        switch = self.core.table.by_id(anti)
+        driver_idle = blocked and c.card == "amd"
+        index = combo.findData("driver")
+        if index >= 0:
+            combo.setItemText(index, switch.choice_for("driver").label
+                              + (" (stops during frame generation)" if driver_idle else ""))
+        self.rows[anti][1].setText("The driver's Anti-Lag 2 stops while vkx generates frames. On and vkx pacer keep "
+                                   "working." if driver_idle and combo.currentData() == "driver"
+                                   else switch.description)
         fg = env.get("NATIV64_VKX_MOTION_FG", "off")
         for widget in self.rows["NATIV64_VKX_FG_PACING"]:
             widget.setVisible(c.card != "amd" or fg in ANR_MODES)
@@ -664,6 +680,9 @@ class LogTail:
         self.rest = b""
         self.lines: deque[str] = deque(maxlen=TAIL_LINES)
         self.fps: str | None = None
+        self.live_fps: float | None = None
+        self.live_ms: float | None = None
+        self.live_rendered: float | None = None
         self._shown: float | None = None
         self._fg_left = 0
 
@@ -707,17 +726,28 @@ class LogTail:
                 fps = float(m[1])
                 if self._fg_left > 0 and self._shown is not None:
                     self._fg_left -= 1
+                    self.live_fps = self._shown
+                    self.live_ms = 1000.0 / self._shown if self._shown > 0 else None
+                    self.live_rendered = fps
                     self.fps = f"{self._shown:.1f} fps shown, {fps:.1f} rendered"
                 else:
+                    self.live_fps = fps
+                    self.live_ms = 1000.0 / fps
+                    self.live_rendered = None
                     self.fps = f"{fps:.1f} fps, {1000 / fps:.1f} ms/frame"
         elif b"what=fg_frames" in raw:
             m = history.VKX_FG.search(raw)
             if m:
                 self._shown, self._fg_left = float(m[2]), 3
-                self.fps = f"{self._shown:.1f} fps shown, {float(m[1]):.1f} rendered"
+                rendered = float(m[1])
+                self.live_fps = self._shown
+                self.live_ms = 1000.0 / self._shown if self._shown > 0 else None
+                self.live_rendered = rendered
+                self.fps = f"{self._shown:.1f} fps shown, {rendered:.1f} rendered"
         elif b" fps, " in raw:
             fl = history.frame_line(raw)
             if fl:
+                self.live_fps, self.live_ms, self.live_rendered = fl[0], fl[1], None
                 d = f", {fl[2]} draws/frame" if fl[2] is not None else ""
                 self.fps = f"{fl[0]:.1f} fps, {fl[1]:.1f} ms/frame{d}"
 
@@ -873,6 +903,12 @@ class PlayProfileRow(QtWidgets.QGridLayout):
             notes += card_notes
         elif nr := core.vkx_dlssnr_note(values):
             notes.append(nr)
+        if bug := core.driver_bug_note():
+            notes.append(bug)
+        if mods_note := core.mods_note():
+            notes.append(mods_note)
+        if files := core.file_limit_note():
+            notes.append(files)
         self.note.setText("\n".join(notes))
         self.note.setVisible(bool(notes))
 
@@ -998,38 +1034,87 @@ class RunPage(QtWidgets.QWidget):
         ready.add_row("Shaders", self.shaders, self.badges["Shaders"], self.shader_details)
         ready.add_row("Controller", self.controller, self.badges["Controller"], self.detect)
 
-        # The hero card: what happens next, with Play and Stop (MainWindow puts them in `actions`).
+        # The hero card: what happens next, with Play and Stop (MainWindow puts them in `actions`)
+        # and a HUD-inspired live/last-run telemetry strip when metrics are available.
         hero = theme.Card()
-        hero_lay = QtWidgets.QHBoxLayout(hero)
-        hero_lay.setContentsMargins(26, 20, 22, 20)
-        hero_lay.setSpacing(16)
+        hero_outer = QtWidgets.QVBoxLayout(hero)
+        hero_outer.setContentsMargins(20, 14, 18, 12)
+        hero_outer.setSpacing(10)
+        hero_lay = QtWidgets.QHBoxLayout()
+        hero_lay.setContentsMargins(0, 0, 0, 0)
+        hero_lay.setSpacing(14)
         words = QtWidgets.QVBoxLayout()
-        words.setSpacing(4)
+        words.setSpacing(3)
         self.headline = theme.label("Ready to play", "heroTitle")
         self.summary = Label(FIRST_RUN)
         self.summary.setObjectName("subtitle")
         self.summary.setWordWrap(True)
+        # A newer release, from the check at launcher start (show_update).
+        self.update_note = Label()
+        self.update_note.setTextFormat(Qt.TextFormat.RichText)
+        self.update_note.setOpenExternalLinks(True)
+        self.update_note.setVisible(False)
         words.addWidget(self.headline)
         words.addWidget(self.summary)
+        words.addWidget(self.update_note)
         hero_lay.addLayout(words, 1)
         self.actions = QtWidgets.QHBoxLayout()
-        self.actions.setSpacing(10)
+        self.actions.setSpacing(8)
         hero_lay.addLayout(self.actions)
+        hero_outer.addLayout(hero_lay)
+
+        self.telemetry_strip = QtWidgets.QFrame()
+        self.telemetry_strip.setObjectName("telemetryStrip")
+        strip = QtWidgets.QHBoxLayout(self.telemetry_strip)
+        strip.setContentsMargins(0, 10, 0, 0)
+        strip.setSpacing(24)
+        self.kpi_fps_label = theme.label("FPS", "kpiLabel")
+        self.kpi_fps = theme.label("—", "kpiHero")
+        self.kpi_fps_unit = theme.label("FPS", "kpiUnit")
+        fps_row = QtWidgets.QHBoxLayout()
+        fps_row.setContentsMargins(0, 0, 0, 0)
+        fps_row.setSpacing(5)
+        fps_row.addWidget(self.kpi_fps)
+        fps_row.addWidget(self.kpi_fps_unit, 0, Qt.AlignmentFlag.AlignBottom)
+        fps_box = QtWidgets.QVBoxLayout()
+        fps_box.setSpacing(1)
+        fps_box.addWidget(self.kpi_fps_label)
+        fps_box.addLayout(fps_row)
+        strip.addLayout(fps_box)
+
+        def _kpi_col(title: str):
+            lbl = theme.label(title, "kpiLabel")
+            val = theme.label("—", "kpiValue")
+            col = QtWidgets.QVBoxLayout()
+            col.setSpacing(1)
+            col.addWidget(lbl)
+            col.addWidget(val)
+            strip.addLayout(col)
+            return lbl, val
+
+        self.kpi_ms_label, self.kpi_ms = _kpi_col("FRAME")
+        self.kpi_third_label, self.kpi_third = _kpi_col("MEDIAN")
+        self.kpi_fourth_label, self.kpi_fourth = _kpi_col("DURATION")
+        strip.addStretch(1)
+        self.telemetry_strip.setVisible(False)
+        hero_outer.addWidget(self.telemetry_strip)
 
         profile_card = theme.Card()
         self.profiles = PlayProfileRow(settings)
-        self.profiles.setContentsMargins(18, 14, 18, 14)
+        self.profiles.setContentsMargins(16, 10, 16, 10)
         self.profiles.setHorizontalSpacing(10)
         profile_card.setLayout(self.profiles)
 
         # The report card: one zip with a run's logs for a bug report.
         report = theme.Card("danger")
         rl = QtWidgets.QHBoxLayout(report)
-        rl.setContentsMargins(22, 16, 22, 16)
-        rl.setSpacing(18)
-        rl.addWidget(theme.label("\u26a0", "dangerIcon"), 0, Qt.AlignmentFlag.AlignTop)
+        rl.setContentsMargins(18, 12, 18, 12)
+        rl.setSpacing(14)
+        self.danger_icon = theme.label("", "dangerIcon")
+        self.danger_icon.setPixmap(theme.icon("alert", theme.SIG_WARN, 20).pixmap(20, 20))
+        rl.addWidget(self.danger_icon, 0, Qt.AlignmentFlag.AlignTop)
         rtext = QtWidgets.QVBoxLayout()
-        rtext.setSpacing(4)
+        rtext.setSpacing(3)
         rtext.addWidget(theme.label("Game crashed or won't start?", "dangerTitle"))
         rtext.addWidget(theme.label("Preview a report and open the issue form in your browser. "
                                     "Check the latest run's logs before attaching them. No saves are included.", wrap=True))
@@ -1047,14 +1132,15 @@ class RunPage(QtWidgets.QWidget):
         self.report_btn.clicked.connect(lambda: ReportDialog(
             PROJECT_URL, self.core.paths, self).open())
         report_actions = QtWidgets.QVBoxLayout()
+        report_actions.setSpacing(6)
         report_actions.addWidget(self.report_btn)
         report_actions.addWidget(self.zip_btn)
         rl.addLayout(report_actions)
 
         panel = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(panel)
-        lay.setContentsMargins(28, 22, 28, 22)
-        lay.setSpacing(12)
+        lay.setContentsMargins(24, 14, 24, 14)
+        lay.setSpacing(10)
         lay.addWidget(hero)
         self.libraries = LibraryNotice()
         lay.addWidget(self.libraries)
@@ -1101,6 +1187,13 @@ class RunPage(QtWidgets.QWidget):
         outer.addWidget(scroll)
         self.setProperty("ownMargins", True)
 
+    def show_update(self, tag: str) -> None:
+        """One line under the summary: a newer release, with a link to its page."""
+        url = release_url(PROJECT_URL, tag)
+        self.update_note.setText(f'nativ64 {html.escape(tag)} is available. '
+                                 f'<a href="{html.escape(url)}" style="color:{theme.TEAL}">Open the release page</a>')
+        self.update_note.setVisible(True)
+
     def zip_logs(self) -> None:
         try:
             dest, put = ziplogs.write(self.core.paths)
@@ -1140,6 +1233,20 @@ class RunPage(QtWidgets.QWidget):
                 text += " " + cache_note
         self.badges["Shaders"].setText(badge)
         self.shaders.setText(text)
+
+    def set_telemetry(self, fps_label: str, fps: float | None, ms: float | None,
+                      third_label: str, third_val: str, fourth_label: str, fourth_val: str) -> None:
+        self.kpi_fps_label.setText(fps_label)
+        self.kpi_fps.setText(f"{fps:.0f}" if fps is not None and fps >= 99.95 else f"{fps:.1f}" if fps is not None else "—")
+        self.kpi_ms.setText(f"{ms:.1f} ms" if ms is not None else "—")
+        self.kpi_third_label.setText(third_label)
+        self.kpi_third.setText(third_val or "—")
+        self.kpi_fourth_label.setText(fourth_label)
+        self.kpi_fourth.setText(fourth_val or "—")
+        self.telemetry_strip.setVisible(True)
+
+    def clear_telemetry(self) -> None:
+        self.telemetry_strip.setVisible(False)
 
     def show_log(self, show: bool) -> None:
         self.log_toggle.setText("Hide log" if show else "Show log")
@@ -2029,10 +2136,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tail = LogTail(self.rec.log) if self.rec else None
         self.was_running = self.rec is not None
         self.term_sent = False
+        self.keep_open_asked = False  # Close was refused under the AppImage during a run
         self.checking = False
         self.message = ""
         self.setWindowTitle(WINDOW_TITLE)
-        theme.apply(QtWidgets.QApplication.instance())
+        self._theme_file = core.paths.own_settings.parent / "theme"
+        saved_theme = "default"
+        try:
+            if self._theme_file.is_file():
+                saved_theme = self._theme_file.read_text(encoding="utf-8").strip() or "default"
+        except OSError:
+            pass
+        if saved_theme in theme.THEMES and saved_theme != theme.CURRENT:
+            theme.set_theme(QtWidgets.QApplication.instance(), saved_theme)
+        else:
+            theme.apply(QtWidgets.QApplication.instance())
         self.resize(*PLAYER_SIZE)
 
         self.settings = SettingsPage(core)
@@ -2070,6 +2188,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.textures_page = TexturesPage(core)
         from .scripting_page import ScriptingPage
         self.scripting_page = ScriptingPage(core)
+        from .mods_page import ModsPage
+        self.mods_page = ModsPage(core)
+        self.mods_page.changed.connect(self.settings_changed)
         self.textures_page.changed.connect(self.settings.refresh)
         self.settings.changed.connect(self.textures_page.refresh)
         self.tabs = theme.SideNav()
@@ -2077,23 +2198,27 @@ class MainWindow(QtWidgets.QMainWindow):
         from .owner_addons import SWITCH, products_page
         if any(s.id == SWITCH for s in core.table.switches):
             self.products = products_page(core, self.settings)
-            extras = ((self.products, "Owned products", "package", theme.TEAL),)
-        groups = (("Game", ((self.run_page, "Play", "play", theme.PINK),
-                            (self.settings, "Settings", "gear", theme.ORANGE),
+            extras = ((self.products, "Owned products", "package", False),)
+        groups = (("Game", ((self.run_page, "Play", "play", True),
+                            (self.settings, "Settings", "gear", False),
+                            (self.mods_page, "Mods", "puzzle", False),
                             *extras)),
-                  ("Maintenance", ((self.prepare_page, "Prepare", "refresh", theme.YELLOW),
-                                   (self.history, "History", "clock", theme.TEAL),
-                                   (self.bench_page, "Benchmark", "chart", theme.GREEN),
-                                   (self.hardware_page, "Hardware", "chip", theme.ORANGE),
-                                   (self.textures_page, "Cached Textures", "save", theme.GREEN),
-                                   (self.saves, "Saves", "save", theme.PURPLE),
-                                   (self.folders, "Folders", "folder", theme.YELLOW))),
-                  ("About", ((self.scripting_page, "Scripting", "script", theme.TEAL),
-                             (HelpPage(), "Help", "help", theme.SUBTEXT))))
+                  ("Maintenance", ((self.prepare_page, "Prepare", "refresh", False),
+                                   (self.history, "History", "clock", False),
+                                   (self.bench_page, "Benchmark", "chart", False),
+                                   (self.hardware_page, "Hardware", "chip", False),
+                                   (self.textures_page, "Cached Textures", "layers", False),
+                                   (self.saves, "Saves", "save", False),
+                                   (self.folders, "Folders", "folder", False))),
+                  ("About", ((self.scripting_page, "Scripting", "script", False),
+                             (HelpPage(), "Help", "help", False))))
+        self._nav_icons: list[tuple[int, str, bool]] = []
         for group, pages in groups:
             self.tabs.add_group(group)
-            for page, name, icon, color in pages:
-                self.tabs.addTab(page, name, theme.icon(icon, color))
+            for page, name, icon_kind, accent in pages:
+                color = theme.SIG_ACCENT if accent else (theme.MUTED if icon_kind == "help" else theme.SUBTEXT)
+                self.tabs.addTab(page, name, theme.icon(icon_kind, color))
+                self._nav_icons.append((self.tabs.nav.count() - 1, icon_kind, accent))
         # The game files check sits on the Folders page, under the folders, when a checksum list exists.
         if core.paths.checksums.is_file():
             self.files_box = self.folders.add_section("Game files", self.files)
@@ -2137,19 +2262,33 @@ class MainWindow(QtWidgets.QMainWindow):
         side.addWidget(theme.label("LAUNCHER", "appTag"))
         side.addSpacing(6)
         side.addWidget(self.tabs.nav, 1)
+        side_foot = QtWidgets.QHBoxLayout()
+        side_foot.setContentsMargins(6, 4, 2, 0)
         version = theme.label(WINDOW_TITLE.rsplit(" ", 1)[-1], "subtitle")
-        side.addWidget(version)
+        self.theme_btn = QtWidgets.QToolButton()
+        self.theme_btn.setObjectName("themeToggle")
+        self.theme_btn.setCheckable(True)
+        self.theme_btn.setChecked(theme.CURRENT != "default")
+        self.theme_btn.setAutoRaise(True)
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_btn.setIconSize(QtCore.QSize(15, 15))
+        self.theme_btn.setAccessibleName("Switch color theme")
+        self.theme_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.theme_btn.customContextMenuRequested.connect(self._show_theme_menu)
+        self.theme_btn.clicked.connect(self.toggle_theme)
+        self._refresh_theme_btn()
+        side_foot.addWidget(version, 1)
+        side_foot.addWidget(self.theme_btn)
+        side.addLayout(side_foot)
 
         header = QtWidgets.QFrame()
         header.setObjectName("header")
         head = QtWidgets.QHBoxLayout(header)
-        head.setContentsMargins(22, 12, 22, 12)
+        head.setContentsMargins(24, 10, 24, 10)
         self.pill = theme.Pill()
         self.page_title = theme.label(self.tabs.tabText(0), "pageTitle")
-        self.page_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        head.addWidget(self.pill)
         head.addWidget(self.page_title, 1)
-        head.addSpacing(self.pill.sizeHint().width())
+        head.addWidget(self.pill)
 
         content = QtWidgets.QWidget()
         content.setObjectName("content")
@@ -2176,6 +2315,53 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tick()
         self.history.reload()
 
+    def _refresh_theme_btn(self) -> None:
+        custom = theme.CURRENT != "default"
+        label = theme.THEME_LABELS.get(theme.CURRENT, theme.CURRENT)
+        idx = theme.THEME_ORDER.index(theme.CURRENT) if theme.CURRENT in theme.THEME_ORDER else 0
+        nxt = theme.THEME_LABELS[theme.THEME_ORDER[(idx + 1) % len(theme.THEME_ORDER)]]
+        self.theme_btn.setChecked(custom)
+        self.theme_btn.setIcon(theme.icon("brush", theme.SIG_ACCENT if custom else theme.SUBTEXT, 20))
+        self.theme_btn.setToolTip(f"Theme: {label} (click for {nxt}, right-click for menu)")
+
+    def _show_theme_menu(self, pos: QtCore.QPoint) -> None:
+        menu = QtWidgets.QMenu(self.theme_btn)
+        for key in theme.THEME_ORDER:
+            act = menu.addAction(theme.THEME_LABELS[key])
+            act.setCheckable(True)
+            act.setChecked(theme.CURRENT == key)
+            act.triggered.connect(lambda _=False, k=key: self._pick_theme(k))
+        menu.exec(self.theme_btn.mapToGlobal(pos))
+
+    def _pick_theme(self, name: str) -> None:
+        self.apply_theme(name)
+        try:
+            self._theme_file.parent.mkdir(parents=True, exist_ok=True)
+            self._theme_file.write_text(theme.CURRENT + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def apply_theme(self, name: str) -> None:
+        theme.set_theme(QtWidgets.QApplication.instance(), name)
+        self._refresh_theme_btn()
+        for row, icon_kind, accent in self._nav_icons:
+            color = theme.SIG_ACCENT if accent else (theme.MUTED if icon_kind == "help" else theme.SUBTEXT)
+            item = self.tabs.nav.item(row)
+            if item is not None:
+                item.setIcon(theme.icon(icon_kind, color))
+        self.run_page.danger_icon.setPixmap(theme.icon("alert", theme.SIG_WARN, 20).pixmap(20, 20))
+        for badge in self.findChildren(StatusLabel):
+            badge.refresh_style()
+        self.run_page.profiles.refresh_setup()
+        self.prepare_page.show_stamp()
+        self.bench_page.chart.update()
+        theme.polish(self.pill)
+
+    def toggle_theme(self) -> None:
+        order = theme.THEME_ORDER
+        idx = order.index(theme.CURRENT) if theme.CURRENT in order else 0
+        self._pick_theme(order[(idx + 1) % len(order)])
+
     def open_tool(self, page) -> None:
         self.tabs.setCurrentWidget(page)
 
@@ -2192,7 +2378,17 @@ class MainWindow(QtWidgets.QMainWindow):
         elif self.tabs.currentWidget() is self.textures_page:
             self.textures_page.refresh()
 
+    # Under the AppImage the game's runner and libraries are files of the launcher's mount, which goes away when the
+    # launcher quits. Code the game had not run yet then can't load, and the game crashes (SIGBUS).
+    KEEP_OPEN = "Keep the launcher open while the game runs: the game loads its files from the launcher's AppImage."
+
     def closeEvent(self, event):
+        if os.environ.get("APPIMAGE") and (self.run_up() or self.core.preparer.running()):
+            self.keep_open_asked = True
+            self.state.setText(self.KEEP_OPEN)
+            self.showMinimized()
+            event.ignore()
+            return
         if self.bench_page.running():
             self.tabs.setCurrentWidget(self.bench_page)
             self.bench_page.state.setText("A benchmark is running. Stop it and wait for its report before closing.")
@@ -2245,6 +2441,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.prepare_page.tip.setVisible(True)
         self.vkx_cache = self.core.vkx_pipeline_cache()
 
+    def _show_run_telemetry(self, run: history.Run) -> None:
+        s = run.summary
+        fg_total, fg_real = s.get("fg_total"), s.get("fg_real")
+        stats = s.get("vkx") or s.get("world") or s.get("front")
+        if fg_total and fg_real and "mean" in fg_total and "mean" in fg_real:
+            fps = fg_total["mean"]
+            ms = 1000.0 / fps if fps > 0 else None
+            self.run_page.set_telemetry("LAST FPS", fps, ms, "RENDERED", f"{fg_real['mean']:.1f} FPS",
+                                        "DURATION", history.fmt_length(run.length))
+        elif stats and "mean" in stats:
+            fps = stats["mean"]
+            ms = 1000.0 / fps if fps > 0 else None
+            third = f"{stats['median']:.1f} FPS" if "median" in stats else "—"
+            self.run_page.set_telemetry("LAST AVG", fps, ms, "MEDIAN", third,
+                                        "DURATION", history.fmt_length(run.length))
+
     def show_last_run(self, run: history.Run) -> None:
         if self.rec or self.checking or self.message:
             return
@@ -2252,6 +2464,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ended = ("closed" if run.exit == 0 else "no exit recorded" if run.exit is None
                  else f"ended with exit {run.exit}")
         page.summary.setText(self.last_run_text(run, ended))
+        self._show_run_telemetry(run)
         page.folder_path = str(run.dir)
         page.open_btn.setEnabled(True)
         page.pending_log = run.dir / "title.log"
@@ -2326,12 +2539,21 @@ class MainWindow(QtWidgets.QMainWindow):
                 what += ", SIGTERM sent"
             self.run_page.state.setText(what)
             fps = self.tail.fps if self.tail else None
+            if self.tail and self.tail.live_fps is not None:
+                third_l = "RENDERED" if self.tail.live_rendered is not None else "STATE"
+                third_v = f"{self.tail.live_rendered:.1f} FPS" if self.tail.live_rendered is not None else "LIVE"
+                self.run_page.set_telemetry("LIVE FPS", self.tail.live_fps, self.tail.live_ms,
+                                            third_l, third_v, "ELAPSED", el)
+            else:
+                self.run_page.set_telemetry("LIVE FPS", None, None, "STATE", "STARTING", "ELAPSED", el)
             if self.term_sent:
                 self.state.setText("Stop sent. Press Force stop if the game does not close.")
             else:
-                self.state.setText(f"Running for {el}." + (f" {fps}" if fps else ""))
+                self.state.setText(f"Running for {el}." + (f" {fps}" if fps else "")
+                                   + (f" {self.KEEP_OPEN}" if self.keep_open_asked else ""))
         elif self.was_running and self.rec:
             self.was_running = False
+            self.keep_open_asked = False
             self.run_page.state.setText("ended")
             self.message = "Run ended; reading its log…"
             self.state.setText(self.message)
@@ -2531,6 +2753,7 @@ class MainWindow(QtWidgets.QMainWindow):
                  else "The game stopped unexpectedly")
         self.message = f"{ended} after {history.fmt_length(run.length)}."
         self.run_page.summary.setText(self.last_run_text(run, ended.lower()))
+        self._show_run_telemetry(run)
         self.state.setText(self.message)
         self.term_sent = False
         self.history.reload()
@@ -2561,9 +2784,13 @@ def display_size(app: QtWidgets.QApplication) -> tuple[int, int] | None:
 def run_gui(core: Core) -> int:
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     app.setApplicationName("nativ64-launcher")
-    app.setDesktopFileName("nativ64-launcher")
+    app.setDesktopFileName("nativ64-launcher" if desktop.has_entry(core.paths) else "")
     save_window_icon(core.paths.window_icon)
     core.display_size = display_size(app)
     w = MainWindow(core)
     w.show()
+    # The release check, once per start; a newer release shows a line on the Play page.
+    check = StartupCheck(PROJECT_URL, w)
+    check.found.connect(w.run_page.show_update)
+    QtCore.QTimer.singleShot(0, check.start)
     return app.exec()

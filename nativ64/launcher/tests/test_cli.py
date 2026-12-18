@@ -98,7 +98,7 @@ class Cli(TempHome):
         r = subprocess.run([sys.executable, str(SCRIPT), "--version"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.8.0")
+        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.8.5")
 
     def test_retired_engine_is_rejected_before_changing_settings(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "--engine", "larp", "--card", "amd"],
@@ -215,6 +215,14 @@ class Cli(TempHome):
         from nativ64_launcher.desktop import _exec_arg
         self.assertEqual(_exec_arg("/a b/c"), '"/a b/c"')
         self.assertEqual(_exec_arg("/plain/path"), "/plain/path")
+
+    def test_has_entry_follows_installed_desktop_file(self):
+        from nativ64_launcher import desktop
+        self.with_xdg()
+        with patch.dict(os.environ, {"XDG_DATA_DIRS": str(self.root / "sysdata")}):
+            self.assertFalse(desktop.has_entry(self.paths))
+            desktop.install(self.paths, SCRIPT)
+            self.assertTrue(desktop.has_entry(self.paths))
 
 
 if __name__ == "__main__":

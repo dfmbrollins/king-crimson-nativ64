@@ -483,8 +483,11 @@ struct W {
     // Two f32 to a packed f16 pair rounded toward zero (q65 P1): the device's half-pack is within one unit of the
     // exact value, so a half whose widened value is larger in magnitude than the input steps one unit toward zero.
     // Widen each packed half via integer bit ops rather than UnpackHalf2x16(h) so NVIDIA cannot fold the round-trip away.
+    // A device measured to pack toward zero (RADV) needs no step.
     uint32_t pack_f16_rtz(uint32_t a, uint32_t b) {
         const uint32_t h = g(G_PackHalf2x16, u32, {make(vec(f32, 2), {to_f(a), to_f(b)})});
+        if (ctx.opts.device_pack_half_rtz)
+            return h;
         uint32_t r = h;
         for (uint32_t k = 0; k < 2; k++) {
             const uint32_t mh = band(k ? shr(h, 16) : h, c(0x7fffu));

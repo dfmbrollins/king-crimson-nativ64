@@ -17,11 +17,12 @@ from typing import Callable
 from . import __version__
 from . import compose as comp
 from . import (autosetup, bus, card_policy, dependencies, game_edits, hardware, history, inflate_store,
-               paths as paths_mod, shader_cache)
+               kernel_log, mods, paths as paths_mod, shader_cache)
 from .history import Cache
 from .prepare import PrepareError, PrepareRecord, Preparer
 from .runs import RunError, RunRecord, Runner
 from .cards import LABELS as CARD_LABELS
+from .cards import Device as CardDevice
 from .settings import Presets, Store, Table, ingame_menu, load_table, presets_file
 
 
@@ -507,10 +508,16 @@ class Core:
 
     # Setup: Auto
 
+    def chosen_device(self, vendor: str) -> CardDevice | None:
+        """The detected card a run on `vendor` renders on: config.toml's card_amd_pci, else the card its name
+        (card_nvidia, card_amd: the run's NATIV64_GPU) matches, else the preferred one."""
+        return self.paths.detected.chosen(vendor, self.paths.card_amd_pci if vendor == "amd" else None,
+                                          self.paths.card_name(vendor))
+
     def card_pci_ids(self) -> tuple[int, int] | None:
         """The selected card's PCI vendor and device ids, from sysfs."""
         vendor = self.store.values()["card"]
-        device = self.paths.detected.chosen(vendor, self.paths.card_amd_pci if vendor == "amd" else None)
+        device = self.chosen_device(vendor)
         if device is None or device.sysfs is None:
             return None
         try:
@@ -522,7 +529,7 @@ class Core:
     def card_facts(self, card: str | None = None) -> autosetup.CardFacts | None:
         """What Auto knows of the card a run uses; None when no such card was found."""
         vendor = card or self.store.values()["card"]
-        device = self.paths.detected.chosen(vendor, self.paths.card_amd_pci if vendor == "amd" else None)
+        device = self.chosen_device(vendor)
         if device is None:
             return None
         model = device.model or self.paths.card_name(vendor)
@@ -647,6 +654,106 @@ class Core:
 
     _adaptive_cache: tuple = (None, None)
 
+    _driver_bug_cache: tuple = (None, "")
+    _mods_cache: tuple = (None, "")
+    _file_limit_cache: tuple = (None, "")
+
+    def driver_bug_note(self) -> str:
+        """The Play page's line when the graphics driver logged a known bug during the last run
+        (`kernel_log.driver_bug`); empty otherwise. The journal is read once per finished run."""
+        runs = history.run_dirs(self.paths.runs)
+        if not runs:
+            return ""
+        log = runs[0] / "title.log"
+        key = (str(runs[0]), *_stamp(log))
+        if self._driver_bug_cache[0] != key:
+            note = ""
+            try:
+                if kernel_log.driver_bug(kernel_log.for_run(runs[0]).lines):
+                    note = kernel_log.FREEZE_NOTE
+            except (OSError, ValueError):
+                pass
+            self._driver_bug_cache = (key, note)
+        return self._driver_bug_cache[1]
+
+    def mods_note(self) -> str:
+        """The Play page's line when the last run asked for mods (VISE) and they did not start; empty otherwise."""
+        runs = history.run_dirs(self.paths.runs)
+        if not runs:
+            return ""
+        log = runs[0] / "title.log"
+        key = (str(runs[0]), *_stamp(log))
+        if self._mods_cache[0] != key:
+            note = ""
+            try:
+                problem = mods.run_problem(log.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                problem = None
+            if problem:
+                note = f"Mods: {problem.rstrip('.')}. See the Mods page."
+            self._mods_cache = (key, note)
+        return self._mods_cache[1]
+
+    FILE_LIMIT_NOTE = ("The last run reached the system's open-file limit, which can crash the game or show as a "
+                       "GPU hang. Raise the limit: the Cached Textures page says how.")
+
+    def file_limit_note(self) -> str:
+        """The Play page's line when the last run's log has EMFILE (Too many open files); empty otherwise."""
+        runs = history.run_dirs(self.paths.runs)
+        if not runs:
+            return ""
+        log = runs[0] / "title.log"
+        key = (str(runs[0]), *_stamp(log))
+        if self._file_limit_cache[0] != key:
+            hit = False
+            try:
+                with open(log, "rb") as f:
+                    hit = inflate_store.file_limit_hit(f.read().decode("utf-8", "replace"))
+            except OSError:
+                pass
+            self._file_limit_cache = (key, self.FILE_LIMIT_NOTE if hit else "")
+        return self._file_limit_cache[1]
+
+    def _install_wear(self, s: "mods.Settings") -> str:
+        """Installs or refreshes the shipped Villain Wear (and NSFWear) that the Wear setting picks, and makes Villain
+        Wear's data folder (NSFWear is an add-on of it and has none)."""
+        shipped = mods.shipped(self.paths.runner_binary)
+        home = mods.mods_home(self.paths.data)
+        for name in s.wear_mods:
+            mod = shipped.get(name)
+            if mod is None:
+                if not (home / name / "mod.toml").is_file():
+                    return f"This launcher was built without {name}: Villain Wear stays off."
+            else:
+                try:
+                    mods.install(mod, home / name)
+                except OSError as e:
+                    return f"{mod.title} could not be copied to {home / name}: {e.strerror or e}"
+            if name == mods.WEAR:
+                try:
+                    mods.data_dir(home, name).mkdir(parents=True, exist_ok=True, mode=0o755)
+                except OSError as e:
+                    return f"Villain Wear's folder {mods.data_dir(home, name)} could not be made: {e.strerror or e}"
+        return ""
+
+    def install_mods(self) -> str:
+        """Installs or refreshes the shipped VISE when mods are on with it (mods.install). The reason when it could not;
+        a run then warns that the folder is missing."""
+        s = mods.read(self.paths.config)
+        if note := self._install_wear(s):
+            return note
+        if not (s.on and s.source == mods.BUNDLED):
+            return ""
+        dest = mods.mods_home(self.paths.data) / "vise"
+        vise = mods.shipped(self.paths.runner_binary).get("vise")
+        if vise is None:
+            return "" if (dest / mods.CORE).is_file() else "This launcher was built without VISE: choose a VISE folder."
+        try:
+            mods.install(vise, dest)
+        except OSError as e:
+            return f"VISE could not be copied to {dest}: {e.strerror or e}"
+        return ""
+
     def setup_note(self) -> str:
         """The Play page's line on the setup: what Auto picked, or a video memory warning for Custom."""
         if self.auto_active():
@@ -768,7 +875,7 @@ class Core:
 
     def card_bus_notes(self, vendor: str) -> list[str]:
         """Resizable BAR and PCIe lane warnings for the card a run uses."""
-        device = self.paths.detected.chosen(vendor, self.paths.card_amd_pci if vendor == "amd" else None)
+        device = self.chosen_device(vendor)
         if device is None or device.sysfs is None:
             return []
         found = bus.read(device.sysfs)
@@ -826,6 +933,7 @@ class Core:
         capture path, the benchmark, the script console); they are not saved anywhere. It can
         be a function of the run folder. `keep_input` names the scripted-input variables of
         `once` the run keeps (the benchmark's input socket)."""
+        self.install_mods()
         make = self.run_compose()
         if once:
             plain = make

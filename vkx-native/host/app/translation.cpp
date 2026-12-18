@@ -26,6 +26,7 @@
 
 #include "gfx/d3d12_xs.h"
 #include "gfx/shader_overrides.h"
+#include "gfx/subgroup_32.h"
 #include "gfx/translation_provider.h"
 #ifdef HOST_WITH_TRANSLATOR
 #include "xlat/translator.h"
@@ -188,6 +189,8 @@ void build_xlat_input(uint64_t hash, const void* bytes, uint64_t size, const gfx
     in.device_contracts_const_mul = ctx.device_contracts_const_mul;
     in.device_f2i_saturates = ctx.device_f2i_saturates;
     in.device_log2_edges_exact = ctx.device_log2_edges_exact;
+    in.device_pack_half_rtz = ctx.device_pack_half_rtz;
+    in.device_shift_add_carry_wrong = ctx.device_shift_add_carry_wrong;
     in.device_quad_divergent_implicit_lod = ctx.device_quad_divergent_implicit_lod;
     in.device_storage_8_16bit = ctx.device_storage_8_16bit;
     in.mesh_preferred_workgroup = ctx.mesh_preferred_workgroup;
@@ -349,7 +352,13 @@ bool finish_program_translation(uint64_t hash, const gfx::TranslationContext& ct
     }
     out.full_subgroups = d.full_subgroups;
     out.split_record_words = d.split_record_words;
-    out.required_subgroup_size = d.required_subgroup_size;
+    // A stage the driver would run wider than 32 lanes asks for 32 (gfx/subgroup_32.h); RADV runs pixel and
+    // independent compute 64 wide by default, and ACO's mask-to-exec miscompile (Mesa 26.3.2) is wave64 only.
+    const uint8_t sg_bit = d.stage == xlat::Stage::compute ? gfx::kSubgroup32Compute
+                           : d.stage == xlat::Stage::pixel ? gfx::kSubgroup32Pixel
+                           : d.stage == xlat::Stage::mesh  ? gfx::kSubgroup32Mesh
+                                                           : uint8_t(0);
+    out.required_subgroup_size = gfx::subgroup_32_for(d.required_subgroup_size, sg_bit, ctx.device_subgroup_32_stages);
     out.needs_uniform_control_flow = (d.extensions & xlat::ext_subgroup_uniform_control_flow) != 0;
     out.needs_image_int64_atomics = (d.extensions & xlat::ext_image_int64_atomics) != 0;
     out.shared_bytes = d.shared_bytes;
@@ -424,8 +433,57 @@ bool refuse_lacking(uint64_t hash, const xlat::Description& d, const gfx::Transl
     return true;
 }
 
+// Drops `OpDecorate <id> Flat` from every input also decorated PerVertexKHR. A per-vertex input is read raw per
+// vertex, so Flat says nothing; Mesa's nir_lower_io lowers the pair to load_per_vertex_input, invalid in a fragment
+// shader, and RADV crashes compiling it. Returns how many decorations it dropped.
+size_t drop_flat_on_per_vertex(std::vector<uint32_t>& spirv) {
+    constexpr uint32_t kOpDecorate = 71, kOpFunction = 54, kFlat = 14, kPerVertexKHR = 5285;
+    if (spirv.size() < 5)
+        return 0;
+    std::set<uint32_t> per_vertex;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t op = spirv[i] & 0xffffu, n = spirv[i] >> 16;
+        if (n == 0 || i + n > spirv.size() || op == kOpFunction)
+            break;
+        if (op == kOpDecorate && n >= 3 && spirv[i + 2] == kPerVertexKHR)
+            per_vertex.insert(spirv[i + 1]);
+        i += n;
+    }
+    if (per_vertex.empty())
+        return 0;
+    std::vector<uint32_t> kept(spirv.begin(), spirv.begin() + 5);
+    kept.reserve(spirv.size());
+    size_t dropped = 0;
+    size_t i = 5;
+    for (; i < spirv.size();) {
+        const uint32_t op = spirv[i] & 0xffffu, n = spirv[i] >> 16;
+        if (n == 0 || i + n > spirv.size() || op == kOpFunction)
+            break;
+        if (op == kOpDecorate && n == 3 && spirv[i + 2] == kFlat && per_vertex.count(spirv[i + 1])) {
+            ++dropped;
+        } else {
+            kept.insert(kept.end(), spirv.begin() + i, spirv.begin() + i + n);
+        }
+        i += n;
+    }
+    if (!dropped)
+        return 0;
+    kept.insert(kept.end(), spirv.begin() + i, spirv.end());
+    spirv = std::move(kept);
+    return dropped;
+}
+
 bool prepare_override_spirv(uint64_t hash, const gfx::TranslationContext& ctx, xlat::Stage stage,
                             const std::string& path, std::vector<uint32_t>& spirv, gfx::ProgramTranslation& out) {
+    if (ctx.device_drops_flat_on_per_vertex && stage == xlat::Stage::pixel) {
+        if (const size_t n = drop_flat_on_per_vertex(spirv)) {
+            static std::mutex mu;
+            static std::set<uint64_t> logged;
+            if (first_time(mu, logged, hash))
+                runlog_line(false, "[shader-override] hash=0x%016llx: %zu Flat decorations dropped from per-vertex inputs",
+                            static_cast<unsigned long long>(hash), n);
+        }
+    }
     if (ctx.quad_sample_mask && stage == xlat::Stage::pixel) {
         std::string err;
         if (!xlat::inject_quad_sample_mask_prologue(spirv, err))

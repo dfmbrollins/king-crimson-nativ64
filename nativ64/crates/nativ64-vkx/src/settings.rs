@@ -65,7 +65,8 @@ pub struct Settings {
     pub dlss: Dlss,
     pub fsr: crate::device::Fsr,
     pub reflex: u32,
-    pub disable_anti_lag: bool,
+    /// vkx.h VKX_ANTI_LAG_*: 0 on (vkx picks: its own pacer on RADV), 1 off, 2 the driver's, 3 vkx's pacer.
+    pub anti_lag: u32,
     pub motion_fg: bool,
     pub anr_generated: u32,
     pub amd_fg: bool,
@@ -393,6 +394,12 @@ pub const SPLIT_GEOMETRY_PROGRAMS: &str =
 ///   of the title's samplers that have mipmaps (developer, for foliage that flickers below full
 ///   render resolution). Auto is log2 of `NATIV64_VKX_UPSCALER_SCALE` with an upscaler below 100%;
 ///   passed on to vkx as `GFX_TEXTURE_LOD_BIAS` with the number resolved.
+/// - `NATIV64_VKX_AMDGPU_STEER` (`off` default, `on`): on Radeon, let the kernel's VRAM eviction and
+///   GTT figures (vkx 0.57's amdgpu sampler) steer vkx's memory budget; passed on as
+///   `GFX_AMDGPU_STEER=1`. Off, vkx only reports them.
+/// - `NATIV64_VKX_CARRY_GUARD` (`on` default, `off`): vkx's guard against the ACO shift-add carry
+///   bug, active only where its start-up probe finds the bug (RADV on Mesa 26.3). Only Off is
+///   passed on, as `GFX_CARRY_GUARD=0`, to measure what the guard costs.
 /// - `NATIV64_VKX_ADAPTIVE_RES` (`off` default, `on`): adaptive resolution, passed on as
 ///   `GFX_ADAPTIVE_RES=1`. vkx measures the GPU's time per frame and logs the render scale that
 ///   holds the frame-rate budget (`gfx.adaptive_res`, `suggest=`). The title sizes its render
@@ -439,6 +446,13 @@ pub fn gfx_profile(get: &impl Fn(&str) -> Option<String>) -> (Vec<(&'static str,
     // The ANR scene-cut hold is vkx's default; only Off is passed on.
     if !on("NATIV64_VKX_FG_CUT_HOLD", true) {
         vars.push(("GFX_FG_CUT_HOLD", "0".to_string()));
+    }
+    if on("NATIV64_VKX_AMDGPU_STEER", false) {
+        vars.push(("GFX_AMDGPU_STEER", "1".to_string()));
+    }
+    // The carry guard is vkx's default wherever its probe finds the bug; only Off is passed on.
+    if !on("NATIV64_VKX_CARRY_GUARD", true) {
+        vars.push(("GFX_CARRY_GUARD", "0".to_string()));
     }
     if on("NATIV64_VKX_DLSS_COMPUTE", false) {
         let fg = get("NATIV64_VKX_DLSS_FG").map(|v| v.trim().to_string()).unwrap_or_default();
@@ -662,7 +676,16 @@ pub fn from_env_at(
             _ => s.notes.push("NATIV64_VKX_RT_POOL_LOOKBACK: expected 0..8 phases; using 0".into()),
         }
     }
-    s.disable_anti_lag = matches!(get("NATIV64_VKX_ANTI_LAG").as_deref().map(str::trim), Some("off" | "0"));
+    s.anti_lag = match get("NATIV64_VKX_ANTI_LAG").as_deref().map(str::trim) {
+        Some("on" | "1" | "") | None => 0,
+        Some("off" | "0") => 1,
+        Some("driver") => 2,
+        Some("vkx") => 3,
+        Some(_) => {
+            s.notes.push("NATIV64_VKX_ANTI_LAG needs on, off, driver or vkx; using on".into());
+            0
+        }
+    };
     s.reflex = match get("NATIV64_VKX_REFLEX").as_deref().map(str::trim) {
         Some("off") => 1,
         Some("boost") => 2,
@@ -1112,7 +1135,12 @@ impl Settings {
         else if self.xefg.is_some() { lines.push("Intel XeFG 2x, software pacing".into()); }
         else if self.amd_fg { lines.push("AMD FSR frame generation 2x, software pacing".into()); }
         else if self.motion_fg { lines.push("motion frame generation 2x, software pacing".into()); }
-        if self.disable_anti_lag { lines.push("AMD Anti-Lag 2 off".into()); }
+        match self.anti_lag {
+            1 => lines.push("AMD Anti-Lag off".into()),
+            2 => lines.push("AMD Anti-Lag: the driver's".into()),
+            3 => lines.push("AMD Anti-Lag: vkx's pacer".into()),
+            _ => {}
+        }
         if self.reflex != 0 || self.dlss.fg != 0 {
             lines.push(format!("reflex {} software FG pacing {}", match self.reflex {
                 1 => "off", 2 => "boost", _ => "on",
@@ -1239,6 +1267,17 @@ mod tests {
             profile(&[("NATIV64_VKX_ADAPTIVE_RES", "on"), ("NATIV64_VKX_ADAPTIVE_RES_START", "150")]);
         assert_eq!(get(&vars, "GFX_ADAPTIVE_RES_START"), None);
         assert!(notes.iter().any(|n| n.contains("NATIV64_VKX_ADAPTIVE_RES_START=150")), "{notes:?}");
+    }
+
+    #[test]
+    fn radeon_memory_steering_and_the_carry_guard_pass_on_only_their_non_default() {
+        let has = |vars: &[(&str, String)], name: &str, value: &str| vars.iter().any(|(n, v)| *n == name && v == value);
+        let none = profile(&[]).0;
+        assert!(!none.iter().any(|(n, _)| *n == "GFX_AMDGPU_STEER" || *n == "GFX_CARRY_GUARD"));
+        assert!(has(&profile(&[("NATIV64_VKX_AMDGPU_STEER", "on")]).0, "GFX_AMDGPU_STEER", "1"));
+        assert!(!profile(&[("NATIV64_VKX_AMDGPU_STEER", "off")]).0.iter().any(|(n, _)| *n == "GFX_AMDGPU_STEER"));
+        assert!(has(&profile(&[("NATIV64_VKX_CARRY_GUARD", "off")]).0, "GFX_CARRY_GUARD", "0"));
+        assert!(!profile(&[("NATIV64_VKX_CARRY_GUARD", "on")]).0.iter().any(|(n, _)| *n == "GFX_CARRY_GUARD"));
     }
 
     #[test]
@@ -1561,9 +1600,16 @@ mod tests {
     }
 
     #[test]
-    fn anti_lag_is_on_unless_disabled() {
-        assert!(!env(&[]).disable_anti_lag);
-        assert!(env(&[("NATIV64_VKX_ANTI_LAG", "off")]).disable_anti_lag);
+    fn anti_lag_modes() {
+        assert_eq!(env(&[]).anti_lag, 0);
+        assert_eq!(env(&[("NATIV64_VKX_ANTI_LAG", "on")]).anti_lag, 0);
+        assert_eq!(env(&[("NATIV64_VKX_ANTI_LAG", "off")]).anti_lag, 1);
+        assert_eq!(env(&[("NATIV64_VKX_ANTI_LAG", "0")]).anti_lag, 1);
+        assert_eq!(env(&[("NATIV64_VKX_ANTI_LAG", "driver")]).anti_lag, 2);
+        assert_eq!(env(&[("NATIV64_VKX_ANTI_LAG", "vkx")]).anti_lag, 3);
+        let odd = env(&[("NATIV64_VKX_ANTI_LAG", "max")]);
+        assert_eq!(odd.anti_lag, 0);
+        assert!(odd.notes.iter().any(|n| n.contains("NATIV64_VKX_ANTI_LAG")));
     }
 
     #[test]

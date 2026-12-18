@@ -547,6 +547,11 @@ impl Image {
                 }])
                 .collect(),
         });
+        // The main thread also gets a slot for each module loaded before it (a renderer's SDK,
+        // such as ANR's DLL at vkx's start): their code can run on it (an exception filter they
+        // installed, say), and a missing slot reads null.
+        let mut images = images;
+        images.extend(crate::threads::late_tls());
         let t = std::thread::Builder::new()
             .name("nativ64-main".into())
             .stack_size(64 << 20)

@@ -105,14 +105,22 @@ class DetectedCards:
                    and (name == LABELS["amd"] or name in d.model or name in d.pci_name)]
         return [d.address for d in _preferred(matches)]
 
-    def chosen(self, vendor: str, address: str | None = None) -> Device | None:
-        """The card a run on `vendor` uses: the configured PCI address, else the preferred one."""
+    def chosen(self, vendor: str, address: str | None = None, name: str | None = None) -> Device | None:
+        """The card a run on `vendor` uses: the configured PCI address, else the cards `name` (the run's NATIV64_GPU)
+        matches, else the preferred one. Two cards of one vendor (a 2060 for the screens, a 3090 to render) tie
+        on everything else: NVIDIA's sysfs has no VRAM size."""
         candidates = [d for d in self.devices if d.vendor == vendor]
         if address:
             picked = [d for d in candidates if address.replace("pci-", "").rstrip("!") in
                       (d.address, re.sub(r"[:.]", "_", d.address))]
             if picked:
                 return picked[0]
+        if name and name.strip() and name.strip() != LABELS.get(vendor):
+            want = name.strip().lower().removeprefix(f"{LABELS.get(vendor, '').lower()} ")
+            exact = [d for d in candidates if d.model.lower().removeprefix("nvidia ") == want]
+            named = exact or [d for d in candidates if want in d.model.lower() or want in d.pci_name.lower()]
+            if named:
+                candidates = named
         render = [d for d in candidates if d.render]
         best = _preferred(render or candidates)
         return best[0] if best else None

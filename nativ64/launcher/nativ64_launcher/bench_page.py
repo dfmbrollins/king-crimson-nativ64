@@ -254,29 +254,37 @@ def trend_points(series: list[list], width: float, height: float, pad: float = 8
 
 class TrendChart(QtWidgets.QWidget):
     """Average fps and the 1% low across runs, oldest on the left. Hover a point to see its run."""
-    SERIES = (("fps", "Avg fps", theme.TEAL), ("low_1pct", "1% low", theme.ORANGE))
+    SERIES = (("fps", "Avg fps", theme.SIG_ACCENT), ("low_1pct", "1% low", theme.SIG_MINT))
     LEFT = 44  # room for the axis labels
 
     def __init__(self):
         super().__init__()
         self.rows: list[dict] = []
+        self.hover_idx: int | None = None
         self.setMouseTracking(True)
         self.setMinimumHeight(130)
+
+    @staticmethod
+    def _series():
+        return (("fps", "Avg fps", theme.SIG_ACCENT), ("low_1pct", "1% low", theme.SIG_MINT))
 
     def set_rows(self, rows: list[dict]) -> None:
         """`rows` newest first, as the table lists them. Rows without a frame rate are left out."""
         usable = [r for r in rows if isinstance(r.get("fps"), (int, float))][:TREND_LIMIT]
         self.rows = list(reversed(usable))
+        self.hover_idx = None
         self.update()
 
     def geometry_for(self):
         w, h = self.width() - self.LEFT, self.height() - 22
-        return trend_points([[r.get(k) for r in self.rows] for k, _, _ in self.SERIES], w, h, 10)
+        return trend_points([[r.get(k) for r in self.rows] for k, _, _ in self._series()], w, h, 10)
 
     def paintEvent(self, _event) -> None:
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QtGui.QColor(theme.CARD))
+        p.fillRect(self.rect(), QtGui.QColor(theme.PLOT))
+        p.setPen(QtGui.QPen(QtGui.QColor(theme.RULE), 1))
+        p.drawRect(self.rect().adjusted(0, 0, -1, -1))
         if not self.rows:
             p.setPen(QtGui.QColor(theme.MUTED))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No finished benchmark to chart yet")
@@ -284,25 +292,47 @@ class TrendChart(QtWidgets.QWidget):
             return
         low, high, pts = self.geometry_for()
         h = self.height() - 22
-        p.setPen(QtGui.QPen(QtGui.QColor(theme.LINE), 1))
+        base_y = 10 + (h - 20)
+        p.setPen(QtGui.QPen(QtGui.QColor(theme.GUIDE), 1))
         for frac in (0.0, 0.5, 1.0):
             y = 10 + (h - 20) * (1 - frac)
             p.drawLine(QtCore.QPointF(self.LEFT, y), QtCore.QPointF(self.width() - 4, y))
-            p.setPen(QtGui.QColor(theme.SUBTEXT))
+            p.setPen(QtGui.QColor(theme.MUTED))
             p.drawText(QtCore.QRectF(0, y - 8, self.LEFT - 6, 16),
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{low + (high - low) * frac:.0f}")
-            p.setPen(QtGui.QPen(QtGui.QColor(theme.LINE), 1))
-        for (key, name, color), row in zip(self.SERIES, pts):
+            p.setPen(QtGui.QPen(QtGui.QColor(theme.GUIDE), 1))
+        series = self._series()
+        for (key, name, color), row in zip(series, pts):
+            line = [QtCore.QPointF(self.LEFT + x, y) for x, y in (pt for pt in row if pt)]
+            if key == "fps" and len(line) > 1:
+                fill = QtGui.QColor(color)
+                fill.setAlpha(46)
+                area = QtGui.QPolygonF([QtCore.QPointF(line[0].x(), base_y), *line,
+                                        QtCore.QPointF(line[-1].x(), base_y)])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(fill)
+                p.drawPolygon(area)
             pen = QtGui.QPen(QtGui.QColor(color), 2)
             p.setPen(pen)
-            line = [QtCore.QPointF(self.LEFT + x, y) for x, y in (pt for pt in row if pt)]
             if len(line) > 1:
                 p.drawPolyline(QtGui.QPolygonF(line))
             p.setBrush(QtGui.QColor(color))
             for pt in line:
-                p.drawEllipse(pt, 3, 3)
+                p.drawEllipse(pt, 2.5, 2.5)
+        if self.hover_idx is not None and 0 <= self.hover_idx < len(self.rows) and pts[0][self.hover_idx]:
+            hx = self.LEFT + pts[0][self.hover_idx][0]
+            cross = QtGui.QColor(theme.SIG_ACCENT)
+            cross.setAlpha(120)
+            p.setPen(QtGui.QPen(cross, 1))
+            p.drawLine(QtCore.QPointF(hx, 10), QtCore.QPointF(hx, base_y))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for (_, _, color), row in zip(series, pts):
+                if row[self.hover_idx]:
+                    hy = row[self.hover_idx][1]
+                    p.setPen(QtGui.QPen(QtGui.QColor(color), 1.5))
+                    p.drawRect(QtCore.QRectF(hx - 4, hy - 4, 8, 8))
         x = self.LEFT
-        for key, name, color in self.SERIES:
+        for key, name, color in series:
             p.setPen(QtGui.QColor(color))
             p.drawText(QtCore.QPointF(x, self.height() - 4), name)
             x += p.fontMetrics().horizontalAdvance(name) + 18
@@ -328,10 +358,18 @@ class TrendChart(QtWidgets.QWidget):
 
     def mouseMoveEvent(self, event) -> None:
         j = self.nearest(event.position().x())
+        if j != self.hover_idx:
+            self.hover_idx = j
+            self.update()
         if j is None:
             QtWidgets.QToolTip.hideText()
         else:
             QtWidgets.QToolTip.showText(event.globalPosition().toPoint(), mask_user(self.tip(j)), self)
+
+    def leaveEvent(self, _event) -> None:
+        if self.hover_idx is not None:
+            self.hover_idx = None
+            self.update()
 
 
 class SortItem(QtWidgets.QTableWidgetItem):
@@ -523,11 +561,11 @@ class BenchPage(QtWidgets.QWidget):
         names = ("Avg fps", "1% low", "0.1% low", "p50 ms", "p99 ms", "Hitches", "First frame", "GPU load")
         for i, name in enumerate(names):
             value = Label("")
+            value.setObjectName("statValue")
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            value.setStyleSheet(f"font-weight: 700; font-size: 13pt; color: {theme.TEXT};")
             self.stat_values[name] = value
-            title = Label(name)
-            title.setStyleSheet(f"color: {theme.SUBTEXT};")
+            title = Label(name.upper())
+            title.setObjectName("statTitle")
             self.stats.addWidget(title, i // 4 * 2, i % 4)
             self.stats.addWidget(value, i // 4 * 2 + 1, i % 4)
         self.shots = QtWidgets.QHBoxLayout()
@@ -592,11 +630,37 @@ class BenchPage(QtWidgets.QWidget):
         hb.addWidget(self.history_status, 1)
         for b in (self.refresh_btn, self.compare_btn, self.open_btn, self.delete_btn):
             hb.addWidget(b)
+        self.compare_card = theme.Card("compareCard")
+        cc = QtWidgets.QHBoxLayout(self.compare_card)
+        cc.setContentsMargins(12, 8, 12, 8)
+        cc.setSpacing(18)
+        self.compare_pair = Label("")
+        self.compare_pair.setObjectName("subtitle")
+        cc.addWidget(self.compare_pair, 1)
+        self.compare_metrics: dict[str, tuple[QtWidgets.QLabel, QtWidgets.QLabel]] = {}
+        for title in ("Avg FPS", "1% Low", "p99 ms"):
+            col = QtWidgets.QVBoxLayout()
+            col.setSpacing(1)
+            hdr = theme.label(title.upper(), "kpiLabel")
+            val = Label("")
+            delta = theme.label("", "deltaFlat")
+            row_l = QtWidgets.QHBoxLayout()
+            row_l.setContentsMargins(0, 0, 0, 0)
+            row_l.setSpacing(6)
+            row_l.addWidget(val)
+            row_l.addWidget(delta)
+            col.addWidget(hdr)
+            col.addLayout(row_l)
+            cc.addLayout(col)
+            self.compare_metrics[title] = (val, delta)
+        self.compare_card.hide()
+
         hist_card = theme.Card()
         hl = QtWidgets.QVBoxLayout(hist_card)
         hl.addWidget(theme.label("Performance history", "heading"))
         hl.addLayout(filters)
         hl.addWidget(self.chart)
+        hl.addWidget(self.compare_card)
         hl.addWidget(self.table, 1)
         hl.addLayout(hb)
 
@@ -857,9 +921,46 @@ class BenchPage(QtWidgets.QWidget):
 
     def _selection(self) -> None:
         sel = self.selected()
-        self.compare_btn.setEnabled(len(self._readable(sel)) >= 2)
+        readable = self._readable(sel)
+        self.compare_btn.setEnabled(len(readable) >= 2)
         self.open_btn.setEnabled(len(sel) == 1)
         self.delete_btn.setEnabled(bool(sel) and not self.running())
+        self._update_compare(readable)
+
+    def _update_compare(self, paths: list[Path]) -> None:
+        if len(paths) < 2:
+            self.compare_card.hide()
+            return
+        by_path = {r["path"]: r for r in self.rows}
+        pair = [by_path[p] for p in paths[:2] if p in by_path]
+        if len(pair) < 2:
+            self.compare_card.hide()
+            return
+        pair.sort(key=lambda r: (r["when"] or 0, r["path"].name))
+        a, b = pair
+        def _tag(r: dict) -> str:
+            return r["label"] or (time.strftime("%m-%d %H:%M", time.localtime(r["when"])) if r.get("when") else r["path"].name)
+        self.compare_pair.setText(f"A: {_tag(a)}  \u2192  B: {_tag(b)}")
+        specs = (("Avg FPS", "fps", 1, True), ("1% Low", "low_1pct", 1, True), ("p99 ms", "p99", 2, False))
+        for title, key, digits, higher_better in specs:
+            val_lbl, delta_lbl = self.compare_metrics[title]
+            va, vb = a.get(key), b.get(key)
+            if isinstance(va, (int, float)) and isinstance(vb, (int, float)):
+                val_lbl.setText(f"{fmt(va, digits)} \u2192 {fmt(vb, digits)}")
+                diff = vb - va
+                if higher_better and va > 0:
+                    d_text = f"{diff / va * 100:+.1f}%"
+                else:
+                    d_text = f"{diff:+.{digits}f}" + (" ms" if key == "p99" else "")
+                good = (diff > 0) if higher_better else (diff < 0)
+                obj = "deltaFlat" if abs(diff) < 1e-6 else ("deltaGood" if good else "deltaBad")
+            else:
+                val_lbl.setText("n/a")
+                d_text, obj = "—", "deltaFlat"
+            delta_lbl.setText(d_text)
+            delta_lbl.setObjectName(obj)
+            theme.polish(delta_lbl)
+        self.compare_card.show()
 
     def _open_selected(self) -> None:
         sel = self.selected()

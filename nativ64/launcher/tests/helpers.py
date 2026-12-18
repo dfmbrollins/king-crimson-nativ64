@@ -7,6 +7,7 @@ import random
 import string
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -135,6 +136,9 @@ class TempHome(unittest.TestCase):
         self.runners: list[Runner] = []
         # vkx's pipeline store follows XDG_CACHE_HOME: never the computer's own store, whatever a test does.
         self.enterContext(patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "cache")}))
+        # The computer's own kernel journal never reaches a test: no kernel lines unless a test says so.
+        from nativ64_launcher import kernel_log
+        self.enterContext(patch.object(kernel_log, "read", lambda since, until, run=None: kernel_log.Lines([])))
 
     def tearDown(self):
         # Children of this test only: fake runs and their watchers.
@@ -146,6 +150,11 @@ class TempHome(unittest.TestCase):
                     except (ProcessLookupError, PermissionError):
                         p.kill()
                 p.wait()
+        # The window's workers (run logs read in the background) may still write into this test's
+        # folders: let them finish before the folders go.
+        for t in threading.enumerate():
+            if t.name == "launcher-worker" and t is not threading.current_thread():
+                t.join(timeout=10)
         self._tmp.cleanup()
 
     def with_xdg(self):

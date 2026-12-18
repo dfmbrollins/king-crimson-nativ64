@@ -57,6 +57,8 @@ struct EmitInput {
     bool device_contracts_const_mul = false;             // Input::device_contracts_const_mul
     bool device_f2i_saturates = false;                   // Input::device_f2i_saturates
     bool device_log2_edges_exact = false;                // Input::device_log2_edges_exact
+    bool device_pack_half_rtz = false;                   // Input::device_pack_half_rtz
+    bool device_shift_add_carry_wrong = false;           // Input::device_shift_add_carry_wrong
     bool device_quad_divergent_implicit_lod = false;     // Input::device_quad_divergent_implicit_lod
     bool device_storage_8_16bit = false;                 // Input::device_storage_8_16bit
     bool loop_guard = false;                             // tests: Input::loop_guard

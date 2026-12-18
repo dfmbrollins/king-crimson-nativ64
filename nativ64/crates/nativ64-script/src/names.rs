@@ -1,7 +1,8 @@
 //! The name file: names that a user gives to native ids.
 //!
-//! The repository holds no list of native names. A user may write a file of their own and load
-//! it. Each line of the file gives one Lua function name and the id of one native. The catalogue
+//! The host's bindings ([`crate::Host::bindings`]) name many natives in their own Lua tables. A
+//! name file adds global names for any other native: a user writes it and loads it. Each line
+//! of the file gives one Lua function name and the id of one native. The catalogue
 //! of the host decides what a script may call: the host refuses an id that it does not offer,
 //! and the loader reports that refusal with the line number.
 //!
@@ -103,7 +104,7 @@ pub fn parse(text: &str) -> Result<Vec<NameEntry>, Vec<NameError>> {
     }
 }
 
-fn bad_name(name: &str) -> Option<String> {
+pub(crate) fn bad_name(name: &str) -> Option<String> {
     let mut chars = name.chars();
     let first_ok = chars
         .next()

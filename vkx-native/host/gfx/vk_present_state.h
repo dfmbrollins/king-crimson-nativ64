@@ -17,6 +17,7 @@
 
 #include "gfx/interface_plane_draw.h"
 #include "gfx/perf_hud_draw.h"
+#include "gfx/ui_draw.h"
 #include "gfx/present_diag.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_present_timing.h"
@@ -53,6 +54,7 @@ struct VkDeviceContext::PresentState {
     VkDeviceContext::PresentHudSource hud;   // guarded by config_mutex
     std::atomic<bool> hud_ever_used{false};  // set once when a non-empty HUD source is registered
     PerfHudDraw perf_hud_draw;               // owned by gfx_submit
+    UiDraw ui_draw;                          // owned by gfx_submit
     InterfacePlaneDraw interface_plane_draw; // owned by gfx_submit
     // Only q0 writes or samples this image. Each burst holds it until its
     // final reader retires; the display queue sees only finished ring images.

@@ -180,15 +180,14 @@ fn the_definition_file_lists_the_library_and_the_engine_functions() {
 
 #[test]
 fn the_definition_file_is_current() {
+    // The file is the library and then the bindings of the title host. The title crate writes it
+    // and checks all of it: `cargo test -p nativ64-title --features scripting`, with
+    // NATIV64_UPDATE_DEFINITIONS=1 after a change. Here the library part must match.
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("nativ64.meta.lua");
-    if std::env::var_os("NATIV64_UPDATE_DEFINITIONS").is_some() {
-        std::fs::write(&path, definitions()).unwrap();
-    }
-    let on_disk =
-        std::fs::read_to_string(&path).expect("run with NATIV64_UPDATE_DEFINITIONS=1 to write it");
-    assert_eq!(
-        on_disk,
-        definitions(),
-        "the library changed: run with NATIV64_UPDATE_DEFINITIONS=1"
+    let on_disk = std::fs::read_to_string(&path).expect("the title crate writes it");
+    assert!(
+        on_disk.starts_with(&definitions()),
+        "the library changed: run the title test the_definition_file_is_current with \
+         NATIV64_UPDATE_DEFINITIONS=1"
     );
 }

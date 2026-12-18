@@ -9,7 +9,14 @@ use std::time::{Duration, Instant};
 use mlua::{Function, Lua, MultiValue, Thread};
 
 use crate::shared::{RunGuard, Shared};
-use crate::{HOST_WAIT, Host, Limits, NameError, Need, Refusal, UndoReport, names, sandbox, undo};
+use crate::{
+    Binding, HOST_WAIT, Host, Limits, NameError, Need, Refusal, UndoReport, names, sandbox, undo,
+};
+
+/// The bindings of a host ([`Host::bindings`]): none for a host without binding tables.
+fn bindings_of(host: &dyn Host) -> &'static [Binding] {
+    host.bindings()
+}
 
 /// What one call to [`Engine::tick`] did.
 #[derive(Debug, Clone, Default)]
@@ -45,6 +52,11 @@ pub struct Engine {
     /// The names of the loaded name file. They are in `natives` too.
     name_file: Vec<(String, u64)>,
     owns: Vec<String>,
+    /// The bindings that the host offers. `None` until the first call with a host.
+    bindings: Option<Vec<&'static Binding>>,
+    /// The next script start writes the log line of the absent bindings. A console line does not
+    /// write it: the answer of a line holds only its own output.
+    say_absent: bool,
     /// The start values of the next script: its global table `args` ([`Engine::set_args`]).
     args: Vec<(String, String)>,
 }
@@ -78,7 +90,8 @@ impl Engine {
 
     pub fn new(limits: Limits) -> Engine {
         let shared = Arc::new(Shared::new(limits));
-        let (lua, tostring) = sandbox::build(&shared, &[], &[]).expect("the Lua state must build");
+        let (lua, tostring) =
+            sandbox::build(&shared, &[], &[], &[]).expect("the Lua state must build");
         Engine {
             threads: Vec::new(),
             lua,
@@ -87,6 +100,8 @@ impl Engine {
             natives: Vec::new(),
             name_file: Vec::new(),
             owns: Vec::new(),
+            bindings: None,
+            say_absent: true,
             args: Vec::new(),
         }
     }
@@ -145,6 +160,52 @@ impl Engine {
             self.name_file.push((entry.name.clone(), entry.id));
         }
         Ok(entries.len())
+    }
+
+    /// Decide once, at the first call with a host, which bindings exist: the bindings whose
+    /// native the host offers ([`Host::native_known`]). The other bindings are absent. When the
+    /// bindings cannot be defined, the log names the error and the engine offers no binding.
+    fn offer_bindings(&mut self, host: &mut dyn Host) {
+        if self.bindings.is_some() {
+            return;
+        }
+        let offered: Vec<_> = bindings_of(host)
+            .iter()
+            .filter(|b| host.native_known(b.id).is_ok())
+            .collect();
+        let offered = match sandbox::define_bindings(&self.lua, &offered) {
+            Ok(()) => offered,
+            Err(e) => {
+                host.log(&format!("the bindings are not defined: {e}"));
+                Vec::new()
+            }
+        };
+        self.bindings = Some(offered);
+    }
+
+    /// Write one log line with the count and the names of the absent bindings, once, unless
+    /// [`Engine::quiet_absent`] ran.
+    fn log_absent(&mut self, host: &mut dyn Host) {
+        if !std::mem::take(&mut self.say_absent) {
+            return;
+        }
+        let absent: Vec<_> = bindings_of(host)
+            .iter()
+            .filter(|b| host.native_known(b.id).is_err())
+            .map(|b| format!("{}.{}", b.table, b.name))
+            .collect();
+        if !absent.is_empty() {
+            host.log(&format!(
+                "absent bindings, this build does not offer their natives: {}: {}",
+                absent.len(),
+                absent.join(", ")
+            ));
+        }
+    }
+
+    /// Write no log line for the absent bindings: another engine of the same host writes it.
+    pub(crate) fn quiet_absent(&mut self) {
+        self.say_absent = false;
     }
 
     /// Make a global Lua function `name` that calls the own function `name` of the host
@@ -290,13 +351,17 @@ impl Engine {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|u| !u.is_lua());
         self.shared.clear_run();
-        if let Ok((lua, tostring)) = sandbox::build(&self.shared, &self.natives, &self.owns) {
+        let bindings = self.bindings.as_deref().unwrap_or(&[]);
+        if let Ok((lua, tostring)) =
+            sandbox::build(&self.shared, &self.natives, &self.owns, bindings)
+        {
             self.lua = lua;
             self.tostring = tostring;
         }
     }
 
     fn eval_inner(&mut self, host: &mut dyn Host, line: &str) -> Result<String, String> {
+        self.offer_bindings(host);
         let _guard = RunGuard::new(&self.shared, host, self.shared.tick_budget());
         sandbox::refuse_close(&sandbox::CONSOLE_NAME[1..], line)
             .map_err(|e| sandbox::error_text(&e, &self.shared))?;
@@ -342,9 +407,12 @@ impl Engine {
         // The old script is undone before the new one starts. Its `defer` functions need the
         // old Lua state.
         self.run_undo_inner(host);
+        self.offer_bindings(host);
+        self.log_absent(host);
         // A new state gives clean globals and frees the memory of the old script.
-        let (lua, tostring) =
-            sandbox::build(&self.shared, &self.natives, &self.owns).map_err(|e| e.to_string())?;
+        let bindings = self.bindings.as_deref().unwrap_or(&[]);
+        let (lua, tostring) = sandbox::build(&self.shared, &self.natives, &self.owns, bindings)
+            .map_err(|e| e.to_string())?;
         self.threads.clear();
         self.lua = lua;
         self.tostring = tostring;

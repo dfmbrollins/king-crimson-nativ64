@@ -6,6 +6,7 @@
 // level and corner.
 #include "vkx.h"
 #include "vkx_hud.h"
+#include "vkx_ui.h"
 #include "host_notice.h"
 #include "settings_menu.h"
 
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -351,6 +353,38 @@ extern "C" void vkx_set_menu_text(const char* text, uint32_t bytes) {
     }
 }
 
+namespace {
+std::atomic<VkxHostPictureFn> g_picture_provider{nullptr};
+
+// The host's picture for an output of width x height, asked once per present on the presenting thread.
+const host::gfx::HostPicture* host_picture(uint32_t width, uint32_t height) {
+    static host::gfx::HostPicture kept;
+    const VkxHostPictureFn provider = g_picture_provider.load(std::memory_order_acquire);
+    if (!provider || !width || !height)
+        return nullptr;
+    VkxHostPicture p{};
+    if (provider(width, height, &p) != 1 || !p.rgba || !p.width || !p.height || p.width > 16384 || p.height > 16384 ||
+        p.rgba_len < uint64_t(p.width) * p.height * 4)
+        return nullptr;
+    float place[4];
+    for (int i = 0; i < 4; ++i)
+        place[i] = std::isfinite(p.placement[i]) ? std::clamp(p.placement[i], -1.0f, 2.0f) : 0.0f;
+    if (place[2] <= 0.0f || place[3] <= 0.0f)
+        return nullptr;
+    kept.rgba = p.rgba;
+    kept.width = p.width;
+    kept.height = p.height;
+    kept.generation = p.generation;
+    std::copy(place, place + 4, kept.placement);
+    return &kept;
+}
+} // namespace
+
+extern "C" int32_t vkx_set_host_picture(VkxHostPictureFn provider) {
+    g_picture_provider.store(provider, std::memory_order_release);
+    return 0;
+}
+
 extern "C" void vkx_notice_show(const char* text, uint32_t duration_ms) {
     std::lock_guard<std::mutex> lk(g_host_notice_mu);
     g_host_notice.show(text, duration_ms, now_ns());
@@ -443,7 +477,7 @@ std::span<const host::gfx::PerfHudQuad> settings_panel(const host::gfx::VkDevice
 
 void hud_attach(host::gfx::VkDeviceContext& dev) {
     settings_ui::g_dev = &dev;
-    dev.set_present_hud([&dev](const host::gfx::VkDeviceContext::PresentHudPicture& picture) {
+    auto overlay = [&dev](const host::gfx::VkDeviceContext::PresentHudPicture& picture) {
         static Feed* feed = nullptr; // the presenting thread's only; a HUD switched off keeps nothing
         static PerfHud* notice_hud = nullptr; // the compile notice's own, so the HUD's layout is kept
         static PerfHud* menu_hud = nullptr;   // the F10 settings menu's own
@@ -590,6 +624,13 @@ void hud_attach(host::gfx::VkDeviceContext& dev) {
         combined.assign(quads.begin(), quads.end());
         combined.insert(combined.end(), q.begin(), q.end());
         return with_menu(combined, &f.hud.atlas());
+    };
+    // The host's picture under all of it.
+    dev.set_present_hud([overlay](const host::gfx::VkDeviceContext::PresentHudPicture& picture) {
+        auto hud = overlay(picture);
+        hud.picture = host_picture(picture.width, picture.height);
+        hud.ui = vkx::host_ui(picture.width, picture.height);
+        return hud;
     });
 }
 

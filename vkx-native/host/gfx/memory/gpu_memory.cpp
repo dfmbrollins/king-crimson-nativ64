@@ -4,6 +4,7 @@
 #include "diag/diag.h"
 #include "gfx/rtx_compat.h"
 #include "gfx/memory/gpu_memory_internal.h"
+#include "gfx/memory/rebar_prefault.h"
 #include "gfx/memory/memory_type_pick.h"
 #include "gfx/memory/range_c_shadow.h"
 
@@ -482,6 +483,7 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
     // Live steering keeps a share of the driver's budget free for the driver (issue 31); a fixed budget is the
     // caller's own figure and keeps none.
     m.card.set_driver_reserve_cap(m.opt.vram_budget_bytes == kLiveVramBudget ? CardMemory::kDriverReserveCap : 0);
+    m.card.set_amdgpu_steer(m.opt.amdgpu_steer);
     m.trace_memory_diag_atomic.store(m.opt.trace_memory_diag, std::memory_order_release);
     m.state_mu.set_enabled(m.opt.trace_memory_diag);
     if (m.opt.staging_chunk_bytes % kPage || m.opt.vram_block_bytes % kPage) {
@@ -775,6 +777,8 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
             m.defer_destroy_locked(std::move(fn));
         };
         ah.stop_on_refusal = m.opt.stop_on_alloc_refused;
+        ah.prefault = arena_mt != UINT32_MAX &&
+                      rebar_prefault_wanted(m.opt.rebar_prefault, m.mem_props.memoryTypes[arena_mt].propertyFlags);
         m.arena_heap.initialize(ah);
     }
     m.write_guard_atomic.store(m.opt.write_guard, std::memory_order_release);

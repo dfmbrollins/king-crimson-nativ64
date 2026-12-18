@@ -6,6 +6,7 @@
 // presentation.
 
 #include <vulkan/vulkan.h>
+#include "gfx/q0_pacer.h"
 #include "gfx/vk_anti_lag.h"
 #include "gfx/present_capture.h"
 
@@ -580,6 +581,7 @@ class VkDeviceContext {
     void encode_sampled_view_bytes(const Image* img, const ViewKey* key, std::vector<uint8_t>& out_bytes) const;
     DescriptorHeapStore& descriptor_heaps() noexcept { return heaps_; }
     AntiLag& anti_lag() noexcept { return anti_lag_; }
+    Q0Pacer& q0_pacer() noexcept { return q0_pacer_; }
     LowLatencyNv& low_latency() noexcept { return low_latency_; }
     RootTableArena& root_tables() noexcept { return root_tables_; }
     SafePage& safe_page() noexcept { return safe_page_; }
@@ -621,7 +623,11 @@ class VkDeviceContext {
     bool f2i_saturates() const;
     bool log2_edges_exact() const;
     bool minmax_orders_zero() const;
+    bool pack_half_rtz() const;
+    uint32_t shift_add_carry_wrong() const;
     bool quad_divergent_implicit_lod() const noexcept { return caps_.quad_divergent_implicit_lod; }
+    uint8_t subgroup_32_stages() const noexcept { return caps_.subgroup_32_stages; }
+    bool drops_flat_on_per_vertex() const noexcept { return caps_.drops_flat_on_per_vertex; }
     bool float16_szinp() const noexcept { return caps_.float16_szinp; }
     const uint32_t (&denormal_probe_results() const)[3];
     const MeshLimits& mesh_limits() const noexcept { return caps_.mesh_limits; }
@@ -1552,6 +1558,7 @@ class VkDeviceContext {
 
     VkPipelineLayout program_layout_ = VK_NULL_HANDLE;
     AntiLag anti_lag_;
+    Q0Pacer q0_pacer_;
     LowLatencyNv low_latency_;
     FeatureUseCounters feature_use_;
     std::mutex stale_mutex_;

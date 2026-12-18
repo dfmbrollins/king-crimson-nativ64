@@ -82,7 +82,7 @@ fn fidelityfx_starts_without_advertising_ngx_features() {
         } else {
             nativ64_vkx::device::Window::Headless
         },
-        disable_anti_lag: settings.disable_anti_lag,
+        anti_lag: settings.anti_lag,
         title: "vkx FidelityFX test".into(), width: 1280, height: 720,
         fsr: settings.fsr.clone(), motion_fg: settings.motion_fg, amd_fg: settings.amd_fg,
         ..settings.device_base()

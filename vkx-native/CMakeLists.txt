@@ -108,7 +108,7 @@ target_include_directories(vkx_xlat_offline PRIVATE ${G}/translator/include ${G}
 file(GLOB_RECURSE VKX_XLAT_DIGEST_INPUTS CONFIGURE_DEPENDS ${G}/translator/src/*.cpp ${G}/translator/src/*.h
      ${G}/translator/include/*.h ${G}/translator/isa/*.tsv ${G}/translator/isa/lower/*.tsv)
 list(APPEND VKX_XLAT_DIGEST_INPUTS ${H}/app/translation.cpp ${H}/app/translation_cache.cpp
-     ${H}/app/rt_local_shadows_spirv.cpp ${H}/app/translation_kill_fences.h)
+     ${H}/app/rt_local_shadows_spirv.cpp ${H}/app/translation_kill_fences.h ${H}/gfx/subgroup_32.h)
 list(SORT VKX_XLAT_DIGEST_INPUTS)
 # The digest is computed at configure time, so an edit to any input must re-run the configure: without this, a
 # changed translator kept the old digest and the pipeline store served translations made by the previous one.
@@ -184,6 +184,8 @@ set(VKX_GLSL
     "im_depth_downsample.frag|im_depth_downsample_m3_frag.inc|-DMODE=3"
     "perf_hud.vert|perf_hud_vert.inc|"
     "perf_hud.frag|perf_hud_frag.inc|"
+    "ui.vert|ui_vert.inc|"
+    "ui.frag|ui_frag.inc|"
     "interface_plane.vert|interface_plane_vert.inc|"
     "interface_plane.frag|interface_plane_frag.inc|"
     "rt_patch_instances.comp|rt_patch_instances_comp.inc|"
@@ -229,6 +231,7 @@ add_library(vkx_gfx OBJECT ${VKX_GFX_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/abi/vk
     ${H}/app/shipped.cpp ${H}/app/shipped_fill.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_storage.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_hud.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_ui.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_module.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/gen-empty/builtin_shader_overrides.S
     ${CMAKE_CURRENT_SOURCE_DIR}/gen-empty/dlss_rr_spatial_bypass_overrides.S)
@@ -254,8 +257,18 @@ else()
 endif()
 
 # ---------------------------------------------------------------- the C ABI and the one archive
+# Dear ImGui (third_party/imgui, MIT) for the host's interface (abi/vkx_ui.cpp), with vkx's settings.
+add_library(vkx_imgui OBJECT third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
+    third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp)
+target_include_directories(vkx_imgui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui
+                                            ${CMAKE_CURRENT_SOURCE_DIR}/abi)
+target_compile_definitions(vkx_imgui PUBLIC IMGUI_USER_CONFIG="vkx_imconfig.h")
+set_target_properties(vkx_imgui PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
+target_include_directories(vkx_gfx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
+target_compile_definitions(vkx_gfx PRIVATE IMGUI_USER_CONFIG="vkx_imconfig.h")
+
 add_library(vkx STATIC ${CMAKE_CURRENT_SOURCE_DIR}/abi/vkx_abi.cpp
-    $<TARGET_OBJECTS:vkx_os> $<TARGET_OBJECTS:vkx_core> $<TARGET_OBJECTS:vkx_translator> $<TARGET_OBJECTS:vkx_xlat_offline>
+    $<TARGET_OBJECTS:vkx_imgui> $<TARGET_OBJECTS:vkx_os> $<TARGET_OBJECTS:vkx_core> $<TARGET_OBJECTS:vkx_translator> $<TARGET_OBJECTS:vkx_xlat_offline>
     $<TARGET_OBJECTS:vkx_app> $<TARGET_OBJECTS:vkx_hooks>
     $<TARGET_OBJECTS:vkx_gfx_memory> $<TARGET_OBJECTS:vkx_gfx_desc> $<TARGET_OBJECTS:vkx_gfx>)
 # Built by sdk/fg/build.py. Keep FG's copy of the SDK private to its
@@ -357,9 +370,22 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/f16_rtz_comp.inc
     COMMAND ${GLSLC} --target-env=vulkan1.1 -mfmt=num ${CMAKE_CURRENT_SOURCE_DIR}/tests/f16_rtz.comp
             -o ${CMAKE_CURRENT_BINARY_DIR}/f16_rtz_comp.inc
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/f16_rtz.comp)
-add_executable(vkx_f16_rtz_device_test tests/f16_rtz_device_test.cpp ${CMAKE_CURRENT_BINARY_DIR}/f16_rtz_comp.inc)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/f16_rne_comp.inc
+    COMMAND ${GLSLC} --target-env=vulkan1.1 -mfmt=num ${CMAKE_CURRENT_SOURCE_DIR}/tests/f16_rne.comp
+            -o ${CMAKE_CURRENT_BINARY_DIR}/f16_rne_comp.inc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/f16_rne.comp)
+add_executable(vkx_f16_rtz_device_test tests/f16_rtz_device_test.cpp ${CMAKE_CURRENT_BINARY_DIR}/f16_rtz_comp.inc
+                                       ${CMAKE_CURRENT_BINARY_DIR}/f16_rne_comp.inc)
 target_include_directories(vkx_f16_rtz_device_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(vkx_f16_rtz_device_test PRIVATE Vulkan::Vulkan)
+# The start-up probe's SPIR-V (gfx/denormal_probe.comp) on every Vulkan device present; llvmpipe alone with
+# VK_DRIVER_FILES.
+add_executable(vkx_denormal_probe_device_test tests/denormal_probe_device_test.cpp
+                                              ${G}/translator/src/ir/spv_carry_guard.cpp)
+add_dependencies(vkx_denormal_probe_device_test vkx_glsl)
+target_include_directories(vkx_denormal_probe_device_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/glsl ${H}
+                                                                  ${G}/translator/src/ir)
+target_link_libraries(vkx_denormal_probe_device_test PRIVATE Vulkan::Vulkan)
 add_executable(vkx_motion_fg_test tests/motion_fg_test.cpp)
 target_include_directories(vkx_motion_fg_test PRIVATE ${H})
 target_link_libraries(vkx_motion_fg_test PRIVATE vkx)
@@ -373,6 +399,10 @@ target_link_libraries(vkx_memory_fit_test PRIVATE vkx)
 add_executable(vkx_adaptive_res_test tests/adaptive_res_test.cpp)
 target_include_directories(vkx_adaptive_res_test PRIVATE ${H})
 target_link_libraries(vkx_adaptive_res_test PRIVATE vkx)
+# The low-latency pacer's law for queue 0 and the ledger numbers it reads, without a device.
+add_executable(vkx_q0_pacer_test tests/q0_pacer_test.cpp)
+target_include_directories(vkx_q0_pacer_test PRIVATE ${H})
+target_link_libraries(vkx_q0_pacer_test PRIVATE vkx)
 add_executable(vkx_sdk_vulkan_test tests/sdk_vulkan_test.cpp)
 target_include_directories(vkx_sdk_vulkan_test PRIVATE ${H})
 target_link_libraries(vkx_sdk_vulkan_test PRIVATE vkx)
@@ -411,6 +441,12 @@ target_link_libraries(vkx_qsm_pair_test PRIVATE ZLIB::ZLIB Vulkan::Headers Threa
 add_executable(vkx_wsi_probe_test tests/wsi_probe_test.cpp)
 target_include_directories(vkx_wsi_probe_test PRIVATE ${H})
 target_link_libraries(vkx_wsi_probe_test PRIVATE Vulkan::Headers)
+
+# The flags of a timed present (vk_present_timing.h): no nearest-refresh snap on Mesa, kept on NVIDIA. No device.
+add_executable(vkx_present_timing_test tests/present_timing_test.cpp ${G}/vk_present_timing.cpp
+                                       $<TARGET_OBJECTS:vkx_os>)
+target_include_directories(vkx_present_timing_test PRIVATE ${H})
+target_link_libraries(vkx_present_timing_test PRIVATE Vulkan::Vulkan PkgConfig::LIBURING Threads::Threads)
 
 add_executable(vkx_texture_lod_bias_test tests/texture_lod_bias_test.cpp ${G}/texture_lod_bias.cpp)
 target_include_directories(vkx_texture_lod_bias_test PRIVATE ${H})
@@ -453,6 +489,11 @@ target_link_libraries(vkx_cpu_workers_test PRIVATE vkx)
 add_executable(vkx_memory_type_pick_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/memory_type_pick_test.cpp)
 target_include_directories(vkx_memory_type_pick_test PRIVATE ${H})
 target_link_libraries(vkx_memory_type_pick_test PRIVATE Vulkan::Vulkan)
+
+add_executable(vkx_subgroup_32_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/subgroup_32_test.cpp)
+target_include_directories(vkx_subgroup_32_test PRIVATE ${H})
+target_link_libraries(vkx_subgroup_32_test PRIVATE Vulkan::Vulkan)
+
 add_executable(vkx_driver_advice_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/driver_advice_test.cpp)
 target_include_directories(vkx_driver_advice_test PRIVATE ${H})
 add_executable(vkx_hardware_report_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/hardware_report_test.cpp)
@@ -477,6 +518,13 @@ target_link_libraries(vkx_host_memory_line_test PRIVATE vkx)
 add_executable(vkx_boot_pool_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/boot_pool_test.cpp)
 target_include_directories(vkx_boot_pool_test PRIVATE ${H})
 target_link_libraries(vkx_boot_pool_test PRIVATE vkx)
+
+add_executable(vkx_amdgpu_sampler_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/amdgpu_sampler_test.cpp)
+target_include_directories(vkx_amdgpu_sampler_test PRIVATE ${H})
+target_link_libraries(vkx_amdgpu_sampler_test PRIVATE vkx)
+add_executable(vkx_amdgpu_sampler_device_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/amdgpu_sampler_device_test.cpp)
+target_include_directories(vkx_amdgpu_sampler_device_test PRIVATE ${H})
+target_link_libraries(vkx_amdgpu_sampler_device_test PRIVATE vkx)
 
 # SDL backend preference without opening a window.
 add_executable(vkx_hdr_wayland_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/hdr_wayland_test.cpp)
@@ -504,6 +552,22 @@ add_executable(vkx_perf_hud_render EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/
                ${G}/perf_hud.cpp ${G}/perf_hud_font.cpp)
 target_include_directories(vkx_perf_hud_render PRIVATE ${H} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
+# ReBAR prefault (gfx/memory/rebar_prefault.h): the helper on a stand-in mapping, no device; and the device-only
+# benchmark its gating rests on, built on request: ninja vkx_rebar_prefault_bench && ./vkx_rebar_prefault_bench AMD
+add_executable(vkx_rebar_prefault_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/rebar_prefault_test.cpp
+               ${G}/memory/rebar_prefault.cpp)
+target_include_directories(vkx_rebar_prefault_test PRIVATE ${H})
+target_link_libraries(vkx_rebar_prefault_test PRIVATE Vulkan::Headers)
+# ArenaHeap's slab sizing and its prefault wiring against driver and card doubles: arena_heap.cpp alone, no device.
+add_executable(vkx_arena_slab_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/arena_slab_test.cpp ${G}/memory/arena_heap.cpp
+               ${G}/memory/rebar_prefault.cpp)
+target_include_directories(vkx_arena_slab_test PRIVATE ${H})
+target_link_libraries(vkx_arena_slab_test PRIVATE Vulkan::Headers)
+add_executable(vkx_rebar_prefault_bench EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tools/rebar_prefault_bench.cpp
+               ${G}/memory/rebar_prefault.cpp)
+target_include_directories(vkx_rebar_prefault_bench PRIVATE ${H})
+target_link_libraries(vkx_rebar_prefault_bench PRIVATE Vulkan::Vulkan)
+
 # PresentX interface failures with test Vulkan entry points, no device.
 add_executable(vkx_interface_plane_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/interface_plane_test.cpp)
 target_include_directories(vkx_interface_plane_test PRIVATE ${G}/translator/include ${CMAKE_CURRENT_SOURCE_DIR}/shim/app ${H}/app)
@@ -519,6 +583,14 @@ target_include_directories(vkx_host_notice_test PRIVATE ${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(vkx_host_notice_test PRIVATE vkx)
 if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_host_notice_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
+
+# The host's interface (abi/vkx_ui.cpp): draw table, input, recovery, canvases. No device.
+add_executable(vkx_ui_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/ui_test.cpp)
+target_include_directories(vkx_ui_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/abi ${CMAKE_CURRENT_SOURCE_DIR}/abi/include ${H})
+target_link_libraries(vkx_ui_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_ui_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
 # The F10 settings menu's model (abi/settings_menu.h): pages, scrolling, the live generator row, saves. No window.
@@ -574,7 +646,7 @@ pkg_check_modules(SPIRV_TOOLS IMPORTED_TARGET SPIRV-Tools)
 if(LIBBLAKE3_FOUND AND SPIRV_TOOLS_FOUND)
     add_executable(vkx_census ${CMAKE_CURRENT_SOURCE_DIR}/tools/vkx_census.cpp
         $<TARGET_OBJECTS:vkx_translator> $<TARGET_OBJECTS:vkx_xlat_offline>)
-    target_include_directories(vkx_census PRIVATE ${G}/translator/include)
+    target_include_directories(vkx_census PRIVATE ${G}/translator/include ${G}/translator/src/ir)
     target_link_libraries(vkx_census PRIVATE PkgConfig::LIBBLAKE3 PkgConfig::SPIRV_TOOLS ZLIB::ZLIB Threads::Threads
                                              Vulkan::Headers)
 else()

@@ -1277,7 +1277,7 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
         // The host's rule instead of the idle one (the relative mouse mode hides the cursor by itself).
         window_state_.was_relative_mouse = rel_now;
         window_state_.cursor_hidden_by_host = false;
-        const bool shown = config_.cursor_policy == 2;
+        const bool shown = config_.cursor_policy == 2 || (config_.host_cursor_shown && config_.host_cursor_shown());
         if (!rel_now && SDL_CursorVisible() != shown)
             shown ? SDL_ShowCursor() : SDL_HideCursor();
         return;

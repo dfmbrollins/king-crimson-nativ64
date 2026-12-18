@@ -26,10 +26,10 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.8.0`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.8.5`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
-The window has a sidebar on the left. Under Game are Play and Settings. Under
+The window has a sidebar on the left. Under Game are Play, Settings and Mods. Under
 Maintenance are Prepare, History, Benchmark, Hardware, Cached Textures, Saves and Folders.
 The game files check sits on the Folders page when a checksum list is installed.
 Help, under About, shows the launcher version, licences and project link. The header
@@ -45,7 +45,7 @@ The same actions work without the window:
 | `--prepare` | Runs a prepare with the current settings, prints its lines and returns its exit code |
 | `--stop` | Sends SIGTERM to a prepare if one is up, else to the title of the run the launcher started (`--stop --kill`: SIGKILL) |
 | `--history` | Lists past runs |
-| `--zip-logs [RUN]` | Zips the logs of the newest run, or of the run folder you name, and `settings.json` into `<run>-logs.zip` in the state folder. Your home folder becomes `~` and your user name `user`. Pictures and saves stay out. It lists each file it added |
+| `--zip-logs [RUN]` | Zips the logs of the newest run, or of the run folder you name, `settings.json` and the graphics drivers' kernel messages around the run into `<run>-logs.zip` in the state folder. Your home folder becomes `~` and your user name `user`. Pictures and saves stay out. It lists each file it added |
 | `--bench` | Runs the vkx benchmark with the current settings (see [Benchmark](#benchmark-vkx)) |
 | `--bench-compare REPORT...` | Prints benchmark reports side by side. Each REPORT is a benchmark folder, its zip or a `report.json` |
 | `--list-pads` | Lists input devices and shows which controller matches the current settings |
@@ -184,6 +184,95 @@ Select **Owned products** on the left to enter Store product IDs for add-ons you
 Use one per line or separate them with commas, then click **Save product IDs**. The list
 starts empty and stays on this computer. It does not install content or contact the store.
 Turn off **Use my owned add-ons** to play the base game without removing the list.
+
+## Mods
+
+The **Mods** page loads mods built on [VISE](https://github.com/letilav0/VISE), an open script
+extender. A VISE mod is a plugin (`.so`), a Luau script (`.luau`), or an archive holding them.
+
+The launcher includes VISE, built from its source, so there is nothing to download:
+
+1. On the Mods page, set **Mods** to On. The launcher copies its VISE to
+   `~/.local/share/nativ64/mods/vise`, a folder of your own.
+2. Click **Add mod…** and pick a plugin, a script, or a mod's `.zip` or `.tar.gz`. The page copies
+   the mod into VISE's `plugins` and `scripts` folders. Adding a newer copy of a mod replaces the old one.
+3. Press Play.
+
+The page lists the plugins and scripts. Untick one to turn it off. That moves it into a `.disabled`
+folder beside it, as VISE's own tools do. **Remove** deletes the selected one after asking. From an
+archive the page takes only what belongs in `plugins` and `scripts`. It skips readmes, and it refuses
+an archive that holds links or a Windows mod. Windows plugins (`.asi`) do not load on Linux.
+
+When a launcher update ships a newer VISE, the next Play updates the copy. Your `vise.ini`, your
+mods and the ones you turned off stay as they are. To use a VISE of your own instead, pick **My own
+VISE folder** under **VISE** and choose the folder you extracted VISE's Linux runner bundle to.
+
+The runner opens VISE itself once the game is loaded and nativ64's own changes are in place, so
+nothing goes in **Extra variables**. If VISE is already in `LD_PRELOAD` there, that copy runs and
+the Mods page's VISE is not loaded a second time. Benchmarks and Prepare never load mods.
+
+Mods run inside the game with the same access as the game itself, so add only mods you trust. The
+VISE folder and its `libvise_core.so` must be yours and not writable by other users, or the
+launcher refuses them.
+
+VISE writes its own log, `vise.log`, in its folder; **Open VISE log** opens it. The run log says
+whether VISE started and how many plugins it loaded, and the Play page shows a line when it did not
+start. A log zip of a run with mods also holds `mods/vise.txt`, the mod list, and `mods/vise.log`,
+the end of VISE's log.
+
+In the game, **Insert** opens and closes VISE's menu and overlay, as on Windows. While it is open, the
+pointer is shown and the keyboard and mouse go to the overlay's windows, not to the game. Script
+mods draw their menus there (`vise.ui.on_menu`) and their HUD lines at all times
+(`vise.ui.on_hud`). Their hotkeys (`vise.input`) read the game window's keys, only while the
+window has the keyboard, and their controller is the one the game reads. Pictures and fonts a script
+names (`vise.ui.draw_image`, `vise.ui.load_font`) come from VISE's `scripts` folder. Their
+sounds (`vise.audio`) play through the game's sound output; `.opus` files need the system's
+libopus, which most desktops have. Native (`.so`)
+plugins draw their HUD on the overlay too and get the game window's keys. The overlay needs the vkx
+renderer.
+
+Scripts and plugins can also use the game's own screens (`vise.gameui`): its notices, alert pages,
+prompts, text, settings rows, pause menu rows, the phone, the map, the radio and pictures. VISE's
+own natives (`VISE::...`) work as on Windows.
+
+The included VISE has three plugins of its own. **`** (the key left of 1) opens VISE's console, where
+you can call the game's functions by name, read memory and follow VISE's log. While it is open,
+your typing goes to the console and not to the game. `vise-vfs` loads replacement game files:
+put them in VISE's `mods` folder, one subfolder per game device (`mods/common/...`), and streamed
+assets in `mods/stream`.
+
+The third, `vise-menu`, is VISE's menu: a trainer with weather, weapons, vehicles, a free
+camera and more. **Insert** (or F4) opens it, and on a controller RB + D-pad Left. Villain Wear
+uses the same buttons, so with both on, pick another pair in the menu's settings. While it is open, it takes the keyboard and the controller's buttons. It keeps its settings in
+`~/.local/share/VISE`, outside the folder the launcher refreshes. It uses the system's Liberation
+Sans font when there is one, and a plainer built-in font otherwise. Not there yet on Linux: Fast Run, the menu's click sounds, Chinese,
+Japanese and Korean text, and controller rumble.
+
+### Villain Wear and NSFWear
+
+The launcher also includes [Villain Wear](https://github.com/Villain-GH/Villain-Wear), a studio for
+outfits, hair, face and body, and its adult add-on
+[NSFWear](https://github.com/Villain-GH/NSFWear). Both are built from their source like VISE. Set
+**Villain Wear** on the Mods page to **On**, or to **On, with NSFWear (adult content)**, with Mods on.
+Picking it copies them to `~/.local/share/nativ64/mods`, beside VISE, and makes Villain Wear's
+folder (below), so you can drop files in before the first Play. NSFWear only loads with the
+second choice. To run Villain Wear without VISE, set **VISE** to **Off (Villain Wear only)** and
+leave Mods on.
+
+In the game, F5 (or RB, then D-pad Left on a controller) opens the studio. While it is open, the
+studio takes the keyboard, mouse and controller, and shows the pointer. Its settings
+and saved looks are in `~/.local/share/nativ64/mods/.pengvin/data/villain-wear`, and its lines go
+to the run log.
+
+The studio's pictures of clothes and accessories are a separate download from Villain Wear's
+[asset repository](https://github.com/Villain-GH/villain-wear-assets). To get them, click
+**Download pictures** in the **Item pictures** row of the Mods page. The launcher fetches the same
+134 MB archive as Villain Wear's own download script and checks it against the same checksum. It
+then keeps 19 MB of pictures in Villain Wear's folder. Without them, the studio shows icons.
+**Remove pictures** deletes them.
+
+nativ64 runs these mods itself, so a few of their features are not there yet: eye and mask
+colours, and NSFWear's skin layers.
 
 ## Controllers
 
@@ -696,7 +785,17 @@ Motion, AMD FSR, XeFG and Radeon DLSS-G use software pacing. XeFG also accepts D
 Choosing XeFG switches off DLSS frame generation for that run. When vkx generates frames,
 the launcher disables NVIDIA Smooth Motion without changing your saved choice. If controls
 feel delayed, turn off both generators and check the rendered frame rate in History.
-On supported Radeon drivers, AMD Anti-Lag 2 defaults to On when interpolation is off.
+On Radeon, **AMD Anti-Lag** defaults to On. With Mesa's driver (RADV), On runs vkx's own pacer,
+and it keeps working with frame interpolation. **Driver's Anti-Lag 2** uses the driver's pacer
+instead, which turns off while frames are interpolated. **vkx pacer** picks vkx's own on any
+Radeon driver.
+
+Two Radeon rows under **Advanced > Diagnostics** help check vkx on AMD cards. With **Radeon
+memory steering** Off, the default, vkx only logs the kernel's figures for evicted video memory
+and GTT use. On lets those figures shrink vkx's video memory budget. **Radeon carry guard**
+works around a Mesa shader compiler bug that can move a memory address by 4 GiB, and vkx adds it
+only when its start-up test finds the bug. Turn it Off only to measure what it costs, then run
+Prepare again.
 
 For a 3:2 or 16:10 display, choose a matching output under **Resolution**. **Minimap zoom**
 changes the map inside the radar in 10% steps. Level 5 keeps the original zoom. Restart after
@@ -713,7 +812,9 @@ The recorder checkpoints about once a second. After 16 saved runs, move older hi
 out of the performance folder to resume automatic recording. Manual recording still works.
 Simulation-to-GPU timing does not measure the whole delay from input to the screen.
 
-In **Help**, choose **Check for updates** to check stable releases. Select **Include
+The launcher checks the project's releases once each time it starts, in the background. When a
+newer one exists, **Play** shows a line with a link to its release page. A failed check shows
+nothing. In **Help**, **Check for updates** checks stable releases again. Select **Include
 prereleases** to see those too. Downloads and installation are manual. On **Play**,
 **Preview issue report** shows the report before you copy it. Opening the issue form sends
 no log data. Review the log archive before attaching it yourself.
@@ -787,6 +888,20 @@ Load the diagnostics profile for your card and reproduce the problem: `Diagnosti
 GeForce RTX 50, `RTX 30/40 diagnostics` on RTX 30 and 40, `AMD diagnostics` on Radeon.
 Expect slower play and bigger logs. Send the run's `title.log`, or run
 `nativ64-launcher --zip-logs` to package the latest run's logs without screenshots or saves.
+
+A run that loaded mods adds `mods/vise.txt` and `mods/vise.log` (see "Mods").
+
+The zip also holds `kernel/gpu-driver.log`: the graphics drivers' kernel messages from the
+run's start to 15 minutes after its log stopped, read from the systemd journal. That covers a
+freeze that needed a reboot when the journal is kept on disk. On some distributions reading
+earlier boots needs the `systemd-journal` or `adm` group, and the file says so when it can't.
+
+When the NVIDIA driver logged `Failed to insert new mapping node` during the last run, the Play
+page says so. That message comes from a bug in NVIDIA's 620 kernel modules: a mapping that fails
+while video memory is nearly full leaves the driver's bookkeeping wrong, and freeing that memory
+later, usually when the game closes, can lock up the whole desktop. NVIDIA has a fix under review
+in its open kernel modules (pull request 1542). More free video memory makes it rarer: Settings:
+Auto, or a lighter preset.
 
 ### Benchmark (vkx)
 
@@ -924,7 +1039,12 @@ Play and Stop work from every page.
 4. starts `run-native.sh` in the game folder, with its output in `title.log`.
 
 The run keeps going if you close the launcher. When you open the launcher again, it finds
-the run again.
+the run again. The AppImage is the exception. There, the game loads its files from the
+launcher's AppImage, and closing the launcher would take them away mid-game and crash it. So
+the AppImage launcher stays open, minimized, until the game ends.
+
+At start the game raises its open-file limit to the most the session allows and logs both
+numbers. The [Cached Textures page](#cached-textures-page) shows the limit and how to raise it.
 
 The Play page shows the run time and the latest frame rate. **Show log** opens the
 last lines of output.
@@ -1089,6 +1209,32 @@ the Cached textures row of the [Folders page](#folders-page), which can copy the
 the rest of the session when the cache would pass the limit, or when its drive would have less than
 10 GB free. **Read only** (0) uses the cache without adding to it.
 
+**Open files** (`NATIV64_STORAGE_INFLATE_STORE_OPEN_FILES`) is 64 by default. A full cache has
+hundreds of files, and a run keeps only this many of them open. It closes the least recently used
+one and opens a file again when the game reads from it. That costs about a microsecond, less than
+copying the read. Raise it only after raising the open-file limit below. A run never keeps more than a
+quarter of its open-file limit and says so in its log. Up to 1.8.0 a run kept every cache file open,
+and with the cache full it ran out of open files within minutes.
+
+**Open-file limit** shows how many files a program may open in your session. The game raises its own
+limit to that number when it starts. Most desktops allow 524288. When the page shows a low number in
+orange, raise it in one of these ways:
+
+- For everything started from the desktop: create `~/.config/systemd/user.conf.d/nofile.conf` with
+
+  ```
+  [Manager]
+  DefaultLimitNOFILE=524288:1048576
+  ```
+
+  then log out and back in.
+- For a launcher started from a terminal: `prlimit --nofile=524288:1048576 -- ./nativ64-launcher.AppImage`.
+  A hard limit can only go up as root, so this works when the session's hard limit already allows it.
+
+When a run reaches the limit, its log has `Too many open files`, and the Play page says so after the
+run. The graphics driver needs files too, so at the limit the game often fails with a GPU hang, a lost
+device or an out-of-memory error rather than a file error.
+
 Unpacked data is bigger than the packed reads. Samples of the package files unpacked to between 1.8
 and 4.8 times their size, most near 3. If you read all 57 GB of game data, the cache would hold
 roughly 110 GB. A play session reads much less.
@@ -1111,7 +1257,8 @@ How a run writes:
 - Only one run writes a cache at a time. A second run on the same folder only reads it.
 
 Every 10 seconds the run log has an `inflate store:` line with the cache's size, hits, misses, reads
-written, megabytes waiting to be written, dropped reads and damaged entries. At the end of a run
+written, megabytes waiting to be written, dropped reads, damaged entries, the files open and how many
+times a closed file was opened again. At the end of a run
 another line gives the totals. In the performance overlay's storage figures, cache hits count as
 cache hits and as disk reads. With the RAM read cache off, the cache row shows the cache's size
 against its limit.

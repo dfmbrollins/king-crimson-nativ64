@@ -20,6 +20,8 @@ struct DeviceProfile {
     uint32_t max_push_data = 0;
     bool contracts_const_mul = false, f2i_saturates = false, log2_edges_exact = false;
     bool minmax_orders_zero = false, raw_access_chains = false;
+    bool pack_half_rtz = false;
+    uint32_t shift_add_carry_wrong = 0; // the probe's mask; nonzero turns the carry guard on
     bool fma = false;
     bool float16 = false;
     bool float16_szinp = false;
@@ -43,6 +45,7 @@ struct Result {
     uint32_t payload = 0;    // the payload translated (1 falls back to 0 on a one-payload container)
     uint32_t instructions = 0;
     std::vector<uint32_t> spirv;
+    uint64_t key[2] = {}; // xlat::Output::key: the content key a translation cache files it under
     // The description sidecar text of the translation (the shared port's xlat tool format_desc_sidecar, compact:
     // the key line, then leftovers, samplers, inputs, outputs, CBV and SSBO slots). Empty when refused.
     std::string desc;

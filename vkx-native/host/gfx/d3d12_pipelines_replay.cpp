@@ -119,7 +119,7 @@ AliasRebindResult rebind_graphics_pipeline_aliases(void* com_device, const Graph
                     break;
                 }
                 const bool full_sg = n.stage == ProgramStage::Mesh && t[i].full_subgroups;
-                const uint32_t req_sg = n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0;
+                const uint32_t req_sg = graphics_required_subgroup(n.stage, t[i]);
                 prd.stages[prd.stage_count++] = {n.vk,    &t[i].spirv, &t[i].specialisation,
                                                  full_sg, req_sg,      t[i].native_abi};
                 if (tc.rect_list_stage) {

@@ -13,6 +13,7 @@
 #include "mem_base.h"
 #include "pass.h"
 #include "shell_mesh.h"
+#include "spv_carry_guard.h"
 #include "spv_emit_internal.h"
 #include "spv_image.h"
 #include "spv_image_bounds.h"
@@ -453,6 +454,8 @@ bool emit_once(const IrModule& ir, const IrModule& program, const Cfg& g, const 
     guard_subgroup_reconvergence(ctx, body_fn);
     ensure_post_gvn_subgroup_exit_convergence(ctx, body_fn);
     out.spirv = ctx.m.finish();
+    if (ctx.opts.device_shift_add_carry_wrong)
+        guard_shift_add_carry(out.spirv);
     return true;
 }
 

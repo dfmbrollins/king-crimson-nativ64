@@ -36,6 +36,14 @@ def text(script: Path) -> str:
     ])
 
 
+def has_entry(paths: Paths) -> bool:
+    """Whether `nativ64-launcher.desktop` exists in user or system XDG application folders."""
+    dirs = [paths.applications]
+    dirs += [Path(d) / "applications"
+             for d in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":") if d]
+    return any((d / NAME).is_file() for d in dirs)
+
+
 def install(paths: Paths, script: Path | None = None) -> Path:
     wrapper = os.environ.get("NATIV64_LAUNCHER_SCRIPT")
     script = (script or (Path(wrapper) if wrapper else LAUNCHER_DIR / "nativ64-launcher")).resolve()

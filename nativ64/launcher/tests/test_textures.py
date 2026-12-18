@@ -125,6 +125,16 @@ class Store(unittest.TestCase):
         self.assertEqual(c.note, "writing stopped: the store reached its size cap")
         self.assertIsNone(st.run_counts("nativ64: nothing about the store\n"))
 
+    def test_the_open_files_counts_and_the_file_limit_in_a_log(self):
+        log = ("nativ64-vkx: inflate store: 9 MiB on disk, hits 5 (1 MiB), misses 2, written 1 (0 MiB), queued 0 MiB, "
+               "dropped 0, damaged 0, open files 64 of 64, reopened 17, reading only\n")
+        c = st.run_counts(log)
+        self.assertEqual((c.hits, c.open_limit, c.reopened, c.note), (5, 64, 17, "reading only"))
+        self.assertFalse(st.file_limit_hit(log))
+        self.assertTrue(st.file_limit_hit("nativ64: inflate store: /c: Too many open files (os error 24)\n"))
+        self.assertTrue(st.file_limit_hit("open failed: os error 24\n"))
+        self.assertFalse(st.file_limit_hit("os error 240\n"))
+
 
 class Compose(TempHome):
     def setUp(self):
@@ -233,6 +243,48 @@ class Page(TempHome):
         p.limit.activated.emit(p.limit.currentIndex())
         self.assertIn("Limit read only", p.info.text())
 
+    def test_the_open_files_setting(self):
+        p = self.page
+        self.assertEqual(p.open_files.currentText(), "64")
+        p.open_files.setEditText("300")
+        p._open_files_typed()
+        self.assertEqual(self.c.store.values()[st.OPEN_VAR], "300")
+        p.open_files.setEditText("4")
+        p._open_files_typed()
+        self.assertIn("at least 8", p.status.text())
+        self.assertEqual(self.c.store.values()[st.OPEN_VAR], "300")
+        p.open_files.setCurrentIndex(p.open_files.findData(""))
+        p.open_files.activated.emit(p.open_files.currentIndex())
+        self.assertEqual(self.c.store.values()[st.OPEN_VAR], "")
+        self.assertNotIn(st.OPEN_VAR, self.c.compose().set)
+        p.open_files.setCurrentIndex(p.open_files.findData("256"))
+        p.open_files.activated.emit(p.open_files.currentIndex())
+        self.assertEqual(self.c.compose().set.get(st.OPEN_VAR), "256")
+
+    def test_the_open_file_limit_and_how_to_raise_it(self):
+        p = self.page
+        p.show_file_limit((1024, 524288))
+        self.assertIn("524288 files per program", p.file_limit.text())
+        self.assertIn("raises its limit from 1024", p.file_limit.text())
+        self.assertNotIn("DefaultLimitNOFILE", p.file_limit.text())
+        p.show_file_limit((1024, 4096))
+        self.assertIn("That is low", p.file_limit.text())
+        self.assertIn("DefaultLimitNOFILE=524288:1048576", p.file_limit.text())
+        self.assertIn("prlimit --nofile=524288:1048576", p.file_limit.text())
+
+    def test_the_last_runs_reopens_and_the_play_note(self):
+        run = self.c.paths.runs / "nativ64-run-y"
+        run.mkdir(parents=True)
+        (run / "title.log").write_text(
+            "nativ64-vkx: inflate store: 5 MiB on disk, hits 9 (3 MiB), misses 20, written 12 (4 MiB), queued 0 MiB, "
+            "dropped 2, damaged 0, open files 3 of 64, reopened 6\n")
+        self.page.refresh()
+        self.assertIn("6 cache files opened again (up to 64 kept open)", self.page.last.text())
+        self.assertEqual(self.c.file_limit_note(), "")
+        with open(run / "title.log", "a") as f:
+            f.write("nativ64: inflate store: /c: Too many open files (os error 24)\n")
+        self.assertIn("open-file limit", self.c.file_limit_note())
+
     def test_delete_asks_and_refuses_while_a_run_is_up(self):
         self.store.mkdir(parents=True)
         (self.store / "a-1.seg").write_bytes(b"x" * 4096)
@@ -271,6 +323,28 @@ class Window(TempHome):
             c.store.set_many({st.VAR: "1"})
             w.settings.changed.emit()
             self.assertEqual(w.textures_page.mode.currentText(), "On")
+        finally:
+            close_window(w)
+
+    def test_closing_under_the_appimage_waits_for_the_game(self):
+        from PySide6 import QtWidgets
+
+        from nativ64_launcher import gui
+        QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        self.with_xdg()
+        c, _ = self.core()
+        self.fake_game(installed=True)
+        w = gui.MainWindow(c)
+        try:
+            w.show()
+            with patch.dict(os.environ, {"APPIMAGE": "/x/launcher.AppImage"}), \
+                    patch.object(w, "run_up", return_value=True):
+                self.assertFalse(w.close())
+                self.assertIn("Keep the launcher open", w.state.text())
+                self.assertTrue(w.keep_open_asked)
+            with patch.dict(os.environ, {"APPIMAGE": "/x/launcher.AppImage"}), \
+                    patch.object(w, "run_up", return_value=False):
+                self.assertTrue(w.close())
         finally:
             close_window(w)
 

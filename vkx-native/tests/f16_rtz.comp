@@ -2,7 +2,9 @@
 // f32 pairs to a packed f16 pair rounded toward zero, two ways (see tests/f16_rtz_device_test.cpp):
 // words [n, 2n): the half-pack widened again with unpackHalf2x16 and compared with the input (the translator's old
 //   pack_f16_rtz, which a driver may fold to "never step");
-// words [2n, 3n): the half widened with integer bit operations (the translator's pack_f16_rtz since the fix).
+// words [2n, 3n): the half widened with integer bit operations (the translator's pack_f16_rtz since the fix);
+// words [3n, 4n): the half-pack alone, the pack_f16_rtz of a device that packs toward zero (RADV), and the
+//   translator's round to nearest on one that does not.
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) buffer Words { uint w[]; };
 layout(push_constant) uniform Push { uint n; float k; };
@@ -33,4 +35,5 @@ void main() {
 
     w[n + i] = r_old;
     w[2u * n + i] = r_new;
+    w[3u * n + i] = h;
 }

@@ -513,7 +513,8 @@ void build_batched_mesh_pipeline_for_entry(XsDevice* dev, PipelineEntry& e) {
                     fsd.samples = fsk.samples;
                     fsd.sample_shading = fsk.sample_shading;
                     fsd.min_sample_shading = info->min_sample_shading;
-                    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0, true};
+                    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                                 graphics_required_subgroup(ProgramStage::Pixel, tps), true};
                     const PipelineRtUse fs_rt_use = spirv_uses_ray_query(tps.spirv);
                     StoreKey fs_ckey{};
                     if (store) {
@@ -615,7 +616,8 @@ void build_batched_mesh_pipeline_for_entry(XsDevice* dev, PipelineEntry& e) {
         gp.stages[0] = {VK_SHADER_STAGE_MESH_BIT_EXT, &t.spirv, &t.specialisation, t.full_subgroups,
                         t.required_subgroup_size,     true};
         if (desc.ps.present()) {
-            gp.stages[1] = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0, true};
+            gp.stages[1] = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                            graphics_required_subgroup(ProgramStage::Pixel, tps), true};
             gp.stage_count = 2u;
         }
         std::string why;
@@ -861,7 +863,8 @@ QsmFsBuildOutcome build_or_restore_qsm_fs(XsDevice* dev, const GplCache::FsKey& 
         }
     }
 
-    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0};
+    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                 graphics_required_subgroup(ProgramStage::Pixel, tps)};
 
     fsd.stage.native_v1 = tps.native_abi;
     std::string why;

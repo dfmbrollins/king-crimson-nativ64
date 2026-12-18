@@ -111,6 +111,8 @@ struct EmitOptions {
     bool device_contracts_const_mul = false;
     bool device_f2i_saturates = false;
     bool device_log2_edges_exact = false;
+    bool device_pack_half_rtz = false;
+    bool device_shift_add_carry_wrong = false;
     bool device_quad_divergent_implicit_lod = false;
     bool device_storage_8_16bit = false;
     bool dual_src_blend = false;        // pixel: mrt0 is Location 0 Index 0, mrt1 Location 0 Index 1

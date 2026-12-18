@@ -48,6 +48,7 @@
 #include <zlib.h>
 
 #include "app/translation_offline.h"
+#include "spv_carry_guard.h"
 
 namespace fs = std::filesystem;
 namespace xo = vkx::xlat_offline;
@@ -199,6 +200,9 @@ struct Row {
     uint32_t payloads = 0, payload = 0, instructions = 0, words = 0;
     uint32_t utof[3] = {}; // perf-frametime: utof_scan
     uint32_t memw[3] = {}; // perf-frametime: mem_scan (stores, image writes, atomics to memory)
+    uint32_t pack_half = 0; // GLSL PackHalf2x16 instructions (pack_half_scan)
+    uint64_t out_fnv = 0;   // FNV-1a 64 of the SPIR-V words, the content key and the description
+    xlat::ir::CarryGuardCounts carry; // the sites the shift-add carry guard would rewrite in this output
     double ms = 0;
 };
 
@@ -235,6 +239,24 @@ static void utof_scan(const std::vector<uint32_t>& w, uint32_t out[3]) {
 // Uniform (BufferBlock-style) or Image pointer, [1] OpImageWrite, [2] atomics on any pointer but Workgroup / Function /
 // Private (image atomics through OpImageTexelPointer included). Pointer classes come from OpTypePointer /
 // OpTypeUntypedPointerKHR / OpTypeForwardPointer through each id's result type.
+// GLSL.std.450 PackHalf2x16 (58) instructions: its rounding is the driver's (RADV's is toward zero), so the count with
+// and without pack_half_rtz in --device-log tells which programs take it for round to nearest.
+static uint32_t pack_half_scan(const std::vector<uint32_t>& w) {
+    uint32_t count = 0;
+    std::unordered_set<uint32_t> glsl;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
+        if (!n || i + n > w.size())
+            break;
+        if (op == 11 && n >= 6 && std::memcmp(&w[i + 2], "GLSL.std.450", 12) == 0) // OpExtInstImport
+            glsl.insert(w[i + 1]);
+        else if (op == 12 && n >= 5 && glsl.count(w[i + 3]) && w[i + 4] == 58) // OpExtInst
+            ++count;
+        i += n;
+    }
+    return count;
+}
+
 static void mem_scan(const std::vector<uint32_t>& w, uint32_t out[3]) {
     out[0] = out[1] = out[2] = 0;
     if (w.size() < 5)
@@ -307,6 +329,8 @@ static bool read_probe(const std::string& path, xo::DeviceProfile& profile) {
             !field("max_push_data", profile.max_push_data, UINT32_MAX) ||
             !field("contracts_const_mul", profile.contracts_const_mul) || !field("f2i_saturates", profile.f2i_saturates) ||
             !field("log2_edges_exact", profile.log2_edges_exact) || !field("minmax_orders_zero", profile.minmax_orders_zero) ||
+            !field("pack_half_rtz", profile.pack_half_rtz) ||
+            !field("shift_add_carry_wrong", profile.shift_add_carry_wrong, UINT32_MAX) ||
             !field("raw_access_chains", profile.raw_access_chains) || !field("subgroup_partitioned", profile.subgroup_partitioned) ||
             !field("vulkan_memory_model", profile.vulkan_memory_model))
             return false;
@@ -386,8 +410,9 @@ int main(int argc, char** argv) {
             return 2;
         }
         profile = &measured;
-        std::fprintf(stderr, "census: measured flushes_denormals=%d mesh_preferred=%u\n",
-                     int(profile->flushes_denormals), profile->mesh_preferred_workgroup);
+        std::fprintf(stderr, "census: measured flushes_denormals=%d pack_half_rtz=%d shift_add_carry_wrong=%#x "
+                     "mesh_preferred=%u\n", int(profile->flushes_denormals), int(profile->pack_half_rtz),
+                     profile->shift_add_carry_wrong, profile->mesh_preferred_workgroup);
     }
     // The files larp's prepare finds shaders in: shaders.rpf, the executable and the package DLLs.
     std::vector<fs::path> files;
@@ -492,6 +517,18 @@ int main(int argc, char** argv) {
                 r.words = uint32_t(t.spirv.size());
                 utof_scan(t.spirv, r.utof);
                 mem_scan(t.spirv, r.memw);
+                r.pack_half = pack_half_scan(t.spirv);
+                uint64_t h = 0xcbf29ce484222325ull;
+                auto mix = [&h](const void* p, size_t n) {
+                    for (size_t k = 0; k < n; ++k)
+                        h = (h ^ static_cast<const uint8_t*>(p)[k]) * 0x100000001b3ull;
+                };
+                mix(t.spirv.data(), t.spirv.size() * 4);
+                mix(t.key, sizeof t.key);
+                mix(t.desc.data(), t.desc.size());
+                r.out_fnv = h;
+                std::vector<uint32_t> copy = t.spirv;
+                xlat::ir::guard_shift_add_carry(copy, &r.carry);
                 if (!desc_dir.empty()) {
                     char name[32];
                     std::snprintf(name, sizeof name, "%016llx.desc", static_cast<unsigned long long>(r.fnv));
@@ -538,14 +575,15 @@ int main(int argc, char** argv) {
     FILE* out = std::fopen(out_path.c_str(), "w");
     if (!out)
         return 1;
-    std::fprintf(out, "key\tfnv\toverride\tlabel\tpayloads\tpayload\tstage\tresult\treason\tvalid\tinstructions\twords\tms\tneeds\tdetail\tutof_bfe\tutof_sra\tutof_sconv\tmem_stores\tmem_image_writes\tmem_atomics\n");
+    std::fprintf(out, "key\tfnv\toverride\tlabel\tpayloads\tpayload\tstage\tresult\treason\tvalid\tinstructions\twords\tms\tneeds\tdetail\tutof_bfe\tutof_sra\tutof_sconv\tmem_stores\tmem_image_writes\tmem_atomics\tpack_half\tout_fnv\tcarry_compares\tcarry_add_carries\tcarry_adds64\n");
     std::map<std::string, size_t> by_result, by_stage, by_reason;
     size_t valid = 0, invalid = 0;
     for (const Row& r : rows) {
-        std::fprintf(out, "%s\t%016llx\t%s\t%s\t%u\t%u\t%s\t%s\t%s\t%s\t%u\t%u\t%.2f\t%s\t%s\t%u\t%u\t%u\t%u\t%u\t%u\n", r.key.c_str(),
+        std::fprintf(out, "%s\t%016llx\t%s\t%s\t%u\t%u\t%s\t%s\t%s\t%s\t%u\t%u\t%.2f\t%s\t%s\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%016llx\t%u\t%u\t%u\n", r.key.c_str(),
                      (unsigned long long)r.fnv, r.overridden ? "yes" : "no", clean(r.label).c_str(), r.payloads, r.payload, r.stage.c_str(), r.result.c_str(),
                      r.reason.c_str(), r.valid.c_str(), r.instructions, r.words, r.ms, r.needs.c_str(),
-                     r.detail.c_str(), r.utof[0], r.utof[1], r.utof[2], r.memw[0], r.memw[1], r.memw[2]);
+                     r.detail.c_str(), r.utof[0], r.utof[1], r.utof[2], r.memw[0], r.memw[1], r.memw[2], r.pack_half,
+                     (unsigned long long)r.out_fnv, r.carry.compares, r.carry.add_carries, r.carry.adds64);
         ++by_result[r.result];
         if (r.result == "translated")
             ++by_stage[r.stage];

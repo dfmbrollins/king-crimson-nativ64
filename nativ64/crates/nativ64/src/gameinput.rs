@@ -1182,6 +1182,46 @@ struct PadState {
 }
 const _: () = assert!(size_of::<PadState>() == 28);
 
+/// A gamepad's state as a mod host sees it: GameInput's buttons and axes, the layout of
+/// `GetGamepadState` (and of PengVIn's `pengvin_pad_t`).
+#[repr(C)]
+#[derive(Debug, PartialEq, Clone, Copy, Default)]
+pub struct ModPad {
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+}
+
+/// What mods do with the pad before the title reads it ([`set_pad_filter`]).
+pub type PadFilter = fn(&mut ModPad);
+
+static PAD_FILTER: OnceLock<PadFilter> = OnceLock::new();
+
+/// Lets a mod host see each state of the pad before the title does, and change what the title
+/// gets (release buttons, centre sticks). Called on the pad reader's thread, after the settings
+/// menu's gate. False (and the first one stays) if one is set already.
+pub fn set_pad_filter(filter: PadFilter) -> bool {
+    PAD_FILTER.set(filter).is_ok()
+}
+
+fn pad_filter() -> Option<PadFilter> {
+    PAD_FILTER.get().copied()
+}
+
+/// `pad` after the mods' `filter`, if any.
+fn through_mods(filter: Option<PadFilter>, pad: PadState) -> PadState {
+    let Some(f) = filter else { return pad };
+    let PadState { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y } = pad;
+    let mut m = ModPad { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y };
+    f(&mut m);
+    let ModPad { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y } = m;
+    PadState { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y }
+}
+
 const READING_SLOTS: usize = 25;
 type ReadingObject = ComObject<Table<READING_SLOTS>, Entry>;
 type Reading = *mut ReadingObject;

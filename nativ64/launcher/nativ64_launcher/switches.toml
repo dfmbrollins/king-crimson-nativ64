@@ -723,6 +723,33 @@ choices = [
   { value = "off", label = "Off" },
 ]
 
+[[switch]]
+var = "NATIV64_VKX_AMDGPU_STEER"
+group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
+label = "Radeon memory steering"
+description = "Off, vkx only logs the kernel's figures for evicted video memory and GTT use. On, they also shrink vkx's video memory budget when the card runs short. Leave it Off until a run's log shows the figures are right."
+default = "off"
+experiment = true
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_CARRY_GUARD"
+group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
+label = "Radeon carry guard"
+description = "Works around a Mesa shader compiler bug that can move a memory address by 4 GiB. vkx tests for the bug at start and adds the guard only if the driver has it. Off is for measuring what the guard costs, and needs a new Prepare."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
 
 # Settings named by the review of upstream's pull requests (2026-11-28). All default to what
 # the renderer does when the variable is not set.
@@ -982,12 +1009,14 @@ var = "NATIV64_VKX_ANTI_LAG"
 group = "engine"
 page = "graphics"
 section = "vkx"
-label = "AMD Anti-Lag 2"
-description = "Paces input against real frames on Radeon drivers with VK_AMD_anti_lag. Unsupported drivers keep the normal frame cap."
+label = "AMD Anti-Lag"
+description = "Holds the game's input until the card is ready, so frames don't queue up and controls respond sooner. On uses vkx's own pacer on Mesa (RADV), which keeps working with frame interpolation. The driver's Anti-Lag 2 turns off while frames are interpolated."
 default = "on"
 choices = [
   { value = "on", label = "On" },
   { value = "off", label = "Off" },
+  { value = "vkx", label = "vkx pacer" },
+  { value = "driver", label = "Driver's Anti-Lag 2" },
 ]
 
 [[switch]]
@@ -1874,4 +1903,20 @@ choices = [
   { value = "100", label = "100 GB" },
   { value = "400", label = "400 GB" },
   { value = "0", label = "Read only" },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_INFLATE_STORE_OPEN_FILES"
+group = "engine"
+page = "developer"
+section = "Cached textures"
+label = "Cached textures open files"
+description = "How many cache files a run keeps open at once (at least 8). The others close and open again when the game reads them, which costs about a microsecond. More open files count against the system's open-file limit: raise that limit before raising this. A run keeps at most a quarter of its open-file limit."
+default = ""
+free = true
+choices = [
+  { value = "", label = "64" },
+  { value = "128", label = "128" },
+  { value = "256", label = "256" },
+  { value = "1024", label = "1024" },
 ]

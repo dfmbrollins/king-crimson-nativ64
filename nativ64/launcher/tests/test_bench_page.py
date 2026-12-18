@@ -226,6 +226,9 @@ class Page(TempHome):
         self.assertFalse(p.compare_btn.isEnabled())  # one of the two is unreadable
         p.table.selectAll()
         self.assertTrue(p.compare_btn.isEnabled())
+        self.assertFalse(p.compare_card.isHidden())
+        self.assertIn("Avg FPS", p.compare_metrics)
+        self.assertNotEqual(p.compare_metrics["Avg FPS"][1].text(), "")
         p.compare()
         mod.compare.assert_called_once()
         self.assertEqual(sorted(x.name for x in mod.compare.call_args[0][0]),

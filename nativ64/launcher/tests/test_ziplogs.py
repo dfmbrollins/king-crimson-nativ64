@@ -37,7 +37,9 @@ class ZipLogs(TempHome):
         with zipfile.ZipFile(dest) as z:
             names = z.namelist()
             self.assertEqual(names, ["nativ64-run-BBBBBB/run.env", "nativ64-run-BBBBBB/stacks-1.txt",
-                                     "nativ64-run-BBBBBB/title.log", "settings/settings.json"])
+                                     "nativ64-run-BBBBBB/title.log", "settings/settings.json",
+                                     "kernel/gpu-driver.log"])
+            self.assertIn(b"No graphics driver lines in this time.", z.read("kernel/gpu-driver.log"))
             log = z.read("nativ64-run-BBBBBB/title.log")
             self.assertEqual(log, b"start ~/game\n\xff\xfe raw\nexit 0\n")
             self.assertNotIn(str(self.home).encode(), z.read("nativ64-run-BBBBBB/run.env"))

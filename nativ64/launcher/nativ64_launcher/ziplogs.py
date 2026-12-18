@@ -4,8 +4,10 @@ the user's name masked as the launcher shows paths (`paths.mask_user`). The port
 
 What goes in: the run folder's own files of the kinds a run writes as text (title.log,
 run.env, watch.log, stacks-N.txt, crumbs-*.txt, bcpack-requests.tsv, amdgpu.jsonl and the
-like), not its subfolders (frames/, shots/: pictures), and the launcher's settings file
-(settings.json). Never a save: nothing is read from the save folder, a file that
+like), not its subfolders (frames/, shots/: pictures), the launcher's settings file
+(settings.json) and the graphics driver's kernel messages around the run
+(kernel/gpu-driver.log, `kernel_log.report`) and, for a run that loaded mods, the mod list and the end of
+VISE's own log (mods/vise.txt, mods/vise.log). Never a save: nothing is read from the save folder, a file that
 lies there (through a link) is left out, and links are not followed."""
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import re
 import zipfile
 from pathlib import Path
 
+from . import kernel_log, mods
 from .history import run_dirs
 from .paths import Paths, mask_user
 
@@ -75,7 +78,39 @@ def masked(data: bytes, home: Path) -> bytes:
     return mask_user(text, home).encode("utf-8", "surrogateescape")
 
 
-def write(paths: Paths, which: str = "", dest: Path | None = None) -> tuple[Path, list[tuple[str, int]]]:
+KERNEL_NAME = "kernel/gpu-driver.log"
+
+
+MODS_LIST = "mods/vise.txt"
+MODS_LOG = "mods/vise.log"
+
+
+def run_vise(run: Path) -> Path | None:
+    """The VISE folder a run was given (NATIV64_VISE_DIR in its run.env), or None."""
+    try:
+        lines = (run / "run.env").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if line.startswith(mods.VAR + "="):
+            value = line.split("=", 1)[1].strip()
+            return Path(value) if value.startswith("/") else None
+    return None
+
+
+def mod_members(run: Path) -> list[tuple[str, str]]:
+    """For a run that loaded mods: the mod list and the end of VISE's own log."""
+    folder = run_vise(run)
+    if folder is None:
+        return []
+    out = [(MODS_LIST, mods.inventory(folder))]
+    if tail := mods.log_tail(folder):
+        out.append((MODS_LOG, tail))
+    return out
+
+
+def write(paths: Paths, which: str = "", dest: Path | None = None,
+          kernel=kernel_log.report) -> tuple[Path, list[tuple[str, int]]]:
     """Zips the run `which` names (the newest by default) into `dest` (default: <run name>-logs.zip
     in the run logs folder); the zip and what is in it (name, bytes)."""
     run = pick_run(paths.runs, which)
@@ -91,6 +126,17 @@ def write(paths: Paths, which: str = "", dest: Path | None = None) -> tuple[Path
                     continue
                 z.writestr(name, data)
                 put.append((name, len(data)))
+            for name, text in mod_members(run):
+                data = masked(text.encode("utf-8", "surrogateescape"), paths.home)
+                z.writestr(name, data)
+                put.append((name, len(data)))
+            if kernel is not None:
+                try:
+                    data = masked(kernel(run).encode("utf-8", "surrogateescape"), paths.home)
+                except (OSError, ValueError, RuntimeError) as e:
+                    data = f"The kernel messages could not be read: {e}\n".encode()
+                z.writestr(KERNEL_NAME, data)
+                put.append((KERNEL_NAME, len(data)))
         os.replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)

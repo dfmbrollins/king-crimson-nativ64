@@ -17,6 +17,9 @@ Review the terms before distributing a linked binary.
 | `vkx-native/sdk/sr/` and `vkx-native/tools/sr_shaders.py` (FSR 3.1 upscaling glue, from larp's FSR integration) | GPL-3.0-or-later | `LICENSE` |
 | NVIDIA DLSS SDK v310.9.16 (build input) | NVIDIA RTX SDKs licence, not GPL. The build uses NGX headers and links `libnvsdk_ngx.a`. | SDK `LICENSE.txt` |
 | FidelityFX SDK v2.4.0 (build input) | MIT for the FSR 3 and Vulkan backend sources. Other SDK files have separate terms. | SDK `Kits/FidelityFX/docs/license.md` and `3rdpartynotice.md` |
+| `vkx-native/third_party/imgui/` (Dear ImGui 1.91.6, the in-game interface mods draw on) | MIT | `third_party/imgui/LICENSE.txt` |
+| `vkx-native/third_party/stb/stb_image.h` (stb_image 2.30, pictures for mods) | Public domain or MIT, your choice | the end of the file |
+| `nativ64/tools/mods/` (the build script of the included mods, our VISE patches) | `build-mods.sh`: MIT OR Apache-2.0. The patches in `vise/`: MIT, like VISE | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE` |
 | `build.sh`, `package.sh`, `run.sh`, `scripts/`, `packaging/` | GPL-3.0-or-later | `LICENSE` |
 
 What `build.sh` downloads and the release tarball carries, each under its own licence (the
@@ -34,6 +37,17 @@ texts are in the tarball's `licenses/` folder):
   Exception
 - libdeflate 1.27 (MIT) and Lua 5.4.9 (MIT), compiled from their crates' C sources and linked
   into the runner. Their license texts are in `licenses/nativ64-THIRD_PARTY.md`
+- VISE 0.8.0 (MIT) in `mods/vise`, built from its source with the patches in
+  `nativ64/tools/mods/vise/`: <https://github.com/letilav0/VISE> (`licenses/VISE-MIT.txt`). Its
+  Luau plugin carries Luau (MIT, `licenses/Luau-MIT.txt`, with Lua's part in
+  `licenses/Luau-Lua-MIT.txt`), its menu Dear ImGui 1.91.6 (MIT, `licenses/DearImGui-MIT.txt`),
+  and its core stb_image 2.30 (public domain or MIT)
+- Villain Wear 0.2.1 in `mods/villain-wear` and NSFWear 0.1.0 in `mods/nsfwear`, both
+  GPL-3.0-or-later (`licenses/VillainWear-GPL-3.0.txt`, `licenses/NSFWear-GPL-3.0.txt`, and
+  Villain Wear's crate licences in `licenses/VillainWear-THIRD-PARTY-LICENSES.txt`). Their
+  sources: <https://github.com/Villain-GH/Villain-Wear/releases/tag/v0.2.1> and
+  <https://github.com/Villain-GH/NSFWear/tree/v0.1.0>. Villain Wear's item pictures are not in
+  the release. The launcher downloads them from Villain Wear's asset repository when you ask
 - a cut of DejaVu Sans Bold for the button prompts' labels, built into the runner, under the
   Bitstream Vera and Arev font licenses (`licenses/DejaVu-LICENSE.txt`)
 

@@ -80,10 +80,15 @@ void VkDeviceContext::init_frame_profiler() {
     gpu_timeline_.init(gs);
     if (!config_.profile.gpu_brackets)
         gpu_timeline_.set_enabled(false); // A/B measurements of their cost only
-    // Adaptive resolution's GPU time per rendered frame (adaptive_res.h): the ledger's busy time, on the completion
-    // thread.
-    if (adaptive_res_settings().on)
-        gpu_timeline_.set_row_observer([this](const GpuLedger::Row& r) {
+    // Adaptive resolution's GPU time per rendered frame (adaptive_res.h): the ledger's busy time; and q0's busy time
+    // and submit-to-start delay for the low-latency pacer (q0_pacer.h). Both on the completion thread.
+    const bool adaptive = adaptive_res_settings().on;
+    q0_pacer_.start(gpu_timeline_.on() && config_.profile.gpu_brackets);
+    if (adaptive || q0_pacer_.measuring())
+        gpu_timeline_.set_row_observer([this, adaptive](const GpuLedger::Row& r) {
+            q0_pacer_.observe(r);
+            if (!adaptive)
+                return;
             AdaptiveResFrame f;
             f.busy_ns = r.busy_ns;
             f.refresh_ns = present_->display_refresh_ns.load(std::memory_order_relaxed);
@@ -117,6 +122,7 @@ void VkDeviceContext::finish_frame_profiler() {
     gpu_memory_.set_flush_stutter_listener({}, 2'000'000ull);
     gpu_memory_.set_submission_listener({});
     stop_gpu_op();
+    q0_pacer_.finish();
     gpu_timeline_.shutdown();
     log_pgo_stats(nullptr);
     log_compute_instancing_stats();

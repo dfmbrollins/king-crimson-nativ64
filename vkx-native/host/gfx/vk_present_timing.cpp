@@ -233,9 +233,9 @@ const void* PresentTiming::chain(uint64_t id, uint64_t not_before_ns, const void
                              present_mode_ != VK_PRESENT_MODE_MAILBOX_KHR && not_before_ns != 0;
     chain_info_ = {VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT};
     // On fixed-refresh (FRR) displays, snap targetTime to the nearest refresh cycle so a microsecond overshoot
-    // doesn't drop a full refresh; on VRR displays leave flags = 0 so scanout triggers at exact targetTime.
-    chain_info_.flags =
-        (pace_target && !is_vrr_) ? VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT : 0u;
+    // doesn't drop a full refresh, except on Mesa (snaps_to_nearest_refresh); on VRR displays leave flags = 0 so
+    // scanout triggers at exact targetTime.
+    chain_info_.flags = target_flags(pace_target, is_vrr_, nearest_refresh_);
     chain_info_.targetTime = pace_target ? to_domain_time(not_before_ns) : 0;
     chain_info_.timeDomainId = domain_id_;
     chain_info_.presentStageQueries = query ? VkPresentStageFlagsEXT(query_stage_) : 0u;

@@ -78,6 +78,9 @@ class Paths:
     icd_dir: Path = Path("/usr/share/vulkan/icd.d")
     # Maintenance > Folders choices (folders.json); a missing key keeps the default.
     folders: dict[str, Path] = field(default_factory=dict)
+    # The Mods page's VISE folder when mods are on (mods.json); None: no mods.
+    vise: Path | None = None
+    wear: list[str] = field(default_factory=list)  # PengVIn mods a run loads (mods.wear_mods)
 
     def card_name(self, card: str) -> str:
         """NATIV64_GPU for the Graphics card setting's value (an unknown value: NVIDIA's)."""
@@ -193,6 +196,9 @@ def load(env: dict | None = None, game: str | None = None, *,
         paths.game = Path(os.path.expanduser(game))
     from .folders import custom_folders
     paths.folders = custom_folders(config)
+    from .mods import enabled_folder, mods_home, wear_mods
+    paths.vise = enabled_folder(config, mods_home(paths.data))
+    paths.wear = wear_mods(config)
     return paths
 
 

@@ -410,6 +410,7 @@ class Preparer:
         env = composed.environ(os.environ if base_env is None else base_env)
         for k in INPUT_VARS:
             env.pop(k, None)
+        env.pop("NATIV64_VISE_DIR", None)  # Prepare never loads mods (mods.py)
         if not env.get("NATIV64_GPU"):
             # run-native.sh's default: the prepare must name the card the run will.
             env["NATIV64_GPU"] = RUN_NATIVE_GPU

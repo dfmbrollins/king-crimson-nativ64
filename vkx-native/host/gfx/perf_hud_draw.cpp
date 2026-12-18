@@ -1,6 +1,7 @@
 #include "perf_hud_draw.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "diag/diag.h"
@@ -115,12 +116,15 @@ bool PerfHudDraw::ensure(VkDeviceContext& ctx, Buffer& b, VkDeviceSize bytes, Vk
 bool PerfHudDraw::create_layout(VkDeviceContext& ctx) {
     if (layout_)
         return true;
-    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
-                                               nullptr};
+    // The atlas, and the host's picture.
+    const VkDescriptorSetLayoutBinding bindings[2] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     dl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
-    dl.bindingCount = 1;
-    dl.pBindings = &binding;
+    dl.bindingCount = 2;
+    dl.pBindings = bindings;
     VkResult r = vkCreateDescriptorSetLayout(ctx.device(), &dl, nullptr, &set_layout_);
     if (r == VK_SUCCESS) {
         const VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
@@ -295,18 +299,125 @@ VkImageView PerfHudDraw::view(VkDeviceContext& ctx, const PerfHudTarget& target)
     return v;
 }
 
+void PerfHudDraw::free_picture(VkDevice dev, Picture& p) {
+    if (p.view)
+        vkDestroyImageView(dev, p.view, nullptr);
+    if (p.image)
+        vkDestroyImage(dev, p.image, nullptr);
+    if (p.memory)
+        vkFreeMemory(dev, p.memory, nullptr);
+    p = {};
+}
+
+// An RGBA8 image of width x height for the host's picture; the one of another size is retired.
+bool PerfHudDraw::picture_image(VkDeviceContext& ctx, uint32_t width, uint32_t height) {
+    if (picture_.image && picture_.width == width && picture_.height == height)
+        return true;
+    const VkDevice dev = ctx.device();
+    if (picture_.image) {
+        picture_.retire_in = kSlots + 2;
+        retired_.push_back(picture_);
+        picture_ = {};
+    }
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkResult r = vkCreateImage(dev, &ici, nullptr, &picture_.image);
+    if (r == VK_SUCCESS) {
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(dev, picture_.image, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = ctx.find_memory_type_public(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        r = ai.memoryTypeIndex == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT
+                                             : vkAllocateMemory(dev, &ai, nullptr, &picture_.memory);
+        if (r == VK_SUCCESS)
+            r = vkBindImageMemory(dev, picture_.image, picture_.memory, 0);
+    }
+    if (r == VK_SUCCESS) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = picture_.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        r = vkCreateImageView(dev, &vi, nullptr, &picture_.view);
+    }
+    if (r != VK_SUCCESS) {
+        free_picture(dev, picture_);
+        // Not fatal for the HUD: the picture is left out.
+        if (!picture_failed_said_)
+            DIAG(gpu_vk_error, "operation=host_picture_image code=%d", int(r));
+        picture_failed_said_ = true;
+        return false;
+    }
+    picture_.width = width;
+    picture_.height = height;
+    return true;
+}
+
 bool PerfHudDraw::prepare(VkDeviceContext& ctx, uint32_t slot, std::span<const PerfHudQuad> quads,
-                          const HudAtlas& source) {
+                          const HudAtlas* source, const HostPicture* picture) {
     if (slot >= kSlots)
         return false;
     Prepared& p = prepared_[slot];
     p = {};
-    if (failed_ || quads.empty())
+    // Retired pictures go once no present can still read them.
+    for (auto it = retired_.begin(); it != retired_.end();) {
+        if (--it->retire_in == 0) {
+            free_picture(ctx.device(), *it);
+            it = retired_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (failed_)
         return false;
-    Atlas* a = atlas(ctx, source);
-    if (!a || !ensure(ctx, instances_[slot], quads.size_bytes(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT))
+    if (!source)
+        quads = {};
+    Atlas* a = source && !quads.empty() ? atlas(ctx, *source) : nullptr;
+    if (!a)
+        quads = {};
+    // The picture as the first quad, under the others, placed in the target set_target_size gave.
+    bool with_picture = false;
+    if (picture && picture->rgba && picture_image(ctx, picture->width, picture->height)) {
+        with_picture = true;
+        if (!picture_.written || picture_.generation != picture->generation) {
+            const VkDeviceSize bytes = VkDeviceSize(picture->width) * picture->height * 4;
+            if (ensure(ctx, picture_staging_[slot], bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+                std::memcpy(picture_staging_[slot].mapped, picture->rgba, size_t(bytes));
+                picture_.generation = picture->generation;
+                p.upload = true;
+            } else {
+                with_picture = picture_.written; // the last pixels, if any
+            }
+        }
+    }
+    if (!with_picture && quads.empty())
+        return false;
+    scratch_.clear();
+    if (with_picture) {
+        const float w = float(picture_target_w_), h = float(picture_target_h_);
+        PerfHudQuad q;
+        const float x = std::round(picture->placement[0] * w), y = std::round(picture->placement[1] * h);
+        q.x = int16_t(std::clamp(x, -16384.0f, 16383.0f));
+        q.y = int16_t(std::clamp(y, -16384.0f, 16383.0f));
+        q.w = uint16_t(std::clamp(std::round(picture->placement[2] * w), 1.0f, 32767.0f));
+        q.h = uint16_t(std::clamp(std::round(picture->placement[3] * h), 1.0f, 32767.0f));
+        q.u = 0xfffe;
+        q.r = q.g = q.b = 255;
+        q.a = 255;
+        scratch_.push_back(q);
+    }
+    scratch_.insert(scratch_.end(), quads.begin(), quads.end());
+    quads = scratch_;
+    if (!ensure(ctx, instances_[slot], quads.size_bytes(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT))
         return false;
     std::memcpy(instances_[slot].mapped, quads.data(), quads.size_bytes());
+    p.picture = with_picture;
     int x0 = INT32_MAX, y0 = INT32_MAX, x1 = 0, y1 = 0;
     for (const PerfHudQuad& q : quads) {
         x0 = std::min(x0, int(q.x)), y0 = std::min(y0, int(q.y));
@@ -319,6 +430,11 @@ bool PerfHudDraw::prepare(VkDeviceContext& ctx, uint32_t slot, std::span<const P
     p.atlas = a;
     p.quads = uint32_t(quads.size());
     return true;
+}
+
+void PerfHudDraw::set_target_size(uint32_t width, uint32_t height) {
+    picture_target_w_ = width;
+    picture_target_h_ = height;
 }
 
 void PerfHudDraw::record(VkDeviceContext& ctx, VkCommandBuffer cmd, const PerfHudTarget& target, uint32_t slot) {
@@ -336,8 +452,24 @@ void PerfHudDraw::record(VkDeviceContext& ctx, VkCommandBuffer cmd, const PerfHu
     if (!target_view)
         return;
 
-    Atlas& a = *p.atlas;
-    if (!a.uploaded) {
+    if (p.picture && p.upload) {
+        apply(cmd, barrier(picture_.image,
+                           picture_.written ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT));
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {picture_.width, picture_.height, 1};
+        vkCmdCopyBufferToImage(cmd, picture_staging_[slot].buffer, picture_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               1, &region);
+        apply(cmd, barrier(picture_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT));
+        picture_.written = true;
+        prepared_[slot].upload = false;
+    }
+    if (p.atlas && !p.atlas->uploaded) {
+        Atlas& a = *p.atlas;
         apply(cmd, barrier(a.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT));
         VkBufferImageCopy region{};
@@ -349,6 +481,8 @@ void PerfHudDraw::record(VkDeviceContext& ctx, VkCommandBuffer cmd, const PerfHu
                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT));
         a.uploaded = true;
     }
+    const VkImageView atlas_view = p.atlas ? p.atlas->view : picture_.view;
+    const VkImageView picture_view = p.picture && picture_.view ? picture_.view : atlas_view;
 
     apply(cmd, barrier(target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -371,13 +505,19 @@ void PerfHudDraw::record(VkDeviceContext& ctx, VkCommandBuffer cmd, const PerfHu
     vkCmdSetScissor(cmd, 0, 1, &area);
     const Push push{{2.0f / float(target.width), 2.0f / float(target.height)}, uint32_t(target.encoding), target.white};
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
-    const VkDescriptorImageInfo image{VK_NULL_HANDLE, a.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstBinding = 0;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    write.pImageInfo = &image;
-    vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &write);
+    const VkDescriptorImageInfo images[2] = {
+        {VK_NULL_HANDLE, atlas_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {VK_NULL_HANDLE, picture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+    };
+    VkWriteDescriptorSet writes[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[i].pImageInfo = &images[i];
+    }
+    vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, writes);
     const VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &instances_[slot].buffer, &offset);
     vkCmdDraw(cmd, 4, p.quads, 0, 0);
@@ -404,6 +544,12 @@ void PerfHudDraw::destroy(VkDeviceContext& ctx) {
         b = {};
     };
     for (Buffer& b : instances_)
+        free_buffer(b);
+    free_picture(dev, picture_);
+    for (Picture& r : retired_)
+        free_picture(dev, r);
+    retired_.clear();
+    for (Buffer& b : picture_staging_)
         free_buffer(b);
     for (Atlas& a : atlases_) {
         if (a.view)

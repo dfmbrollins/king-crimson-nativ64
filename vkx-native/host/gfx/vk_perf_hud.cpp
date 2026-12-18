@@ -80,7 +80,7 @@ void VkDeviceContext::perf_hud_stats(PerfHudStats& out, bool detail) {
         d.vram_targets = of(memory::MemClass::Target);
         d.vram_buffers = of(memory::MemClass::Pages) + of(memory::MemClass::Shared);
         d.vram_host = of(memory::MemClass::Internal);
-        d.vram_paged_out = ledger.not_resident();
+        d.vram_paged_out = ledger.paged_out(); // on amdgpu the kernel's eviction count, steering or not
         d.vram_over_budget = ledger.over_budget();
         if (!d.adapter[0]) {
             std::snprintf(d.adapter, sizeof d.adapter, "%s", short_adapter(gpu_name_.c_str()));

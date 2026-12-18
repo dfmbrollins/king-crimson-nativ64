@@ -4,6 +4,7 @@
 #include "diag/diag.h"
 #include "gfx/memory/gpu_memory_internal.h"
 #include "gfx/memory/range_c_shadow.h"
+#include "gfx/memory/rebar_prefault.h"
 
 #include <cstdio>
 #include <cstring>
@@ -498,6 +499,17 @@ void GpuMemory::Impl::try_place_ae_locked() {
         }
     }
     const uint32_t prefix_count = range_b_live_with_shadow ? 1u : 2u;
+    // Read the card mappings in before the seeds below and the title's first writes (rebar_prefault.h), once, here:
+    // the placed map from the end of the prefix up (the prefix goes back to the frame file below) and the whole twin,
+    // through which the prefix and the Range E suffix are committed.
+    if (!plan.sysmem && rebar_prefault_wanted(opt.rebar_prefault, mem_props.memoryTypes[plan.type].propertyFlags)) {
+        uint64_t prefix = 0;
+        for (uint32_t i = 0; i < prefix_count; ++i)
+            prefix += ae_regions[i]->size;
+        (void)prefault_mapping(reinterpret_cast<const void*>(va + prefix), total - prefix);
+        if (pb->twin_map)
+            (void)prefault_mapping(pb->twin_map, total);
+    }
     uint64_t prefix_size = 0;
     for (uint32_t i = 0; i < prefix_count; ++i) {
         prefix_size += ae_regions[i]->size;

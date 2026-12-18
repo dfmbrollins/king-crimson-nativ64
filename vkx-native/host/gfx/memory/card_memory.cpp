@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 
 #include "diag/diag.h"
 #include "os/clock.h"
@@ -139,7 +140,8 @@ void CardMemory::observe_sample_locked(const HeapSample& sample, uint64_t now, u
     const uint64_t effective = std::max(sample.usage, cb);
     const uint64_t over_budget = effective > sample.budget ? effective - sample.budget : 0;
     const uint64_t not_res =
-        not_resident_of(sample, cb, pf, usage_is_logical_.load(std::memory_order_acquire), usage_covers_allocs);
+        not_resident_of(sample, cb, pf, usage_is_logical_.load(std::memory_order_acquire), usage_covers_allocs,
+                        steer_evicted_locked());
 
     const bool new_peak_nr = not_res > peak_not_resident_bytes_;
     if (new_peak_nr)
@@ -249,6 +251,7 @@ void CardMemory::init(VkPhysicalDevice physical_device, VkDevice device, bool pr
             device_heap_ = i;
         }
     device_heap_size_ = largest;
+    init_amdgpu_sampler(dev_props.vendorID);
     get_host_ptr_props_ = device_ != VK_NULL_HANDLE
                               ? reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
                                     vkGetDeviceProcAddr(device_, "vkGetMemoryHostPointerPropertiesEXT"))
@@ -267,6 +270,46 @@ void CardMemory::init(VkPhysicalDevice physical_device, VkDevice device, bool pr
         }
         (void)refresh_driver_heap_unlocked(seq_before, free_done_before, /*from_worker=*/false, /*count_query=*/false);
     }
+}
+
+void CardMemory::init_amdgpu_sampler(uint32_t vendor_id) {
+#if defined(__linux__)
+    if (vendor_id != 0x1002u || amd_)
+        return;
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(phys_, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    vkEnumerateDeviceExtensionProperties(phys_, nullptr, &n, exts.data());
+    const bool has_pci = std::any_of(exts.begin(), exts.begin() + n, [](const VkExtensionProperties& e) {
+        return std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0;
+    });
+    if (!has_pci) {
+        std::fprintf(stderr, "[gfx] amdgpu sampler: off (no VK_EXT_pci_bus_info to find the card)\n");
+        return;
+    }
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci};
+    vkGetPhysicalDeviceProperties2(phys_, &p2);
+    const std::string pdev = amdgpu::pci_address(pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
+    auto s = std::make_unique<amdgpu::Sampler>();
+    if (!s->open(pdev)) {
+        std::fprintf(stderr, "[gfx] amdgpu sampler: off (no amdgpu card at %s in /sys/class/drm)\n", pdev.c_str());
+        return;
+    }
+    std::fprintf(stderr, "[gfx] amdgpu sampler: card %s (%s), eviction from DRM fdinfo, VRAM and GTT from sysfs\n",
+                 pdev.c_str(), s->device_dir().c_str());
+    amd_ = std::move(s);
+#else
+    (void)vendor_id;
+#endif
+}
+
+void CardMemory::sample_amdgpu_unlocked() const {
+    if (!amd_)
+        return;
+    const amdgpu::Sample s = amd_->sample(now_ns());
+    host::os::CheckedLockGuard lk(mu_);
+    cached_amd_ = s;
 }
 
 void CardMemory::start_async_free() {
@@ -660,6 +703,7 @@ CardMemory::HeapSample CardMemory::refresh_driver_heap_unlocked(uint64_t seq_bef
         else
             sync_budget_queries_.fetch_add(1, std::memory_order_release);
     }
+    sample_amdgpu_unlocked();
     const uint64_t now = now_ns();
     const HeapSample sample =
         driver_sample(bud.heapUsage[device_heap_], bud.heapBudget[device_heap_], driver_reserve_cap());
@@ -709,7 +753,8 @@ CardMemory::PressureState CardMemory::compute_pressure_state_locked(const HeapSa
     const uint64_t effective = std::max(h.usage, cb);
     const uint64_t eff_with_res = effective <= UINT64_MAX - res ? effective + res : UINT64_MAX;
     const uint64_t not_res =
-        not_resident_of(h, cb, pf, usage_is_logical_.load(std::memory_order_acquire), usage_covers);
+        not_resident_of(h, cb, pf, usage_is_logical_.load(std::memory_order_acquire), usage_covers,
+                        steer_evicted_locked());
     const uint64_t trig = std::min<uint64_t>(256ull << 20, h.budget / 8);
     const uint64_t targ = std::min<uint64_t>(512ull << 20, h.budget / 4);
     ps.valid = true;
@@ -1125,6 +1170,7 @@ CardMemory::HeapSample CardMemory::device_heap() const {
             probe = probe_;
     }
     if (probe) {
+        sample_amdgpu_unlocked();
         const auto [usage, budget] = probe();
         const HeapSample s = driver_sample(usage, budget, driver_reserve_cap());
         const uint64_t now = now_ns();
@@ -1202,6 +1248,8 @@ CardMemory::Ledger CardMemory::ledger() const {
         l.peak_reserved_bytes = peak_reserved_bytes_;
         l.heap = h;
         l.usage_is_logical = usage_is_logical_.load(std::memory_order_acquire);
+        l.amd = cached_amd_;
+        l.amd_steer = amd_steer_.load(std::memory_order_acquire);
         return l;
     };
     bool need_probe = false;

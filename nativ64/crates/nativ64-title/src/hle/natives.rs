@@ -554,6 +554,22 @@ impl Natives {
         self.addr[i].map_err(Refusal::NotProven)
     }
 
+    /// Calls `id`'s handler with `args` as its argument cells and `ret.len()` result cells, which
+    /// it then holds: for a mod, which knows the cells itself. False when `id` is not proven here.
+    ///
+    /// # Safety
+    /// As [`Natives::call`]; each pointer in `args` is valid for what the handler does with it.
+    pub unsafe fn call_raw(&self, id: u64, args: &[u64], ret: &mut [u64]) -> bool {
+        let Ok(addr) = self.address(id) else { return false };
+        if args.len() > ARG_CELLS || ret.len() > RET_CELLS {
+            return false;
+        }
+        // SAFETY: the caller's contract, a proven handler.
+        let cells = unsafe { invoke(addr, args, ret.len()) };
+        ret.copy_from_slice(&cells[..ret.len()]);
+        true
+    }
+
     /// Calls of `id` go to `addr` from now on: the copy of a handler that a detour moved.
     pub(crate) fn redirect(&mut self, id: u64, addr: usize) {
         if let Some(i) = index(id)

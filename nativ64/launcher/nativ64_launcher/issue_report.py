@@ -52,6 +52,9 @@ def diagnostics(paths: Paths) -> str:
         files = ziplogs.members(run, paths)
         lines.append(f"\nLatest run: {run}\nFiles available for a separate log archive:")
         lines.extend(f"- {name}" for name, _ in files)
+        lines.append(f"- {ziplogs.KERNEL_NAME} (the graphics driver's kernel messages around the run)")
+        if (vise := ziplogs.run_vise(run)) is not None:
+            lines.append(f"- {ziplogs.MODS_LIST} and {ziplogs.MODS_LOG} (this run loaded mods: VISE from {vise})")
     except ziplogs.ZipError:
         lines.append("\nNo run logs yet.")
     except (OSError, RuntimeError):

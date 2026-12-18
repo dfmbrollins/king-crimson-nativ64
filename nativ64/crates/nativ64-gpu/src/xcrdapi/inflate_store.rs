@@ -12,6 +12,8 @@
 //!   folder is never written.
 //! * `NATIV64_STORAGE_INFLATE_STORE_MAX_GB`: the store's size cap in GiB, [`DEFAULT_MAX_GIB`] when
 //!   unset. `0` reads the store and writes nothing.
+//! * `NATIV64_STORAGE_INFLATE_STORE_OPEN_FILES`: how many segment files the lookups keep open,
+//!   [`OPEN_LIMIT`] when unset. The others are closed and opened again when a read needs them.
 //!
 //! **Which reads.** The same reads as the RAM cache ([`super::inflate_cache`]): zlib reads without
 //! BCPack from regular files opened read-only below a package directory. The title's package files
@@ -91,6 +93,14 @@ pub const COMPACT_AT: usize = 8;
 pub const COMPACT_IDLE: Duration = Duration::from_secs(30);
 /// At a clean exit, the writer gets this long to finish its segments.
 pub const EXIT_WAIT: Duration = Duration::from_secs(10);
+/// The most segment files the lookups keep open at once, without [`OPEN_ENV`]. A full store has
+/// hundreds of segments, and a run that kept them all open reached the session's open-file limit
+/// (often 1024): the driver then failed too.
+pub const OPEN_LIMIT: usize = 64;
+/// Overrides [`OPEN_LIMIT`]: a whole number, at least [`OPEN_MIN`]. The run lowers it to a quarter
+/// of its open-file limit.
+pub const OPEN_ENV: &str = "NATIV64_STORAGE_INFLATE_STORE_OPEN_FILES";
+pub const OPEN_MIN: usize = 8;
 const SEGMENT_EXT: &str = "seg";
 const LOCK: &str = ".lock";
 
@@ -106,6 +116,10 @@ const TRAILER_BYTES: usize = 32;
 /// What identifies a package file's contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileId {
+    /// Always 0 since 1.8.5. A file's st_dev is not stable across boots (btrfs gives each mounted
+    /// subvolume an anonymous device number in mount order), so a reboot made a 1.8.0 store look
+    /// stale and the run removed it (issue 50). 1.8.0 segments hold st_dev here: [`Store::open`]
+    /// rewrites the ones that still match their file ([`forget_dev`]).
     pub dev: u64,
     pub ino: u64,
     pub size: u64,
@@ -124,7 +138,7 @@ pub struct ReadKey {
 impl FileId {
     pub fn of(k: &Key) -> FileId {
         FileId {
-            dev: k.dev,
+            dev: 0,
             ino: k.ino,
             size: k.file_size,
             mtime_ns: k.mtime_ns,
@@ -188,9 +202,10 @@ struct Entry {
     crc: u32,
 }
 
-/// A segment that checked out: its open file, the package file it serves and its index.
+/// A segment that checked out: its open file and path, the package file it serves and its index.
 struct Segment {
     file: File,
+    path: PathBuf,
     id: FileId,
     source: PathBuf,
     entries: Vec<Entry>,
@@ -271,6 +286,7 @@ fn read_segment(path: &Path) -> Result<Segment, String> {
     }
     Ok(Segment {
         file,
+        path: path.to_path_buf(),
         id,
         source,
         entries,
@@ -392,6 +408,69 @@ fn segment_names(dir: &Path) -> HashMap<u64, Vec<PathBuf>> {
     out
 }
 
+/// Rewrites the 1.8.0 segment at `path` (identity with st_dev) to the identity without it and
+/// renames it to that identity's hash. Returns the new path.
+fn set_dev(path: &Path, dev: u64) -> std::io::Result<PathBuf> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let mut fixed = [0u8; HEADER_FIXED];
+    f.read_exact_at(&mut fixed, 0)?;
+    let mut header = vec![0u8; le_u32(&fixed, 12) as usize];
+    f.read_exact_at(&mut header, 0)?;
+    let body = header.len() - 4;
+    header[16..24].copy_from_slice(&dev.to_le_bytes());
+    let sum = crc(&header[..body]);
+    header[body..].copy_from_slice(&sum.to_le_bytes());
+    f.write_all_at(&header, 0)?;
+    f.sync_data()?;
+    let id = FileId::from_bytes(&header[16..16 + ID_BYTES]);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let rest = name.split_once('-').map_or(name, |(_, r)| r);
+    let to = path.with_file_name(format!("{:016x}-{rest}", id.hash()));
+    std::fs::rename(path, &to)?;
+    Ok(to)
+}
+
+/// Moves the 1.8.0 segments of `names` (identity with st_dev) to the identity without it, when
+/// their package file is unchanged. Others stay for [`Store::maintain`] to judge. Returns how
+/// many moved.
+fn forget_dev(names: &mut HashMap<u64, Vec<PathBuf>>) -> usize {
+    let mut ids: HashMap<PathBuf, Option<FileId>> = HashMap::new();
+    let mut moved = Vec::new();
+    for (&h, paths) in names.iter() {
+        for p in paths {
+            let Ok(s) = read_segment(p) else { continue };
+            if s.id.dev == 0 {
+                continue;
+            }
+            let now = *ids
+                .entry(s.source.clone())
+                .or_insert_with(|| open_identity(&s.source));
+            if now == Some(FileId { dev: 0, ..s.id }) {
+                drop(s);
+                match set_dev(p, 0) {
+                    Ok(to) => moved.push((h, p.clone(), to)),
+                    Err(e) => eprintln!("nativ64: inflate store: {} kept as is: {e}", p.display()),
+                }
+            }
+        }
+    }
+    for (h, from, to) in &moved {
+        if let Some(v) = names.get_mut(h) {
+            v.retain(|p| p != from);
+        }
+        let id = read_segment(to).map(|s| s.id.hash());
+        names.entry(id.unwrap_or(*h)).or_default().push(to.clone());
+    }
+    names.retain(|_, v| !v.is_empty());
+    if !moved.is_empty() {
+        eprintln!(
+            "nativ64: inflate store: {} segments from 1.8.0 no longer name the disk's device number",
+            moved.len()
+        );
+    }
+    moved.len()
+}
+
 /// The segments of `id` among `names` that check out and serve `id`.
 fn segments_of(names: &HashMap<u64, Vec<PathBuf>>, id: FileId) -> Vec<Segment> {
     names
@@ -411,10 +490,21 @@ fn segments_of(names: &HashMap<u64, Vec<PathBuf>>, id: FileId) -> Vec<Segment> {
 
 // ------------------------------------------------------------------ the run's side
 
+/// A segment the lookups read. Its file is opened when a read needs it and kept among the
+/// store's [`OPEN_LIMIT`] most recently used.
+struct SegFile {
+    /// Names this segment in the store's open files.
+    uid: u64,
+    path: PathBuf,
+    /// The segment's file identity, so a path that names another file by now is not read.
+    dev: u64,
+    ino: u64,
+}
+
 /// One package file's stored reads.
 #[derive(Default)]
 struct Loaded {
-    files: Vec<Arc<File>>,
+    files: Vec<Arc<SegFile>>,
     map: HashMap<ReadKey, (u32, Entry)>,
 }
 
@@ -493,6 +583,12 @@ pub struct Store {
     dir: PathBuf,
     names: Mutex<HashMap<u64, Vec<PathBuf>>>,
     loaded: Mutex<HashMap<FileId, Arc<Loaded>>>,
+    /// Open segment files by [`SegFile::uid`], least recently used first.
+    open: Mutex<VecDeque<(u64, Arc<File>)>>,
+    open_limit: usize,
+    next_uid: AtomicU64,
+    /// Lookups that opened a segment file again after it was closed for the limit.
+    reopened: AtomicU64,
     /// The store holds at least one segment.
     any: AtomicBool,
     /// The finished segments' size on disk.
@@ -572,7 +668,7 @@ impl Store {
     /// holds the store's lock.
     pub fn open(dir: &Path, writer: Option<WriterConfig>) -> std::io::Result<Store> {
         std::fs::create_dir_all(dir)?;
-        let names = segment_names(dir);
+        let mut names = segment_names(dir);
         let bytes = names
             .values()
             .flatten()
@@ -597,11 +693,19 @@ impl Store {
                 None
             }
         });
+        // Only the run that holds the lock changes the files.
+        if writer.is_some() {
+            forget_dev(&mut names);
+        }
         Ok(Store {
             dir: dir.to_path_buf(),
             any: AtomicBool::new(!names.is_empty()),
             names: Mutex::new(names),
             loaded: Mutex::new(HashMap::new()),
+            open: Mutex::new(VecDeque::new()),
+            open_limit: OPEN_LIMIT,
+            next_uid: AtomicU64::new(0),
+            reopened: AtomicU64::new(0),
             store_bytes: AtomicU64::new(bytes),
             writer,
             hits: AtomicU64::new(0),
@@ -658,11 +762,70 @@ impl Store {
                     for e in s.entries {
                         l.map.entry(e.read).or_insert((n, e));
                     }
-                    l.files.push(Arc::new(s.file));
+                    if let Some(f) = self.seg_file(s.file, s.path) {
+                        l.files.push(f);
+                    }
                 }
                 Arc::new(l)
             })
             .clone()
+    }
+
+    /// Registers an opened segment for the lookups and keeps its file among the open ones.
+    fn seg_file(&self, file: File, path: PathBuf) -> Option<Arc<SegFile>> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().ok()?;
+        let seg = Arc::new(SegFile {
+            uid: self.next_uid.fetch_add(1, Relaxed),
+            path,
+            dev: m.dev(),
+            ino: m.ino(),
+        });
+        self.keep_open(seg.uid, Arc::new(file));
+        Some(seg)
+    }
+
+    fn keep_open(&self, uid: u64, f: Arc<File>) {
+        let mut o = lock(&self.open);
+        o.retain(|(u, _)| *u != uid);
+        o.push_back((uid, f));
+        while o.len() > self.open_limit {
+            o.pop_front();
+        }
+    }
+
+    /// The open file of `seg`, reopened by its path when it was closed. None when the path is
+    /// gone or names another file now (a merge replaced the segment).
+    fn file_of(&self, seg: &SegFile) -> Option<Arc<File>> {
+        use std::os::unix::fs::MetadataExt;
+        {
+            let mut o = lock(&self.open);
+            if let Some(i) = o.iter().position(|(u, _)| *u == seg.uid) {
+                let hit = o.remove(i)?;
+                let f = hit.1.clone();
+                o.push_back(hit);
+                return Some(f);
+            }
+        }
+        let f = File::open(&seg.path).ok()?;
+        let m = f.metadata().ok()?;
+        if (m.dev(), m.ino()) != (seg.dev, seg.ino) {
+            return None;
+        }
+        self.reopened.fetch_add(1, Relaxed);
+        let f = Arc::new(f);
+        self.keep_open(seg.uid, f.clone());
+        Some(f)
+    }
+
+    /// The most segment files kept open (at least one).
+    pub fn with_open_limit(mut self, n: usize) -> Store {
+        self.open_limit = n.max(1);
+        self
+    }
+
+    pub fn open_limit(&self) -> usize {
+        self.open_limit
     }
 
     fn loaded(&self, id: FileId) -> Arc<Loaded> {
@@ -691,9 +854,10 @@ impl Store {
         }
         let loaded = self.loaded(FileId::of(key));
         let &(n, e) = loaded.map.get(&ReadKey::of(key))?;
+        let file = self.file_of(&loaded.files[n as usize])?;
         let mut data: Arc<[u8]> = vec![0u8; e.len as usize].into();
         let buf = Arc::get_mut(&mut data)?;
-        if loaded.files[n as usize].read_exact_at(buf, e.pos).is_err() || crc(buf) != e.crc {
+        if file.read_exact_at(buf, e.pos).is_err() || crc(buf) != e.crc {
             if self.bad.fetch_add(1, Relaxed) == 0 {
                 eprintln!(
                     "nativ64: inflate store: an entry in {} is short or damaged: inflating instead",
@@ -973,7 +1137,7 @@ impl Store {
                 let n = entries.len() as u64;
                 let bytes: u64 = entries.iter().map(|e| u64::from(e.len)).sum();
                 match File::open(&path) {
-                    Ok(f) => self.publish(id, vec![(Arc::new(f), path, entries)], &[], size),
+                    Ok(f) => self.publish(id, vec![(f, path, entries)], &[], size),
                     Err(e) => eprintln!("nativ64: inflate store: {}: {e}", path.display()),
                 }
                 self.written.fetch_add(n, Relaxed);
@@ -992,12 +1156,22 @@ impl Store {
     fn publish(
         &self,
         id: FileId,
-        add: Vec<(Arc<File>, PathBuf, Vec<Entry>)>,
+        add: Vec<(File, PathBuf, Vec<Entry>)>,
         replace: &[PathBuf],
         size: u64,
     ) {
         let mut g = lock(&self.loaded);
         let mut next = Loaded::default();
+        if let Some(cur) = g.get(&id).filter(|_| !replace.is_empty()) {
+            // The replaced segments are removed next: close them now.
+            let gone: HashSet<u64> = cur
+                .files
+                .iter()
+                .filter(|f| replace.contains(&f.path))
+                .map(|f| f.uid)
+                .collect();
+            lock(&self.open).retain(|(u, _)| !gone.contains(u));
+        }
         if replace.is_empty() {
             let cur = self.loaded_in(&mut g, id);
             next.files = cur.files.clone();
@@ -1008,11 +1182,14 @@ impl Store {
             let list = names.entry(id.hash()).or_default();
             list.retain(|p| !replace.contains(p));
             for (file, path, entries) in add {
+                let Some(seg) = self.seg_file(file, path.clone()) else {
+                    continue;
+                };
                 let n = next.files.len() as u32;
                 for e in entries {
                     next.map.entry(e.read).or_insert((n, e));
                 }
-                next.files.push(file);
+                next.files.push(seg);
                 list.push(path);
             }
         }
@@ -1132,7 +1309,7 @@ impl Store {
             return false;
         };
         let replaced: Vec<PathBuf> = segs.iter().map(|(p, _)| p.clone()).collect();
-        self.publish(id, vec![(Arc::new(f), path, entries)], &replaced, size);
+        self.publish(id, vec![(f, path, entries)], &replaced, size);
         for p in &replaced {
             let _ = std::fs::remove_file(p);
         }
@@ -1180,14 +1357,17 @@ impl Store {
         let (hits, misses) = self.counts();
         let mut s = format!(
             "inflate store: {} MiB on disk, hits {hits} ({} MiB), misses {misses}, written {} ({} MiB), \
-             queued {} MiB, dropped {}, damaged {}",
+             queued {} MiB, dropped {}, damaged {}, open files {} of {}, reopened {}",
             self.disk_bytes() >> 20,
             self.hit_bytes() >> 20,
             self.written.load(Relaxed),
             self.written_bytes.load(Relaxed) >> 20,
             self.writer.as_ref().map_or(0, |w| lock(&w.q).bytes) >> 20,
             self.dropped.load(Relaxed),
-            self.bad.load(Relaxed)
+            self.bad.load(Relaxed),
+            lock(&self.open).len(),
+            self.open_limit,
+            self.reopened.load(Relaxed)
         );
         match &self.writer {
             None => s += ", reading only",
@@ -1311,6 +1491,50 @@ pub fn configured_dir(roots: &[PathBuf]) -> Option<PathBuf> {
     }
 }
 
+/// The open-file limit from [`OPEN_ENV`]'s value: [`OPEN_LIMIT`] when unset or empty, Err for a
+/// value that is not a whole number of at least [`OPEN_MIN`].
+pub fn parse_open(value: Option<&str>) -> Result<usize, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(OPEN_LIMIT),
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n >= OPEN_MIN)
+            .ok_or_else(|| v.to_string()),
+    }
+}
+
+/// The files the store may keep open: `wanted`, lowered to a quarter of the process's open-file
+/// limit `soft` (the driver and the game need the rest), never under [`OPEN_MIN`].
+pub fn open_files_within(wanted: usize, soft: Option<u64>) -> usize {
+    match soft {
+        Some(s) => wanted.min(usize::try_from(s / 4).unwrap_or(usize::MAX)).max(OPEN_MIN),
+        None => wanted,
+    }
+}
+
+/// The open-file limit of the store from [`OPEN_ENV`] and the process's limit, with a line when
+/// either changes it.
+pub fn configured_open() -> usize {
+    let wanted = parse_open(std::env::var(OPEN_ENV).ok().as_deref()).unwrap_or_else(|v| {
+        eprintln!(
+            "nativ64: {OPEN_ENV}={v} is not a whole number of at least {OPEN_MIN}: {OPEN_LIMIT} files"
+        );
+        OPEN_LIMIT
+    });
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes one rlimit we own.
+    let soft = (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0).then_some(rl.rlim_cur);
+    let n = open_files_within(wanted, soft);
+    if n < wanted {
+        eprintln!(
+            "nativ64: inflate store: keeps {n} files open, not {wanted}: the open-file limit is {}",
+            soft.unwrap_or(0)
+        );
+    }
+    n
+}
+
 /// The size cap from [`MAX_ENV`], with a line when the value is not used.
 pub fn configured_max() -> u64 {
     parse_max(std::env::var(MAX_ENV).ok().as_deref()).unwrap_or_else(|v| {
@@ -1339,16 +1563,17 @@ pub fn global() -> Option<Arc<Store>> {
                 let writer = (max > 0).then(|| WriterConfig::with_max(max));
                 match Store::open(&dir, writer) {
                     Ok(s) => {
-                        let s = Arc::new(s);
+                        let s = Arc::new(s.with_open_limit(configured_open()));
                         let writes = s.start_writer();
                         if writes {
                             nativ64::before_exit::register(flush_global);
                         }
                         eprintln!(
-                            "nativ64: inflate store: {} ({} MiB, cap {} GiB); {}",
+                            "nativ64: inflate store: {} ({} MiB, cap {} GiB, up to {} files open); {}",
                             dir.display(),
                             s.disk_bytes() >> 20,
                             max >> 30,
+                            s.open_limit(),
                             if writes {
                                 "reads it lacks are written to it as the game plays"
                             } else {
@@ -1555,6 +1780,43 @@ mod tests {
         assert!(s.summary().contains("written 11"), "{}", s.summary());
     }
 
+    /// Issue 50: a reboot can give the game's filesystem another st_dev (btrfs subvolumes). The
+    /// store must still serve, and a 1.8.0 store (st_dev in each segment) is kept, not removed.
+    #[test]
+    fn a_new_device_number_keeps_the_store_and_1_8_0_segments_move_to_the_new_identity() {
+        let game = TempDir::new("dev-game");
+        let store = TempDir::new("dev-store");
+        let (path, at, plain) = package(&game.0, "a.ttpf", 5, 3);
+        let (changed, at2, plain2) = package(&game.0, "b.ttpf", 6, 2);
+        let f = File::open(&path).unwrap();
+        let g = File::open(&changed).unwrap();
+        let reads: Vec<_> = at.iter().zip(&plain).map(|(&a, p)| (a, p.len() as u32)).collect();
+        let reads2: Vec<_> = at2.iter().zip(&plain2).map(|(&a, p)| (a, p.len() as u32)).collect();
+        let s = writing(&store.0, cfg());
+        let offered = offer_all(&s, &f, &reads);
+        offer_all(&s, &g, &reads2);
+        assert!(s.flush(Duration::from_secs(10)));
+        drop(s);
+        // As 1.8.0 wrote them: the boot's st_dev in each identity and its hash in the name.
+        let before = files(&store.0, ".seg");
+        assert_eq!(before.len(), 2);
+        for seg in &before {
+            set_dev(seg, 0x2e).unwrap();
+        }
+        assert!(files(&store.0, ".seg").iter().all(|p| !before.contains(p)));
+        // b.ttpf changes while the game is off: its segment is stale.
+        std::fs::write(&changed, b"another version").unwrap();
+        // The next run, after a reboot.
+        let next = writing(&store.0, cfg());
+        for (k, m) in &offered {
+            assert_eq!(next.get(k).map(|d| d.to_vec()), *m);
+        }
+        wait_until("the stale segment to go", || files(&store.0, ".seg").len() == 1);
+        let kept = read_segment(&files(&store.0, ".seg")[0]).unwrap();
+        assert_eq!((kept.id.dev, kept.source.clone()), (0, path.clone()));
+        assert!(next.flush(Duration::from_secs(10)));
+    }
+
     #[test]
     fn a_full_queue_drops_without_waiting_and_a_later_miss_queues_again() {
         let game = TempDir::new("full-game");
@@ -1701,6 +1963,49 @@ mod tests {
         let second = Store::open(&store.0, Some(cfg())).unwrap();
         assert!(!second.writes() && second.summary().ends_with("reading only"));
         assert!(first.flush(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn the_lookups_keep_few_segment_files_open_and_reopen_the_rest() {
+        let game = TempDir::new("open-game");
+        let store = TempDir::new("open-store");
+        let (path, at, plain) = package(&game.0, "a.ttpf", 9, 5);
+        let f = File::open(&path).unwrap();
+        let w = writing(
+            &store.0,
+            WriterConfig {
+                segment_limit: 1,
+                ..cfg()
+            },
+        );
+        let reads: Vec<_> = at.iter().zip(&plain).map(|(&a, p)| (a, p.len() as u32)).collect();
+        let offered = offer_all(&w, &f, &reads);
+        assert!(w.flush(Duration::from_secs(10)));
+        drop(w);
+        assert_eq!(files(&store.0, ".seg").len(), 5);
+
+        let mut r = reading(&store.0);
+        r.open_limit = 2;
+        for _ in 0..2 {
+            for (k, d) in &offered {
+                assert_eq!(r.get(k).map(|x| x.to_vec()), *d);
+                assert!(lock(&r.open).len() <= 2);
+            }
+        }
+        // A segment whose path names another file by now is not read: inflating instead.
+        let first = &offered[0].0;
+        let seg = {
+            let loaded = r.loaded(FileId::of(first));
+            let &(n, _) = loaded.map.get(&ReadKey::of(first)).unwrap();
+            loaded.files[n as usize].path.clone()
+        };
+        let copy = seg.with_extension("copy");
+        std::fs::copy(&seg, &copy).unwrap();
+        std::fs::rename(&copy, &seg).unwrap();
+        lock(&r.open).clear();
+        assert!(r.get(first).is_none());
+        assert_eq!(r.bad.load(Relaxed), 0);
+        assert_eq!(r.get(&offered[1].0).map(|x| x.to_vec()), offered[1].1);
     }
 
     #[test]
@@ -1897,6 +2202,18 @@ mod tests {
                 .unwrap()
                 .len()
         );
+    }
+
+    #[test]
+    fn the_open_file_setting() {
+        assert_eq!(parse_open(None), Ok(OPEN_LIMIT));
+        assert_eq!(parse_open(Some(" ")), Ok(OPEN_LIMIT));
+        assert_eq!(parse_open(Some("256")), Ok(256));
+        assert!(parse_open(Some("4")).is_err() && parse_open(Some("lots")).is_err());
+        assert_eq!(open_files_within(256, Some(1024)), 256);
+        assert_eq!(open_files_within(512, Some(1024)), 256);
+        assert_eq!(open_files_within(64, Some(16)), OPEN_MIN);
+        assert_eq!(open_files_within(64, None), 64);
     }
 
     #[test]

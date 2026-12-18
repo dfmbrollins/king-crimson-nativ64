@@ -12,6 +12,7 @@
 //! calls that act on no script. The other calls wait for the elected thread. The undo list runs
 //! only on the elected thread.
 
+mod bindings;
 mod clock;
 mod convert;
 mod frames;

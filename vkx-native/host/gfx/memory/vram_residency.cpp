@@ -83,7 +83,8 @@ void GpuMemory::Impl::watch_card_locked(StateLock& lk, const CardMemory::Ledger*
         uint64_t trig_headroom = std::min<uint64_t>(kHeadroomTrigger, h.budget / 8);
         uint64_t targ_headroom = std::min<uint64_t>(kHeadroomTarget, h.budget / 4);
         uint64_t effective_usage = std::max(h.usage, l.card_bytes);
-        uint64_t paged = l.not_resident();
+        // Paged out, or with GpuMemory Options::amdgpu_steer the kernel's eviction count and GTT short (steer_short).
+        uint64_t paged = l.steer_short();
         if (!card_budget_pressure) {
             if (effective_usage + trig_headroom > h.budget || paged > 0) {
                 card_budget_pressure = true;
@@ -152,7 +153,7 @@ void GpuMemory::Impl::watch_card_locked(StateLock& lk, const CardMemory::Ledger*
                 trig_headroom = std::min<uint64_t>(kHeadroomTrigger, h.budget / 8);
                 targ_headroom = std::min<uint64_t>(kHeadroomTarget, h.budget / 4);
                 effective_usage = std::max(h.usage, l.card_bytes);
-                paged = l.not_resident();
+                paged = l.steer_short();
                 vram_budget_thresholds(trigger_now, target_now, &h);
             }
             if (effective_usage + targ_headroom <= h.budget && paged == 0) {
@@ -194,6 +195,12 @@ void GpuMemory::Impl::watch_card_locked(StateLock& lk, const CardMemory::Ledger*
             }
             publish_live_budget_stats_locked();
             log_pool_steer_locked("step", h.usage, h.raw_budget());
+        }
+        if (const uint64_t gtt_short = l.gtt_deficit();
+            gtt_short >= reported_gtt_short + kHeadroomTrigger || (gtt_short == 0 && reported_gtt_short)) {
+            DIAG(gfx_gtt_short, "short_mib=%llu gtt_used_mib=%llu gtt_total_mib=%llu evicted_mib=%llu", mib(gtt_short),
+                 mib(l.amd.gtt_used), mib(l.amd.gtt_total), mib(l.amd.evicted));
+            reported_gtt_short = gtt_short;
         }
         if (paged >= reported_paged + kHeadroomTrigger || (paged == 0 && reported_paged)) {
             char ql[512];
@@ -953,7 +960,7 @@ void GpuMemory::maintain_residency() {
         if (h.valid) {
             const uint64_t trig_headroom = std::min<uint64_t>(Impl::kHeadroomTrigger, h.budget / 8);
             const uint64_t effective_usage = std::max(h.usage, initial_ledger->card_bytes);
-            const uint64_t paged = initial_ledger->not_resident();
+            const uint64_t paged = initial_ledger->steer_short();
             const bool likely_pressure = m.card_budget_pressure_hint.load(std::memory_order_acquire) ||
                                          effective_usage + trig_headroom > h.budget || paged > 0;
             if (likely_pressure) {

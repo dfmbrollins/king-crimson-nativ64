@@ -30,6 +30,8 @@ TABLE = load_table()
 OLD_NAMES = {new: old for old, new in RENAMED.items() if new}
 
 
+RADEON_CHECKS = ("NATIV64_VKX_AMDGPU_STEER", "NATIV64_VKX_CARRY_GUARD")
+
 class EngineHome(CardHome):
     def machine(self, nodes, runner=VKX_RUNNER, where=None) -> Core:
         self.machines = getattr(self, "machines", 0) + 1
@@ -645,44 +647,71 @@ class Window(EngineHome):
         settings = self.s.combos["card"]
         settings.setCurrentIndex(0)
         settings.activated.emit(0)
-        self.assertEqual(self.shown(), self.expected() - {"NATIV64_VKX_ANTI_LAG"})
+        self.assertEqual(self.shown(), self.expected() - {"NATIV64_VKX_ANTI_LAG", *RADEON_CHECKS})
         self.assertEqual(up.currentData(), "dlss")
         self.assertEqual(self.c.compose().set["NATIV64_VKX_DLSS_PATH"], "/model")
         self.assertNotIn("Red", self.names())
         self.assertFalse(self.s.graphics_sections["DLSS options"].isHidden())
 
-    def test_radeon_anti_lag_shows_effective_off_without_changing_the_preference(self):
+    def test_radeon_checks_are_offered_and_passed_on_radeon_only(self):
+        self.window()
+        self.c.store.set_many({"card": "amd", "NATIV64_VKX_UPSCALER": "fsr4"})
+        self.s.refresh()
+        for key in RADEON_CHECKS:
+            self.assertFalse(self.s.rows[key][0].isHidden(), key)
+            self.assertEqual(self.s.combos[key].parent().title(), "Diagnostics")
+        self.assertEqual(self.c.compose().set["NATIV64_VKX_AMDGPU_STEER"], "off")
+        self.assertEqual(self.c.compose().set["NATIV64_VKX_CARRY_GUARD"], "on")
+        self.c.store.set_many({"NATIV64_VKX_AMDGPU_STEER": "on", "NATIV64_VKX_CARRY_GUARD": "off"})
+        self.assertEqual(self.c.compose().set["NATIV64_VKX_AMDGPU_STEER"], "on")
+        self.assertEqual(self.c.compose().set["NATIV64_VKX_CARRY_GUARD"], "off")
+        self.c.store.set("card", "nvidia")
+        self.s.refresh()
+        run = self.c.compose()
+        for key in RADEON_CHECKS:
+            self.assertTrue(self.s.rows[key][0].isHidden(), key)
+            self.assertNotIn(key, run.set)
+        self.assertEqual(self.c.store.values()["NATIV64_VKX_CARRY_GUARD"], "off", "the Radeon choice is kept")
+
+    def test_radeon_anti_lag_keeps_pacing_under_frame_generation(self):
         self.window()
         key = "NATIV64_VKX_ANTI_LAG"
         self.c.store.set_many({"card": "amd", "NATIV64_VKX_UPSCALER": "fsr4"})
         self.s.refresh()
         anti = self.s.combos[key]
         interp = self.s.combos["NATIV64_VKX_MOTION_FG"]
-        for saved in ("on", "off"):
+        self.assertEqual([anti.itemData(i) for i in range(anti.count())], ["on", "off", "vkx", "driver"])
+        driver = anti.findData("driver")
+        for saved in ("on", "off", "vkx", "driver"):
             anti.setCurrentIndex(anti.findData(saved))
-            original = anti.currentText()
+            self.assertEqual(self.c.compose().set[key], saved)
             interp.setCurrentIndex(interp.findData("on"))
             for refresh in (False, True):
                 if refresh:
                     self.s.refresh()
-                self.assertFalse(anti.isEnabled())
-                self.assertEqual(anti.currentData(), "off")
-                self.assertIn("frame generation", anti.currentText())
+                # The choice stays and can still be changed; only the driver's says it stops.
+                self.assertTrue(anti.isEnabled())
+                self.assertEqual(anti.currentData(), saved)
                 self.assertEqual(self.c.store.values()[key], saved)
+                self.assertIn("frame generation", anti.itemText(driver))
+                self.assertEqual("stops while vkx generates" in self.s.rows[key][1].text(), saved == "driver")
             interp.setCurrentIndex(interp.findData("off"))
             self.assertTrue(anti.isEnabled())
-            self.assertEqual(anti.currentText(), original)
+            self.assertEqual(anti.itemText(driver), "Driver's Anti-Lag 2")
             self.assertEqual(anti.currentData(), saved)
+            self.assertNotIn("stops while vkx generates", self.s.rows[key][1].text())
             self.assertEqual(self.s.rows[key][1].text(), self.c.table.by_id(key).description)
 
         self.c.store.set_many({key: "on"}, extra="NATIV64_VKX_MOTION_FG=1")
         self.s.refresh()
-        self.assertFalse(anti.isEnabled())
-        self.assertEqual(anti.currentData(), "off")
+        self.assertTrue(anti.isEnabled())
+        self.assertEqual(anti.currentData(), "on")
+        self.assertIn("frame generation", anti.itemText(driver))
         self.c.store.set_many({}, extra="")
         self.s.refresh()
         self.assertTrue(anti.isEnabled())
         self.assertEqual(anti.currentData(), "on")
+        self.assertEqual(anti.itemText(driver), "Driver's Anti-Lag 2")
 
     def test_smooth_motion_is_a_graphics_switch_not_a_frame_generator(self):
         smooth = "NVPRESENT_ENABLE_SMOOTH_MOTION"
@@ -851,7 +880,7 @@ class Window(EngineHome):
         motion = self.s.combos["NATIV64_VKX_MOTION_FG"]
         self.assertGreaterEqual(motion.findData("amd"), 0)
         motion.setCurrentIndex(motion.findData("amd"))
-        self.assertFalse(self.s.combos["NATIV64_VKX_ANTI_LAG"].isEnabled())
+        self.assertTrue(self.s.combos["NATIV64_VKX_ANTI_LAG"].isEnabled())
         self.assertEqual(self.c.compose().set["NATIV64_VKX_MOTION_FG"], "amd")
         self.assertGreaterEqual(size.findData("1920x1200"), 0, "16:10 sizes too")
         self.assertEqual(size.currentData(), "3840x2560")

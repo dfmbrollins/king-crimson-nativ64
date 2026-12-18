@@ -69,6 +69,7 @@ check_tools() {
     fi
     command -v ninja >/dev/null || need ninja ninja ninja-build ninja-build
     command -v cmake >/dev/null || need cmake cmake cmake cmake
+    command -v bwrap >/dev/null || need "bwrap (builds the included mods without network)" bubblewrap bubblewrap bubblewrap
     command -v glslang >/dev/null || command -v glslangValidator >/dev/null || need "glslang (the FSR 4 sidecar)" glslang glslang glslang-tools
     command -v clang >/dev/null || need "clang (the vkx renderer)" clang clang clang
     command -v spirv-val >/dev/null || need "spirv-val (frame generation)" spirv-tools spirv-tools spirv-tools
@@ -275,6 +276,23 @@ runner() {
     checkout_link
 }
 
+# 5b. The mods the launcher includes (VISE, Villain Wear, NSFWear), built from the pins in nativ64/tools/mods/build-mods.sh with no
+# network once their sources are fetched (the first run downloads them). Moving to a newer upstream release is a change to those pins.
+
+mods() {
+    say "mods: nativ64/tools/mods/build-mods.sh"
+    JOBS=$JOBS "$ROOT/nativ64/tools/mods/build-mods.sh" "$STAGE/nativ64/target/$RUNNER_TREE/release/mods"
+    mkdir -p "$STAGE/licenses"
+    local m="$STAGE/nativ64/target/$RUNNER_TREE/release/mods"
+    cp "$m/vise/LICENSE" "$STAGE/licenses/VISE-MIT.txt"
+    cp "$m/vise/LICENSE.luau" "$STAGE/licenses/Luau-MIT.txt"
+    cp "$m/vise/LICENSE.lua" "$STAGE/licenses/Luau-Lua-MIT.txt"
+    cp "$m/vise/LICENSE.imgui" "$STAGE/licenses/DearImGui-MIT.txt"
+    cp "$m/villain-wear/LICENSE" "$STAGE/licenses/VillainWear-GPL-3.0.txt"
+    cp "$m/villain-wear/THIRD-PARTY-LICENSES.txt" "$STAGE/licenses/VillainWear-THIRD-PARTY-LICENSES.txt"
+    cp "$m/nsfwear/LICENSE" "$STAGE/licenses/NSFWear-GPL-3.0.txt"
+}
+
 # 6. The launcher, the run scripts and the licences
 
 stage_rest() {
@@ -355,6 +373,7 @@ main() {
     fsr4
     vkx
     runner
+    mods
     stage_rest
     say "staged in build/stage; start it with ./run.sh (./run.sh --self-check checks it without game files)"
 }

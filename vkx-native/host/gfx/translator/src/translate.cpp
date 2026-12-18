@@ -105,6 +105,8 @@ uint64_t mix_input_switches(uint64_t key, std::span<const uint8_t> bytes, const 
         {in.aligned_wide_loads, 0x414c4e5749444531ull},
         {in.device_f2i_saturates, 0x4445564632495331ull},
         {in.device_log2_edges_exact, 0x4445564c4f473231ull},
+        {in.device_pack_half_rtz, 0x504b48414c465a31ull}, // "PKHALFZ1"
+        {in.device_shift_add_carry_wrong, 0x53484c4341525931ull}, // "SHLCARY1"
         {in.fast_math != 0, 0x464153544d415400ull | uint64_t(in.fast_math)},
     };
     for (const auto& [is_on, salt] : on)
@@ -120,6 +122,8 @@ void copy_input_switches(EmitInput& parts, const Input& in) {
     parts.aligned_wide_loads = in.aligned_wide_loads;
     parts.device_f2i_saturates = in.device_f2i_saturates;
     parts.device_log2_edges_exact = in.device_log2_edges_exact;
+    parts.device_pack_half_rtz = in.device_pack_half_rtz;
+    parts.device_shift_add_carry_wrong = in.device_shift_add_carry_wrong;
     parts.caps = in.caps;
     parts.fast_math = in.fast_math;
     parts.debug = &in.debug;
@@ -393,6 +397,8 @@ struct Translator::Impl {
             pf.eo.device_contracts_const_mul = parts->device_contracts_const_mul;
             pf.eo.device_f2i_saturates = parts->device_f2i_saturates;
             pf.eo.device_log2_edges_exact = parts->device_log2_edges_exact;
+            pf.eo.device_pack_half_rtz = parts->device_pack_half_rtz;
+            pf.eo.device_shift_add_carry_wrong = parts->device_shift_add_carry_wrong;
             pf.eo.device_quad_divergent_implicit_lod = parts->device_quad_divergent_implicit_lod;
             pf.eo.device_storage_8_16bit = parts->device_storage_8_16bit;
             pf.eo.dual_src_blend = parts->dual_src_blend;

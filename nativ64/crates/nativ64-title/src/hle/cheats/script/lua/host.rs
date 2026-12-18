@@ -173,6 +173,11 @@ impl Host for TitleHost<'_> {
     fn own_needs_host(&self, name: &str) -> bool {
         own::needs_host(name)
     }
+
+    /// The binding tables of this title ([`super::bindings`]).
+    fn bindings(&self) -> &'static [nativ64_script::Binding] {
+        super::bindings::all()
+    }
 }
 
 #[cfg(test)]

@@ -211,7 +211,8 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
             }
             guard_sw_bvh_fallback_under_elision(dev->ctx, tps.sw_bvh_fallback, desc.ps.hash_fnv1a, tps.program_id,
                                                 "PS");
-            fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0};
+            fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                         graphics_required_subgroup(ProgramStage::Pixel, tps)};
             fsd.stage.native_v1 = tps.native_abi;
             fs_slot->code_hash = fnv1a(tps.spirv.data(), tps.spirv.size() * 4);
             fs_slot->spec_hash =
@@ -549,7 +550,7 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
                     return;
                 }
             const bool full_sg = n.stage == ProgramStage::Mesh && t[i].full_subgroups;
-            const uint32_t req_sg = n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0;
+            const uint32_t req_sg = graphics_required_subgroup(n.stage, t[i]);
             prd.stages[prd.stage_count++] = {n.vk, &t[i].spirv, &t[i].specialisation, full_sg, req_sg, t[i].native_abi};
             sc_out.stages.push_back({n.vk, full_sg, req_sg, t[i].program_id, n.ref->hash_fnv1a, t[i].specialisation});
             sc_out.stages.back().native_v1 = t[i].native_abi;

@@ -293,6 +293,22 @@ def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_
         if not textures.parent.is_dir():
             c.errors.append(f"The cached textures folder {textures} is missing. Connect its drive, "
                             "or choose another folder in Maintenance > Folders.")
+    # Mods built on VISE (Mods page): the runner opens the folder's library itself.
+    if paths.vise:
+        from . import mods
+        put(mods.VAR, str(paths.vise), "mods")
+        if not paths.vise.is_dir():
+            c.warnings.append(f"The VISE folder {paths.vise} is missing: the game starts without mods. Connect its "
+                              "drive, or choose the folder again on the Mods page.")
+    # Villain Wear (and NSFWear), hosted by the runner: the mods folder and the mods to load.
+    if paths.wear:
+        from . import mods
+        home = mods.mods_home(paths.data)
+        put(mods.PENGVIN_DIR_VAR, str(home), "mods")
+        put(mods.PENGVIN_MODS_VAR, ",".join(paths.wear), "mods")
+        missing = [m for m in paths.wear if not (home / m / "mod.toml").is_file()]
+        if missing:
+            c.warnings.append(f"{', '.join(missing)} is not installed in {home}: the game starts without it.")
     store = paths.folders.get("vkx_store")
     if store:
         put("NATIV64_VKX_PIPELINE_CACHE", str(store), "folders")
@@ -323,7 +339,10 @@ def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_
             drop(k, "extra")
         else:
             put(k, v, "extra")
-    for k in card_policy.rule("radeon-anti-lag").switches:
+    if c.set.get("NATIV64_VISE_DIR") and "libvise_core.so" in c.set.get("LD_PRELOAD", ""):
+        c.notes.append("VISE is also in LD_PRELOAD (Extra variables): that copy runs and the Mods page's folder is "
+                       "not loaded a second time. Remove it from the Extra line to use the Mods page.")
+    for k in (*card_policy.rule("radeon-anti-lag").switches, *card_policy.rule("radeon-checks").switches):
         if not card_policy.offers(c.card, c.set.get("NATIV64_GPU", ""), k):
             drop(k, "card")
     if c.set.get("NATIV64_VKX_UPSCALER") in ("fsr", "fsr4", "2", "xess", "d4r"):

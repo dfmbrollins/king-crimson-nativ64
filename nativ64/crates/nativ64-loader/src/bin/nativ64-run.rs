@@ -108,6 +108,11 @@ fn main() -> ExitCode {
     // watcher). Under the AppImage the runner starts through the bundled loader, so the kernel names it
     // `ld-linux-x86-64` unless the runner names itself.
     set_process_name();
+    // Before any file is opened: the texture store, the driver and the game hold many files at once.
+    // Its line waits for a run: the one-line answers below stay one line.
+    let file_limit = raise_open_file_limit();
+    // Before any thread: a VISE folder's library must not start itself when the runner opens it.
+    nativ64_loader::mods::prepare();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The engines this runner can start (the launcher asks before offering vkx): one line.
     if args == ["--check", "--engines"] || args == ["--engines"] {
@@ -228,6 +233,9 @@ fn main() -> ExitCode {
             return ExitCode::from(64);
         }
     }
+    for line in file_limit {
+        eprintln!("{line}");
+    }
     // Profiles from before vkx was the only engine: their LARP_* variables are not read any more
     // (the launcher converts them). Names only: a value can be a path.
     let retired = nativ64_title::retired_larp_vars();
@@ -331,6 +339,10 @@ fn main() -> ExitCode {
         })
         .unwrap_or_default();
     let _pad_session = (!check).then(nativ64::gameinput::init_host_pad);
+    // Mods built for the PengVIn interface (Villain Wear): loaded while the image loads.
+    if !check {
+        mod_host::prepare();
+    }
     let img = match Image::load(
         &data,
         &LoadOptions {
@@ -569,7 +581,7 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         height: vkx_settings().height,
         dlss: vkx_settings().dlss.clone(),
         fsr: vkx_settings().fsr.clone(),
-        disable_anti_lag: vkx_settings().disable_anti_lag,
+        anti_lag: vkx_settings().anti_lag,
         motion_fg: vkx_settings().motion_fg,
         anr_worker,
         anr_generated: vkx_settings().anr_generated,
@@ -692,6 +704,9 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         eprintln!("nativ64-vkx: the F10 settings menu opens with the pad's Start and View together");
     }
     nativ64::windowing::set_backend(nativ64_vkx::window::backend());
+    mod_host::attach_window();
+    // Mods built on VISE (NATIV64_VISE_DIR): every patch of the image is placed, the title has not run.
+    nativ64_loader::mods::start();
     let ended = img.run_main();
     // The title's main returned: the same end-of-run work as its `exit`.
     nativ64::before_exit::run();
@@ -1021,9 +1036,215 @@ mod tests {
     }
 }
 
+/// Raises the soft open-file limit to the hard one. A desktop session often starts programs with a
+/// soft limit of 1024, which a long run reaches (the driver holds hundreds of files); past it,
+/// opens fail with EMFILE and the driver reports device loss or out-of-memory instead.
+fn raise_open_file_limit() -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit and setrlimit read and write one rlimit we own.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        lines.push(format!("nativ64: open-file limit: unknown ({})", std::io::Error::last_os_error()));
+        return lines;
+    }
+    let before = rl.rlim_cur;
+    if before < rl.rlim_max {
+        rl.rlim_cur = rl.rlim_max;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) } != 0 {
+            let e = std::io::Error::last_os_error();
+            lines.push(format!("nativ64: open-file limit {before} (hard {}): not raised ({e})", rl.rlim_max));
+            return lines;
+        }
+        lines.push(format!("nativ64: open-file limit raised from {before} to {}", rl.rlim_max));
+    } else {
+        lines.push(format!("nativ64: open-file limit {before}"));
+    }
+    if rl.rlim_max < 8192 {
+        lines.push(format!(
+            "nativ64: open-file limit: the hard limit {} is low; a long run can fail to open files",
+            rl.rlim_max
+        ));
+    }
+    lines
+}
+
 /// Names this process `nativ64-run` (its main thread's name, the one `/proc/<pid>/stat` shows).
 fn set_process_name() {
     const NAME: &[u8] = b"nativ64-run\0";
     // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes.
     unsafe { libc::prctl(libc::PR_SET_NAME, NAME.as_ptr() as libc::c_ulong, 0, 0, 0) };
+}
+
+/// The runner's side of the PengVIn mod host ([`nativ64_loader::pengvin`]): what the host gets
+/// from the title and vkx, and where its loader, script tick, input and picture plug in.
+mod mod_host {
+    use nativ64_loader::pengvin::{self, Input, Platform, Title};
+    use nativ64_loader::vise_overlay;
+    use nativ64_gpu::wsi::external::Event;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The output size vkx last asked a picture for (width << 32 | height).
+    static OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+    fn output_size() -> (u32, u32) {
+        let v = OUTPUT.load(Ordering::Relaxed);
+        ((v >> 32) as u32, v as u32)
+    }
+
+    fn tls_block() -> usize {
+        let array = nativ64_title::loader::title_tls_array();
+        if array == 0 {
+            return 0;
+        }
+        // SAFETY: the TLS array of a title thread; slot 0 holds the title's block.
+        unsafe { *(array as *const usize) }
+    }
+
+    fn patch(at: usize, old: &[u8], new: &[u8]) -> Result<(), String> {
+        // SAFETY: the mod's patch of title code, compared with `old` by the patcher.
+        unsafe { nativ64_title::loader::patch(at, old, new) }.map_err(|e| e.to_string())
+    }
+
+    fn notice(text: &str, ms: u32) {
+        nativ64_vkx::window::notice_show(text, ms);
+    }
+
+    /// Before the image loads: the platform, and the loader and script tick in the title's hook sets.
+    pub(super) fn prepare() {
+        // The scripts of VISE read the controller too.
+        if nativ64_loader::mods::requested().is_some() {
+            nativ64::gameinput::set_pad_filter(pad);
+            nativ64::audio_out::set_mix_hook(vise_overlay::mix_audio);
+        }
+        let Some((dir, names)) = pengvin::requested() else { return };
+        PENGVIN.store(true, std::sync::atomic::Ordering::Release);
+        pengvin::set_platform(Platform {
+            invoke: Some(nativ64_title::hooks::mods::call_native),
+            exists: Some(nativ64_title::hooks::mods::native_exists),
+            output_size: Some(output_size),
+            notice: Some(notice),
+            cursor: Some(nativ64_vkx::window::set_mod_cursor),
+            patch: Some(patch),
+            tls_block: Some(tls_block),
+        });
+        nativ64_title::hooks::mods::set_loader(load);
+        nativ64_title::hooks::mods::set_script_observer(pengvin::script_tick);
+        nativ64::gameinput::set_pad_filter(pad);
+        eprintln!("nativ64-mods: {} from {}", names.join(", "), dir.display());
+    }
+
+    /// PengVIn's mods run (prepare found them).
+    static PENGVIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Each state of the gamepad to the mods before the title reads it: VISE's scripts see it as the
+    /// player holds it, then PengVIn's mods may keep buttons from the title.
+    fn pad(p: &mut nativ64::gameinput::ModPad) {
+        vise_overlay::pad(p);
+        if !PENGVIN.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut m = pengvin::abi::Pad {
+            buttons: p.buttons,
+            left_trigger: p.left_trigger,
+            right_trigger: p.right_trigger,
+            left_x: p.left_x,
+            left_y: p.left_y,
+            right_x: p.right_x,
+            right_y: p.right_y,
+        };
+        pengvin::pad(&mut m);
+        *p = nativ64::gameinput::ModPad {
+            buttons: m.buttons,
+            left_trigger: m.left_trigger,
+            right_trigger: m.right_trigger,
+            left_x: m.left_x,
+            left_y: m.left_y,
+            right_x: m.right_x,
+            right_y: m.right_y,
+        };
+    }
+
+    /// The title's size and time stamp from the mapped headers at `base`.
+    fn title_at(base: usize) -> Title {
+        // SAFETY: the loader maps the image's headers in its first page.
+        let header = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+        let u32_at = |o: usize| header.get(o..o + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let pe = u32_at(0x3c) as usize;
+        Title { base, size: u32_at(pe + 0x50), timestamp: u32_at(pe + 8) }
+    }
+
+    fn load(base: usize) {
+        let Some((dir, names)) = pengvin::requested() else { return };
+        let title = title_at(base);
+        // A mod's guarded calls need the fault handler while it loads (the runner sets it again later).
+        nativ64_loader::fault::install(base as u64, title.size as usize);
+        pengvin::load(&dir, &names, title);
+    }
+
+    /// A window event to VISE's overlay first (it keeps everything while open), then to the PengVIn
+    /// mods.
+    fn input(e: &Event, window: (u32, u32)) -> bool {
+        let size = Input::Window { width: window.0, height: window.1 };
+        vise_overlay::input(&size);
+        let e = match *e {
+            Event::Key { usage, down, repeat } => Input::Key { usage, down, repeat },
+            Event::Button { button, down, .. } => Input::Button { button, down },
+            Event::Motion { at, rel } => Input::Motion { at, rel },
+            Event::Wheel { notches, .. } => Input::Wheel { notches },
+            Event::Focus(on) => Input::Focus(on),
+            Event::Viewport { rect, .. } => Input::Viewport { rect },
+            _ => return false,
+        };
+        if vise_overlay::input(&e) {
+            return true;
+        }
+        if pengvin::requested().is_none() {
+            return false;
+        }
+        pengvin::input(size);
+        pengvin::input(e)
+    }
+
+    /// The pointer for VISE's overlay; a PengVIn mod's window that wants it keeps it shown.
+    fn vise_cursor(shown: bool) {
+        let pengvin_wants = pengvin::blocked() & pengvin::abi::BLOCK_MOUSE != 0;
+        nativ64_vkx::window::set_mod_cursor(shown || pengvin_wants);
+    }
+
+    fn picture(width: u32, height: u32) -> Option<nativ64_vkx::window::HostPicture> {
+        OUTPUT.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
+        let p = pengvin::picture(width, height)?;
+        Some(nativ64_vkx::window::HostPicture {
+            width: p.width,
+            height: p.height,
+            generation: p.generation,
+            rgba: p.rgba,
+            rgba_len: p.len as u64,
+            placement: p.placement,
+        })
+    }
+
+    /// After vkx's window is the title's: the mods see its events first and draw over the game.
+    pub(super) fn attach_window() {
+        let vise = nativ64_loader::mods::requested().is_some();
+        if pengvin::requested().is_none() && !vise {
+            return;
+        }
+        nativ64_vkx::window::set_mod_input(input);
+        if vise {
+            let ui = vise_overlay::Ui {
+                bridge: nativ64_vkx::window::ui_bridge,
+                set_frame: nativ64_vkx::window::set_ui_frame,
+                event: nativ64_vkx::window::ui_event,
+                cursor: vise_cursor,
+                asset_root: nativ64_vkx::window::set_ui_asset_root,
+            };
+            if !vise_overlay::attach(ui) {
+                eprintln!("nativ64-mods: this vkx cannot draw VISE's overlay (vkx 0.55 or newer needed)");
+            }
+        }
+        if pengvin::requested().is_some() && !nativ64_vkx::window::set_host_picture(picture) {
+            eprintln!("nativ64-mods: this vkx cannot show a mod's picture over the game (vkx 0.54 or newer needed)");
+        }
+    }
 }

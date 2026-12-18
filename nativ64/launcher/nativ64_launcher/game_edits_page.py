@@ -9,7 +9,7 @@ from __future__ import annotations
 from PySide6 import QtWidgets
 from PySide6.QtCore import Qt
 
-from . import game_edits
+from . import game_edits, theme
 from .gui import Label
 
 ABOUT = ("Applied in the game once your save has loaded. Save in the game before you quit to keep "
@@ -23,8 +23,7 @@ CASH_HELP = ("The cash your character should have. Only raising is supported: if
 
 def alpha_badge() -> Label:
     badge = Label("ALPHA")
-    badge.setStyleSheet("color: #1e1e2e; background: #f9e2af; border-radius: 4px; padding: 2px 8px;"
-                        " font-weight: bold;")
+    badge.setObjectName("alphaBadge")
     badge.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
     return badge
 

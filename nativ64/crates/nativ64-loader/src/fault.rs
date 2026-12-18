@@ -1,6 +1,6 @@
 //! Crash and timeout reporting for guest code.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 static IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
 static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -41,6 +41,9 @@ impl Buf {
     }
     fn flush(&self) {
         unsafe { libc::write(2, self.b.as_ptr().cast(), self.n) };
+    }
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.b[..self.n]).unwrap_or("")
     }
 }
 
@@ -309,13 +312,90 @@ fn say_record(r: &nativ64::seh::ExceptionRecord, nested: bool) {
 /// fault in host code, then the details, then ends the process. `ctx` is the faulting
 /// `CONTEXT`, or null.
 fn report_unhandled(rec: *const nativ64::seh::ExceptionRecord, ctx: *const u8) {
+    describe_exception(rec, ctx, "fatal exception");
+    unsafe { libc::_exit(139) }
+}
+
+/// An exception no handler took, said before the title's top-level filter gets it (the title
+/// reports and ends; a filter that faults leaves only its own fault otherwise). The first few.
+fn note_unhandled(rec: *const nativ64::seh::ExceptionRecord, ctx: *const u8) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+        describe_exception(rec, ctx, "unhandled exception (to the title's filter)");
+        if !ctx.is_null() {
+            say_below(unsafe { regs_of_context(ctx) }.gpr[4]);
+        }
+    }
+}
+
+/// Bytes of stack below a fault kept for [`say_below`].
+const BELOW_BYTES: usize = 0x600;
+const BELOW_WORDS: usize = BELOW_BYTES / 8;
+
+thread_local! {
+    /// The stack pointer of this thread's last fault turned into an exception, and the words
+    /// below it then (const-initialised: the signal handler writes it).
+    static BELOW: std::cell::UnsafeCell<(u64, [u64; BELOW_WORDS])> =
+        const { std::cell::UnsafeCell::new((0, [0; BELOW_WORDS])) };
+}
+
+/// `nativ64: below rsp-0x…: …` lines: the stack below the fault as it was before the dispatch
+/// wrote over it, where the frames of calls that had just returned keep their saved registers and
+/// return addresses. Code addresses among them are named after (title image, DLL or library).
+fn say_below(rsp: u64) {
+    let Ok((at, words)) = BELOW.try_with(|b| unsafe { *b.get() }) else { return };
+    if at != rsp {
+        return;
+    }
+    let mut named = Vec::new();
+    for (row, chunk) in words.chunks(8).enumerate() {
+        let off = BELOW_BYTES - row * 64;
+        let line: Vec<String> = chunk.iter().map(|w| format!("{w:016x}")).collect();
+        say(format_args!("nativ64: below rsp-{off:#x} [{}]\n", line.join(" ")));
+        for (k, &w) in chunk.iter().enumerate() {
+            if let Some(name) = code_name(w) {
+                named.push(format!("rsp-{:#x}={w:#x} {name}", off - k * 8));
+            }
+        }
+    }
+    for n in named {
+        say(format_args!("nativ64: below {n}\n"));
+    }
+}
+
+/// `image+0x…`, `dll+0x…` or `library.so+0x…` for an address in code, else None.
+fn code_name(addr: u64) -> Option<String> {
+    if addr < 0x10000 {
+        return None;
+    }
+    if in_guest_code(addr) {
+        let mut b = Buf::new();
+        put_location(&mut b, addr);
+        let s = b.as_str().trim().trim_start_matches('(').trim_end_matches(')').to_string();
+        return Some(if s.is_empty() { "guest code".into() } else { s });
+    }
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { libc::dladdr(addr as *const libc::c_void, &mut info) } == 0 || info.dli_fname.is_null() {
+        return None;
+    }
+    let file = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+    let file = file.rsplit('/').next().unwrap_or(&file).to_string();
+    let sym = (!info.dli_sname.is_null())
+        .then(|| unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy().into_owned());
+    Some(match sym {
+        Some(sym) => format!("{file}+{:#x} ({sym}+{:#x})", addr - info.dli_fbase as u64, addr - info.dli_saddr as u64),
+        None => format!("{file}+{:#x}", addr - info.dli_fbase as u64),
+    })
+}
+
+fn describe_exception(rec: *const nativ64::seh::ExceptionRecord, ctx: *const u8, what: &str) {
     let r = unsafe { &*rec };
     let mut b = Buf::new();
     {
         use std::fmt::Write;
         let _ = write!(
             b,
-            "nativ64: fatal exception {:#x} at address {:#x}, rip {:#x}",
+            "nativ64: {what} {:#x} at address {:#x}, rip {:#x}",
             r.code, r.info[1], r.address
         );
         put_location(&mut b, r.address as u64);
@@ -337,7 +417,6 @@ fn report_unhandled(rec: *const nativ64::seh::ExceptionRecord, ctx: *const u8) {
         let regs = (!ctx.is_null()).then(|| unsafe { regs_of_context(ctx) });
         say_details(regs.as_ref());
     });
-    unsafe { libc::_exit(139) }
 }
 
 const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
@@ -398,6 +477,13 @@ unsafe fn divert_to_dispatch(
     if new_rsp > rsp || !stack_mapped(new_rsp, rsp - new_rsp) {
         return false;
     }
+    // What lay below the fault (the frames of the calls that just returned), before the context
+    // and record overwrite it: the note on an unhandled exception prints it.
+    let _ = BELOW.try_with(|b| {
+        let b = &mut *b.get();
+        b.0 = rsp;
+        std::ptr::copy_nonoverlapping((rsp - BELOW_BYTES as u64) as *const u64, b.1.as_mut_ptr(), BELOW_WORDS);
+    });
     let c = ctx as *mut u8;
     std::ptr::write_bytes(c, 0, CONTEXT_SIZE);
     let put = |off: usize, v: u64| (c.add(off) as *mut u64).write(v);
@@ -446,6 +532,9 @@ fn stack_mapped(addr: u64, len: u64) -> bool {
 
 extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     if sig == libc::SIGILL && unsafe { emulate_cpu_gap(uc as *mut libc::ucontext_t) } {
+        return;
+    }
+    if unsafe { guard_takes(sig, info, uc as *mut libc::ucontext_t) } {
         return;
     }
     let uc = uc as *mut libc::ucontext_t;
@@ -512,6 +601,97 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_vo
     unsafe { libc::_exit(139) }
 }
 
+// ---------------------------------------------------------------- guarded calls
+
+thread_local! {
+    /// The stack pointer of this thread's innermost [`guarded`] call, 0 outside one; then the
+    /// signal and the faulting address of the fault that ended it (const-initialised: the
+    /// handler reads and writes them).
+    static GUARD: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+// `nativ64_guarded_call(f, arg, rsp_out)`: saves the callee-saved registers, stores its stack
+// pointer at `rsp_out` and calls `f(arg)`; returns 0. A fault inside it resumes at
+// `nativ64_guard_landing` with that stack pointer and the signal in eax (`guard_takes`), so it
+// returns the signal, the registers as they were.
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl nativ64_guarded_call",
+    ".hidden nativ64_guarded_call",
+    ".type nativ64_guarded_call,@function",
+    "nativ64_guarded_call:",
+    "push rbx",
+    "push rbp",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "sub rsp, 8",
+    "mov [rdx], rsp",
+    "mov rax, rdi",
+    "mov rdi, rsi",
+    "call rax",
+    "xor eax, eax",
+    ".globl nativ64_guard_landing",
+    ".hidden nativ64_guard_landing",
+    "nativ64_guard_landing:",
+    "add rsp, 8",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbp",
+    "pop rbx",
+    "ret",
+    ".size nativ64_guarded_call, . - nativ64_guarded_call",
+);
+
+unsafe extern "C" {
+    fn nativ64_guarded_call(f: unsafe extern "C" fn(usize), arg: usize, rsp_out: *mut u64) -> u32;
+    fn nativ64_guard_landing();
+}
+
+/// A fault on a thread inside [`guarded`], in host code (title code faults go to the title's own
+/// handlers): the call ends at its landing with the signal. True: the fault is handled.
+unsafe fn guard_takes(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::ucontext_t) -> bool {
+    if !matches!(sig, libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE) {
+        return false;
+    }
+    let Ok(state) = GUARD.try_with(|g| g.get()) else { return false };
+    if state[0] == 0 {
+        return false;
+    }
+    let g = &mut (*uc).uc_mcontext.gregs;
+    if dispatchable(g[libc::REG_RIP as usize] as u64) {
+        return false;
+    }
+    let addr = (*info).si_addr() as u64;
+    let _ = GUARD.try_with(|c| c.set([0, sig as u64, addr]));
+    g[libc::REG_RSP as usize] = state[0] as i64;
+    g[libc::REG_RIP as usize] = nativ64_guard_landing as *const () as i64;
+    g[libc::REG_RAX as usize] = i64::from(sig);
+    true
+}
+
+/// Calls `f(arg)`; a SIGSEGV, SIGBUS, SIGILL or SIGFPE in host code inside it ends the call:
+/// `Err((signal, faulting address))`. What `f` was doing is abandoned where it faulted (no
+/// unwinding, no destructors), as with `siglongjmp`. Nested calls are allowed.
+///
+/// # Safety
+/// `f` may be abandoned at any instruction: it holds no lock and owns nothing a fault would leak
+/// or leave broken. [`install`] has set the handler.
+pub unsafe fn guarded(f: unsafe extern "C" fn(usize), arg: usize) -> Result<(), (u32, usize)> {
+    let outer = GUARD.with(|g| g.get());
+    // The slot the call writes its stack pointer to before it calls `f`, so a fault in `f` sees it.
+    let slot: *mut u64 = GUARD.with(|g| g.as_ptr().cast::<u64>());
+    // SAFETY: the caller's contract; `slot` is this thread's GUARD[0].
+    let sig = unsafe { nativ64_guarded_call(f, arg, slot) };
+    let ended = GUARD.with(|g| g.get());
+    GUARD.with(|g| g.set(outer));
+    if sig == 0 { Ok(()) } else { Err((sig, ended[2] as usize)) }
+}
+
 extern "C" fn on_alarm(_: i32) {
     say(format_args!("nativ64: timeout\n"));
     unsafe { libc::_exit(124) }
@@ -543,6 +723,7 @@ pub fn install(base: u64, size: usize) {
         Ordering::Relaxed,
     );
     nativ64::seh::set_fatal_hook(report_unhandled);
+    nativ64::seh::set_unhandled_note_hook(note_unhandled);
     for sig in [
         libc::SIGSEGV,
         libc::SIGILL,
@@ -1032,7 +1213,7 @@ fn in_guest_code(rip: u64) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1506,7 +1687,7 @@ mod tests {
     /// Functions (RVA 0x1000 + 0x100 i, unwind info at 0x2000 + 0x100 i, stub at 0x3000):
     /// 0 `__try { *NULL } __except (1) { return 7 }`, 1 `int3; return 42`,
     /// 2 `1 / 0` (returns 5 once skipped).
-    fn code() -> (std::sync::MutexGuard<'static, ()>, usize) {
+    pub(crate) fn code() -> (std::sync::MutexGuard<'static, ()>, usize) {
         let guard = GUEST.lock().unwrap_or_else(|e| e.into_inner());
         let base = *CODE.get_or_init(|| {
             let p = unsafe {
@@ -1646,6 +1827,31 @@ mod tests {
             None,
             "single-step is not an exception"
         );
+    }
+
+    #[test]
+    fn a_diverted_fault_keeps_the_stack_below_it() {
+        // A fake guest stack: the words just below rsp are what the dispatch then writes over.
+        let mut stack = vec![0u64; 0x800];
+        let rsp = (stack.as_mut_ptr() as u64 + 0x3000) & !15;
+        for k in 1..=BELOW_WORDS as u64 {
+            unsafe { ((rsp - 8 * k) as *mut u64).write(0x5a5a_0000 + k) };
+        }
+        let mut uc: libc::ucontext_t = unsafe { std::mem::zeroed() };
+        uc.uc_mcontext.gregs[libc::REG_RSP as usize] = rsp as i64;
+        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = 0x1234;
+        assert!(unsafe { divert_to_dispatch(&mut uc, STATUS_ACCESS_VIOLATION, [1, 0x50], 2, 0) });
+        let (at, words) = BELOW.with(|b| unsafe { *b.get() });
+        assert_eq!(at, rsp);
+        assert_eq!(words[BELOW_WORDS - 1], 0x5a5a_0001, "the word just below rsp");
+        assert_eq!(words[0], 0x5a5a_0000 + BELOW_WORDS as u64);
+        // Below the red zone the dispatch writes its context and record; the copy keeps the old words.
+        assert_ne!(unsafe { ((rsp - 0x200) as *const u64).read() }, 0x5a5a_0040, "the dispatch wrote over it");
+        assert_eq!(words[BELOW_WORDS - 0x40], 0x5a5a_0040);
+        let name = code_name(libc::getpid as *const () as u64).expect("libc is named");
+        assert!(name.contains("libc"), "{name}");
+        assert_eq!(code_name(0x50), None);
+        drop(stack);
     }
 
     #[test]

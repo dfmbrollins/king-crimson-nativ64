@@ -487,7 +487,7 @@ VkPipeline ensure_quad_sample_mask_entry(XsDevice* dev, PipelineEntry& e) {
                                            &t[i].spirv,
                                            &t[i].specialisation,
                                            n.stage == ProgramStage::Mesh && t[i].full_subgroups,
-                                           n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0,
+                                           graphics_required_subgroup(n.stage, t[i]),
                                            t[i].native_abi};
             if (tc.rect_list_stage && !t[i].rect_stage.empty())
                 gp.stages[gp.stage_count++] = {

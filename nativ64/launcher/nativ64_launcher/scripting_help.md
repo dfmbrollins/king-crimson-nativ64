@@ -92,6 +92,10 @@ Angles are degrees and distances are metres. A heading of 0 looks north and 90 l
 | Threads | `CreateThread`, `Wait`, `GetGameTimer`, `defer` |
 | Screen | `notice` shows lines over the game |
 
+The tables `ped`, `entity`, `vehicle`, `weapon`, `clock`, `geometry` and `easing`, and some
+functions in `camera`, `player` and `world`, each call one game function by name, for example
+`ped.is_dead(ped)`. Like `native`, their changes are not undone.
+
 `help` in the console describes every function.
 
 ## Limits

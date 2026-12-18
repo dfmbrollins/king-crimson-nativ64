@@ -81,6 +81,8 @@ std::atomic<std::thread::id> g_window_thread{};
 // device thread never reads them): the first other thread that pumps takes the window's events, once.
 std::atomic<bool> g_window_thread_moved{false};
 std::atomic<int32_t> g_relative_request{-1}; // -1 none, else the mode asked for
+std::atomic<bool> g_host_cursor{false};      // vkx_window_show_cursor
+bool host_cursor_shown() { return g_host_cursor.load(std::memory_order_relaxed); }
 
 void window_size(SDL_Window* w, VkxWindowEvent& e) {
     int pw = 0, ph = 0;
@@ -217,6 +219,13 @@ extern "C" int32_t vkx_window_set_relative_mouse(int32_t on) {
     return 0;
 }
 
+extern "C" int32_t vkx_window_show_cursor(int32_t on) {
+    if (!host::gfx::started())
+        return -1;
+    g_host_cursor.store(on != 0, std::memory_order_relaxed);
+    return 0;
+}
+
 extern "C" int32_t vkx_display_hdr(VkxDisplayHdr* out) {
     if (!out || out->struct_size < sizeof(VkxDisplayHdr))
         return -1;
@@ -271,6 +280,10 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
         cfg.vk.device.vk_queue_count = uint32_t(q[0] - '0');
         cfg.vk.device.vk_queue_count_explicit = true;
     }
+    // GFX_REBAR_PREFAULT=0 turns off reading new card mappings in before their first copy
+    // (gfx/memory/rebar_prefault.h), for A/B runs.
+    if (const char* p = std::getenv("GFX_REBAR_PREFAULT"); p && p[0] == '0' && !p[1])
+        cfg.vk.memory_rebar_prefault = false;
     if (config->struct_size >= offsetof(VkxStartConfig, profile_lazy) + sizeof(config->profile_lazy) &&
         config->nvperf && config->nvperf[0] && !config->prebuild) {
 #if HOST_GFX_HAVE_NVPERF
@@ -347,6 +360,7 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
         }
         cfg.vk.on_window_close = g_on_close ? &window_close : nullptr;
         cfg.vk.after_window_events = &after_window_events;
+        cfg.vk.host_cursor_shown = &host_cursor_shown;
     }
     if (config->struct_size >= offsetof(VkxStartConfig, cursor) + sizeof(config->cursor))
         cfg.vk.cursor_policy = config->cursor <= 2 ? int(config->cursor) : 0;
@@ -363,8 +377,14 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
             cfg.vk.dlss_nr_dll_path = config->dlss_nr_dll;
     }
     // The performance HUD: F9 on the window steps it whatever it starts at (a 0.18 caller: off).
-    if (config->struct_size >= offsetof(VkxStartConfig, disable_anti_lag) + sizeof(config->disable_anti_lag))
-        cfg.vk.anti_lag = !config->disable_anti_lag;
+    if (config->struct_size >= offsetof(VkxStartConfig, disable_anti_lag) + sizeof(config->disable_anti_lag)) {
+        // 0.57: 2 and 3 choose the pacer (an older library reads them as off).
+        const uint32_t al = config->disable_anti_lag;
+        cfg.vk.anti_lag = al != VKX_ANTI_LAG_OFF;
+        cfg.vk.anti_lag_pacer = al == VKX_ANTI_LAG_DRIVER ? host::gfx::AntiLagPacer::Driver
+                                : al == VKX_ANTI_LAG_VKX  ? host::gfx::AntiLagPacer::Vkx
+                                                          : host::gfx::AntiLagPacer::Auto;
+    }
     if (config->struct_size >= offsetof(VkxStartConfig, radeon_fg_dir) && config->motion_fg) {
         if (config->motion_fg == 4) {
             if (config->struct_size < offsetof(VkxStartConfig, radeon_fg_dir) + sizeof(config->radeon_fg_dir) ||
@@ -813,7 +833,14 @@ extern "C" int32_t vkx_window_test_push(uint32_t kind, int32_t down, uint32_t co
     return SDL_PushEvent(&ev) ? 1 : 0;
 }
 
-// Tests: whether SDL's cursor is visible now.
+// Tests: whether the cursor shows over the window now: SDL's cursor visible and the window not in the relative mouse
+// mode (which hides it whatever SDL's flag says).
 extern "C" int32_t vkx_window_test_cursor_visible(void) {
-    return SDL_CursorVisible() ? 1 : 0;
+    int count = 0;
+    SDL_Window** wins = host::gfx::started() ? SDL_GetWindows(&count) : nullptr;
+    bool relative = false;
+    for (int i = 0; i < count; ++i)
+        relative = relative || SDL_GetWindowRelativeMouseMode(wins[i]);
+    SDL_free(wins);
+    return SDL_CursorVisible() && !relative ? 1 : 0;
 }

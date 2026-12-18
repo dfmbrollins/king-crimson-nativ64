@@ -78,9 +78,14 @@ class Pills(unittest.TestCase):
         img = host.grab().toImage()
         for b in buttons:
             label = b.objectName() or b.text()
-            self.assertGreaterEqual(b.height(), 2 * button_radius(b), label)
-            corner = b.mapTo(host, b.rect().topLeft()) + QtCore.QPoint(1, 1)
-            self.assertEqual(img.pixelColor(corner).name(), "#00ff00", f"{label}: square corner")
+            radius = button_radius(b)
+            self.assertGreaterEqual(b.height(), 2 * radius, label)
+            if radius > 0:
+                corner = b.mapTo(host, b.rect().topLeft()) + QtCore.QPoint(1, 1)
+                self.assertEqual(img.pixelColor(corner).name(), "#00ff00", f"{label}: square corner")
+            else:
+                corner = b.mapTo(host, b.rect().topLeft())
+                self.assertNotEqual(img.pixelColor(corner).name(), "#00ff00", f"{label}: missing sharp corner")
         host.close()
 
     def test_pill_min_height_covers_padding_and_border(self):
@@ -88,6 +93,28 @@ class Pills(unittest.TestCase):
         self.assertEqual(theme.pill_min_height(22, 11, 0), 22)
         self.assertEqual(theme.pill_min_height(5, 7, 1), 0)
 
+    def test_theme_toggle_switches_between_telemetry_and_vice_city(self):
+        self.addCleanup(theme.set_theme, APP, "default")
+        self.assertEqual(theme.set_theme(APP, "vice"), "vice")
+        self.assertEqual(theme.CURRENT, "vice")
+        self.assertEqual(theme.SIG_ACCENT, "#FF4D94")
+        self.assertIn("#FF4D94", APP.styleSheet())
+        self.assertEqual(theme.set_theme(APP, "amber"), "amber")
+        self.assertEqual(theme.CURRENT, "amber")
+        self.assertEqual(theme.SIG_ACCENT, "#F5A623")
+        self.assertEqual(theme.set_theme(APP, "default"), "default")
+        self.assertEqual(theme.SIG_ACCENT, "#60BEFF")
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WithoutQtSvg(unittest.TestCase):
+    def test_icons_and_arrows_stay_blank_when_pyside6_has_no_qtsvg(self):
+        from unittest import mock
+        with mock.patch.object(theme, "QtSvg", None), tempfile.TemporaryDirectory() as d:
+            icon = theme.icon("play", theme.SIG_ACCENT)
+            self.assertIsInstance(icon, QtGui.QIcon)
+            paths = theme.arrow_images(Path(d))
+            self.assertTrue(paths and all(Path(p).is_file() for p in paths.values()))

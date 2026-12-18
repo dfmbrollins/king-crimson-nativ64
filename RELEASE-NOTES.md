@@ -1,5 +1,103 @@
 # Release notes
 
+## 1.8.5
+
+### Mods
+
+**The launcher now includes [VISE](https://github.com/letilav0/VISE), a script extender, and the
+mods built on it run on Linux.** Turn on **Mods** on the new Mods page, click **Add mod…** and
+pick a Luau script, a Linux plugin (`.so`) or a mod's archive. The page lists what you added,
+turns mods off and on, and removes them. Mods run inside the game with its access, so add only
+mods you trust. Benchmarks and Prepare never load mods.
+
+- **VISE is built from its source with our Linux port.** It covers VISE's Windows core,
+  natives, game hooks and plugins. Scripts draw menus and HUD lines, read hotkeys and the
+  controller, show pictures and play sounds through the game's sound output. They can use
+  the game's own notices, alert pages, prompts, settings and pause menu rows, the phone, the
+  map, the radio and pictures.
+- **Insert opens VISE's menu**, a trainer with weather, weapons, vehicles, a free camera and
+  more. On a controller, press RB and D-pad Left. Villain Wear uses the same buttons, so with
+  both on, pick another pair in the menu's settings. Its settings are in `~/.local/share/VISE`.
+  Not on Linux yet: Fast Run, the menu's click sounds, Chinese, Japanese and Korean text, and
+  controller rumble.
+- **` (the key left of 1) opens VISE's console**, where you can call the game's functions by
+  name and read VISE's log. `vise-vfs` loads replacement game files from VISE's `mods` folder.
+- **[Villain Wear](https://github.com/Villain-GH/Villain-Wear)**, a studio for outfits, hair,
+  face and body, and its adult add-on [NSFWear](https://github.com/Villain-GH/NSFWear) are
+  included too, built from their source. Pick them in the **Villain Wear** row. F5 opens the
+  studio, or RB and then D-pad Left on a controller. **Download pictures** fetches the
+  pictures of clothes and accessories from Villain Wear's asset repository. Without them the
+  studio shows icons.
+- A log zip of a run with mods holds the mod list and the end of VISE's log.
+
+### Scripting
+
+- **221 new Lua functions in 10 tables** (`ped`, `vehicle`, `entity`, `weapon`, `clock` and
+  others), each calling one of the game's functions, for example `entity.alpha(entity)` or
+  `vehicle.has_door(vehicle, door)`. `help("ped")` lists a table. `nativ64/docs/scripting.md`
+  describes them.
+
+### AMD Radeon
+
+**Run Prepare once after updating on a Radeon card.** vkx's shader translator changed for
+RADV.
+
+- **Anti-Lag has four choices: On, Off, vkx's own pacer and the driver's.** On RADV, On uses
+  vkx's pacer. Mesa's Anti-Lag never empties the queue's backlog, and vkx's pacer cut input to
+  done from 23.8 to 16.9 ms in our device test. It also works with frame generation, so the
+  row stays available there.
+- Shaders run on 32-lane waves on RADV, where the driver's default is wider.
+- vkx checks at start-up how the driver rounds half-precision packing and adds a 64-bit
+  carry, and works around a Mesa 26.3 compiler bug that gets that carry wrong.
+- Timed presents on Mesa no longer snap to the nearest refresh.
+- New video memory blocks are touched before their first copy, which cut a 64 MiB upload
+  from 37 to 8 ms on an RX 9070 XT.
+- The performance overlay and the metrics show how much video memory the kernel moved out.
+  **Advanced > Diagnostics** has two Radeon rows: memory steering (off) and the carry guard
+  (on).
+
+These changes come from studying PengVIn's Radeon work. We measured them on an RX 9070 XT but
+haven't played long sessions with them yet. Please report what you see.
+
+### Fixes
+
+- **Crashes a few minutes into a game with a GPU hang, a lost device or an out-of-memory
+  error are fixed** (#44, #48). The cached textures kept every one of their files open, and a
+  full cache reached the open-file limit many desktops start programs with (1024). The game
+  now raises its limit to the system's maximum and keeps at most 64 cached-texture files open.
+  The Cached Textures page shows the limit. If the page shows it in orange, it also shows the
+  two ways to raise it.
+- **Cached textures survive a reboot on btrfs** (#50). The cache recognized the game's files
+  partly by the disk's device number, which btrfs can change from one boot to the next, so
+  the first run after a reboot deleted the whole cache. It now ignores the device number, and
+  the first run of 1.8.5 converts a 1.8.0 cache instead of refilling it.
+- **Closing the AppImage launcher during a run no longer crashes the game.** The game's files
+  go away with the launcher, so the launcher now minimizes and says why.
+- **Auto and Prepare use the card you picked** when a computer has two NVIDIA cards. They used
+  to read the other card's facts.
+- **On NVIDIA 620 drivers, the log zip holds the driver's kernel messages**, and the Play page
+  says when a run met the driver's mapping bug, which can freeze the whole desktop.
+
+### Launcher
+
+- **A new look.** The launcher has flat, dark panels, one accent colour and new line icons.
+  The brush button next to the version switches between three themes: Telemetry, GTA 6 Vice
+  City and Amber Avionics. Right-click it for a menu.
+- **The Play page shows the frame rate, frame time, median and play time** of the running
+  game, or of the last run when nothing is running.
+- **The Benchmark chart has a crosshair**, and with two runs selected it shows the change in
+  average fps, 1% low and p99 frame time from the first to the second.
+- **The launcher checks for a newer release when it starts** and says so on the Play page.
+
+### Credits
+
+Thanks to letilav0 for VISE, to Villain-GH for Villain Wear and NSFWear, to DES for the Lua
+function tables, and to kaptan_gofret for the launcher's new look, the themes, the
+Play page figures and the benchmark comparison (PR #49). Thanks to PengVIn for the Radeon work
+vkx learned from, to R3tr0 for the crash report and the open-file test (#48), to lunarpolitiks
+for the crash report (#44), to Tr3s for finding why the cached textures vanished after a
+reboot (#50), and to the player who reported the card choice on a two-card computer.
+
 ## 1.8.0
 
 ### Lua scripting

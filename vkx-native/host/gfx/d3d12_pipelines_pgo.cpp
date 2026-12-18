@@ -570,7 +570,8 @@ void pgo_build_fragment_library(XsDevice* dev, const ShaderProgramRef& program, 
         tps.launch != LaunchLayout::RootRegisters)
         return;
     guard_sw_bvh_fallback_under_elision(dev->ctx, tps.sw_bvh_fallback, program.hash_fnv1a, tps.program_id, "PS");
-    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0};
+    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                 graphics_required_subgroup(ProgramStage::Pixel, tps)};
     fsd.stage.native_v1 = tps.native_abi;
     const PipelineRtUse fs_rt_use = spirv_uses_ray_query(tps.spirv);
     StoreKey fs_ckey{};
@@ -700,7 +701,7 @@ static VkPipeline build_non_gpl_pgo_pipeline(XsDevice* dev, const GplCache::PgoS
                                      &t[i].spirv,
                                      &t[i].specialisation,
                                      n.stage == ProgramStage::Mesh && t[i].full_subgroups,
-                                     n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0,
+                                     graphics_required_subgroup(n.stage, t[i]),
                                      t[i].native_abi};
         if (tc.rect_list_stage) {
             if (t[i].rect_stage.empty())

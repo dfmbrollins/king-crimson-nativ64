@@ -16,6 +16,7 @@
 //! builds a new one and returns the panic message as text. A Lua error never leaves the
 //! engine as a Rust error type: it comes back as text with file, line and message.
 
+mod bindings;
 mod calls;
 mod closes;
 mod control;
@@ -33,8 +34,9 @@ mod shared;
 mod undo;
 mod vector;
 
+pub use bindings::{Binding, parse_tables};
 pub use control::{Control, EndReason, LOG_LINE_BYTES, LOG_LINES, Started, State, Status};
-pub use definitions::definitions;
+pub use definitions::{definitions, definitions_with};
 pub use engine::{Engine, TickReport};
 pub use library::LIBRARY;
 pub use limits::Limits;
@@ -127,6 +129,12 @@ pub trait Host {
     /// Whether the own function `name` acts on the host context. The default is false.
     fn own_needs_host(&self, _name: &str) -> bool {
         false
+    }
+    /// The binding tables of this host's title, parsed with [`crate::parse_tables`]. Each
+    /// binding whose native the host offers becomes a Lua function. The default is none: a host
+    /// without tables gets no binding tables and no log line for them.
+    fn bindings(&self) -> &'static [Binding] {
+        &[]
     }
 }
 
