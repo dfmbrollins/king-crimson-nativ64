@@ -17,18 +17,17 @@ down in the Windows order. The picture insertion test runs on Linux.
  core/src/game_ui.cpp                          |  112 +-
  core/src/picture_decode_stb.cpp               |   97 +
  core/src/picture_decode_stb.hpp               |   15 +
- hosts/test-host/game_ui_tests.cpp             |    9 +-
  third_party/stb/stb_image.h                   | 7988 +++++++++++++++++
- 7 files changed, 8808 insertions(+), 13 deletions(-)
+ 6 files changed, 8802 insertions(+), 10 deletions(-)
  create mode 100644 core/src/picture_decode_stb.cpp
  create mode 100644 core/src/picture_decode_stb.hpp
  create mode 100644 third_party/stb/stb_image.h
 
 diff --git a/adapters/linux_preload/linux_core_preload.cpp b/adapters/linux_preload/linux_core_preload.cpp
-index f7c731f..a90f650 100644
+index 1c97225..8977291 100644
 --- a/adapters/linux_preload/linux_core_preload.cpp
 +++ b/adapters/linux_preload/linux_core_preload.cpp
-@@ -13,6 +13,8 @@
+@@ -14,6 +14,8 @@
  #include <vise/game_ui_runtime.hpp>
  #include <vise/inline_hook.hpp>
  #include <vise/jump_hook.hpp>
@@ -37,7 +36,7 @@ index f7c731f..a90f650 100644
  #include <vise/log_history.hpp>
  #include <vise/native_registry.hpp>
  #include <vise/offline_core.hpp>
-@@ -1235,9 +1237,55 @@ private:
+@@ -1350,9 +1352,55 @@ private:
                          std::to_string(native_registry.count()) + ")");
              }
  
@@ -96,7 +95,7 @@ index f7c731f..a90f650 100644
              g_title_image_base.store(matched_base, std::memory_order_release);
              g_title_image_size.store(match->identity.image_size, std::memory_order_release);
              uint32_t game_ui_hud_verified = 0u;
-@@ -1259,6 +1307,34 @@ private:
+@@ -1374,6 +1422,34 @@ private:
              vise::core::JumpHook pause_route_hook{};
              vise::core::InlineHook settings_count_hook{};
              vise::core::InlineHook settings_change_hook{};
@@ -131,7 +130,7 @@ index f7c731f..a90f650 100644
              const auto game_at = [matched_base](uint32_t rva) {
                  return reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva));
              };
-@@ -1378,6 +1454,439 @@ private:
+@@ -1493,6 +1569,439 @@ private:
              }
              log(VISE_LOG_INFO, std::string("game ui settings rows: ") +
                                     (g_game_ui.settings_ready ? "ready" : "unavailable"));
@@ -571,7 +570,7 @@ index f7c731f..a90f650 100644
              // Plugins' pause entries (the "pause_menu" capability) become rows of the game's own
              // pause menu.
              bool pause_backend_set = false;
-@@ -1560,6 +2069,15 @@ private:
+@@ -1674,6 +2183,15 @@ private:
                  }
              }
  
@@ -587,7 +586,7 @@ index f7c731f..a90f650 100644
              auto total_ticks = vise::offline::run_plugin_worker(
                  manager, {wait_mutex_, wait_cv_, stop_requested_, plugin_reload_requests_},
                  config.enable_plugin_watch, !using_script_thread_hook, tick_interval,
-@@ -1569,6 +2087,12 @@ private:
+@@ -1683,6 +2201,12 @@ private:
                      g_tick_count.store(ticks, std::memory_order_relaxed);
                  },
                  publish_plugin_counts);
@@ -600,7 +599,7 @@ index f7c731f..a90f650 100644
              if (using_script_thread_hook) {
                  deactivate_script_hook();
                  total_ticks = g_script_bridge.total_ticks.load(std::memory_order_relaxed);
-@@ -1586,7 +2110,71 @@ private:
+@@ -1702,7 +2226,71 @@ private:
              if (luau_gameui_bound && luau_set_gameui_bridge != nullptr)
                  (void)luau_set_gameui_bridge(nullptr);
              g_game_ui_published.store(false, std::memory_order_release);
@@ -672,9 +671,9 @@ index f7c731f..a90f650 100644
              (void)settings_change_hook.uninstall();
              (void)settings_count_hook.uninstall();
              (void)pause_route_hook.uninstall();
-@@ -1607,6 +2195,9 @@ private:
-             log(VISE_LOG_INFO, "libvise_core.so worker stopped");
-         } catch (...) {
+@@ -1726,6 +2314,9 @@ private:
+ <<<<<<< HEAD
+ =======
              g_game_ui_published.store(false, std::memory_order_release);
 +            (void)vise::core::game_ui_map_rows_stop();
 +            (void)vise::core::game_ui_map_stop();
@@ -683,10 +682,10 @@ index f7c731f..a90f650 100644
                  std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
                  g_overlay_core.store(nullptr, std::memory_order_release);
 diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
-index 8e9a26a..479c525 100644
+index bd77ca5..447f7bd 100644
 --- a/core/CMakeLists.txt
 +++ b/core/CMakeLists.txt
-@@ -45,6 +45,7 @@ add_library(vise_offline_core STATIC
+@@ -47,6 +47,7 @@ add_library(vise_offline_core STATIC
      src/offline_plugin_manager.cpp
      src/plugin_binary.cpp
      src/pattern_scanner.cpp
@@ -694,7 +693,7 @@ index 8e9a26a..479c525 100644
      src/ped_spawn.cpp
      src/process_scanner.cpp
      src/profile.cpp
-@@ -58,6 +59,8 @@ add_library(vise_offline_core STATIC
+@@ -60,6 +61,8 @@ add_library(vise_offline_core STATIC
  add_library(vise::offline_core ALIAS vise_offline_core)
  set_target_properties(vise_offline_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
  target_include_directories(vise_offline_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -704,10 +703,10 @@ index 8e9a26a..479c525 100644
  if(WIN32)
      # WIC decodes picture_load's PNG/JPEG/BMP/GIF; ws2_32 powers DevBridge loopback HTTP.
 diff --git a/core/src/game_ui.cpp b/core/src/game_ui.cpp
-index da1bc54..304ea2d 100644
+index 28d56ce..a599751 100644
 --- a/core/src/game_ui.cpp
 +++ b/core/src/game_ui.cpp
-@@ -22,6 +22,26 @@
+@@ -23,6 +23,26 @@
  #include <utility>
  #include <vector>
  
@@ -734,7 +733,7 @@ index da1bc54..304ea2d 100644
  #ifdef _WIN32
  #ifndef WIN32_LEAN_AND_MEAN
  #  define WIN32_LEAN_AND_MEAN
-@@ -883,10 +903,10 @@ static_assert(map_symbol_count == 24u,
+@@ -887,10 +907,10 @@ static_assert(map_symbol_count == 24u,
  constexpr uint32_t notice_max_seconds = 60u;
  constexpr std::size_t text_max = 255u;
  
@@ -748,7 +747,7 @@ index da1bc54..304ea2d 100644
  #endif
  
  // HUD record header (all types).
-@@ -1311,6 +1331,24 @@ bool decode_picture_file(
+@@ -1315,6 +1335,24 @@ bool decode_picture_file(
          return false;
      }
  }
@@ -773,7 +772,7 @@ index da1bc54..304ea2d 100644
  #else
  bool decode_picture_file(
      const std::string&,
-@@ -7603,11 +7641,39 @@ struct PhoneUiEvent {
+@@ -7843,11 +7881,39 @@ struct PhoneUiEvent {
  static_assert(sizeof(PhoneUiEvent) == 24u);
  static_assert(offsetof(PhoneUiEvent, hash) == 8u);
  
@@ -814,7 +813,7 @@ index da1bc54..304ea2d 100644
  bool tls_addr_readable(uint64_t addr, std::size_t size) noexcept
  {
      if (addr < 0x10000u || size == 0u)
-@@ -7627,12 +7693,21 @@ bool tls_addr_readable(uint64_t addr, std::size_t size) noexcept
+@@ -7867,12 +7933,21 @@ bool tls_addr_readable(uint64_t addr, std::size_t size) noexcept
          reinterpret_cast<uint64_t>(mbi.BaseAddress) + static_cast<uint64_t>(mbi.RegionSize);
      return addr <= end && size <= end - addr;
  }
@@ -836,7 +835,7 @@ index da1bc54..304ea2d 100644
      if (tls_array < 0x10000u)
          return 0u;
  
-@@ -7697,7 +7772,7 @@ uint64_t phone_title_tls_block() noexcept
+@@ -7937,7 +8012,7 @@ uint64_t phone_title_tls_block() noexcept
  
  uint32_t phone_vm_thread_id() noexcept
  {
@@ -845,7 +844,7 @@ index da1bc54..304ea2d 100644
      const uint64_t slot = phone_title_tls_block();
      uint64_t context = 0u;
      uint64_t thread = 0u;
-@@ -7713,7 +7788,7 @@ uint32_t phone_vm_thread_id() noexcept
+@@ -7953,7 +8028,7 @@ uint32_t phone_vm_thread_id() noexcept
  
  uint64_t phone_vm_heap_id() noexcept
  {
@@ -854,7 +853,7 @@ index da1bc54..304ea2d 100644
      const uint64_t slot = phone_title_tls_block();
      uint64_t heap = 0u;
      if (slot)
-@@ -8671,6 +8746,29 @@ std::size_t readable_allocation_span(uint64_t base, std::size_t limit) noexcept
+@@ -9118,6 +9193,29 @@ std::size_t readable_allocation_span(uint64_t base, std::size_t limit) noexcept
          size += std::min<std::size_t>(limit - size, end - at);
      }
      return size;
@@ -884,7 +883,7 @@ index da1bc54..304ea2d 100644
  #else
      (void)base;
      (void)limit;
-@@ -17456,7 +17554,7 @@ bool init_game_ui(
+@@ -18658,7 +18756,7 @@ bool init_game_ui(
      runtime.natives = natives;
      runtime.scripts_dir.assign(scripts_dir.begin(), scripts_dir.end());
      runtime.image_base = image_base;
@@ -1017,41 +1016,6 @@ index 0000000..fe7e681
 +                         std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) noexcept;
 +
 +} // namespace vise::core
-diff --git a/hosts/test-host/game_ui_tests.cpp b/hosts/test-host/game_ui_tests.cpp
-index f77778b..7f130e1 100644
---- a/hosts/test-host/game_ui_tests.cpp
-+++ b/hosts/test-host/game_ui_tests.cpp
-@@ -1272,7 +1272,7 @@ bool test_picture_rgba()
-     return true;
- }
- 
--#ifdef _WIN32
-+#if defined(_WIN32) || defined(__linux__)
- bool test_picture_insertion()
- {
-     reset_fake();
-@@ -1346,7 +1346,7 @@ bool test_picture_insertion()
-         int image_reference = 0;
-     } lookup;
-     runtime.game.store_picture = [](void* renderer, uint32_t flags, uint64_t lookup_key,
--                                    uint32_t hash, const void* rect) -> void* {
-+                                    uint32_t hash, const void* rect) VISE_GAME_ABI -> void* {
-         auto& args = *static_cast<ImageLookup*>(renderer);
-         args.flags = flags;
-         args.key = lookup_key;
-@@ -8630,8 +8630,11 @@ int main()
-         !test_choice_and_stubs() || !test_raw_types() || !test_choice_answers() ||
-         !test_notice_table_reuses_oldest() ||
-         !test_group_prompts() || !test_picture_key() || !test_picture_gate() || !test_picture_rgba() ||
-+#if defined(_WIN32) || defined(__linux__)
-+        !test_picture_insertion() ||
-+#endif
- #ifdef _WIN32
--        !test_picture_insertion() || !test_atlas_one_build_per_session() ||
-+        !test_atlas_one_build_per_session() ||
-         !test_atlas_failure_is_sticky() || !test_atlas_draws_on_a_worker() ||
-         !test_atlas_says_what_the_game_refused() ||
-         !test_atlas_waits_for_room_and_the_store() ||
 diff --git a/third_party/stb/stb_image.h b/third_party/stb/stb_image.h
 new file mode 100644
 index 0000000..9eedabe

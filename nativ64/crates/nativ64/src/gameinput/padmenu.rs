@@ -8,7 +8,8 @@
 //! closes the menu reaches the game.
 //!
 //! Start or View pressed alone reaches the title [`CHORD`] later, at its own press time, so the
-//! other button of the chord can still follow; a tap shorter than that is passed on as a tap.
+//! other button of the chord can still follow; a tap shorter than that is passed on as a tap
+//! that stays down for [`TAP`], so a title that reads the pad once a frame still sees it.
 //! Without a menu (no renderer set one) nothing is held back.
 //!
 //! The gate runs on the pad reader's thread ([`super::host`]), between the backend and what the
@@ -22,6 +23,10 @@ use super::{PadState, A, B, DOWN, LEFT, LEFT_SHOULDER, MENU, RIGHT, RIGHT_SHOULD
 
 /// How long Start or View waits for the other button of the chord.
 pub(super) const CHORD: Duration = Duration::from_millis(150);
+/// How long a tap let go during that wait stays down for the title: a press and a release passed
+/// on together would leave nothing for a title that reads the current state (issue 52). Three
+/// frames at 30 fps.
+const TAP: Duration = Duration::from_millis(100);
 /// How long the menu may take to open after the chord before the title gets the pad back.
 const OPENING: Duration = Duration::from_millis(750);
 /// A direction held repeats after this, then this often (the Cheats page's own pace).
@@ -125,6 +130,8 @@ pub(super) struct Gate {
     suppress: u32,
     /// The direction held and when it types again.
     repeat: Option<(u32, Instant)>,
+    /// A tap let go during the wait, still down for the title until then.
+    tap: Option<(u32, Instant)>,
     /// What the title saw last.
     last: PadState,
     /// The buttons that passed the suppress mask last time (Start/View rises).
@@ -181,13 +188,20 @@ impl Gate {
             if buttons & h.bit == 0 || now >= h.until {
                 emit(h.time, PadState { buttons: self.last.buttons | h.bit, ..self.last });
                 self.held = None;
+                if buttons & h.bit == 0 {
+                    self.tap = Some((h.bit, now + TAP));
+                }
             }
         } else if fresh && rose & CHORD_BITS != 0 {
             let bit = rose & CHORD_BITS;
             self.held = Some(Held { bit, time, until: now + CHORD });
         }
         let hold = self.held.map_or(0, |h| h.bit);
-        self.last = PadState { buttons: buttons & !hold, ..pad };
+        if self.tap.is_some_and(|(_, until)| now >= until) {
+            self.tap = None;
+        }
+        let tap = self.tap.map_or(0, |(bit, _)| bit);
+        self.last = PadState { buttons: (buttons & !hold) | tap, ..pad };
         self.last
     }
 
@@ -197,6 +211,7 @@ impl Gate {
             // Opened: controls already down start nothing until let go.
             self.in_menu = true;
             self.held = None;
+            self.tap = None;
             self.nav = nav;
             self.repeat = None;
         } else {
@@ -238,12 +253,13 @@ impl Gate {
     }
 
     /// How soon the reader should step again with nothing new from the pad: a held-back press,
-    /// a menu that is open or opening, or a repeat.
+    /// a tap still down, a menu that is open or opening, or a repeat.
     pub(super) fn wake_within(&self, now: Instant) -> Option<Duration> {
         if self.in_menu || self.opening_until.is_some() {
             return Some(POLL);
         }
-        self.held.map(|h| h.until.saturating_duration_since(now).min(POLL))
+        let until = self.held.map(|h| h.until).into_iter().chain(self.tap.map(|t| t.1)).min()?;
+        Some(until.saturating_duration_since(now).min(POLL))
     }
 }
 
@@ -365,10 +381,30 @@ mod tests {
     fn a_quick_tap_of_view_is_still_a_tap() {
         let mut r = Run::new(Fake { follows: true, ..Fake::default() });
         assert_eq!(r.press(0, VIEW | A), A);
-        assert_eq!(r.press(50, A), A);
-        let i = r.seen.iter().position(|&(t, b)| t == 0 && b == VIEW | A).expect("tap emitted");
-        assert_eq!(r.seen[i + 1].1, A, "then let go");
-        assert_eq!(r.gate.wake_within(r.t0), None);
+        // Let go before the wait ends: the press at its own time, then View stays down for TAP.
+        assert_eq!(r.press(50, A), VIEW | A);
+        assert!(r.seen.contains(&(0, VIEW | A)), "the press keeps its time: {:?}", r.seen);
+        assert_eq!(r.gate.wake_within(r.t0 + Duration::from_millis(60)), Some(POLL));
+        assert_eq!(r.press(149, A), VIEW | A);
+        assert_eq!(r.press(150, A), A, "then let go");
+        assert_eq!(r.gate.wake_within(r.t0 + Duration::from_millis(150)), None);
+        assert_eq!(r.press(160, MENU), 0, "a fresh Start waits again");
+    }
+
+    /// Issue 52: a title that reads the pad's current state once a frame must see a short tap.
+    #[test]
+    fn a_title_polling_once_a_frame_sees_a_short_tap_of_start() {
+        for tap_ms in [20u64, 60, 140] {
+            let mut r = Run::new(Fake { follows: true, ..Fake::default() });
+            let mut outs = Vec::new();
+            for ms in (0..400).step_by(8) {
+                outs.push((ms, r.press(ms, if ms < tap_ms { MENU } else { 0 })));
+            }
+            // A 30 fps title reads the newest state at each of its frames.
+            let frames = (5..400).step_by(33).map(|f| outs.iter().rev().find(|&&(ms, _)| ms <= f).map_or(0, |o| o.1));
+            assert!(frames.clone().any(|b| b & MENU != 0), "a {tap_ms} ms tap was missed: {outs:?}");
+            assert_eq!(outs.last().unwrap().1, 0, "and let go after");
+        }
     }
 
     #[test]

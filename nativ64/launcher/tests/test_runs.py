@@ -125,10 +125,12 @@ class Play(TempHome):
 
     def test_hang_watcher_writes_stacks_then_ends(self):
         core, name = self.core(watch_args=["--interval", "0.1", "--still", "0.5", "--dump", "echo", "stacks of {pid}"])
-        core.store.set_many({"hang-watch": "on"}, extra="FAKE_MODE=hang")
+        core.store.set_many({"hang-watch": "on"}, extra="FAKE_MODE=hang FAKE_SHOW=NATIV64_HANG_TRACER")
         rec = core.play()
         d = rec.log.parent
         titles = wait_for(lambda: core.runner.titles_of(rec))
+        # The title lets the launcher's own children attach (gdb under ptrace_scope=1, issue 51).
+        self.assertTrue(wait_for(lambda: f"env NATIV64_HANG_TRACER={os.getpid()}" in rec.log.read_text()))
         self.assertTrue(wait_for(lambda: (d / "stacks-2.txt").exists(), timeout=15))
         self.assertIn(f"stacks of {titles[0].pid}", (d / "stacks-1.txt").read_text())
         self.assertFalse((d / "stacks-3.txt").exists())
@@ -142,10 +144,11 @@ class Play(TempHome):
 
     def test_no_watcher_when_off(self):
         core, name = self.core()
-        core.store.set("hang-watch", "off")
+        core.store.set_many({"hang-watch": "off"}, extra="FAKE_SHOW=NATIV64_HANG_TRACER")
         rec = core.play()
         self.assertTrue(self.ended(core, rec))
         self.assertFalse((rec.log.parent / "watch.log").exists())
+        self.assertIn("env NATIV64_HANG_TRACER=<unset>", rec.log.read_text())
 
     def test_errors_in_the_extra_line_refuse(self):
         core, name = self.core()

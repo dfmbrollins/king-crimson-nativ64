@@ -23,10 +23,10 @@ encoded, pre-skip dropped.
  7 files changed, 608 insertions(+), 3 deletions(-)
 
 diff --git a/plugins/luau/include/vise_luau.h b/plugins/luau/include/vise_luau.h
-index f9b79a2..6c23ea5 100644
+index b83165f..0ac6733 100644
 --- a/plugins/luau/include/vise_luau.h
 +++ b/plugins/luau/include/vise_luau.h
-@@ -294,6 +294,15 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_test_pad_fn)(vise_str_view_t nam
+@@ -305,6 +305,15 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_test_pad_fn)(vise_str_view_t nam
  #define VISE_LUAU_SET_TEST_PAD \
      VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_set_test_pad
  
@@ -172,10 +172,10 @@ index ffb40a4..18f3f47 100644
          const std::optional<OggOpusStream> stream = parse(file);
          if (!stream)
 diff --git a/plugins/luau/src/plugin.cpp b/plugins/luau/src/plugin.cpp
-index 138540b..463acd3 100644
+index 3f68494..9d0f01b 100644
 --- a/plugins/luau/src/plugin.cpp
 +++ b/plugins/luau/src/plugin.cpp
-@@ -8307,6 +8307,16 @@ int Script::audio_play(lua_State* vm)
+@@ -8526,6 +8526,16 @@ int Script::audio_play(lua_State* vm)
                           : play(target->c_str(), nullptr, kSndFilename | kSndAsync | kSndNoDefault);
      }
      lua_pushboolean(vm, played ? 1 : 0);
@@ -192,8 +192,8 @@ index 138540b..463acd3 100644
  #else
      (void)is_opus;
      lua_pushboolean(vm, 0);
-@@ -13093,6 +13103,13 @@ VISE_LUAU_SET_TEST_KEY(vise_str_view_t name, int down)
-     return VISE_OK;
+@@ -14114,6 +14124,13 @@ extern "C" VISE_PLUGIN_EXPORT void VISE_CALL vise_luau_set_test_weapon_catalog(
+     vise::luau::weapon::set_weapon_catalog_override(image_base, read, ctx);
  }
  
 +#if defined(__linux__)

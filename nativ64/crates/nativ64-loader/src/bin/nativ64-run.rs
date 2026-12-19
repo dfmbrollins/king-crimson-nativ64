@@ -108,6 +108,7 @@ fn main() -> ExitCode {
     // watcher). Under the AppImage the runner starts through the bundled loader, so the kernel names it
     // `ld-linux-x86-64` unless the runner names itself.
     set_process_name();
+    allow_hang_watcher();
     // Before any file is opened: the texture store, the driver and the game hold many files at once.
     // Its line waits for a run: the one-line answers below stay one line.
     let file_limit = raise_open_file_limit();
@@ -420,6 +421,7 @@ fn vkx_patches(source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
     let shared_sets = nativ64_title::vkx_provider(source_pe);
     let zoom = vkx_settings().minimap_zoom;
     let effects = vkx_settings().disabled_effects;
+    let reticle = vkx_settings().hud_edges.then_some(vkx_settings().display).flatten();
     Some(nativ64_loader::patch::Provider::new(move |patcher| {
         (vkx.0)(patcher);
         if let Some(sets) = &shared_sets { (sets.0)(patcher); }
@@ -427,6 +429,12 @@ fn vkx_patches(source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
             match nativ64_vkx::minimap::install(patcher, &nativ64_title::hooks::REVIEWED_SHA256, zoom) {
                 Ok(()) => eprintln!("vkx minimap: level {zoom}"),
                 Err(why) => eprintln!("vkx minimap: unchanged: {why}"),
+            }
+        }
+        if let Some(display) = reticle {
+            match nativ64_vkx::map_reticle::install(patcher, &nativ64_title::hooks::REVIEWED_SHA256, display) {
+                Ok(margin) => eprintln!("vkx map reticle: stage margin {margin} px"),
+                Err(why) => eprintln!("vkx map reticle: unchanged: {why}"),
             }
         }
         if effects != Default::default() {
@@ -1066,6 +1074,23 @@ fn raise_open_file_limit() -> Vec<String> {
         ));
     }
     lines
+}
+
+/// With the launcher's hang watcher on, lets the launcher and its children (the watcher's gdb)
+/// attach: under Yama's `ptrace_scope=1` only an ancestor may, and the watcher is none (issue 51).
+/// `NATIV64_HANG_TRACER` names the launcher's pid; without Yama the call fails and changes nothing.
+fn allow_hang_watcher() {
+    let Some(pid) = std::env::var("NATIV64_HANG_TRACER").ok().and_then(|v| v.trim().parse::<libc::pid_t>().ok())
+    else {
+        return;
+    };
+    if pid <= 1 {
+        return;
+    }
+    // SAFETY: PR_SET_PTRACER takes a pid and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_PTRACER, pid as libc::c_ulong, 0, 0, 0) } == 0 {
+        eprintln!("nativ64: the hang watcher may read thread stacks (launcher pid {pid})");
+    }
 }
 
 /// Names this process `nativ64-run` (its main thread's name, the one `/proc/<pid>/stat` shows).

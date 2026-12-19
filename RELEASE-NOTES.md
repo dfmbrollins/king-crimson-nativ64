@@ -1,5 +1,50 @@
 # Release notes
 
+## 1.8.6
+
+### Fixes
+
+- **A quick tap of Start or Select opens the pause menu and the map again** (#52). Since 1.8.0
+  a tap shorter than the wait for the Start + Select chord, which opens the F10 settings menu,
+  reached the game as a press and a release at the same moment, so the game never saw it. The
+  PlayStation touchpad click, which presses Select, had the same problem. A tap now stays down
+  long enough for the game to see it.
+- **The pause map's cursor circle lines up with the map on ultrawide screens** (#54). With
+  HUD placement on Automatic at an ultrawide resolution, the circle sat to the right of where
+  Set Destination, Add Marker and the blips acted.
+- **The hang watcher records where a frozen game is stuck** on distributions that only let a
+  program's parent read its threads (#51). It used to write the thread list without the
+  stacks there.
+
+### Launcher
+
+- **Clear Auto stats**, next to Auto's choices on the Play page, makes Auto forget what it
+  learned from earlier sessions: the lighter preset after a session that ran short of video
+  memory and the smaller render size from adaptive resolution. Your run logs stay.
+- **The Play page says when diagnostics that slow the game down are on**, such as those of the
+  RTX 30/40 diagnostics profile, and how to turn them off (#46).
+
+### Mods
+
+- **VISE 0.9.0.** New for scripts: weapon wheel items, custom phone contacts, stock text
+  overrides and phone row watches. Not on Linux yet: the drawing API's gradients, clip
+  rectangles and canvases, and VISE's texture plugin.
+- **NSFWear 0.2.0** with a new tone panel. Its lip colour fix waits for Villain Wear 0.2.2.
+
+### Logs
+
+- While it rains in Live weather, the log records the rain's values once a minute (#43).
+
+### Credits
+
+Thanks to [deadkid15](https://git.gtahub.st/deadkid15) for the map cursor fix (PR #54), to
+[letilav0](https://github.com/letilav0) for VISE 0.9.0, to [Villain-GH](https://github.com/Villain-GH)
+for NSFWear 0.2.0, to [zexrox](https://github.com/zexrox) for vise-forge's vehicle add-on code in
+VISE, to [lunarpolitiks](https://git.gtahub.st/lunarpolitiks) for the button report (#52), to
+[Grimmvi](https://git.gtahub.st/Grimmvi) for the freeze report (#51), to
+[sagaro](https://git.gtahub.st/sagaro) for the RTX 3090 report (#46), and to
+[Tr3s](https://git.gtahub.st/Tr3s) for the rain report (#43) and the texture cache numbers (#27).
+
 ## 1.8.5
 
 ### Mods

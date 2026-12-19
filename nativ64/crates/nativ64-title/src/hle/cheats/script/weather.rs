@@ -313,6 +313,11 @@ pub(crate) fn rain_level(rain: usize, forced: Option<usize>, blend: Option<Blend
 /// Script ticks after a forced pick when [`RainState`] is logged.
 pub(crate) const RAIN_REPORT_AFTER: u32 = 300;
 
+/// Script ticks between [`RainState`] lines while the weather is the title's own and it rains:
+/// about a minute at 30 ticks a second. Rain heard but not seen in Live weather (issue 43) left
+/// no line to tell which link of the chain was missing.
+pub(crate) const LIVE_REPORT_EVERY: u32 = 1800;
+
 /// The rain while the player's Rain is forced, and the log line a while after any forced pick.
 /// Kept across loads: a load forces no type, so the next tick lets go.
 #[derive(Debug, Default, PartialEq)]
@@ -320,6 +325,8 @@ pub(crate) struct RainHold {
     pub held: Option<usize>,
     /// Ticks to the report, and the pick's label.
     pub report: Option<(u32, &'static str)>,
+    /// Ticks since the last Live weather line ([`LIVE_REPORT_EVERY`]).
+    pub live: u32,
 }
 
 impl RainHold {
@@ -335,6 +342,22 @@ impl RainHold {
         };
         write_f32(base + rain::OVERRIDE, self.level(base).unwrap_or(RAIN_OFF));
         self.report = matches!(pick, Weather::Forced(_)).then_some((RAIN_REPORT_AFTER, pick.label()));
+    }
+
+    /// With no forced pick in hand: every [`LIVE_REPORT_EVERY`] ticks, the rain's chain while the
+    /// rain level or the particles are above nothing.
+    fn live_report(&mut self, base: usize) -> Option<String> {
+        if self.held.is_some() || self.report.is_some() {
+            self.live = 0;
+            return None;
+        }
+        self.live += 1;
+        if self.live < LIVE_REPORT_EVERY {
+            return None;
+        }
+        self.live = 0;
+        let s = RainState::read(base)?;
+        (s.level > 0.01 || s.emitter > 0.01).then(|| s.line())
     }
 
     fn level(&self, base: usize) -> Option<f32> {
@@ -353,6 +376,9 @@ impl RainHold {
                           forced(base).map_or("none".into(), |i| i.to_string()));
                 self.held = None;
             }
+        }
+        if let Some(line) = self.live_report(base) {
+            eprintln!("nativ64-title: weather: Live, raining: {line}");
         }
         if let Some((left, label)) = self.report.as_mut() {
             *left = left.saturating_sub(1);
@@ -649,6 +675,23 @@ mod tests {
         assert!(h.report.is_some());
         h.tick(base);
         assert_eq!(h.report, None);
+    }
+
+    #[test]
+    fn live_rain_is_logged_once_a_minute_and_dry_weather_is_not() {
+        let mut image = rain_image();
+        let base = image.as_ptr() as usize;
+        let mut h = RainHold::default();
+        let reports = |h: &mut RainHold| (0..LIVE_REPORT_EVERY * 2).filter_map(|_| h.live_report(base)).count();
+        assert_eq!(reports(&mut h), 0, "dry");
+        image[rain::LEVEL..rain::LEVEL + 4].copy_from_slice(&0.4f32.to_le_bytes());
+        let base = image.as_ptr() as usize;
+        let lines: Vec<_> = (0..LIVE_REPORT_EVERY * 2).filter_map(|_| h.live_report(base)).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("rain level 0.400, particles 0.000"), "{}", lines[0]);
+        // A forced pick has its own report: no Live line meanwhile.
+        h.report = Some((RAIN_REPORT_AFTER, "Rain"));
+        assert_eq!(reports(&mut h), 0);
     }
 
     #[test]
