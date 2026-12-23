@@ -27,6 +27,7 @@ import test, now run on Linux.
  core/CMakeLists.txt                          |   1 +
  core/include/vise/cash.hpp                   |  27 +-
  core/include/vise/clothing_inventory.hpp     |  15 +-
+ core/include/vise/frag_breaking.hpp          |  10 +-
  core/include/vise/game_abi.hpp               |   9 +
  core/include/vise/game_ui_runtime.hpp        |   8 +-
  core/include/vise/hud_hint.hpp               |  17 +-
@@ -45,7 +46,8 @@ import test, now run on Linux.
  core/include/vise/vehicle_create.hpp         |   3 +-
  core/src/cash.cpp                            |  43 +-
  core/src/clothing_inventory.cpp              |  14 +-
- core/src/core_dll.cpp                        | 452 ++++++++++++++++---
+ core/src/core_dll.cpp                        | 463 ++++++++++++++++---
+ core/src/frag_breaking.cpp                   |   8 +-
  core/src/hud_hint.cpp                        |  18 +-
  core/src/interaction_text.cpp                |  10 +-
  core/src/item_give.cpp                       |   2 +-
@@ -61,8 +63,9 @@ import test, now run on Linux.
  core/src/text_labels.cpp                     |   8 +-
  core/src/text_messages.cpp                   |  12 +-
  core/src/vehicle_create.cpp                  |   4 +-
- core/src/win32_shim_linux.cpp                | 248 ++++++++++
- core/src/win32_shim_linux.hpp                | 225 +++++++++
+ core/src/vehicle_labels.inc                  |   4 +-
+ core/src/win32_shim_linux.cpp                | 321 +++++++++++++
+ core/src/win32_shim_linux.hpp                | 247 ++++++++++
  core/tests/bank_balance_tests.cpp            |  14 +-
  core/tests/clothing_inventory_tests.cpp      |  12 +-
  core/tests/item_give_tests.cpp               |   8 +-
@@ -83,13 +86,13 @@ import test, now run on Linux.
  hosts/test-host/text_labels_tests.cpp        |   6 +-
  hosts/test-host/text_messages_tests.cpp      |  14 +-
  hosts/test-host/vehicle_create_tests.cpp     |   2 +-
- 60 files changed, 1191 insertions(+), 316 deletions(-)
+ 63 files changed, 1304 insertions(+), 331 deletions(-)
  create mode 100644 core/include/vise/game_abi.hpp
  create mode 100644 core/src/win32_shim_linux.cpp
  create mode 100644 core/src/win32_shim_linux.hpp
 
 diff --git a/adapters/linux_preload/CMakeLists.txt b/adapters/linux_preload/CMakeLists.txt
-index 4185f02..06be5a7 100644
+index 4bcb790..f795320 100644
 --- a/adapters/linux_preload/CMakeLists.txt
 +++ b/adapters/linux_preload/CMakeLists.txt
 @@ -24,8 +24,10 @@ endif()
@@ -119,10 +122,10 @@ index 4185f02..06be5a7 100644
          ${CMAKE_DL_LIBS}
          Threads::Threads
 diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
-index 479c525..48e00d2 100644
+index 447f7bd..68bebaf 100644
 --- a/core/CMakeLists.txt
 +++ b/core/CMakeLists.txt
-@@ -46,6 +46,7 @@ add_library(vise_offline_core STATIC
+@@ -48,6 +48,7 @@ add_library(vise_offline_core STATIC
      src/plugin_binary.cpp
      src/pattern_scanner.cpp
      src/picture_decode_stb.cpp
@@ -223,6 +226,35 @@ index 09fc10d..e29f54b 100644
      const uint32_t* no_transaction_id = nullptr;
  };
  
+diff --git a/core/include/vise/frag_breaking.hpp b/core/include/vise/frag_breaking.hpp
+index d1a964d..e2db2f0 100644
+--- a/core/include/vise/frag_breaking.hpp
++++ b/core/include/vise/frag_breaking.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <vise/game_abi.hpp>
++
+ // VISE::_SET_ENTITY_CAN_BREAK: lets an entity's breakable pieces break off, or
+ // not, for any entity the game keeps a fragment instance for: vehicles too.
+ //
+@@ -60,12 +62,12 @@ inline constexpr uint32_t frag_parts_max = 256u;
+ // (or fakes, in tests).
+ struct FragBreakingGame {
+     // Entity handle (16 bytes, by address) -> the entity, or null.
+-    void* (*resolve_entity)(const void* handle) = nullptr;
++    void* (VISE_GAME_ABI *resolve_entity)(const void* handle) = nullptr;
+     // Entity -> its fragment instance, or null.
+-    void* (*frag_instance)(void* entity) = nullptr;
++    void* (VISE_GAME_ABI *frag_instance)(void* entity) = nullptr;
+     // Fragment instance, disabled: the game's setters.
+-    void (*set_disable_breaking)(void* frag, bool disabled) = nullptr;
+-    void (*set_disable_frag_damage)(void* frag, bool disabled) = nullptr;
++    void (VISE_GAME_ABI *set_disable_breaking)(void* frag, bool disabled) = nullptr;
++    void (VISE_GAME_ABI *set_disable_frag_damage)(void* frag, bool disabled) = nullptr;
+ };
+ 
+ // Null when the game's code at the functions used is what 1.0.2.1 has there
 diff --git a/core/include/vise/game_abi.hpp b/core/include/vise/game_abi.hpp
 new file mode 100644
 index 0000000..418b906
@@ -239,7 +271,7 @@ index 0000000..418b906
 +#  define VISE_GAME_ABI
 +#endif
 diff --git a/core/include/vise/game_ui_runtime.hpp b/core/include/vise/game_ui_runtime.hpp
-index a9307a6..75ff54b 100644
+index 56eca30..36cdc90 100644
 --- a/core/include/vise/game_ui_runtime.hpp
 +++ b/core/include/vise/game_ui_runtime.hpp
 @@ -20,13 +20,7 @@
@@ -488,7 +520,7 @@ index 2d64ed4..6b7866f 100644
  
  // Fills `out` from a successful locate_code() run of hooks.outfit_items.locate:
 diff --git a/core/include/vise/ped_spawn.hpp b/core/include/vise/ped_spawn.hpp
-index d63ec1d..765ea9b 100644
+index ddac4d2..e7718db 100644
 --- a/core/include/vise/ped_spawn.hpp
 +++ b/core/include/vise/ped_spawn.hpp
 @@ -24,6 +24,7 @@
@@ -499,7 +531,7 @@ index d63ec1d..765ea9b 100644
  #include <vise.h>
  #include <vise/fault_guard.hpp>
  #include <vise/native_registry.hpp>
-@@ -75,7 +76,7 @@ struct PedSpawnNative {
+@@ -76,7 +77,7 @@ struct PedSpawnNative {
      // menu does the same; an unpinned task is collected while the async spawn
      // still uses it and the next heap scan crashes. Optional: tests leave it
      // null and skip pinning.
@@ -508,7 +540,7 @@ index d63ec1d..765ea9b 100644
      // Owned and serviced on the script thread. A collector can move a task,
      // so only its handle and owning table survive across ticks.
      struct Holder {
-@@ -85,7 +86,7 @@ struct PedSpawnNative {
+@@ -86,7 +87,7 @@ struct PedSpawnNative {
      std::array<Holder, 32> holders{};
      uintptr_t (*collector)() noexcept = nullptr;
      bool (*finished)(uintptr_t collector, uint32_t handle) noexcept = nullptr;
@@ -558,7 +590,7 @@ index 878eefd..5dba90b 100644
  };
  
 diff --git a/core/include/vise/text_labels.hpp b/core/include/vise/text_labels.hpp
-index 6144baa..9240c0c 100644
+index a3a29c5..cf88b09 100644
 --- a/core/include/vise/text_labels.hpp
 +++ b/core/include/vise/text_labels.hpp
 @@ -38,6 +38,7 @@
@@ -803,10 +835,10 @@ index 8cdbd80..d2bafee 100644
      if (call.has_no_tx_id) {
          out.no_transaction_id =
 diff --git a/core/src/core_dll.cpp b/core/src/core_dll.cpp
-index f5cc154..dbf2bfa 100644
+index 9a41a53..4fe583f 100644
 --- a/core/src/core_dll.cpp
 +++ b/core/src/core_dll.cpp
-@@ -57,15 +57,39 @@
+@@ -62,15 +62,40 @@
  
  #include <vise/plugin_worker.hpp>
  
@@ -836,6 +868,7 @@ index f5cc154..dbf2bfa 100644
 +#  include <dlfcn.h>
 +#  include <cmath>
 +using namespace vise::core::win32_shim;
++using namespace vise::core::win32_shim::text;
 +// The title's TEB is on GS, as on Windows; threads nativ64 did not make have none (0).
 +#  define __readgsqword(offset) vise::core::win32_shim::readgsqword(offset)
 +#  define VISE_CORE_LINUX 1
@@ -854,7 +887,7 @@ index f5cc154..dbf2bfa 100644
  #endif
  
  #include <algorithm>
-@@ -101,7 +125,12 @@ static_assert(VISE_NATIVE_MAX_ARGS == 32u);
+@@ -107,7 +132,12 @@ static_assert(VISE_NATIVE_MAX_ARGS == 32u);
  
  namespace {
  
@@ -864,10 +897,10 @@ index f5cc154..dbf2bfa 100644
 +#else
  HMODULE g_core_module = nullptr;
 +#endif
- 
- std::atomic<int32_t> g_state{VISE_CORE_STOPPED};
- std::atomic<uint32_t> g_loaded_plugins{0u};
-@@ -118,7 +147,7 @@ struct Gta6NativeCallCtx {
+ std::mutex g_image_hint_mutex;
+ const void* g_image_hint_base = nullptr;
+ uint64_t g_image_hint_size = 0;
+@@ -181,7 +211,7 @@ struct Gta6NativeCallCtx {
      int32_t reserved;
  };
  
@@ -876,7 +909,7 @@ index f5cc154..dbf2bfa 100644
  
  vise::core::StorySaveHold g_story_save_hold;
  std::atomic<uintptr_t> g_autosave_job_slot{0};
-@@ -138,12 +167,21 @@ uint64_t traced_hash(void* handler) noexcept
+@@ -201,12 +231,21 @@ uint64_t traced_hash(void* handler) noexcept
      const auto it = hashes->find(handler);
      return it == hashes->end() ? 0 : it->second;
  }
@@ -899,7 +932,7 @@ index f5cc154..dbf2bfa 100644
  #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
  std::mutex g_active_overlay_mutex{};
  vise::core::Dx12ImGuiOverlay* g_active_dx12_overlay = nullptr;
-@@ -286,7 +324,7 @@ void log_runtime_fault(std::string_view prefix,
+@@ -349,7 +388,7 @@ void log_runtime_fault(std::string_view prefix,
                         const void* target,
                         const vise::core::FaultReport& report) noexcept;
  
@@ -908,7 +941,7 @@ index f5cc154..dbf2bfa 100644
  {
      const auto original = state ? reinterpret_cast<Gta6NativeHandlerFn>(
                                        state->original.load(std::memory_order_acquire))
-@@ -354,11 +392,11 @@ void vehicle_intercept_eval_thunk(void* raw)
+@@ -417,11 +456,11 @@ void vehicle_intercept_eval_thunk(void* raw)
      }
  }
  
@@ -922,7 +955,7 @@ index f5cc154..dbf2bfa 100644
      auto* const state = g_vehicle_spawn_hook.load(std::memory_order_acquire);
      const auto original = state ? reinterpret_cast<SubmitFn>(
                                        state->original.load(std::memory_order_acquire))
-@@ -386,7 +424,7 @@ uint32_t vehicle_spawn_intercept_detour(vise::core::VehicleCreateRequest* req,
+@@ -449,7 +488,7 @@ uint32_t vehicle_spawn_intercept_detour(vise::core::VehicleCreateRequest* req,
      return original(req, callbacks, status);
  }
  
@@ -931,7 +964,7 @@ index f5cc154..dbf2bfa 100644
  
  struct ScriptContextProbeCall {
      Gta6ScriptContainerFn fn = nullptr;
-@@ -448,7 +486,7 @@ std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept;
+@@ -542,7 +581,7 @@ std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept;
  void read_title_tls_thunk(void* user)
  {
      auto& ctx = *static_cast<ReadTitleTlsContext*>(user);
@@ -940,7 +973,7 @@ index f5cc154..dbf2bfa 100644
      const auto* tls_array = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58u));
      if (!tls_array)
          return;
-@@ -493,7 +531,7 @@ struct ScriptHandlerProbe {
+@@ -587,7 +626,7 @@ struct ScriptHandlerProbe {
  void script_handler_probe_thunk(void* user)
  {
      auto& probe = *static_cast<ScriptHandlerProbe*>(user);
@@ -949,7 +982,7 @@ index f5cc154..dbf2bfa 100644
      const auto* tls_array = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58u));
      if (!tls_array)
          return;
-@@ -1481,7 +1519,7 @@ uintptr_t read_tls_block(int32_t slot) noexcept
+@@ -1575,7 +1614,7 @@ uintptr_t read_tls_block(int32_t slot) noexcept
  {
      if (slot < 0 || slot >= 128)
          return 0u;
@@ -958,7 +991,7 @@ index f5cc154..dbf2bfa 100644
      const uintptr_t tls_array = static_cast<uintptr_t>(__readgsqword(0x58u));
      if (tls_array < 0x10000u)
          return 0u;
-@@ -1523,7 +1561,7 @@ uintptr_t program_via_tls_slot(int32_t slot) noexcept
+@@ -1617,7 +1656,7 @@ uintptr_t program_via_tls_slot(int32_t slot) noexcept
      if (!is_exec_in_image_bounds(get_program, image_base, image_size) ||
          !has_readable_script_frame_stack(ctx))
          return 0u;
@@ -967,7 +1000,7 @@ index f5cc154..dbf2bfa 100644
  }
  
  struct TaskTokenCache {
-@@ -1753,8 +1791,8 @@ std::string offer_ped_spawn(const vise::core::LocatorResult& located,
+@@ -1939,8 +1978,8 @@ std::string offer_ped_spawn(const vise::core::LocatorResult& located,
      state.game.request_model = reinterpret_cast<void*>(request_model);
      state.collector = &ped_collector;
      state.finished = &ped_task_finished;
@@ -978,7 +1011,7 @@ index f5cc154..dbf2bfa 100644
      state.natives = &registry;
      state.find_ped_task_token = &find_ped_task_token_impl;
      state.thread_ready = &has_valid_title_thread_tls;
-@@ -1804,8 +1842,8 @@ std::string offer_object_spawn(const vise::core::LocatorResult& located,
+@@ -1991,8 +2030,8 @@ std::string offer_object_spawn(const vise::core::LocatorResult& located,
      state.game.request_model = reinterpret_cast<void*>(request_model);
      state.collector = &ped_collector;
      state.finished = &ped_task_finished;
@@ -989,7 +1022,7 @@ index f5cc154..dbf2bfa 100644
      state.natives = &registry;
      state.find_object_task_token = &find_object_task_token_impl;
      state.thread_ready = &has_valid_title_thread_tls;
-@@ -1843,8 +1881,8 @@ std::string offer_item_give(const vise::core::LocatorResult& located,
+@@ -2031,8 +2070,8 @@ std::string offer_item_give(const vise::core::LocatorResult& located,
  
      state.collector = &ped_collector;
      state.finished = &ped_task_finished;
@@ -1000,7 +1033,7 @@ index f5cc154..dbf2bfa 100644
      state.natives = &registry;
      state.find_vehicle_task_token = &find_vehicle_task_token_impl;
      state.thread_ready = &has_valid_title_thread_tls;
-@@ -2166,9 +2204,9 @@ struct SpawnInterceptHooks {
+@@ -2354,9 +2393,9 @@ struct SpawnInterceptHooks {
      }
  };
  
@@ -1013,7 +1046,7 @@ index f5cc154..dbf2bfa 100644
  
  struct AnimPoseHookState {
      vise::core::JumpHook hook;
-@@ -2239,7 +2277,7 @@ void pose_fk_apply_thunk(void* raw)
+@@ -2438,7 +2477,7 @@ void pose_fk_apply_thunk(void* raw)
                                               state_addr, /*skip_shared_standin=*/true);
  }
  
@@ -1022,7 +1055,7 @@ index f5cc154..dbf2bfa 100644
  {
      auto* const bridge = g_anim_pose_hook.load(std::memory_order_acquire);
      if (!bridge)
-@@ -2541,7 +2579,7 @@ std::atomic<ShopCatalogHookState*> g_shop_catalog_hook{nullptr};
+@@ -2766,7 +2805,7 @@ std::atomic<ShopCatalogHookState*> g_shop_catalog_hook{nullptr};
  // Handler ABI at 0x03E8C990 is struct(48B),u64,u8,u64,i32,i32 -> i32 and it
  // calls this impl. MSVC passes the 48-byte filter by pointer. The other five
  // slots are forwarded whole so the original keeps every bit the handler wrote.
@@ -1031,7 +1064,7 @@ index f5cc154..dbf2bfa 100644
                                             uint64_t arg1,
                                             uint64_t arg2,
                                             uint64_t arg3,
-@@ -2650,7 +2688,7 @@ void shop_create_post_thunk(void* raw)
+@@ -2875,7 +2914,7 @@ void shop_create_post_thunk(void* raw)
      (void)ctx.state->manager->apply_to_collection_slot(slot_base, slot_index, filter_mask);
  }
  
@@ -1040,7 +1073,7 @@ index f5cc154..dbf2bfa 100644
                                        uint64_t arg3, uint64_t arg4, uint64_t arg5)
  {
      auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
-@@ -2704,7 +2742,7 @@ void shop_blocked_post_thunk(void* raw)
+@@ -2929,7 +2968,7 @@ void shop_blocked_post_thunk(void* raw)
          ctx.call->result[0] = 0;
  }
  
@@ -1049,7 +1082,40 @@ index f5cc154..dbf2bfa 100644
  {
      auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
      if (!state)
-@@ -2982,7 +3020,7 @@ void probe_script_thread_thunk(void* user)
+@@ -2977,7 +3016,7 @@ void shop_cost_post_thunk(void* raw)
+         return;
+ }
+ 
+-void shop_item_cost_detour(Gta6NativeCallCtx* ctx)
++void VISE_GAME_ABI shop_item_cost_detour(Gta6NativeCallCtx* ctx)
+ {
+     auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+     if (!state)
+@@ -3255,12 +3294,12 @@ struct ItemCatalogBridge {
+     };
+ 
+     struct LockCall {
+-        void (*fn)(void*) = nullptr;
++        void (VISE_GAME_ABI *fn)(void*) = nullptr;
+         void* lock = nullptr;
+     };
+ 
+     struct CtorCall {
+-        using Ctor = vise::core::TextEntry* (*)(vise::core::TextEntry*);
++        using Ctor = vise::core::TextEntry* (VISE_GAME_ABI *)(vise::core::TextEntry*);
+         Ctor ctor = nullptr;
+         vise::core::TextEntry* entry = nullptr;
+         const void* get_words = nullptr;
+@@ -3419,7 +3458,7 @@ private:
+         return state;
+     }
+ 
+-    static vise::core::TextEntry* wheel_label_resolve(uint64_t* selector,
++    static vise::core::TextEntry* VISE_GAME_ABI wheel_label_resolve(uint64_t* selector,
+                                                       uint32_t key,
+                                                       bool hashed,
+                                                       void* context)
+@@ -3842,7 +3881,7 @@ void probe_script_thread_thunk(void* user)
          g_script_bridge.cached_get_program_fn = fn4;
      }
  
@@ -1058,7 +1124,7 @@ index f5cc154..dbf2bfa 100644
      if (!has_readable_script_frame_stack_cached_locked(thread_addr))
          return;
      const uintptr_t prog = reinterpret_cast<GetProgramFn>(fn4)(ctx.script_thread);
-@@ -3346,7 +3384,7 @@ std::optional<uint32_t> read_game_frame_count() noexcept
+@@ -4209,7 +4248,7 @@ std::optional<uint32_t> read_game_frame_count() noexcept
  thread_local bool g_in_story_tick = false;
  thread_local uintptr_t g_active_script_thread = 0u;
  
@@ -1067,7 +1133,7 @@ index f5cc154..dbf2bfa 100644
  {
      auto* orig = reinterpret_cast<Gta6ScriptInterpFn>(g_script_bridge.original_interp.load(std::memory_order_acquire));
  
-@@ -3795,7 +3833,7 @@ std::size_t watch_read(uint64_t address, void* out, std::size_t length) noexcept
+@@ -4662,7 +4701,7 @@ std::size_t watch_read(uint64_t address, void* out, std::size_t length) noexcept
      return vise::core::invoke_guarded(guarded_copy_thunk, &copy).faulted ? 0u : want;
  }
  
@@ -1076,7 +1142,7 @@ index f5cc154..dbf2bfa 100644
  void vh_native_tap_after(void* handler, Gta6NativeCallCtx* ctx) noexcept
  {
      if (!handler || !ctx || g_vh_native_tap.count.load(std::memory_order_acquire) == 0u)
-@@ -3873,7 +3911,7 @@ bool hold_story_save(uint64_t hash, Gta6NativeCallCtx* ctx) noexcept
+@@ -4740,7 +4779,7 @@ bool hold_story_save(uint64_t hash, Gta6NativeCallCtx* ctx) noexcept
  
  // The interpreter has already prepared RCX and the Win64 shadow space.
  // Only tracer reads are guarded. The original handler retains its normal fault semantics.
@@ -1085,7 +1151,7 @@ index f5cc154..dbf2bfa 100644
  {
      if (g_story_save_hold.enabled()) {
          const auto address = reinterpret_cast<uintptr_t>(handler);
-@@ -3994,7 +4032,7 @@ int vh_native_watch_bind(uint64_t id, int add, vise_vh_native_post_fn post, void
+@@ -4861,7 +4900,7 @@ int vh_native_watch_bind(uint64_t id, int add, vise_vh_native_post_fn post, void
  {
      if (id == 0u)
          return 0;
@@ -1094,7 +1160,7 @@ index f5cc154..dbf2bfa 100644
      (void)add;
      (void)post;
      (void)post_ctx;
-@@ -4072,13 +4110,13 @@ void vh_native_tap_shutdown() noexcept
+@@ -4939,13 +4978,13 @@ void vh_native_tap_shutdown() noexcept
          g_vh_native_tap.post_ctx = nullptr;
          g_vh_native_tap.count.store(0u, std::memory_order_release);
      }
@@ -1110,7 +1176,7 @@ index f5cc154..dbf2bfa 100644
  void vh_native_tap_after(void*, Gta6NativeCallCtx*) noexcept {}
  #endif
  
-@@ -4391,9 +4429,9 @@ void native_watch_log_result(NativeWatchState& w,
+@@ -5258,9 +5297,9 @@ void native_watch_log_result(NativeWatchState& w,
  
  // Entered from the NearHook stub as detour(ctx, state). Runs the original
  // handler exactly once whatever the logging does.
@@ -1122,7 +1188,7 @@ index f5cc154..dbf2bfa 100644
      g_native_watch_in_flight.fetch_add(1u, std::memory_order_acq_rel);
      const auto original =
          reinterpret_cast<HandlerWithRax>(w->original.load(std::memory_order_acquire));
-@@ -4423,9 +4461,17 @@ uint64_t native_watch_detour(Gta6NativeCallCtx* ctx, NativeWatchState* w)
+@@ -5290,9 +5329,17 @@ uint64_t native_watch_detour(Gta6NativeCallCtx* ctx, NativeWatchState* w)
  // shutdown included, so the module must never unload after.
  bool pin_vise_core() noexcept
  {
@@ -1140,7 +1206,7 @@ index f5cc154..dbf2bfa 100644
  }
  
  // Removes the watches and waits briefly for calls still inside a detour, so
-@@ -4502,9 +4548,9 @@ struct TimecycleHookRemoval {
+@@ -5369,9 +5416,9 @@ struct TimecycleHookRemoval {
  
  // Entered from the NearHook stub as detour(rcx, state). Runs the game's update
  // exactly once, then writes the overrides.
@@ -1152,7 +1218,7 @@ index f5cc154..dbf2bfa 100644
      const auto original = reinterpret_cast<Update>(state->original.load(std::memory_order_acquire));
      const uint64_t rax = original != nullptr ? original(rcx) : 0u;
      vise::core::apply_timecycle_overrides(state->native);
-@@ -4664,6 +4710,19 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
+@@ -5536,6 +5583,19 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
  {
      if (!module)
          return std::nullopt;
@@ -1172,15 +1238,15 @@ index f5cc154..dbf2bfa 100644
  
      std::size_t capacity = 512u;
      while (capacity <= 32768u) {
-@@ -4680,6 +4739,7 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
+@@ -5552,6 +5612,7 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
      }
  
      return std::nullopt;
 +#endif
  }
  
- struct TraceConfig {
-@@ -4749,7 +4809,7 @@ struct TraceSession {
+ // The host owns the core module until all notifications have returned.
+@@ -5698,7 +5759,7 @@ struct TraceSession {
          g_story_save_hold.enable(0);
          g_autosave_job_slot.store(0, std::memory_order_release);
          g_tracer.set_enabled(false);
@@ -1189,7 +1255,7 @@ index f5cc154..dbf2bfa 100644
          (void)g_script_trace.toggle(false);
  #endif
          g_handler_hashes.store(nullptr, std::memory_order_release);
-@@ -4789,6 +4849,11 @@ public:
+@@ -5738,6 +5799,11 @@ public:
          std::filesystem::path root_path;
          if (root_dir != nullptr && root_dir[0] != L'\0') {
              root_path = std::filesystem::path(root_dir);
@@ -1201,7 +1267,7 @@ index f5cc154..dbf2bfa 100644
          } else {
              const auto dir = module_directory(g_core_module);
              if (!dir.has_value() || dir->empty()) {
-@@ -5186,7 +5251,14 @@ private:
+@@ -6137,7 +6203,14 @@ private:
                  }
              } dev_bridge_outer_guard{dev_bridge, dev_bridge_state};
  
@@ -1216,9 +1282,9 @@ index f5cc154..dbf2bfa 100644
                  vise::core::DevBridgeConfig db_cfg{};
                  db_cfg.enabled = true;
                  db_cfg.bind_address = "127.0.0.1";
-@@ -5323,7 +5395,12 @@ private:
- 
-             while (true) {
+@@ -6291,7 +6364,12 @@ private:
+                 if (match)
+                     break;
                  for (const auto& profile : profiles) {
 +#if VISE_CORE_LINUX
 +                    // The image the loader mapped, found in /proc/self/maps.
@@ -1229,7 +1295,7 @@ index f5cc154..dbf2bfa 100644
                      if (candidate.has_value()) {
                          match = std::move(candidate);
                          matched_profile = &profile;
-@@ -5579,7 +5656,7 @@ private:
+@@ -6551,7 +6629,7 @@ private:
              g_tracer.clear_filters();
              g_tracer.set_flags(trace_config.unnamed_only, true, true, 0);
              vise::core::NativeTracer::HookControl control = nullptr;
@@ -1238,7 +1304,16 @@ index f5cc154..dbf2bfa 100644
              if (matched_profile->build == "1.0.2.1" && !hashes->empty() &&
                  match->identity.image_size >= ScriptTraceHook::site_rva + ScriptTraceHook::expected.size()) {
                  auto* site = reinterpret_cast<uint8_t*>(matched_base + ScriptTraceHook::site_rva);
-@@ -7186,11 +7263,15 @@ private:
+@@ -7518,7 +7596,7 @@ private:
+                         change_prologue, &hook_error, &change_trampoline);
+                 const bool change_ok = change_stock || change_chained;
+                 if (count_ok && change_ok) {
+-                    g_game_ui.game.settings_value_change = reinterpret_cast<void (*)(void*, void*)>(
++                    g_game_ui.game.settings_value_change = reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*)>(
+                         change_trampoline.load(std::memory_order_acquire));
+                     if (change_chained)
+                         log(VISE_LOG_INFO, "game ui: settings change hook chained in front of LMB relay");
+@@ -8213,11 +8291,15 @@ private:
                  std::condition_variable& wait_cv;
                  std::atomic_bool reload_requested{false};
              } vicehook_services{core, game_ui_api, wait_mutex_, wait_cv_};
@@ -1254,7 +1329,7 @@ index f5cc154..dbf2bfa 100644
              const std::string vicehook_log = path_to_utf8(root_path / L"vise.log");
              constexpr std::array<uint8_t, 13> autosave_job_check{
                  0x48, 0x8B, 0x0D, 0x8D, 0x71, 0xFF, 0x04, 0xB0, 0x01, 0x83, 0x79, 0x08, 0x01};
-@@ -7297,6 +7378,13 @@ private:
+@@ -8324,6 +8406,13 @@ private:
              };
  #endif
              vise::compat::ViceHookHostAttachment vicehook_compat(core);
@@ -1268,7 +1343,7 @@ index f5cc154..dbf2bfa 100644
              using vise::offline::detail::inspect_vicehook_binary;
              using vise::offline::detail::ViceHookBinary;
              const auto attach_vicehook = [&] {
-@@ -7322,9 +7410,10 @@ private:
+@@ -8349,9 +8438,10 @@ private:
              } else {
                  (void)attach_vicehook();
              }
@@ -1280,7 +1355,7 @@ index f5cc154..dbf2bfa 100644
                  .dispatch_mutex = &g_core_dispatch_mutex,
                  .prepare_load = [&](const auto& target, const auto& source) {
                      if (!defer_vicehook || vicehook_compat.attached() ||
-@@ -7362,6 +7451,19 @@ private:
+@@ -8389,6 +8479,19 @@ private:
                      "plugins directory unavailable: '" + path_to_utf8(plugins_dir) + "'");
              }
  
@@ -1298,9 +1373,9 @@ index f5cc154..dbf2bfa 100644
 +            std::optional<OverlayCoreClear> overlay_core_clear{std::in_place};
 +#endif
              const auto report = manager.load_directory(plugins_dir);
-             for (const auto& plugin_name : manager.loaded_names()) {
-                 log(VISE_LOG_INFO, "loaded plugin '" + plugin_name + "'");
-@@ -7381,7 +7483,7 @@ private:
+             StartupRetirement startup_retirement;
+             const bool coordinator_1021 = matched_profile->build == "1.0.2.1" &&
+@@ -8414,7 +8517,7 @@ private:
  
              const auto luau_set_gameui_bridge =
                  manager.find_loaded_symbol<vise_luau_set_gameui_bridge_fn>(
@@ -1309,7 +1384,7 @@ index f5cc154..dbf2bfa 100644
              bool luau_gameui_bound = false;
              if (luau_set_gameui_bridge != nullptr) {
                  const vise_status_t bound = luau_set_gameui_bridge(game_ui_api);
-@@ -7399,7 +7501,7 @@ private:
+@@ -8432,7 +8535,7 @@ private:
  
              const auto luau_set_spawn_bridge =
                  manager.find_loaded_symbol<vise_luau_set_spawn_bridge_fn>(
@@ -1318,7 +1393,7 @@ index f5cc154..dbf2bfa 100644
              bool luau_spawn_bound = false;
              if (luau_set_spawn_bridge != nullptr) {
                  const vise_status_t bound = luau_set_spawn_bridge(g_spawn_interceptor.api());
-@@ -7415,7 +7517,7 @@ private:
+@@ -8448,7 +8551,7 @@ private:
  
              const auto luau_set_anim_pose_bridge =
                  manager.find_loaded_symbol<vise_luau_set_anim_pose_bridge_fn>(
@@ -1327,7 +1402,7 @@ index f5cc154..dbf2bfa 100644
              bool luau_anim_pose_bound = false;
              if (luau_set_anim_pose_bridge != nullptr) {
                  const vise_status_t bound = luau_set_anim_pose_bridge(anim_pose_bridge.api());
-@@ -7433,7 +7535,7 @@ private:
+@@ -8466,7 +8569,7 @@ private:
  
              const auto luau_set_shop_bridge =
                  manager.find_loaded_symbol<vise_luau_set_shop_bridge_fn>(
@@ -1336,7 +1411,7 @@ index f5cc154..dbf2bfa 100644
              bool luau_shop_bound = false;
              if (luau_set_shop_bridge != nullptr) {
                  const vise_status_t bound = luau_set_shop_bridge(shop_catalog_bridge.api());
-@@ -7461,7 +7563,7 @@ private:
+@@ -8515,7 +8618,7 @@ private:
              if (config.enable_luau_watch) {
                  const auto watch_dir =
                      manager.find_loaded_symbol<vise_luau_watch_directory_fn>(
@@ -1345,7 +1420,7 @@ index f5cc154..dbf2bfa 100644
                  if (watch_dir != nullptr) {
                      std::error_code scripts_ec;
                      if (std::filesystem::is_directory(scripts_dir, scripts_ec) && !scripts_ec) {
-@@ -7525,16 +7627,16 @@ private:
+@@ -8579,16 +8682,16 @@ private:
              std::jthread overlay_install;
              if (config.enable_overlay) {
                  luau_set_ui_bridge = manager.find_loaded_symbol<vise_luau_set_ui_bridge_fn>(
@@ -1366,7 +1441,7 @@ index f5cc154..dbf2bfa 100644
  
                  vise::core::Dx12ImGuiOverlay::Config overlay_cfg{};
                  overlay_cfg.prefer_warp = false;
-@@ -7650,19 +7752,20 @@ private:
+@@ -8762,19 +8865,20 @@ private:
  #endif
  
              // Stop DevBridge BEFORE overlay, script bridge, core, or plugin manager unwind.
@@ -1391,7 +1466,7 @@ index f5cc154..dbf2bfa 100644
                  std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
                  dev_bridge_state.build = matched_profile->build;
                  dev_bridge_state.core = &core;
-@@ -7672,6 +7775,7 @@ private:
+@@ -8784,6 +8888,7 @@ private:
                  dev_bridge_state.luau_eval = luau_dev_eval;
                  dev_bridge_state.menu_state = menu_dev_state;
              }
@@ -1399,7 +1474,7 @@ index f5cc154..dbf2bfa 100644
              struct DevBridgeSessionGuard {
                  DevBridgeStopGuard& outer;
                  ~DevBridgeSessionGuard() { outer.reset(); }
-@@ -7734,7 +7838,7 @@ private:
+@@ -8846,7 +8951,7 @@ private:
                          std::to_string(kNativeWatchMaxDumps) + " calls each)");
              }
  
@@ -1408,17 +1483,17 @@ index f5cc154..dbf2bfa 100644
              if (vicehook_compat.attached() && using_script_thread_hook &&
                  g_script_trace.site == reinterpret_cast<uint8_t*>(matched_base + ScriptTraceHook::site_rva)) {
                  const auto op = matched_base + 0x03E8EB30u;
-@@ -7918,6 +8022,9 @@ private:
-             core.set_native_registry(nullptr);
-             log(VISE_LOG_INFO, "tick loop stopped; total_ticks=" + std::to_string(total_ticks));
-             log(VISE_LOG_INFO, "unloading plugins");
+@@ -9039,6 +9144,9 @@ private:
+             const auto phase2_tid = startup_participation.phase2_thread.load();
+             if (phase2_tid != 0u)
+                 log(VISE_LOG_INFO, "Phase 2 notification thread=" + std::to_string(phase2_tid));
 +#if VISE_CORE_LINUX
 +            overlay_core_clear.reset(); // no overlay call reaches the core once plugins unload
 +#endif
              manager.unload_all();
              vicehook_compat.detach();
              g_luau_watch_active.store(0u, std::memory_order_relaxed);
-@@ -7999,10 +8106,181 @@ void log_runtime_message(vise_log_level_t level, std::string_view message) noexc
+@@ -9120,10 +9228,181 @@ void log_runtime_message(vise_log_level_t level, std::string_view message) noexc
      runtime().log_message(level, message);
  }
  
@@ -1600,15 +1675,15 @@ index f5cc154..dbf2bfa 100644
  BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
  {
      (void)reserved;
-@@ -8012,6 +8290,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
+@@ -9133,6 +9412,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
      }
      return TRUE;
  }
 +#endif
  
- VISE_CORE_API int VISE_CALL vise_core_bootstrap(const wchar_t* root_dir)
- {
-@@ -8091,7 +8370,9 @@ VISE_CORE_API int VISE_CALL vise_core_get_native_tracer_bridge(void* out, uint32
+ // Only the original v1 filesystem barrier may trigger resolver installation.
+ // A Phase 2 notification alone never calls this function.
+@@ -9268,7 +9548,9 @@ VISE_CORE_API int VISE_CALL vise_core_get_native_tracer_bridge(void* out, uint32
  
  VISE_CORE_API void VISE_CALL vise_core_set_input_capture(int active)
  {
@@ -1619,7 +1694,7 @@ index f5cc154..dbf2bfa 100644
      std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
      if (g_active_dx12_overlay != nullptr) {
          const bool on = (active != 0);
-@@ -8107,7 +8388,17 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
+@@ -9284,7 +9566,17 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
  {
      if (out_bridge == nullptr || bridge_size < sizeof(uint32_t))
          return 0;
@@ -1638,7 +1713,7 @@ index f5cc154..dbf2bfa 100644
      auto bridge = vise::core::make_imgui_ui_draw_bridge();
      const uint32_t copy_size =
          bridge_size < sizeof(bridge) ? bridge_size : static_cast<uint32_t>(sizeof(bridge));
-@@ -8134,6 +8425,45 @@ VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api
+@@ -9311,6 +9603,45 @@ VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api
      return 1;
  }
  
@@ -1684,6 +1759,26 @@ index f5cc154..dbf2bfa 100644
  VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
  {
      const bool is_open = (open != 0);
+diff --git a/core/src/frag_breaking.cpp b/core/src/frag_breaking.cpp
+index ae1b60f..d92704d 100644
+--- a/core/src/frag_breaking.cpp
++++ b/core/src/frag_breaking.cpp
+@@ -165,11 +165,11 @@ const char* resolve_frag_breaking(uintptr_t image_base, FragBreakingGame& out) n
+     if (!call.matches)
+         return "the fragment code's bytes differ from 1.0.2.1";
+     out = {};
+-    out.resolve_entity = reinterpret_cast<void* (*)(const void*)>(image_base + kResolveEntityRva);
+-    out.frag_instance = reinterpret_cast<void* (*)(void*)>(image_base + kFragInstanceRva);
+-    out.set_disable_breaking = reinterpret_cast<void (*)(void*, bool)>(image_base + kDisableBreakingRva);
++    out.resolve_entity = reinterpret_cast<void* (VISE_GAME_ABI *)(const void*)>(image_base + kResolveEntityRva);
++    out.frag_instance = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(image_base + kFragInstanceRva);
++    out.set_disable_breaking = reinterpret_cast<void (VISE_GAME_ABI *)(void*, bool)>(image_base + kDisableBreakingRva);
+     out.set_disable_frag_damage =
+-        reinterpret_cast<void (*)(void*, bool)>(image_base + kDisableFragDamageRva);
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, bool)>(image_base + kDisableFragDamageRva);
+     return nullptr;
+ }
+ 
 diff --git a/core/src/hud_hint.cpp b/core/src/hud_hint.cpp
 index 636ca72..86e0db5 100644
 --- a/core/src/hud_hint.cpp
@@ -1883,10 +1978,10 @@ index 07c825d..e3efb5b 100644
      out = game;
      return true;
 diff --git a/core/src/ped_spawn.cpp b/core/src/ped_spawn.cpp
-index e7f1912..1920b6c 100644
+index a0d46cf..00eb869 100644
 --- a/core/src/ped_spawn.cpp
 +++ b/core/src/ped_spawn.cpp
-@@ -10,7 +10,7 @@ namespace {
+@@ -11,7 +11,7 @@ namespace {
  
  constexpr uint64_t kCreatePedOutfitVariantHash = 0x84FAC91ED5FE7B56ull;
  
@@ -1895,7 +1990,7 @@ index e7f1912..1920b6c 100644
  
  constexpr std::size_t kMaxArgs = 32u;
  // PED::_CREATE_PED_OUTFIT rejects |x| or |y| at or beyond this bound.
-@@ -43,7 +43,7 @@ void call_handler_thunk(void* user)
+@@ -44,7 +44,7 @@ void call_handler_thunk(void* user)
  }
  
  struct PinCall {
@@ -2190,12 +2285,36 @@ index ec33d74..4fab3a3 100644
          static_cast<uintptr_t>(address));
      out = game;
      return true;
+diff --git a/core/src/vehicle_labels.inc b/core/src/vehicle_labels.inc
+index 6142758..ac9b0e4 100644
+--- a/core/src/vehicle_labels.inc
++++ b/core/src/vehicle_labels.inc
+@@ -14,7 +14,7 @@ struct Dictionary {
+     std::vector<Row> rows;
+ };
+ static Dictionary* active = nullptr;
+-static Entry* resolve(uint64_t* selector, uint32_t key, bool hashed, void* context) {
++static Entry* VISE_GAME_ABI resolve(uint64_t* selector, uint32_t key, bool hashed, void* context) {
+     if (active == nullptr) return nullptr;
+     auto& d = *active;
+     auto original = reinterpret_cast<Lookup>(d.original.load(std::memory_order_acquire));
+@@ -55,7 +55,7 @@ static void start(vise::core::TextLabelsNative& state) {
+     constexpr uint8_t ctor[] = {
+         0x48, 0x89, 0xc8, 0x48, 0x8d, 0x15, 0xd6, 0xad, 0xbb, 0x00, 0x48, 0x89, 0x10,
+         0x48, 0xc7, 0x40, 0x08, 0, 0, 0, 0, 0xc3};
+-    auto construct = reinterpret_cast<Entry* (*)(Entry*)>(base + 0x5946c40u);
++    auto construct = reinterpret_cast<Entry* (VISE_GAME_ABI *)(Entry*)>(base + 0x5946c40u);
+     if (std::memcmp(reinterpret_cast<void*>(construct), ctor, sizeof ctor) != 0) return;
+     std::ifstream input{std::filesystem::path(file), std::ios::binary};
+     auto d = std::make_unique<Dictionary>();
 diff --git a/core/src/win32_shim_linux.cpp b/core/src/win32_shim_linux.cpp
 new file mode 100644
-index 0000000..4885365
+index 0000000..0f46192
 --- /dev/null
 +++ b/core/src/win32_shim_linux.cpp
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,321 @@
++#include <cstdlib>
++#include <cstring>
 +#include "win32_shim_linux.hpp"
 +
 +#if defined(__linux__) && defined(__x86_64__)
@@ -2441,15 +2560,86 @@ index 0000000..4885365
 +    return value;
 +}
 +
++namespace text {
++
++int MultiByteToWideChar(unsigned code_page, DWORD flags, const char* in, int in_len, wchar_t* out,
++                        int out_len) noexcept
++{
++    if (code_page != CP_UTF8 || (flags & ~MB_ERR_INVALID_CHARS) != 0u || in == nullptr || in_len < 0)
++        return 0;
++    const auto* p = reinterpret_cast<const unsigned char*>(in);
++    const auto* end = p + in_len;
++    int count = 0;
++    while (p < end) {
++        uint32_t c = *p++;
++        int more = 0;
++        uint32_t min = 0u;
++        if (c < 0x80u) {
++        } else if ((c & 0xE0u) == 0xC0u) {
++            c &= 0x1Fu, more = 1, min = 0x80u;
++        } else if ((c & 0xF0u) == 0xE0u) {
++            c &= 0x0Fu, more = 2, min = 0x800u;
++        } else if ((c & 0xF8u) == 0xF0u) {
++            c &= 0x07u, more = 3, min = 0x10000u;
++        } else {
++            return 0;
++        }
++        if (end - p < more)
++            return 0;
++        for (int i = 0; i < more; ++i) {
++            if ((p[i] & 0xC0u) != 0x80u)
++                return 0;
++            c = (c << 6) | (p[i] & 0x3Fu);
++        }
++        p += more;
++        if (c < min || c > 0x10FFFFu || (c >= 0xD800u && c <= 0xDFFFu))
++            return 0;
++        if (out != nullptr) {
++            if (count >= out_len)
++                return 0;
++            out[count] = static_cast<wchar_t>(c);
++        }
++        ++count;
++    }
++    return count;
++}
++
++DWORD GetEnvironmentVariableW(const wchar_t* name, wchar_t* buffer, DWORD size) noexcept
++{
++    char narrow[256];
++    std::size_t n = 0u;
++    for (; name != nullptr && name[n] != L'\0'; ++n) {
++        if (n + 1u >= sizeof(narrow) || name[n] <= 0 || name[n] > 0x7F)
++            return 0u;
++        narrow[n] = static_cast<char>(name[n]);
++    }
++    narrow[n] = '\0';
++    const char* value = std::getenv(narrow);
++    if (value == nullptr)
++        return 0u;
++    const int len = static_cast<int>(std::strlen(value));
++    const int wide = len == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0u, value, len, nullptr, 0);
++    if (len != 0 && wide == 0)
++        return 0u; // not UTF-8: as if unset
++    if (buffer == nullptr || size <= static_cast<DWORD>(wide))
++        return static_cast<DWORD>(wide) + 1u;
++    if (wide != 0)
++        (void)MultiByteToWideChar(CP_UTF8, 0u, value, len, buffer, wide);
++    buffer[wide] = L'\0';
++    return static_cast<DWORD>(wide);
++}
++
++} // namespace text
++
 +} // namespace vise::core::win32_shim
 +
 +#endif
 diff --git a/core/src/win32_shim_linux.hpp b/core/src/win32_shim_linux.hpp
 new file mode 100644
-index 0000000..99716c6
+index 0000000..4cea836
 --- /dev/null
 +++ b/core/src/win32_shim_linux.hpp
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,247 @@
 +#pragma once
 +
 +// The few Windows calls and types the core (core_dll.cpp) and its feature code use, for the
@@ -2473,6 +2663,8 @@ index 0000000..99716c6
 +using HANDLE = void*;
 +using HMODULE = void*;
 +
++inline constexpr BOOL FALSE = 0;
++inline constexpr BOOL TRUE = 1;
 +inline constexpr DWORD MAX_PATH = 260u;
 +inline constexpr DWORD ERROR_BAD_EXE_FORMAT = 193u;
 +
@@ -2672,6 +2864,26 @@ index 0000000..99716c6
 +inline constexpr WORD IMAGE_NT_OPTIONAL_HDR64_MAGIC = 0x20Bu;
 +inline constexpr DWORD IMAGE_DIRECTORY_ENTRY_EXCEPTION = 3u;
 +
++// Text and environment calls for the core's own files (core_dll.cpp and what it includes). In a
++// namespace of their own: vise-menu answers the same calls through its platform header.
++namespace text {
++
++inline constexpr unsigned CP_UTF8 = 65001u;
++inline constexpr DWORD MB_ERR_INVALID_CHARS = 0x08u;
++
++// UTF-8 to wide characters (UTF-32 on Linux) as Windows converts it: CP_UTF8 only. The count of
++// wide characters written, or needed when `out` is null; 0 for an invalid sequence with
++// MB_ERR_INVALID_CHARS (any other flags: 0 as well, as nothing else is needed), or a short `out`.
++int MultiByteToWideChar(unsigned code_page, DWORD flags, const char* in, int in_len, wchar_t* out,
++                        int out_len) noexcept;
++
++// The environment variable `name` (ASCII) as wide characters. Windows' contract: 0 when unset;
++// with room in `buffer` (`size` characters, the terminator included) the length written without
++// it; else the size needed with it.
++DWORD GetEnvironmentVariableW(const wchar_t* name, wchar_t* buffer, DWORD size) noexcept;
++
++} // namespace text
++
 +} // namespace vise::core::win32_shim
 +
 +#endif
@@ -2863,7 +3075,7 @@ index a2dad99..f5f5b24 100644
      trigger_fault();
  }
 diff --git a/core/tests/ped_spawn_tests.cpp b/core/tests/ped_spawn_tests.cpp
-index 22c3609..436b3f0 100644
+index ea40105..8807344 100644
 --- a/core/tests/ped_spawn_tests.cpp
 +++ b/core/tests/ped_spawn_tests.cpp
 @@ -26,14 +26,14 @@ int g_create_calls = 0;
@@ -2961,10 +3173,10 @@ index 05c1d34..cf1998e 100644
      trigger_fault();
  }
 diff --git a/hosts/test-host/CMakeLists.txt b/hosts/test-host/CMakeLists.txt
-index ad9f754..c6886ec 100644
+index 3b41556..b7a1781 100644
 --- a/hosts/test-host/CMakeLists.txt
 +++ b/hosts/test-host/CMakeLists.txt
-@@ -235,6 +235,7 @@ if(BUILD_TESTING)
+@@ -240,6 +240,7 @@ if(BUILD_TESTING)
      set_tests_properties(vise.offline.core.cash PROPERTIES TIMEOUT 15)
      add_executable(vise_save_blob_tests save_blob_tests.cpp)
      target_link_libraries(vise_save_blob_tests PRIVATE vise::offline_core)
@@ -3294,7 +3506,7 @@ index 8a830d1..4dc6fd8 100644
      ++g_fake.lookups;
      g_fake.looked_up = collection;
 diff --git a/hosts/test-host/ped_holder_tests.cpp b/hosts/test-host/ped_holder_tests.cpp
-index 24f0205..2eeb5cf 100644
+index fa77b21..668e92e 100644
 --- a/hosts/test-host/ped_holder_tests.cpp
 +++ b/hosts/test-host/ped_holder_tests.cpp
 @@ -9,23 +9,23 @@ uint32_t complete = 0u;

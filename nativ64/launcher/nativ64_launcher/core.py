@@ -620,12 +620,25 @@ class Core:
 
     def fit_step(self, facts: autosetup.CardFacts) -> tuple[int, str | None]:
         """Auto's memory-fit step for the card and what the newest Auto run on it said (autosetup.fit_step)."""
-        return autosetup.fit_step(self.fit_runs(), autosetup.fit_key(facts), time.time())
+        since = self.store.auto_since()
+        return autosetup.fit_step((r for r in self.fit_runs() if r.when >= since), autosetup.fit_key(facts),
+                                  time.time())
+
+    def auto_history(self) -> bool:
+        """Whether Auto has runs to learn from since its stats were last cleared: an Auto run on this card (its
+        memory fit) or a render scale suggestion."""
+        since = self.store.auto_since()
+        facts = self.card_facts()
+        if facts is not None and any(r.key == autosetup.fit_key(facts) and r.when >= since for r in self.fit_runs()):
+            return True
+        return self.adaptive_start(self.run_values()) is not None
 
     def last_run_memory(self) -> str | None:
         """What vkx said of the newest run's video memory, any setup (None: nothing)."""
         runs = history.run_dirs(self.paths.runs)
-        return autosetup.run_memory(runs[0] / "title.log") if runs else None
+        if not runs or _stamp(log := runs[0] / "title.log")[0] < self.store.auto_since():
+            return None  # nothing, or from before the player cleared Auto's stats
+        return autosetup.run_memory(log)
 
     def auto_active(self) -> bool:
         """Auto runs its own values: Setup is Auto and the card was found."""
@@ -648,7 +661,8 @@ class Core:
             return None
         if not 0 < ceiling <= 1:
             return None
-        logs = [d / "title.log" for d in history.run_dirs(self.paths.runs)[:5]]
+        since = self.store.auto_since()
+        logs = [log for d in history.run_dirs(self.paths.runs)[:5] if _stamp(log := d / "title.log")[0] >= since]
         key = (ceiling, tuple((str(p), *_stamp(p)) for p in logs))
         if self._adaptive_cache[0] != key:
             self._adaptive_cache = (key, autosetup.last_suggestion(logs, ceiling))
@@ -715,6 +729,30 @@ class Core:
                 pass
             self._file_limit_cache = (key, self.FILE_LIMIT_NOTE if hit else "")
         return self._file_limit_cache[1]
+
+    # Diagnostics that cost much of the frame rate, and the values that do (the RTX 30/40 diagnostics profile turns
+    # them all on; issue 46 played with it at 3 fps).
+    SLOW_DIAGNOSTICS = (("NATIV64_VKX_CHECKING", ("on",)), ("NATIV64_VKX_BREADCRUMBS", ("full",)),
+                        ("NATIV64_VKX_FAULT_CHECKPOINTS", ("on",)), ("NATIV64_VKX_NV_DIAGNOSTICS", ("on",)),
+                        ("NATIV64_VKX_REEMIT", ("reported", "all")), ("NATIV64_VKX_INDIRECT_GUARD", ("on",)))
+
+    def diagnostics_note(self) -> str:
+        """The Play page's line when the next run has diagnostics on that slow the game down; empty otherwise."""
+        env = self.compose().set
+        on = []
+        for var, slow in self.SLOW_DIAGNOSTICS:
+            value = (env.get(var) or "").strip().lower()
+            if value not in slow:
+                continue
+            sw = self.table.by_var(var)
+            label = sw.label if sw else var
+            if value != "on":  # Full breadcrumbs, Compatibility state refresh
+                label += f" ({next((c.label for c in sw.choices if c.value == value), value) if sw else value})"
+            on.append(label)
+        if not on:
+            return ""
+        return (f"Diagnostics that slow the game down are on: {', '.join(on)}. They record a crash or freeze for a "
+                "report. To play, pick Settings: Auto or load a play profile.")
 
     def _install_wear(self, s: "mods.Settings") -> str:
         """Installs or refreshes the shipped Villain Wear (and NSFWear) that the Wear setting picks, and makes Villain

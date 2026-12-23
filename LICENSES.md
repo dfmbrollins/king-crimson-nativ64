@@ -37,16 +37,18 @@ texts are in the tarball's `licenses/` folder):
   Exception
 - libdeflate 1.27 (MIT) and Lua 5.4.9 (MIT), compiled from their crates' C sources and linked
   into the runner. Their license texts are in `licenses/nativ64-THIRD_PARTY.md`
-- VISE 0.8.0 (MIT) in `mods/vise`, built from its source with the patches in
-  `nativ64/tools/mods/vise/`: <https://github.com/letilav0/VISE> (`licenses/VISE-MIT.txt`). Its
+- VISE 0.9.0 (MIT) in `mods/vise`, built from its source with the patches in
+  `nativ64/tools/mods/vise/`: <https://github.com/letilav0/VISE> (`licenses/VISE-MIT.txt`). It
+  includes vehicle add-on code from zexrox's vise-forge (MIT,
+  <https://github.com/zexrox/vise-forge>). Its
   Luau plugin carries Luau (MIT, `licenses/Luau-MIT.txt`, with Lua's part in
   `licenses/Luau-Lua-MIT.txt`), its menu Dear ImGui 1.91.6 (MIT, `licenses/DearImGui-MIT.txt`),
   and its core stb_image 2.30 (public domain or MIT)
-- Villain Wear 0.2.1 in `mods/villain-wear` and NSFWear 0.1.0 in `mods/nsfwear`, both
+- Villain Wear 0.2.1 in `mods/villain-wear` and NSFWear 0.2.0 in `mods/nsfwear`, both
   GPL-3.0-or-later (`licenses/VillainWear-GPL-3.0.txt`, `licenses/NSFWear-GPL-3.0.txt`, and
   Villain Wear's crate licences in `licenses/VillainWear-THIRD-PARTY-LICENSES.txt`). Their
   sources: <https://github.com/Villain-GH/Villain-Wear/releases/tag/v0.2.1> and
-  <https://github.com/Villain-GH/NSFWear/tree/v0.1.0>. Villain Wear's item pictures are not in
+  <https://github.com/Villain-GH/NSFWear/tree/v0.2.0>. Villain Wear's item pictures are not in
   the release. The launcher downloads them from Villain Wear's asset repository when you ask
 - a cut of DejaVu Sans Bold for the button prompts' labels, built into the runner, under the
   Bitstream Vera and Arev font licenses (`licenses/DejaVu-LICENSE.txt`)

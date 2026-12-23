@@ -10,6 +10,7 @@ use std::sync::Mutex;
 pub mod bcpack;
 pub mod device;
 pub mod effects;
+pub mod map_reticle;
 pub mod memory;
 pub mod minimap;
 pub mod patches;

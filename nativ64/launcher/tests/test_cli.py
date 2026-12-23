@@ -98,7 +98,7 @@ class Cli(TempHome):
         r = subprocess.run([sys.executable, str(SCRIPT), "--version"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "King Crimson 2.1.0")
+        self.assertEqual(r.stdout.strip(), "King Crimson 3.0.0")
 
     def test_retired_engine_is_rejected_before_changing_settings(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "--engine", "larp", "--card", "amd"],

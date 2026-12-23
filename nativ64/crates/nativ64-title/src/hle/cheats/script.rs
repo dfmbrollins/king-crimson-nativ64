@@ -26,7 +26,7 @@ static START_WEATHER: OnceLock<Option<usize>> = OnceLock::new();
 /// A weather picked on the Cheats page, for the world it was picked in.
 static WEATHER_PICK: Mutex<Option<(u64, weather::Weather)>> = Mutex::new(None);
 /// The rain held while the player's Rain is forced, across loads ([`weather::RainHold`]).
-static RAIN: Mutex<weather::RainHold> = Mutex::new(weather::RainHold { held: None, report: None });
+static RAIN: Mutex<weather::RainHold> = Mutex::new(weather::RainHold { held: None, report: None, live: 0 });
 /// Script ticks of a world, with its player, before the start weather is set: the world has
 /// finished loading and its first scripts have run.
 const START_AFTER: u32 = 150;

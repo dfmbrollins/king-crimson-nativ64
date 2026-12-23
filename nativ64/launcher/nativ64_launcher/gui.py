@@ -803,6 +803,12 @@ class PlayProfileRow(QtWidgets.QGridLayout):
             box.addWidget(Label(text))
             box.addWidget(w)
         box.addStretch(1)
+        self.clear_stats = QtWidgets.QPushButton("Clear Auto stats")
+        self.clear_stats.setToolTip("Auto learns from your recent runs: a lighter preset after a run that ran short "
+                                    "of video memory, a lower render scale after one that missed the frame rate. "
+                                    "Clearing starts it over from your card. Your run logs stay.")
+        self.clear_stats.clicked.connect(self._clear_stats)
+        box.addWidget(self.clear_stats)
         self.setup_note = Label()
         self.setup_note.setWordWrap(True)
         self.setup_note.setTextFormat(Qt.TextFormat.PlainText)
@@ -827,6 +833,10 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         if up != self.run_up:
             self.run_up = up
             self.refresh()
+
+    def _clear_stats(self) -> None:
+        self.settings.core.store.clear_auto_history(time.time())
+        self.settings.refresh()
 
     def _pick_setup(self, index: int) -> None:
         self.settings.core.store.set_auto_setup(bool(self.setup.itemData(index)))
@@ -909,6 +919,8 @@ class PlayProfileRow(QtWidgets.QGridLayout):
             notes.append(mods_note)
         if files := core.file_limit_note():
             notes.append(files)
+        if slow := core.diagnostics_note():
+            notes.append(slow)
         self.note.setText("\n".join(notes))
         self.note.setVisible(bool(notes))
 
@@ -927,6 +939,7 @@ class PlayProfileRow(QtWidgets.QGridLayout):
         if auto:
             self.fill_target()
             self.fill_targets()
+            self.clear_stats.setEnabled(settings.core.auto_history())
         about = settings.profile_about.text() or ("Your saved settings." if name else "")
         first, stop, _ = about.partition(". ")
         self.about.setText(first + stop.rstrip())

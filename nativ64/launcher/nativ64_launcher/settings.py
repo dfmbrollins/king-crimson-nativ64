@@ -282,6 +282,8 @@ AUTO_MANAGED = (
 AUTO_SETUP = "auto_setup"
 # OwnSettings.ui's keys for Auto's targets on the Play page: frames a second to show, frame generation amount.
 AUTO_FPS, AUTO_FG = "auto_fps", "auto_fg"
+# OwnSettings.ui's key for when the player cleared Auto's stats: Auto learns only from runs after it.
+AUTO_SINCE = "auto_since"
 
 
 @dataclass
@@ -514,6 +516,17 @@ class Store:
             own.ui[AUTO_FPS] = int(fps)
         if fg is not None:
             own.ui[AUTO_FG] = int(fg)
+        write_own(self.own_file, own)
+
+    def auto_since(self) -> float:
+        """When the player last cleared Auto's stats (0: never). Auto learns only from runs after it."""
+        since = self.own().ui.get(AUTO_SINCE)
+        return float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) and since > 0 else 0.0
+
+    def clear_auto_history(self, now: float) -> None:
+        """Auto forgets the runs so far: the run logs stay, Auto stops reading the ones before `now`."""
+        own = self.own()
+        own.ui[AUTO_SINCE] = float(now)
         write_own(self.own_file, own)
 
     def _take_auto(self, own: OwnSettings) -> None:

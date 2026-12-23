@@ -26,7 +26,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.8.5`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.8.6`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The window has a sidebar on the left. Under Game are Play, Settings and Mods. Under
@@ -132,6 +132,12 @@ preset lighter (below Low, with low textures) and says so on the Play page. Afte
 in the last two weeks. The game builds these settings when it starts, so each change waits for
 the next start. Under Custom nothing changes on its own; the Play page only says when your last
 session ran short.
+
+**Clear Auto stats**, next to Auto's choices on the Play page, makes Auto forget the sessions so
+far. The next start uses your card's defaults again: no lighter preset from a session that ran
+short, no smaller render size from adaptive resolution. Your run logs stay. Use it after you
+change something that frees video memory or speeds the card up, for example closing a heavy
+program or a driver update. The button is greyed out when Auto has nothing to forget.
 
 Auto needs to find the card. If the launcher finds none, the saved settings run as they are.
 Older launchers had no Auto: if you already chose graphics settings or loaded a profile,

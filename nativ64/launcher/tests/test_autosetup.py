@@ -366,6 +366,38 @@ class Setup(CardHome):
         self.fit_run("b", 1, memory_summary(verdict="raise"))
         self.assertEqual(core.compose(RUN).set["NATIV64_VKX_PRESET"], "high")
 
+    def test_clearing_autos_stats_starts_it_over_and_keeps_the_logs(self):
+        core = Core(self.paths)
+        self.assertFalse(core.auto_history(), "no run yet")
+        self.fit_run("a", 0, memory_summary(1, "lower"),
+                     "I +0001.000000 f-      nativ64-run/1        gfx.adaptive_res       " + self.summary(0.55))
+        c = core.compose(RUN)
+        self.assertEqual((c.set["NATIV64_VKX_PRESET"], c.set["NATIV64_VKX_ADAPTIVE_RES_START"]), ("high", "0.550"))
+        self.assertTrue(core.auto_history())
+        core.store.clear_auto_history(time.time())
+        c = core.compose(RUN)
+        self.assertEqual(c.set["NATIV64_VKX_PRESET"], "very_high")
+        self.assertNotIn("NATIV64_VKX_ADAPTIVE_RES_START", c.set)
+        self.assertIn("auto setup: card=GeForce RTX 5090/32768 step=0", c.header)
+        self.assertFalse(core.auto_history())
+        self.assertTrue((self.paths.runs / "nativ64-run-a" / "title.log").exists(), "the run's logs stay")
+        self.assertFalse(Core(self.paths).auto_history(), "the clear is saved")
+        # A run after the clear counts again.
+        self.fit_run("b", 0, memory_summary(1, "lower"), age=-5)
+        self.assertEqual(Core(self.paths).compose(RUN).set["NATIV64_VKX_PRESET"], "high")
+
+    def test_the_play_page_says_when_slow_diagnostics_are_on(self):
+        core = Core(self.paths)
+        self.assertEqual(core.diagnostics_note(), "")
+        core.store.set_many({"NATIV64_VKX_CHECKING": "on", "NATIV64_VKX_BREADCRUMBS": "full"})
+        note = core.diagnostics_note()
+        self.assertIn("GPU memory checking, GPU breadcrumbs (Full)", note)
+        self.assertIn("Settings: Auto", note)
+        core.store.set_many({"NATIV64_VKX_CHECKING": "off", "NATIV64_VKX_BREADCRUMBS": "list"})
+        self.assertEqual(core.diagnostics_note(), "", "List breadcrumbs cost nothing to speak of")
+        core.store.set_many({}, extra="NATIV64_VKX_NV_DIAGNOSTICS=on")
+        self.assertIn("NVIDIA crash details", core.diagnostics_note(), "the extra line counts too")
+
     def test_runs_of_another_card_or_custom_do_not_count(self):
         self.fit_run("a", 0, memory_summary(1, "lower"), card="GeForce RTX 3060/12288")
         d = self.paths.runs / "nativ64-run-custom"
@@ -393,6 +425,13 @@ class Setup(CardHome):
         self.assertTrue(row.setup_note.text().startswith("Auto: Very high preset, DLSS Quality, ray reconstruction, "
                                                           "adaptive resolution"))
         self.assertEqual(row.current.toolTip(), "Current: Auto")
+        self.assertFalse(row.clear_stats.isEnabled(), "nothing to clear yet")
+        self.fit_run("a", 0, memory_summary(1, "lower"))
+        w.settings.refresh()
+        self.assertTrue(row.clear_stats.isEnabled())
+        row.clear_stats.click()
+        self.assertFalse(row.clear_stats.isEnabled())
+        self.assertEqual(core.compose(RUN).set["NATIV64_VKX_PRESET"], "very_high")
         # The settings page shows what Auto runs.
         self.assertEqual(w.settings.combos["NATIV64_VKX_PRESET"].currentData(), "very_high")
         row.setup.setCurrentIndex(1)

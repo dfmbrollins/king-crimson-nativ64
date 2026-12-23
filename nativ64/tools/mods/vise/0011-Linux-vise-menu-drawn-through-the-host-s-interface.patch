@@ -51,10 +51,10 @@ controller, menu capture and vise_core_menu_open for the host.
  create mode 100644 plugins/vise-menu/src/platform_windows.hpp
 
 diff --git a/core/include/vise/core_runtime.h b/core/include/vise/core_runtime.h
-index ea02da6..3123ace 100644
+index 893cc43..b55a902 100644
 --- a/core/include/vise/core_runtime.h
 +++ b/core/include/vise/core_runtime.h
-@@ -102,6 +102,58 @@ VISE_CORE_API int VISE_CALL vise_core_input_capture(void);
+@@ -109,6 +109,58 @@ VISE_CORE_API int VISE_CALL vise_core_input_capture(void);
  VISE_CORE_API int VISE_CALL vise_core_set_ui_bridge(const void* bridge, uint32_t bridge_size);
  VISE_CORE_API int VISE_CALL vise_core_overlay_frame(int overlay_open);
  VISE_CORE_API int VISE_CALL vise_core_overlay_key(uint32_t vk, int down, uint32_t modifiers);
@@ -114,10 +114,10 @@ index ea02da6..3123ace 100644
  
  /* Copies the game UI table (vise_gameui_api_v1, <vise/game_ui.hpp>) that
 diff --git a/core/src/core_dll.cpp b/core/src/core_dll.cpp
-index dbf2bfa..1ada99c 100644
+index 4fe583f..81605ec 100644
 --- a/core/src/core_dll.cpp
 +++ b/core/src/core_dll.cpp
-@@ -177,7 +177,20 @@ std::atomic<bool> g_external_menu_open{false};
+@@ -241,7 +241,20 @@ std::atomic<bool> g_external_menu_open{false};
  // The overlay host on Linux (see overlay_frame): its draw table, given once; the core its calls
  // reach, set while plugins are loaded; and whether a plugin holds the keyboard.
  vise_luau_ui_bridge_v1 g_ui_bridge{};
@@ -138,7 +138,7 @@ index dbf2bfa..1ada99c 100644
  std::mutex g_overlay_mutex;
  std::atomic<vise::offline::Core*> g_overlay_core{nullptr};
  std::atomic<int> g_input_capture{0};
-@@ -8212,9 +8225,15 @@ int overlay_frame(int overlay_open)
+@@ -9334,9 +9347,15 @@ int overlay_frame(int overlay_open)
      std::unique_lock<std::mutex> lock(g_overlay_mutex, std::try_to_lock);
      if (!lock.owns_lock())
          return 0;
@@ -155,7 +155,7 @@ index dbf2bfa..1ada99c 100644
      if (overlay_open != 0 && core->ui_count() > 0u && g_ui_bridge.begin_window &&
          g_ui_bridge.end_window) {
          // Like the "Registered UI Tabs" list of the Windows status window.
-@@ -8247,6 +8266,9 @@ int overlay_frame(int overlay_open)
+@@ -9369,6 +9388,9 @@ int overlay_frame(int overlay_open)
  int overlay_key(uint32_t vk, int down, uint32_t modifiers)
  {
      std::lock_guard<std::mutex> lock(g_overlay_mutex);
@@ -165,7 +165,7 @@ index dbf2bfa..1ada99c 100644
      auto* core = g_overlay_core.load(std::memory_order_acquire);
      if (core == nullptr || core->key_count() == 0u)
          return 0;
-@@ -8392,11 +8414,14 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
+@@ -9570,11 +9592,14 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
      // The host's table (vise_core_set_ui_bridge), once it gave one.
      if (!g_ui_bridge.size || !g_ui_bridge_set.load(std::memory_order_acquire))
          return 0;
@@ -185,7 +185,7 @@ index dbf2bfa..1ada99c 100644
      return 1;
  #elif defined(_WIN32)
      auto bridge = vise::core::make_imgui_ui_draw_bridge();
-@@ -8436,6 +8461,13 @@ VISE_CORE_API int VISE_CALL vise_core_set_ui_bridge(const void* bridge, uint32_t
+@@ -9614,6 +9639,13 @@ VISE_CORE_API int VISE_CALL vise_core_set_ui_bridge(const void* bridge, uint32_t
          return 0;
      std::memcpy(&g_ui_bridge, bridge, sizeof(vise_luau_ui_bridge_v1));
      g_ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
@@ -199,7 +199,7 @@ index dbf2bfa..1ada99c 100644
      g_ui_bridge_set.store(true, std::memory_order_release);
      return 1;
  }
-@@ -8460,7 +8492,67 @@ VISE_CORE_API int VISE_CALL vise_core_overlay_key(uint32_t vk, int down, uint32_
+@@ -9638,7 +9670,67 @@ VISE_CORE_API int VISE_CALL vise_core_overlay_key(uint32_t vk, int down, uint32_
  
  VISE_CORE_API int VISE_CALL vise_core_input_capture(void)
  {
@@ -269,10 +269,10 @@ index dbf2bfa..1ada99c 100644
  #endif
  
 diff --git a/plugins/CMakeLists.txt b/plugins/CMakeLists.txt
-index a1d2a23..5dfdba0 100644
+index 5d15bac..618cdb4 100644
 --- a/plugins/CMakeLists.txt
 +++ b/plugins/CMakeLists.txt
-@@ -7,7 +7,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hello-asi/CMakeLists.txt")
+@@ -8,7 +8,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hello-asi/CMakeLists.txt")
      add_subdirectory(hello-asi)
  endif()
  
@@ -282,10 +282,10 @@ index a1d2a23..5dfdba0 100644
  endif()
  
 diff --git a/plugins/vise-menu/CMakeLists.txt b/plugins/vise-menu/CMakeLists.txt
-index f742092..c1f4286 100644
+index 2f4e41a..4cb482d 100644
 --- a/plugins/vise-menu/CMakeLists.txt
 +++ b/plugins/vise-menu/CMakeLists.txt
-@@ -111,6 +111,74 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
+@@ -131,6 +131,74 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
      )
  endif()
  
@@ -536,7 +536,7 @@ index e6ed4c0..36faf8b 100644
 +
  } // namespace vise_menu
 diff --git a/plugins/vise-menu/src/menu_settings.hpp b/plugins/vise-menu/src/menu_settings.hpp
-index 80f07d3..d0e4ed0 100644
+index 04a6a3b..13ff050 100644
 --- a/plugins/vise-menu/src/menu_settings.hpp
 +++ b/plugins/vise-menu/src/menu_settings.hpp
 @@ -1,5 +1,6 @@
@@ -546,7 +546,7 @@ index 80f07d3..d0e4ed0 100644
  #include "input_nav.hpp"
  #include "leonida_landmarks.hpp"
  #include "menu_ui.hpp"
-@@ -841,6 +842,12 @@ namespace menu_settings_detail {
+@@ -842,6 +843,12 @@ namespace menu_settings_detail {
          module_path = menu_settings_detail::query_module_file_path(self_mod);
      }
      return resolve_settings_path_from_paths(module_path, fallback_dir);
@@ -1616,10 +1616,10 @@ index 1a144f0..12a94a3 100644
  #include <cstdio>
  namespace vise_menu::art {
 diff --git a/plugins/vise-menu/src/scarlett_runtime.cpp b/plugins/vise-menu/src/scarlett_runtime.cpp
-index 68c00b1..5c1ad58 100644
+index 11de17d..bf3a304 100644
 --- a/plugins/vise-menu/src/scarlett_runtime.cpp
 +++ b/plugins/vise-menu/src/scarlett_runtime.cpp
-@@ -12,7 +12,7 @@
+@@ -13,7 +13,7 @@
  #ifndef NOMINMAX
  #define NOMINMAX
  #endif
@@ -1628,7 +1628,7 @@ index 68c00b1..5c1ad58 100644
  #if defined(_MSC_VER)
  #include <intrin.h>
  #endif
-@@ -341,7 +341,7 @@ struct alignas(16) InventoryFindCtx {
+@@ -342,7 +342,7 @@ struct alignas(16) InventoryFindCtx {
      uint32_t key_filter;
      uint32_t name_hash;
      uint8_t pad[0x40];
@@ -1637,7 +1637,7 @@ index 68c00b1..5c1ad58 100644
      void* copy;
      void* destroy;
      uint64_t pad_tail;
-@@ -358,9 +358,9 @@ bool seh_find_cash_item(uintptr_t base, uint32_t pathset_hash, InventoryItemLayo
+@@ -359,9 +359,9 @@ bool seh_find_cash_item(uintptr_t base, uint32_t pathset_hash, InventoryItemLayo
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1650,7 +1650,7 @@ index 68c00b1..5c1ad58 100644
              base + kRvaInventoryForEach);
          void* inv = get_local_inv();
          if (!inv) {
-@@ -448,7 +448,7 @@ uint32_t seh_submit_vehicle_create(uintptr_t base,
+@@ -449,7 +449,7 @@ uint32_t seh_submit_vehicle_create(uintptr_t base,
      __try {
  #endif
          const auto submit_fn =
@@ -1659,7 +1659,7 @@ index 68c00b1..5c1ad58 100644
                  base + kRvaVehicleCreateSubmit);
          return submit_fn(req, empty_callbacks, out_status);
  #if defined(_MSC_VER)
-@@ -474,7 +474,7 @@ bool seh_request_outfit_collection(uintptr_t base, uint32_t coll) noexcept {
+@@ -475,7 +475,7 @@ bool seh_request_outfit_collection(uintptr_t base, uint32_t coll) noexcept {
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1668,7 +1668,7 @@ index 68c00b1..5c1ad58 100644
              base + kRvaOutfitCollectionRequest);
          return fn(coll, static_cast<uint8_t>(6u), zero_done_cb, zero_fail_cb);
  #if defined(_MSC_VER)
-@@ -570,7 +570,7 @@ bool seh_metaped_remove_categories(uintptr_t base,
+@@ -571,7 +571,7 @@ bool seh_metaped_remove_categories(uintptr_t base,
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1677,7 +1677,7 @@ index 68c00b1..5c1ad58 100644
              base + kRvaMetaPedRemoveCategories);
          fn(cped, &slice, nullptr, static_cast<uint8_t>(0x1Du));
          return true;
-@@ -613,24 +613,24 @@ int seh_dress_ped_live(uintptr_t base,
+@@ -614,24 +614,24 @@ int seh_dress_ped_live(uintptr_t base,
          if (out_step != nullptr) *out_step = 1;
          uint32_t inv_id = 0xFFFFFFFFu;
          uint8_t created = 0u;
@@ -1706,7 +1706,7 @@ index 68c00b1..5c1ad58 100644
              uint32_t, uintptr_t, const uint32_t*, uint64_t, uint64_t, uint32_t)>(base + kRvaLookFillItem);
          uint32_t last_rc = 0u;
          if (pair_count == 0u || ref_pairs == nullptr) {
-@@ -660,7 +660,7 @@ int seh_dress_ped_live(uintptr_t base,
+@@ -661,7 +661,7 @@ int seh_dress_ped_live(uintptr_t base,
              static_cast<uint64_t>(base + kRvaLookCopy4),
              static_cast<uint64_t>(base + kRvaLookDestroyNop),
          };
@@ -1715,7 +1715,7 @@ index 68c00b1..5c1ad58 100644
              uint32_t, uint8_t, const GameLookDelegate*, const GameLookDelegate*)>(
              base + kRvaOutfitCollectionRequest);
          if (!build_fn(inv_id, static_cast<uint8_t>(1u), &on_built, &on_failed)) {
-@@ -681,7 +681,7 @@ vise::NativeHandle seh_entity_to_guid(uintptr_t base, uintptr_t entity_ptr) noex
+@@ -682,7 +682,7 @@ vise::NativeHandle seh_entity_to_guid(uintptr_t base, uintptr_t entity_ptr) noex
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1724,7 +1724,7 @@ index 68c00b1..5c1ad58 100644
              base + kRvaEntityToGuid);
          fn(reinterpret_cast<void*>(entity_ptr), &out, 2);
          return out;
-@@ -697,7 +697,7 @@ uintptr_t seh_resolve_entity(uintptr_t base, uintptr_t rva, vise::NativeHandle g
+@@ -698,7 +698,7 @@ uintptr_t seh_resolve_entity(uintptr_t base, uintptr_t rva, vise::NativeHandle g
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1733,7 +1733,7 @@ index 68c00b1..5c1ad58 100644
          return fn(&copy);
  #if defined(_MSC_VER)
      } __except (EXCEPTION_EXECUTE_HANDLER) {
-@@ -710,7 +710,7 @@ uintptr_t seh_call_u32_to_ptr(uintptr_t base, uintptr_t rva, uint32_t id) noexce
+@@ -711,7 +711,7 @@ uintptr_t seh_call_u32_to_ptr(uintptr_t base, uintptr_t rva, uint32_t id) noexce
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1742,7 +1742,7 @@ index 68c00b1..5c1ad58 100644
          return fn(id);
  #if defined(_MSC_VER)
      } __except (EXCEPTION_EXECUTE_HANDLER) {
-@@ -723,7 +723,7 @@ uintptr_t seh_call_void_to_ptr(uintptr_t base, uintptr_t rva) noexcept {
+@@ -724,7 +724,7 @@ uintptr_t seh_call_void_to_ptr(uintptr_t base, uintptr_t rva) noexcept {
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1751,7 +1751,7 @@ index 68c00b1..5c1ad58 100644
          return fn();
  #if defined(_MSC_VER)
      } __except (EXCEPTION_EXECUTE_HANDLER) {
-@@ -770,8 +770,8 @@ bool seh_submit_weapon_acquire(uintptr_t base,
+@@ -771,8 +771,8 @@ bool seh_submit_weapon_acquire(uintptr_t base,
      __try {
  #endif
          const auto resolve_ped =
@@ -1762,7 +1762,7 @@ index 68c00b1..5c1ad58 100644
          const uintptr_t entity = reinterpret_cast<uintptr_t>(resolve_ped(&ped_copy));
          uint32_t entity_id = 0u;
          if (entity == 0u || !safe_read(entity + 0x9Cu, entity_id)) {
-@@ -782,7 +782,7 @@ bool seh_submit_weapon_acquire(uintptr_t base,
+@@ -783,7 +783,7 @@ bool seh_submit_weapon_acquire(uintptr_t base,
              return false;
          }
          const auto submit =
@@ -1771,7 +1771,7 @@ index 68c00b1..5c1ad58 100644
                  base + kRvaWeaponTxSubmit);
          submit(reinterpret_cast<void*>(inv + 0x190u), &tx, &req, empty_callback);
          return tx != invalid_tx;
-@@ -801,7 +801,7 @@ bool seh_read_vehicle_mod_part(uintptr_t base,
+@@ -802,7 +802,7 @@ bool seh_read_vehicle_mod_part(uintptr_t base,
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1780,7 +1780,7 @@ index 68c00b1..5c1ad58 100644
              base + kRvaVehicleModPartGet);
          fn(out_part, entity_id, category_hash);
          return true;
-@@ -880,13 +880,13 @@ bool seh_read_vehicle_plate_text(uintptr_t base,
+@@ -881,13 +881,13 @@ bool seh_read_vehicle_plate_text(uintptr_t base,
      __try {
  #endif
          const auto resolve_veh =
@@ -1798,7 +1798,7 @@ index 68c00b1..5c1ad58 100644
  
          const uintptr_t veh_ptr = resolve_veh(&veh_copy);
          uint32_t ecs_handle = 0u;
-@@ -937,19 +937,19 @@ bool seh_set_vehicle_plate_text(uintptr_t base,
+@@ -938,19 +938,19 @@ bool seh_set_vehicle_plate_text(uintptr_t base,
      __try {
  #endif
          const auto resolve_veh =
@@ -1825,7 +1825,7 @@ index 68c00b1..5c1ad58 100644
  
          const uintptr_t veh_ptr = resolve_veh(&veh_copy);
          uint32_t ecs_handle = 0u;
-@@ -1035,7 +1035,7 @@ uintptr_t read_tls_block(int32_t slot) noexcept {
+@@ -1036,7 +1036,7 @@ uintptr_t read_tls_block(int32_t slot) noexcept {
      if (slot < 0 || slot >= 128) {
          return 0u;
      }
@@ -1834,7 +1834,7 @@ index 68c00b1..5c1ad58 100644
      const uintptr_t tls_array = static_cast<uintptr_t>(__readgsqword(0x58));
      if (tls_array < 0x10000u) {
          return 0u;
-@@ -1063,7 +1063,7 @@ uintptr_t seh_call_program_getter(uintptr_t fn_addr, uintptr_t ctx) noexcept {
+@@ -1115,7 +1115,7 @@ uintptr_t seh_call_program_getter(uintptr_t fn_addr, uintptr_t ctx) noexcept {
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1843,7 +1843,7 @@ index 68c00b1..5c1ad58 100644
          return fn(ctx);
  #if defined(_MSC_VER)
      } __except (EXCEPTION_EXECUTE_HANDLER) {
-@@ -1080,7 +1080,7 @@ bool seh_pin_task(uintptr_t base, uint64_t holder[4], uintptr_t task) noexcept {
+@@ -1132,7 +1132,7 @@ bool seh_pin_task(uintptr_t base, uint64_t holder[4], uintptr_t task) noexcept {
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1852,7 +1852,7 @@ index 68c00b1..5c1ad58 100644
          pin_fn(holder, reinterpret_cast<void*>(task));
          return true;
  #if defined(_MSC_VER)
-@@ -1095,7 +1095,7 @@ bool seh_unpin_task(uintptr_t base, uint64_t holder[4]) noexcept {
+@@ -1147,7 +1147,7 @@ bool seh_unpin_task(uintptr_t base, uint64_t holder[4]) noexcept {
  #if defined(_MSC_VER)
      __try {
  #endif
@@ -1861,7 +1861,7 @@ index 68c00b1..5c1ad58 100644
          unpin_fn(holder, nullptr);
          std::memset(holder, 0, sizeof(uint64_t) * 4u);
          return true;
-@@ -2293,7 +2293,9 @@ bool seh_clear_ped_script_lock(uintptr_t base,
+@@ -2381,7 +2381,9 @@ bool seh_clear_ped_script_lock(uintptr_t base,
                                 uint32_t owner_tid,
                                 uint32_t cur_tid,
                                 bool drain_all_script_locks) noexcept {
@@ -1871,7 +1871,7 @@ index 68c00b1..5c1ad58 100644
          if (!is_readable_region(cped_ptr, 0x40u)) {
              return false;
          }
-@@ -2351,9 +2353,11 @@ bool seh_clear_ped_script_lock(uintptr_t base,
+@@ -2439,9 +2441,11 @@ bool seh_clear_ped_script_lock(uintptr_t base,
              remove_fn(lock_table, lock_kind, pack_ped_lock_key(tids[i], kPedScriptLockSourceHash));
          }
          return true;
@@ -1884,10 +1884,10 @@ index 68c00b1..5c1ad58 100644
  
  } // namespace
 diff --git a/plugins/vise-menu/src/trainer.cpp b/plugins/vise-menu/src/trainer.cpp
-index a6e4818..803f479 100644
+index 6e75df9..586bd3d 100644
 --- a/plugins/vise-menu/src/trainer.cpp
 +++ b/plugins/vise-menu/src/trainer.cpp
-@@ -21,7 +21,8 @@
+@@ -23,7 +23,8 @@
  #ifndef NOMINMAX
  #define NOMINMAX
  #endif
@@ -1897,7 +1897,7 @@ index a6e4818..803f479 100644
  
  #include <algorithm>
  #include <array>
-@@ -149,6 +150,14 @@ void apply_outgoing_damage_modifier(const natives::Invoker& inv,
+@@ -150,6 +151,14 @@ void apply_outgoing_damage_modifier(const natives::Invoker& inv,
  }
  
  [[nodiscard]] GamepadSnapshot poll_freecam_xinput_pad() noexcept {

@@ -28,6 +28,8 @@ from . import save_fs
 # $1: the log; the rest: the command. The exit line is what history reads.
 WRAPPER = '"${@:2}" > "$1" 2>&1; echo "exit $?" >> "$1"'
 HANGWATCH = Path(__file__).with_name("hangwatch.py")
+# The process (with its children) the title lets attach a debugger while the hang watcher is on.
+HANG_TRACER = "NATIV64_HANG_TRACER"
 
 
 class RunError(Exception):
@@ -143,6 +145,11 @@ class Runner:
         for k in INPUT_VARS:
             if k not in keep_input:
                 env.pop(k, None)
+        env.pop(HANG_TRACER, None)
+        if composed.hang_watch:
+            # The watcher's debugger is no ancestor of the title: under Yama's ptrace_scope=1 the title has to
+            # name the launcher, whose children the watcher and its gdb are (issue 51).
+            env[HANG_TRACER] = str(os.getpid())
 
         make_driver_cache(env)
         try:

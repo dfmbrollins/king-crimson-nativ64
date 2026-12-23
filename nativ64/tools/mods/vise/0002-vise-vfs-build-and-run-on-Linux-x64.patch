@@ -12,21 +12,21 @@ found by its PE stamp, the module pinned with RTLD_NODELETE, its folder from
 dladdr; the admission lock is a pthread rwlock. The unit tests' mock game
 functions use the same convention.
 ---
- plugins/vise-vfs/CMakeLists.txt             |  27 +++-
+ plugins/vise-vfs/CMakeLists.txt             |  29 +++-
  plugins/vise-vfs/src/fidevice_hook.cpp      |  61 ++++++--
- plugins/vise-vfs/src/plugin_entry.cpp       |   5 +
+ plugins/vise-vfs/src/plugin_entry.cpp       |   8 +
  plugins/vise-vfs/src/stream_hook.cpp        | 125 +++++++++++----
  plugins/vise-vfs/src/vfs_device_wrapper.hpp |  71 ++++-----
  plugins/vise-vfs/src/vfs_os.hpp             | 165 ++++++++++++++++++++
  plugins/vise-vfs/tests/vfs_tests.cpp        |  62 ++++----
- 7 files changed, 393 insertions(+), 123 deletions(-)
+ 7 files changed, 397 insertions(+), 124 deletions(-)
  create mode 100644 plugins/vise-vfs/src/vfs_os.hpp
 
 diff --git a/plugins/vise-vfs/CMakeLists.txt b/plugins/vise-vfs/CMakeLists.txt
-index 4594615..8955a8d 100644
+index 10a476e..69dc297 100644
 --- a/plugins/vise-vfs/CMakeLists.txt
 +++ b/plugins/vise-vfs/CMakeLists.txt
-@@ -1,22 +1,35 @@
+@@ -1,23 +1,36 @@
  # VISE Loose-File Virtual Filesystem Redirection Plugin (vise-vfs.asi)
  #
  # - Portable unit tests (`vise_vfs_tests`) build and run on both Windows and Linux.
@@ -38,6 +38,8 @@ index 4594615..8955a8d 100644
 +if(WIN32 OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
      add_library(vise_vfs_asi SHARED
          src/plugin_entry.cpp
+-        src/native_probe_1021.cpp
++        $<$<BOOL:${WIN32}>:${CMAKE_CURRENT_SOURCE_DIR}/src/native_probe_1021.cpp>
          src/fidevice_hook.cpp
          src/stream_hook.cpp
          "${PROJECT_SOURCE_DIR}/core/src/hook_memory.cpp"
@@ -70,7 +72,7 @@ index 4594615..8955a8d 100644
      target_include_directories(vise_vfs_asi PRIVATE
          "${PROJECT_SOURCE_DIR}/core/include"
 diff --git a/plugins/vise-vfs/src/fidevice_hook.cpp b/plugins/vise-vfs/src/fidevice_hook.cpp
-index b8b7070..cbba329 100644
+index 7eb5970..2791176 100644
 --- a/plugins/vise-vfs/src/fidevice_hook.cpp
 +++ b/plugins/vise-vfs/src/fidevice_hook.cpp
 @@ -1,7 +1,8 @@
@@ -180,7 +182,7 @@ index b8b7070..cbba329 100644
  
  } // namespace
  
-@@ -227,11 +249,11 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
+@@ -235,11 +257,11 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
                                          RedirectLogFn log_fn,
                                          void* log_user,
                                          std::string* out_detail) noexcept {
@@ -194,7 +196,7 @@ index b8b7070..cbba329 100644
      return HookInstallResult::UnsupportedPlatform;
  #else
      if (g_hook.installed.load(std::memory_order_acquire)) {
-@@ -291,10 +313,15 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
+@@ -299,10 +321,15 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
      }
      const auto detour = reinterpret_cast<uintptr_t>(&get_device_detour);
      hook_memory::write_abs_jmp64(relay.data(), detour);
@@ -213,7 +215,7 @@ index b8b7070..cbba329 100644
          set_detail(out_detail, "could not prepare the GetDevice detour");
          return HookInstallResult::ProtectFailed;
      }
-@@ -332,7 +359,7 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
+@@ -340,7 +367,7 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
  }
  
  bool FiDeviceHook::uninstall() noexcept {
@@ -222,7 +224,7 @@ index b8b7070..cbba329 100644
      bool restored = false;
      {
          std::lock_guard lock(g_hook.admission);
-@@ -363,7 +390,7 @@ bool FiDeviceHook::uninstall() noexcept {
+@@ -371,7 +398,7 @@ bool FiDeviceHook::uninstall() noexcept {
  }
  
  bool FiDeviceHook::installed() const noexcept {
@@ -232,7 +234,7 @@ index b8b7070..cbba329 100644
  #else
      return false;
 diff --git a/plugins/vise-vfs/src/plugin_entry.cpp b/plugins/vise-vfs/src/plugin_entry.cpp
-index dc72faf..2e3941e 100644
+index 9202b03..aff28bd 100644
 --- a/plugins/vise-vfs/src/plugin_entry.cpp
 +++ b/plugins/vise-vfs/src/plugin_entry.cpp
 @@ -4,6 +4,7 @@
@@ -242,8 +244,8 @@ index dc72faf..2e3941e 100644
 +#include "vfs_os.hpp"
  
  #include <vise.hpp>
- #include <vise_vfs_anim.h>
-@@ -541,6 +542,10 @@ std::filesystem::path current_module_dir() {
+ #include <vise_startup_vfs.h>
+@@ -567,6 +568,10 @@ std::filesystem::path current_module_dir() {
      }
      return std::filesystem::path(path_buf).parent_path();
  }
@@ -254,13 +256,33 @@ index dc72faf..2e3941e 100644
  #else
  std::filesystem::path current_module_dir() {
      return std::filesystem::current_path();
+@@ -1351,9 +1356,11 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
+     }
+ }
+ 
++#if defined(_WIN32)
+ // Private 1.0.2.1 development entry. Independent of the public v1 global
+ // resolver barrier. Called under the core startup lease, before script ticks.
+ // No override installation, file readback, script callbacks or VISE logging.
++// Windows only: its native probe and the variables that drive it.
+ extern "C" VISE_PLUGIN_EXPORT int VISE_CALL
+ vise_vfs_private_mount_1021(std::uintptr_t image) noexcept {
+     if (image == 0u) {
+@@ -1370,6 +1377,7 @@ vise_vfs_private_mount_1021(std::uintptr_t image) noexcept {
+     }
+     return 1;
+ }
++#endif
+ 
+ extern "C" VISE_PLUGIN_EXPORT vise_vfs_startup_result VISE_CALL
+ vise_vfs_on_filesystem_ready_v1(void) {
 diff --git a/plugins/vise-vfs/src/stream_hook.cpp b/plugins/vise-vfs/src/stream_hook.cpp
-index 77cd5fe..59c02f7 100644
+index cefc87d..551e3f2 100644
 --- a/plugins/vise-vfs/src/stream_hook.cpp
 +++ b/plugins/vise-vfs/src/stream_hook.cpp
-@@ -2,8 +2,9 @@
- 
+@@ -3,8 +3,9 @@
  #include "readable_regions.hpp"
+ #include <vector>
  
 -#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 -#  define VISE_VFS_STREAM_WIN64 1
@@ -270,7 +292,7 @@ index 77cd5fe..59c02f7 100644
  #  ifndef WIN32_LEAN_AND_MEAN
  #    define WIN32_LEAN_AND_MEAN
  #  endif
-@@ -11,9 +12,13 @@
+@@ -12,9 +13,13 @@
  #    define NOMINMAX
  #  endif
  #  include <Windows.h>
@@ -286,7 +308,7 @@ index 77cd5fe..59c02f7 100644
  #endif
  
  #include <array>
-@@ -54,11 +59,11 @@ void set_detail_msg(std::string* out_detail, const char* msg) noexcept {
+@@ -55,11 +60,11 @@ void set_detail_msg(std::string* out_detail, const char* msg) noexcept {
      }
  }
  
@@ -301,7 +323,7 @@ index 77cd5fe..59c02f7 100644
  
  constexpr uintptr_t kRvaRawStreamerInstancePtr      = 0x07BC7FC0u; // RawStreamer* global
  constexpr uintptr_t kRvaRawStreamerVtable           = 0x0631CDD0u; // RawStreamer primary vtable
-@@ -111,21 +116,21 @@ struct StreamingLookupKey {
+@@ -116,21 +121,21 @@ struct StreamingLookupKey {
  };
  static_assert(sizeof(StreamingLookupKey) == 16u, "StreamingLookupKey must be 16 bytes");
  
@@ -338,7 +360,7 @@ index 77cd5fe..59c02f7 100644
  
  struct MapTypesRequestLookup {
      uintptr_t table = 0u;
-@@ -134,13 +139,25 @@ struct MapTypesRequestLookup {
+@@ -139,13 +144,25 @@ struct MapTypesRequestLookup {
      uint8_t inserted = 0xFFu;
  };
  static_assert(offsetof(MapTypesRequestLookup, inserted) == 0x10u);
@@ -366,7 +388,7 @@ index 77cd5fe..59c02f7 100644
  constexpr std::size_t kStreamJumpSize = 5u;
  constexpr std::size_t kMovedPrologueSize = 6u; // Three complete push instructions.
  
-@@ -213,6 +230,7 @@ Fn addr_to_fn(uintptr_t addr) noexcept {
+@@ -218,6 +235,7 @@ Fn addr_to_fn(uintptr_t addr) noexcept {
  // registers; see ReadableRegions for why their regions are remembered.
  ReadableRegions g_readable_regions;
  
@@ -374,7 +396,7 @@ index 77cd5fe..59c02f7 100644
  RegionAnswer query_region(uintptr_t addr) noexcept {
      MEMORY_BASIC_INFORMATION mbi{};
      if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
-@@ -250,6 +268,14 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
+@@ -255,6 +273,14 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
  #endif
  }
  
@@ -389,7 +411,7 @@ index 77cd5fe..59c02f7 100644
  bool safe_read_ptr(uintptr_t addr, uintptr_t& out) noexcept {
      out = 0u;
      return safe_read_bytes(addr, &out, sizeof(out));
-@@ -270,6 +296,7 @@ bool safe_read_u32(uintptr_t addr, uint32_t& out) noexcept {
+@@ -275,6 +301,7 @@ bool safe_read_u32(uintptr_t addr, uint32_t& out) noexcept {
      return safe_read_bytes(addr, &out, sizeof(out));
  }
  
@@ -397,7 +419,7 @@ index 77cd5fe..59c02f7 100644
  bool match_scarlett_image_at(uintptr_t base) noexcept {
      IMAGE_DOS_HEADER dos{};
      if (!safe_read_bytes(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
-@@ -328,6 +355,32 @@ uintptr_t find_scarlett_game_base() noexcept {
+@@ -333,6 +360,32 @@ uintptr_t find_scarlett_game_base() noexcept {
      return 0u;
  }
  
@@ -430,7 +452,7 @@ index 77cd5fe..59c02f7 100644
  // The trampoline pushes nonvolatile registers before resuming the original
  // prologue. Register unwind codes for the instructions executed in this block.
  struct StreamTrampoline {
-@@ -790,7 +843,7 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
+@@ -796,7 +849,7 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
  StreamSyncSummary sync_stream_entries(StreamIndex& index, RegisterStreamingFileFn original,
                                        EarlyAddonRetry* early_retry) noexcept;
  
@@ -439,7 +461,7 @@ index 77cd5fe..59c02f7 100644
      const StreamCall call;
      const auto original = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(
          call.original()));
-@@ -904,7 +957,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
+@@ -924,7 +977,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
      return result;
  }
  
@@ -448,7 +470,7 @@ index 77cd5fe..59c02f7 100644
  
  } // namespace
  
-@@ -916,7 +969,7 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
+@@ -1019,7 +1072,7 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
                                              StreamLogFn log_fn,
                                              void* log_user,
                                              std::string* out_detail) noexcept {
@@ -457,7 +479,7 @@ index 77cd5fe..59c02f7 100644
      (void)index;
      (void)log_fn;
      (void)log_user;
-@@ -989,9 +1042,15 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
+@@ -1092,9 +1145,15 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
  
      // A caller can have branched to the detour before admission closes. Keep
      // both the ASI and published trampoline mapped for that caller.
@@ -475,7 +497,7 @@ index 77cd5fe..59c02f7 100644
          (void)RtlDeleteFunctionTable(&code->function);
          set_detail_msg(out_detail, "could not pin the streaming detour module");
          return StreamHookInstallResult::ProtectFailed;
-@@ -1035,7 +1094,7 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
+@@ -1138,7 +1197,7 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
  #endif
  }
  
@@ -484,16 +506,16 @@ index 77cd5fe..59c02f7 100644
  namespace {
  
  StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreamingFileFn original,
-@@ -1187,7 +1246,7 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
+@@ -1290,7 +1349,7 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
  #endif
  
  StreamSyncSummary StreamHook::sync_pending_on_main_thread() noexcept {
 -#if VISE_VFS_STREAM_WIN64
 +#if VISE_VFS_STREAM_LIVE
      const StreamCall call(this);
-     if (call && g_stream_hook.index->enabled()) {
+     if (call && g_stream_hook.index != nullptr && g_stream_hook.index->enabled()) {
          const auto sync = g_stream_hook.index->try_sync();
-@@ -1202,7 +1261,7 @@ StreamSyncSummary StreamHook::sync_pending_on_main_thread() noexcept {
+@@ -1305,7 +1364,7 @@ StreamSyncSummary StreamHook::sync_pending_on_main_thread() noexcept {
  }
  
  bool StreamHook::uninstall() noexcept {
@@ -502,7 +524,7 @@ index 77cd5fe..59c02f7 100644
      AcquireSRWLockExclusive(&g_stream_hook.admission);
      if (g_stream_hook.owner != this) {
          ReleaseSRWLockExclusive(&g_stream_hook.admission);
-@@ -1233,7 +1292,7 @@ bool StreamHook::uninstall() noexcept {
+@@ -1336,7 +1395,7 @@ bool StreamHook::uninstall() noexcept {
  }
  
  bool StreamHook::installed() const noexcept {
@@ -512,7 +534,7 @@ index 77cd5fe..59c02f7 100644
  #else
      return false;
 diff --git a/plugins/vise-vfs/src/vfs_device_wrapper.hpp b/plugins/vise-vfs/src/vfs_device_wrapper.hpp
-index 75abcd8..880ce98 100644
+index 14f0a39..36036fb 100644
 --- a/plugins/vise-vfs/src/vfs_device_wrapper.hpp
 +++ b/plugins/vise-vfs/src/vfs_device_wrapper.hpp
 @@ -1,6 +1,7 @@
@@ -532,14 +554,16 @@ index 75abcd8..880ce98 100644
                                   const char* filename,
                                   uint8_t read_only,
                                   uint32_t share_mode,
-@@ -508,13 +509,13 @@ private:
+@@ -508,7 +509,7 @@ private:
          }
          std::string resolved;
-         const char* path = translate_path(guard.state(), filename, resolved, true);
+         const char* path = translate_path(guard.state(), filename, resolved, false);
 -        using Fn = uint64_t (*)(FiDeviceObject*, const char*, uint8_t, uint32_t, uint32_t);
 +        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, uint8_t, uint32_t, uint32_t);
          auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kOpenEx]);
-         return fn ? fn(guard.local_device(), path, read_only, share_mode, flags) : ~uint64_t{0u};
+         if (fn == nullptr) {
+             return ~uint64_t{0u};
+@@ -528,7 +529,7 @@ private:
      }
  
      // Slot 05 (+0x028): uint64_t OpenBulk(this, const char* filename, uint64_t* outPtr)
@@ -548,14 +572,16 @@ index 75abcd8..880ce98 100644
                                     const char* filename,
                                     uint64_t* out_ptr) {
          SlotGuard guard(self);
-@@ -523,13 +524,13 @@ private:
+@@ -537,7 +538,7 @@ private:
          }
          std::string resolved;
-         const char* path = translate_path(guard.state(), filename, resolved, true);
+         const char* path = translate_path(guard.state(), filename, resolved, false);
 -        using Fn = uint64_t (*)(FiDeviceObject*, const char*, uint64_t*);
 +        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, uint64_t*);
          auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kOpenBulk]);
-         return fn ? fn(guard.local_device(), path, out_ptr) : ~uint64_t{0u};
+         if (fn == nullptr) {
+             return ~uint64_t{0u};
+@@ -557,7 +558,7 @@ private:
      }
  
      // Slot 07 (+0x038): uint64_t CreateBulk(this, const char* filename)
@@ -564,7 +590,7 @@ index 75abcd8..880ce98 100644
                                       const char* filename) {
          SlotGuard guard(self);
          if (!guard.valid()) {
-@@ -537,13 +538,13 @@ private:
+@@ -565,13 +566,13 @@ private:
          }
          std::string resolved;
          const char* path = translate_path(guard.state(), filename, resolved, false);
@@ -580,7 +606,7 @@ index 75abcd8..880ce98 100644
                                     const char* filename,
                                     uint32_t share_mode,
                                     uint32_t flags) {
-@@ -553,26 +554,26 @@ private:
+@@ -581,26 +582,26 @@ private:
          }
          std::string resolved;
          const char* path = translate_path(guard.state(), filename, resolved, false);
@@ -611,7 +637,7 @@ index 75abcd8..880ce98 100644
                                 const char* from_path,
                                 const char* to_path) {
          SlotGuard guard(self);
-@@ -583,78 +584,78 @@ private:
+@@ -611,78 +612,78 @@ private:
          std::string resolved_to;
          const char* p_from = translate_path(guard.state(), from_path, resolved_from, false);
          const char* p_to = translate_path(guard.state(), to_path, resolved_to, false);
@@ -702,7 +728,7 @@ index 75abcd8..880ce98 100644
                                        const char* filename,
                                        uint64_t filetime) {
          SlotGuard guard(self);
-@@ -663,13 +664,13 @@ private:
+@@ -691,13 +692,13 @@ private:
          }
          std::string resolved;
          const char* path = translate_path(guard.state(), filename, resolved, false);
@@ -718,7 +744,7 @@ index 75abcd8..880ce98 100644
                                              const char* path_in,
                                              void* out_data,
                                              void* filter) {
-@@ -679,13 +680,13 @@ private:
+@@ -707,13 +708,13 @@ private:
          }
          std::string resolved;
          const char* path = translate_path(guard.state(), path_in, resolved, false);
@@ -734,7 +760,7 @@ index 75abcd8..880ce98 100644
                                           const char* path_in,
                                           void* out_data) {
          SlotGuard guard(self);
-@@ -694,13 +695,13 @@ private:
+@@ -722,13 +723,13 @@ private:
          }
          std::string resolved;
          const char* path = translate_path(guard.state(), path_in, resolved, false);
@@ -750,7 +776,7 @@ index 75abcd8..880ce98 100644
                                                char* dest,
                                                int32_t dest_size,
                                                const char* src) {
-@@ -718,26 +719,26 @@ private:
+@@ -746,26 +747,26 @@ private:
              dest[len] = '\0';
              return dest;
          }
@@ -781,7 +807,7 @@ index 75abcd8..880ce98 100644
                                         const char* filename,
                                         uint32_t attrs) {
          SlotGuard guard(self);
-@@ -746,13 +747,13 @@ private:
+@@ -774,13 +775,13 @@ private:
          }
          std::string resolved;
          const char* path = translate_path(guard.state(), filename, resolved, false);
@@ -969,10 +995,10 @@ index 0000000..bca610b
 +
 +#endif
 diff --git a/plugins/vise-vfs/tests/vfs_tests.cpp b/plugins/vise-vfs/tests/vfs_tests.cpp
-index eb19f62..ee4eedf 100644
+index e821cb9..f379012 100644
 --- a/plugins/vise-vfs/tests/vfs_tests.cpp
 +++ b/plugins/vise-vfs/tests/vfs_tests.cpp
-@@ -177,12 +177,12 @@ struct MockLocalRecorder {
+@@ -236,12 +236,12 @@ struct MockLocalRecorder {
  
  MockLocalRecorder g_mock{};
  
@@ -987,7 +1013,7 @@ index eb19f62..ee4eedf 100644
      g_mock.last_bulk_path = path ? path : "";
      if (out_ptr != nullptr) {
          *out_ptr = 0u;
-@@ -190,28 +190,28 @@ uint64_t mock_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t* o
+@@ -249,28 +249,28 @@ uint64_t mock_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t* o
      return 0x5678u;
  }
  
@@ -1021,7 +1047,7 @@ index eb19f62..ee4eedf 100644
      ++g_mock.fix_rel_calls;
      if (dest != nullptr && dest_size > 0 && src != nullptr) {
          std::snprintf(dest, static_cast<std::size_t>(dest_size), "NATIVE:%s", src);
-@@ -219,11 +219,11 @@ const char* mock_fix_relative_name(vise_vfs::FiDeviceObject*, char* dest, int32_
+@@ -278,11 +278,11 @@ const char* mock_fix_relative_name(vise_vfs::FiDeviceObject*, char* dest, int32_
      return dest;
  }
  
@@ -1035,7 +1061,7 @@ index eb19f62..ee4eedf 100644
      return 0u;
  }
  
-@@ -263,19 +263,19 @@ void test_loose_device_vtable_routing() {
+@@ -322,19 +322,19 @@ void test_loose_device_vtable_routing() {
      check(dev != nullptr && dev->vtable != nullptr, "wrapped device has valid vtable");
  
      // Debug name returns "ViseVfs"
@@ -1058,7 +1084,7 @@ index eb19f62..ee4eedf 100644
      auto open_ex = reinterpret_cast<OpenExFn>(dev->vtable[vise_vfs::fi_slot::kOpenEx]);
      const uint64_t handle = open_ex(dev, "common:/data/handling.meta", 1u, 3u, 0x80u);
      check(handle == 0x1234u &&
-@@ -285,7 +285,7 @@ void test_loose_device_vtable_routing() {
+@@ -344,7 +344,7 @@ void test_loose_device_vtable_routing() {
            "OpenEx rewrote path and fired redirect log callback");
  
      // Handle-based Read inherits mock_read directly!
@@ -1067,7 +1093,7 @@ index eb19f62..ee4eedf 100644
      auto read_fn = reinterpret_cast<ReadFn>(dev->vtable[vise_vfs::fi_slot::kRead]);
      check(dev->vtable[vise_vfs::fi_slot::kRead] == local_vt[vise_vfs::fi_slot::kRead] &&
                read_fn(dev, handle, nullptr, 512) == 512 &&
-@@ -293,7 +293,7 @@ void test_loose_device_vtable_routing() {
+@@ -352,7 +352,7 @@ void test_loose_device_vtable_routing() {
            "Read slot inherited verbatim from fiDeviceLocal");
  
      // OpenBulk rewrites path
@@ -1076,7 +1102,7 @@ index eb19f62..ee4eedf 100644
      auto open_bulk = reinterpret_cast<OpenBulkFn>(dev->vtable[vise_vfs::fi_slot::kOpenBulk]);
      uint64_t ptr = 99u;
      check(open_bulk(dev, "common:/data/handling.meta", &ptr) == 0x5678u &&
-@@ -302,7 +302,7 @@ void test_loose_device_vtable_routing() {
+@@ -361,7 +361,7 @@ void test_loose_device_vtable_routing() {
            "OpenBulk rewrote path cleanly");
  
      // Rename rewrites both source and destination paths
@@ -1085,7 +1111,7 @@ index eb19f62..ee4eedf 100644
      auto rename_fn = reinterpret_cast<RenameFn>(dev->vtable[vise_vfs::fi_slot::kRename]);
      check(rename_fn(dev, "common:/data/handling.meta", "common:/data/handling.bak") == 1u &&
                g_mock.last_rename_from == "F:/mods/common/data/handling.meta" &&
-@@ -310,7 +310,7 @@ void test_loose_device_vtable_routing() {
+@@ -369,7 +369,7 @@ void test_loose_device_vtable_routing() {
            "Rename rewrote both paths");
  
      // FixRelativeName copies resolved local path into caller buffer
@@ -1094,7 +1120,7 @@ index eb19f62..ee4eedf 100644
      auto fix_rel = reinterpret_cast<FixRelFn>(dev->vtable[vise_vfs::fi_slot::kFixRelativeName]);
      char dest[128]{};
      const char* fixed = fix_rel(dev, dest, static_cast<int32_t>(sizeof(dest)), "common:/data/handling.meta");
-@@ -323,7 +323,7 @@ void test_loose_device_vtable_routing() {
+@@ -382,7 +382,7 @@ void test_loose_device_vtable_routing() {
            "FixRelativeName delegates non-overridden path to native fiDeviceLocal");
  
      // GetFileSize rewrites path and passes through non-overridden path unchanged
@@ -1103,7 +1129,7 @@ index eb19f62..ee4eedf 100644
      auto get_size = reinterpret_cast<GetSizeFn>(dev->vtable[vise_vfs::fi_slot::kGetFileSize]);
      check(get_size(dev, "common:/data/handling.meta") == 4096u &&
                g_mock.last_size_path == "F:/mods/common/data/handling.meta",
-@@ -1303,7 +1303,7 @@ struct StressMockState {
+@@ -1362,7 +1362,7 @@ struct StressMockState {
  
  StressMockState g_stress{};
  
@@ -1112,7 +1138,7 @@ index eb19f62..ee4eedf 100644
      if (path == nullptr || std::strcmp(path, "F:/mods/common/data/handling.meta") != 0) {
          g_stress.bad_path_seen.fetch_add(1u, std::memory_order_relaxed);
      }
-@@ -1311,7 +1311,7 @@ uint64_t stress_open_ex(vise_vfs::FiDeviceObject*, const char* path, uint8_t, ui
+@@ -1370,7 +1370,7 @@ uint64_t stress_open_ex(vise_vfs::FiDeviceObject*, const char* path, uint8_t, ui
      return 0x1234u;
  }
  
@@ -1121,7 +1147,7 @@ index eb19f62..ee4eedf 100644
      if (path == nullptr || std::strcmp(path, "F:/mods/common/data/handling.meta") != 0) {
          g_stress.bad_path_seen.fetch_add(1u, std::memory_order_relaxed);
      }
-@@ -1322,7 +1322,7 @@ uint64_t stress_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t*
+@@ -1381,7 +1381,7 @@ uint64_t stress_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t*
      return 0x5678u;
  }
  
@@ -1130,7 +1156,7 @@ index eb19f62..ee4eedf 100644
      {
          std::unique_lock<std::mutex> lock(g_stress.gate_mutex);
          if (g_stress.gate_enabled) {
-@@ -1340,11 +1340,11 @@ uint64_t stress_get_file_size(vise_vfs::FiDeviceObject*, const char* path) {
+@@ -1399,11 +1399,11 @@ uint64_t stress_get_file_size(vise_vfs::FiDeviceObject*, const char* path) {
      return 4096u;
  }
  
@@ -1144,7 +1170,7 @@ index eb19f62..ee4eedf 100644
      if (path == nullptr || std::strcmp(path, "F:/mods/common/data/handling.meta") != 0) {
          g_stress.bad_path_seen.fetch_add(1u, std::memory_order_relaxed);
      }
-@@ -1352,7 +1352,7 @@ uint32_t stress_get_attributes(vise_vfs::FiDeviceObject*, const char* path) {
+@@ -1411,7 +1411,7 @@ uint32_t stress_get_attributes(vise_vfs::FiDeviceObject*, const char* path) {
      return 0x20u;
  }
  
@@ -1153,7 +1179,7 @@ index eb19f62..ee4eedf 100644
      if (from == nullptr || to == nullptr ||
          std::strcmp(from, "F:/mods/common/data/handling.meta") != 0 ||
          std::strcmp(to, "F:/mods/common/data/handling.bak") != 0) {
-@@ -1362,7 +1362,7 @@ uint8_t stress_rename(vise_vfs::FiDeviceObject*, const char* from, const char* t
+@@ -1421,7 +1421,7 @@ uint8_t stress_rename(vise_vfs::FiDeviceObject*, const char* from, const char* t
      return 1u;
  }
  
@@ -1162,7 +1188,7 @@ index eb19f62..ee4eedf 100644
                                       char* dest,
                                       int32_t dest_size,
                                       const char* src) {
-@@ -1454,12 +1454,12 @@ void test_loose_device_concurrent_bind_unbind() {
+@@ -1513,12 +1513,12 @@ void test_loose_device_concurrent_bind_unbind() {
      check(loose.is_bound(), "stress: is_bound() true after bind");
  
      auto* dev = loose.as_device();
@@ -1181,7 +1207,7 @@ index eb19f62..ee4eedf 100644
  
      auto open_ex = reinterpret_cast<OpenExFn>(dev->vtable[vise_vfs::fi_slot::kOpenEx]);
      auto get_size = reinterpret_cast<GetSizeFn>(dev->vtable[vise_vfs::fi_slot::kGetFileSize]);
-@@ -2189,7 +2189,7 @@ void test_shutdown_runtime_leaks_on_drain_timeout() {
+@@ -2248,7 +2248,7 @@ void test_shutdown_runtime_leaks_on_drain_timeout() {
      vise_vfs::LooseFileDevice loose;
      check(loose.bind(&mock_local, &rt->index), "shutdown: wrapper bound to runtime index");
  

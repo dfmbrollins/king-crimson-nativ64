@@ -21,10 +21,10 @@ JOBS=${JOBS:-8}
 
 # --- Pins -------------------------------------------------------------------------------------------
 VISE_URL=https://github.com/letilav0/VISE.git
-VISE_TAG=v0.8.0
-VISE_COMMIT=0674cd579013902af0fc9668b1a75a1f4f7d2f48
+VISE_TAG=v0.9.0
+VISE_COMMIT=67ddc83d2fb10d6a43e71c4c5e5bd8ace34ad308
 # Our build of a pinned VISE: a new value makes the launcher copy it again over a player's copy of the same version.
-VISE_BUILD=linux-port-9
+VISE_BUILD=linux-port-10
 # Luau, as VISE's plugins/luau/CMakeLists.txt pins it (FetchContent URL and URL_HASH).
 LUAU_URL=https://codeload.github.com/luau-lang/luau/tar.gz/3d91c9d5c280c95bfc4be63aac46012cf861d394
 LUAU_SHA256=4d88a27f5811761fced8ac81b5191dbeef2803b07127fc866272fb53f1c2ec90
@@ -39,8 +39,8 @@ WEAR_SOURCE_SHA256=02f0e09b8d6d69efe4c189222ad038e33e6fb0224814542a527d0684d09e8
 WEAR_PACKAGE_URL=$WEAR_UPSTREAM/releases/download/v$WEAR_VERSION/Villain-Wear-v$WEAR_VERSION-PengVIn.tar.gz
 WEAR_PACKAGE_SHA256=e79a53f40d2a69f9300ccfeab5c439a9c83b9ab4908000d42f42c5ddd0c08a55
 NSFWEAR_URL=https://github.com/Villain-GH/NSFWear.git
-NSFWEAR_TAG=v0.1.0
-NSFWEAR_COMMIT=7394baae5c36e8e2aac0dc8ae2e8de7eec05ba17
+NSFWEAR_TAG=v0.2.0
+NSFWEAR_COMMIT=49e73448b72106e6d276e5f3f4d8af45da643127
 # ------------------------------------------------------------------------------------------------------
 
 say() { printf '==> %s\n' "$*"; }
@@ -153,7 +153,7 @@ PY
         -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" \
         -DVISE_BUILD_ADAPTERS=ON -DVISE_BUILD_CORE=ON -DVISE_BUILD_HOSTS=OFF -DVISE_BUILD_LUAU_PLUGIN=ON \
         -DVISE_BUILD_LUAU_TESTS=OFF -DVISE_BUILD_MENU_PLUGIN=ON -DVISE_IMGUI_DIR="$imgui" -DVISE_BUILD_PLUGINS=ON \
-        -DVISE_BUILD_VFS_PLUGIN=ON -DVISE_BUILD_MNK_PLUGIN=OFF \
+        -DVISE_BUILD_VFS_PLUGIN=ON -DVISE_BUILD_MNK_PLUGIN=OFF -DVISE_BUILD_TEXTURES_PLUGIN=OFF \
         -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DFETCHCONTENT_SOURCE_DIR_VISE_LUAU="$luau" >"$build.configure.log" 2>&1 \
         || die "VISE configure failed: $build.configure.log"
     sandboxed "$build" "$src" "$luau" "$imgui" -- cmake --build "$build" --target vise_linux_core_preload vise_luau_plugin vise_vfs_asi vise_console_asi vise_menu_linux \
@@ -230,9 +230,8 @@ nsfwear() {
     rm -rf "$dest" && mkdir -p "$dest"
     install -m 755 "$target/release/libnsfwear.so" "$dest/"
     install -m 644 "$src/dist/NSFWear/mod.toml" "$src/README.md" "$dest/"
-    # NSFWear is GPL-3.0-or-later (its Cargo.toml and README) and its repository has no licence file: the
-    # GPL text it names, the same file Villain Wear ships.
-    install -m 644 "$CACHE/villain-wear-$WEAR_VERSION/LICENSE" "$dest/LICENSE"
+    # NSFWear is GPL-3.0-or-later; its own licence file since 0.2.0.
+    install -m 644 "$src/LICENSE" "$dest/LICENSE"
     entry nsfwear NSFWear "${NSFWEAR_TAG#v}" "${NSFWEAR_URL%.git}" "$NSFWEAR_COMMIT"
 }
 
