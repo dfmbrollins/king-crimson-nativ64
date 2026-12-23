@@ -16,8 +16,47 @@ except ImportError:
     QtSvg = None
 from PySide6.QtCore import Qt
 
-# Theme definitions: "default" (neutral obsidian telemetry) and "vice" (GTA 6 / Town City neon twilight).
+# Theme definitions: "crimson" (King Crimson's own, the first start's), "default" (neutral obsidian telemetry) and "vice" (GTA 6 / Town City neon twilight).
 THEMES: dict[str, dict[str, str]] = {
+    "crimson": {
+        "BASE": "#0E090A",
+        "SIDEBAR": "#0A0607",
+        "PLOT": "#140C0E",
+        "CARD": "#140D0F",
+        "CARD_HOVER": "#231518",
+        "FIELD": "#1C1214",
+        "ACTIVE_TAB": "#5A1420",
+        "NAV_ACTIVE": "#2A1015",
+        "LINE": "#33201F",
+        "RULE": "#241517",
+        "GUIDE": "#3D2629",
+        "TEXT": "#F8F1EA",
+        "SUBTEXT": "#CDB9B0",
+        "MUTED": "#94807B",
+        "SIG_ACCENT": "#E63950",
+        "SIG_ACCENT_HOVER": "#F25569",
+        "SIG_ACCENT_PRESS": "#C22439",
+        "ON_ACCENT": "#0E090A",
+        "SIG_MINT": "#5CC8BE",
+        "SIG_WARN": "#EDB458",
+        "SIG_BAD": "#FF8A5C",
+        "HUE_DISPLAY": "#D9A0C8",
+        "HUE_MEMORY": "#F08A9B",
+        "HUE_RENDERER": "#7FB4D6",
+        "HUE_STORAGE": "#A8968F",
+        "OK_BG": "#0F211F",
+        "OK_LINE": "#245049",
+        "WARN_BG": "#231A0D",
+        "WARN_LINE": "#5C4219",
+        "RUN_BG": "#2A0F15",
+        "RUN_LINE": "#7A2231",
+        "DANGER_BG": "#1E100A",
+        "DANGER_LINE": "#5A2C18",
+        "DANGER_TEXT": "#FF9E77",
+        "DANGER_BUTTON": "#36190E",
+        "DANGER_BUTTON_HOVER": "#4A2314",
+        "HOVER_BORDER": "#54333A",
+    },
     "default": {
         "BASE": "#0C0D10",
         "SIDEBAR": "#090A0D",
@@ -137,8 +176,9 @@ THEMES: dict[str, dict[str, str]] = {
     },
 }
 
-THEME_ORDER = ("default", "vice", "amber")
-THEME_LABELS = {"default": "Telemetry", "vice": "GTA 6 Town City", "amber": "Amber Avionics"}
+THEME_ORDER = ("crimson", "default", "vice", "amber")
+FIRST = "crimson"  # until the player picks another
+THEME_LABELS = {"crimson": "King Crimson", "default": "Telemetry", "vice": "GTA 6 Town City", "amber": "Amber Avionics"}
 CURRENT = "default"
 
 # Active palette globals (updated in place by _load_palette / set_theme).
@@ -273,7 +313,7 @@ QLabel#appName {{
     letter-spacing: -0.2px;
 }}
 QLabel#appTag {{
-    color: {SIG_ACCENT if CURRENT == 'vice' else MUTED};
+    color: {SIG_ACCENT if CURRENT in ('vice', 'crimson') else MUTED};
     font-size: 8pt;
     font-weight: 700;
     letter-spacing: 2px;

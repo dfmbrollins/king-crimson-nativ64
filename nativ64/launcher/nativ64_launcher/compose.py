@@ -20,7 +20,7 @@ import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import WINDOW_TITLE, card_policy, cards
+from . import WINDOW_TITLE, card_policy, cards, king_crimson
 from .paths import CARDS, DRIVER_CACHES, SCRIPTS_VAR, SHIPPED_SCRIPTS, Paths
 from .settings import Table, new_name
 
@@ -355,6 +355,8 @@ def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_
             c.set.get(fg, "off") not in card_policy.dlss_fg_modes(c.set.get("NATIV64_GPU", ""))):
         c.notes.append("DLSS frame generation needs RTX 40 or 50 series for 2x and RTX 50 for higher modes. Off for this run.")
         put(fg, "off", "card")
+    if c.set.get("NATIV64_VKX_SHADERS") == king_crimson.PACK:
+        put("NATIV64_VKX_SHADERS", king_crimson.pack_folder(paths.repo), "engine")
     if not c.custom_shaders_available:
         if c.set.get("NATIV64_VKX_SHADERS") not in (None, "", "off"):
             c.notes.append("A custom shader folder requires a GeForce RTX 50-series card. Using Translated.")

@@ -138,7 +138,7 @@ class Composition(TempHome):
 
     def test_window_title_unless_the_extra_line_sets_it(self):
         core = Core(self.paths)
-        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.8.5")
+        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "King Crimson 2.0.0")
         core.store.set_many({}, extra='NATIV64_WINDOW_TITLE="My window"')
         self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "My window")
 

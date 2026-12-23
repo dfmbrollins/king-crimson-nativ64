@@ -41,6 +41,12 @@ def latest_release(project: str, include_prereleases: bool) -> str | None:
     if not match:
         raise ValueError("Invalid project URL")
     host, repo = match.groups()
+    # GitHub serves its API from a host of its own; a Forgejo or Gitea site under /api/v1.
+    path = f"/api/v1/repos/{repo}/releases?limit=50&page={{page}}"
+    headers = {"Accept": "application/json"}
+    if host == "github.com":  # which also refuses a request that names no client
+        headers["User-Agent"] = "king-crimson-launcher"
+        host, path = "api.github.com", f"/repos/{repo}/releases?per_page=50&page={{page}}"
     context = ssl.create_default_context()
     candidates = {}
     for page in range(1, MAX_PAGES + 1):
@@ -48,8 +54,8 @@ def latest_release(project: str, include_prereleases: bool) -> str | None:
         # netrc lookup, redirect handler or server-supplied pagination destinations.
         conn = client.HTTPSConnection(host, timeout=8, context=context)
         try:
-            conn.request("GET", f"/api/v1/repos/{repo}/releases?limit=50&page={page}",
-                         headers={"Accept": "application/json"})
+            conn.request("GET", path.format(page=page),
+                         headers=headers)
             with conn.getresponse() as response:
                 if response.status != 200:
                     raise ValueError("Release request failed")

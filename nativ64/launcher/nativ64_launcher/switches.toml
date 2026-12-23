@@ -1136,11 +1136,12 @@ group = "engine"
 page = "graphics"
 section = "vkx"
 label = "Shaders"
-description = "vkx translates the game's shaders. On GeForce RTX 50-series cards you can type the full path of a custom shader folder instead."
+description = "vkx translates the game's shaders. On GeForce RTX 50-series cards you can use the King Crimson pack, or type the full path of a custom shader folder. Run Prepare after changing this."
 default = "off"
 free = true
 choices = [
   { value = "off", label = "Translated" },
+  { value = "king-crimson", label = "King Crimson pack" },
 ]
 
 [[switch]]

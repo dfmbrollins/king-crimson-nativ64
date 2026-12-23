@@ -98,7 +98,7 @@ class Cli(TempHome):
         r = subprocess.run([sys.executable, str(SCRIPT), "--version"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.8.5")
+        self.assertEqual(r.stdout.strip(), "King Crimson 2.0.0")
 
     def test_retired_engine_is_rejected_before_changing_settings(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "--engine", "larp", "--card", "amd"],
@@ -184,12 +184,12 @@ class Cli(TempHome):
         r = subprocess.run([sys.executable, str(SCRIPT), "--install-desktop-entry"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        target = self.root / "data" / "applications" / "nativ64-launcher.desktop"
+        target = self.root / "data" / "applications" / "king-crimson.desktop"
         self.assertEqual(r.stdout.strip(), str(target))
         text = target.read_text()
         self.assertIn(f"Exec={SCRIPT.resolve()}", text)
         self.assertIn("Type=Application", text)
-        self.assertIn("Name=nativ64 launcher", text)
+        self.assertIn("Name=King Crimson", text)
         if subprocess.run(["which", "desktop-file-validate"], capture_output=True).returncode == 0:
             v = subprocess.run(["desktop-file-validate", str(target)], capture_output=True, text=True)
             self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
@@ -200,7 +200,7 @@ class Cli(TempHome):
         with patch.dict(os.environ, {"NATIV64_LAUNCHER_SCRIPT": str(wrapper)}):
             code, out = self.run_cli("--install-desktop-entry")
         self.assertEqual(code, 0, out)
-        lines = (self.paths.applications / "nativ64-launcher.desktop").read_text().splitlines()
+        lines = (self.paths.applications / "king-crimson.desktop").read_text().splitlines()
         self.assertIn(f'Exec="{wrapper}"', lines)
         self.assertIn(f"Path={wrapper.parent}", lines)
 

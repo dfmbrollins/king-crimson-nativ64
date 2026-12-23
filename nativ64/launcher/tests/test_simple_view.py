@@ -343,6 +343,8 @@ class SimpleWindow(TempHome):
     def test_theme_button_cycles_themes_and_persists_selection(self):
         from nativ64_launcher import theme
         self.addCleanup(theme.set_theme, APP, "default")
+        self.assertEqual(theme.CURRENT, "crimson")
+        self.w.theme_btn.click()
         self.assertEqual(theme.CURRENT, "default")
         self.w.theme_btn.click()
         self.assertEqual(theme.CURRENT, "vice")
@@ -350,4 +352,4 @@ class SimpleWindow(TempHome):
         self.w.theme_btn.click()
         self.assertEqual(theme.CURRENT, "amber")
         self.w.theme_btn.click()
-        self.assertEqual(theme.CURRENT, "default")
+        self.assertEqual(theme.CURRENT, "crimson")

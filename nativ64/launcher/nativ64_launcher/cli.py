@@ -20,7 +20,7 @@ from .runs import RunError
 
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="nativ64-launcher", description="Settings and play runs for the nativ64 port.")
+    ap = argparse.ArgumentParser(prog="king-crimson", description="King Crimson: settings and play runs.")
     ap.add_argument("--version", action="version", version=WINDOW_TITLE)
     # Developer options are always shown now; older desktop entries may still pass the flag.
     ap.add_argument("--developer", action="store_true", help=argparse.SUPPRESS)

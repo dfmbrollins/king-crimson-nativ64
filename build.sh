@@ -340,7 +340,7 @@ stage_rest() {
     mkdir -p "$STAGE/udev"
     install -m 644 "$ROOT/nativ64/udev/70-nativ64-dualsense.rules" "$STAGE/udev/70-nativ64-dualsense.rules"
     cp "$ROOT/packaging/README.md" "$STAGE/README.md"
-    cp "$ROOT/README.md" "$STAGE/GUIDE.md"
+    cp "$ROOT/NATIV64-README.md" "$STAGE/GUIDE.md"
     cp "$ROOT/LICENSE" "$STAGE/LICENSE"
     cp "$ROOT/LICENSES.md" "$STAGE/LICENSES.md"
     cp "$ROOT/VERSION" "$STAGE/VERSION"

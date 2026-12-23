@@ -9,7 +9,7 @@ from pathlib import Path
 from . import DISPLAY_NAME
 from .paths import LAUNCHER_DIR, Paths
 
-NAME = "nativ64-launcher.desktop"
+NAME = "king-crimson.desktop"
 
 
 def _exec_arg(s: str) -> str:
@@ -25,7 +25,7 @@ def text(script: Path) -> str:
         "Type=Application",
         "Version=1.5",
         f"Name={DISPLAY_NAME}",
-        "Comment=Pick settings and start the native Linux port",
+        "Comment=Play with the King Crimson launcher",
         f"Exec={_exec_arg(str(script))}",
         f"Path={script.parent}",
         "Icon=applications-games",
@@ -37,7 +37,7 @@ def text(script: Path) -> str:
 
 
 def has_entry(paths: Paths) -> bool:
-    """Whether `nativ64-launcher.desktop` exists in user or system XDG application folders."""
+    """Whether `king-crimson.desktop` exists in user or system XDG application folders."""
     dirs = [paths.applications]
     dirs += [Path(d) / "applications"
              for d in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":") if d]

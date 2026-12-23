@@ -13,7 +13,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
-from . import WINDOW_TITLE, autosetup, card_policy, checksums, dependencies, desktop, history, saves, theme, ziplogs
+from . import NATIV64_VERSION, WINDOW_TITLE, autosetup, card_policy, checksums, dependencies, desktop, history, saves, theme, ziplogs
 from . import core as core_mod
 from . import prepare as prep
 from .card_policy import dlss_fg_modes
@@ -2099,6 +2099,7 @@ class HelpPage(QtWidgets.QWidget):
         inner.setContentsMargins(26, 20, 26, 20)
         inner.setSpacing(6)
         inner.addWidget(theme.label(WINDOW_TITLE, "heroTitle"))
+        inner.addWidget(theme.label(f"Nativ64 {NATIV64_VERSION} with the King Crimson shader pack, settings and theme.", "subtitle"))
         inner.addWidget(theme.label("Runs an Xbox Series title natively on Linux without Wine or Proton.", "subtitle"))
         inner.addWidget(theme.label("Host library and loader: MIT or Apache-2.0. Game fixes ported from larp and "
                                     "VIctory: GPL-3.0-or-later.", "subtitle", wrap=True))
@@ -2141,10 +2142,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.message = ""
         self.setWindowTitle(WINDOW_TITLE)
         self._theme_file = core.paths.own_settings.parent / "theme"
-        saved_theme = "default"
+        saved_theme = theme.FIRST
         try:
             if self._theme_file.is_file():
-                saved_theme = self._theme_file.read_text(encoding="utf-8").strip() or "default"
+                saved_theme = self._theme_file.read_text(encoding="utf-8").strip() or theme.FIRST
         except OSError:
             pass
         if saved_theme in theme.THEMES and saved_theme != theme.CURRENT:
@@ -2258,7 +2259,7 @@ class MainWindow(QtWidgets.QMainWindow):
         side = QtWidgets.QVBoxLayout(sidebar)
         side.setContentsMargins(12, 18, 12, 14)
         side.setSpacing(2)
-        side.addWidget(theme.label("nativ64", "appName"))
+        side.addWidget(theme.label("King Crimson", "appName"))
         side.addWidget(theme.label("LAUNCHER", "appTag"))
         side.addSpacing(6)
         side.addWidget(self.tabs.nav, 1)
@@ -2268,7 +2269,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.theme_btn = QtWidgets.QToolButton()
         self.theme_btn.setObjectName("themeToggle")
         self.theme_btn.setCheckable(True)
-        self.theme_btn.setChecked(theme.CURRENT != "default")
+        self.theme_btn.setChecked(theme.CURRENT != theme.FIRST)
         self.theme_btn.setAutoRaise(True)
         self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.theme_btn.setIconSize(QtCore.QSize(15, 15))
@@ -2316,7 +2317,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.history.reload()
 
     def _refresh_theme_btn(self) -> None:
-        custom = theme.CURRENT != "default"
+        custom = theme.CURRENT != theme.FIRST
         label = theme.THEME_LABELS.get(theme.CURRENT, theme.CURRENT)
         idx = theme.THEME_ORDER.index(theme.CURRENT) if theme.CURRENT in theme.THEME_ORDER else 0
         nxt = theme.THEME_LABELS[theme.THEME_ORDER[(idx + 1) % len(theme.THEME_ORDER)]]
@@ -2783,8 +2784,8 @@ def display_size(app: QtWidgets.QApplication) -> tuple[int, int] | None:
 
 def run_gui(core: Core) -> int:
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    app.setApplicationName("nativ64-launcher")
-    app.setDesktopFileName("nativ64-launcher" if desktop.has_entry(core.paths) else "")
+    app.setApplicationName("King Crimson")
+    app.setDesktopFileName("king-crimson" if desktop.has_entry(core.paths) else "")
     save_window_icon(core.paths.window_icon)
     core.display_size = display_size(app)
     w = MainWindow(core)

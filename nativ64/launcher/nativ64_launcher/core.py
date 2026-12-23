@@ -17,7 +17,7 @@ from typing import Callable
 from . import __version__
 from . import compose as comp
 from . import (autosetup, bus, card_policy, dependencies, game_edits, hardware, history, inflate_store,
-               kernel_log, mods, paths as paths_mod, shader_cache)
+               kernel_log, king_crimson, mods, paths as paths_mod, shader_cache)
 from .history import Cache
 from .prepare import PrepareError, PrepareRecord, Preparer
 from .runs import RunError, RunRecord, Runner
@@ -303,6 +303,8 @@ class Core:
         self.has_gpu = bool(self.paths.detected.devices or configured)
         if table is None and vendor:
             self.table.by_id(comp.CARD_ID).default = vendor
+        king_crimson.first_settings(self.paths.own_settings, [d.model or d.pci_name for d in self.paths.detected.devices
+                                                              if d.vendor == "nvidia"])
         self.store = Store(self.table, self.paths.victory_settings, self.paths.own_settings)
         self.store.auto_values = lambda: self.auto_choice().values
         # The size of the screen the game opens on, when the GUI knows it: Auto's output size without a

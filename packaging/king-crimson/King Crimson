@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# King Crimson: opens the launcher. Its settings and state stay in this folder (config/, state/), apart from a regular
+# Nativ64; the game's saves stay where they always were. Options go to the launcher (--help lists them).
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)
+export KING_CRIMSON_HOME="$here"
+export NATIV64_LAUNCHER_SCRIPT="$here/King Crimson" # what the launcher's menu entry starts
+exec "$here/run.sh" "$@"

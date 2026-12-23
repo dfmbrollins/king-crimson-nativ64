@@ -168,6 +168,10 @@ def load(env: dict | None = None, game: str | None = None, *,
     env = dict(os.environ if env is None else env)
     home = Path(env.get("HOME") or os.path.expanduser("~"))
     config = _xdg(env, "XDG_CONFIG_HOME", home, ".config") / APP
+    state = _xdg(env, "XDG_STATE_HOME", home, ".local/state") / APP
+    from .king_crimson import home as king_crimson_home
+    if (folder := king_crimson_home(env)) is not None:
+        config, state = folder / "config", folder / "state"
     detected = system_cards(drm, pci_ids)
     names = detected.names()
     for card in CARDS:
@@ -178,7 +182,7 @@ def load(env: dict | None = None, game: str | None = None, *,
         game=REPO_DIR.parent,
         repo=REPO_DIR,
         config=config,
-        state=_xdg(env, "XDG_STATE_HOME", home, ".local/state") / APP,
+        state=state,
         data=_xdg(env, "XDG_DATA_HOME", home, ".local/share"),
     )
     cfg_file = config / "config.toml"
