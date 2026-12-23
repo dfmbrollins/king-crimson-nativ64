@@ -1991,6 +1991,14 @@ create_instance:
     // Reflex is NVIDIA's (VK_NV_low_latency2): asked of another card it only warns that it is missing.
     if (anti.antiLag)
         anti_lag_.attach(device_, reinterpret_cast<PFN_vkAntiLagUpdateAMD>(vkGetDeviceProcAddr(device_, "vkAntiLagUpdateAMD")));
+    low_latency_.set_card_idle([this] {
+        const uint64_t given = q_submitted_[0].load(std::memory_order_acquire);
+        if (q_completed_[0].load(std::memory_order_acquire) >= given)
+            return true;
+        uint64_t done = 0;
+        const VkSemaphore timeline = queue_timeline(0);
+        return timeline && vkGetSemaphoreCounterValue(device_, timeline, &done) == VK_SUCCESS && done >= given;
+    });
     low_latency_.init(device_, phys_props_.vendorID == 0x10de ? config_.display.low_latency : LowLatencyMode::Off,
                       low_latency_ext);
     if (lag_kind == Q0Pacer::Kind::Driver && !anti_lag_.active()) {

@@ -19,9 +19,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <vector>
 
+#include "gfx/reflex_sleep_guard.h"
 #include "gfx/vk_config.h"
 #include "memory/submitter.h"
 
@@ -59,6 +61,9 @@ class LowLatencyNv {
     void init(VkDevice device, LowLatencyMode mode, bool ext_enabled);
     void init_with_ops(LowLatencyOps ops, LowLatencyMode mode, bool ext_enabled);
     void shutdown();
+    // Whether the card has finished all work it was given (queue 0): ends a sleep the driver does not (ReflexSleepGuard).
+    // Before the first swapchain; without it only the limit does.
+    void set_card_idle(std::function<bool()> idle) { card_idle_ = std::move(idle); }
 
     bool enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
     // DIAGNOSTIC (perf-frametime): turns a deferred Reflex on once its time has come (present thread, every present).
@@ -144,6 +149,9 @@ class LowLatencyNv {
     static constexpr size_t kGameFrameMapSize = 16;
 
     bool apply_sleep_mode_locked(uint32_t min_interval_us);
+    // Waits for the sleep `value`, off mu_. `paces`: the driver also holds the frame-rate cap, so an idle card is no
+    // reason to end it.
+    void wait_sleep(VkSemaphore sem, uint64_t value, bool paces);
     void mark_locked(uint64_t present_id, VkLatencyMarkerNV marker);
     uint64_t resolve_game_frame_id_locked(uint64_t game_frame_id, bool create_if_missing);
     void mark_game_frame_render_locked(uint64_t present_id) noexcept;
@@ -175,6 +183,8 @@ class LowLatencyNv {
     VkSemaphore sleep_semaphore_ = VK_NULL_HANDLE;
     uint64_t sleep_value_ = 0;
     uint32_t sleep_waiters_ = 0;
+    std::function<bool()> card_idle_;
+    ReflexSleepGuard sleep_guard_; // under mu_
     uint32_t min_interval_us_ = 0;
 
     uint64_t next_present_id_ = 1;

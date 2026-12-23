@@ -366,6 +366,9 @@ EV(gpu_feature_not_running, "gpu.feature_not_running", W, "-",
 EV(gpu_reflex_unavailable, "gpu.reflex_unavailable", W, "-",
    "NVIDIA Reflex low-latency mode was requested (LowLatencyMode != Off) but could not be activated on this device or swapchain.",
    "reason= (missing_low_latency2|missing_present_id|missing_present_id_feature|ext_not_enabled|null_device|missing_device_procs|missing_ops|sleep_semaphore_failed|set_sleep_mode_failed), mode= (on|boost); verify VK_NV_low_latency2 (specVersion >= 2), VK_KHR_present_id(2), and non-headless swapchain.")
+EV(gpu_reflex_sleep_cut, "gpu.reflex_sleep_cut", W, "-",
+   "The driver held a frame's start (vkLatencySleepNV) while the card had run out of work, or past the limit: the wait was ended and the next frames start without one (reflex_sleep_guard.h).",
+   "n= so far, slept_ms= how long this one waited.")
 EV(gpu_dlss_hook_stale, "gpu.dlss_hook_stale", W, "-",
    "DLSS hook invariant checker detected a missing, stale, dropped, or never-captured DLSS hook (RR G-buffer, RR pre-transparency, or FG HUD-less) when DLSS evaluated.",
    "hook= (rr_gbuffer|rr_pre_transp|fg_hudless), reason= (missing|stale_frame|never_captured|drop_*), frame=, [capture_frame=, age=, evals=]; expected on menu/cutscene transitions, otherwise inspect the pass hook in player_hooks.cpp.")

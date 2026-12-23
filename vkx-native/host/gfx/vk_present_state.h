@@ -81,6 +81,7 @@ struct VkDeviceContext::PresentState {
     std::deque<std::pair<uint64_t, uint32_t>> pending_hidden_releases;
     bool fg_burst_metered = false;
     GeneratedFrameClock fg_clock; // gfx_present only
+    std::atomic<uint64_t> fg_card_busy_ns{0}; // the card's busy time a real frame, smoothed (the completion thread)
     bool fg_pacing_logged = false;
     mutable std::mutex enqueue_mutex;
     std::mutex queue_mutex;

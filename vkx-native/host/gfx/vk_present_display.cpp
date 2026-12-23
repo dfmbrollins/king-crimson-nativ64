@@ -758,7 +758,11 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         present_->fg_clock = {};
     if (fg_spaced && item.fg_gen_index != 1 && !frame_generation_stopping(item)) {
         const uint64_t now = now_monotonic_ns();
-        const uint64_t delay = present_->fg_clock.delay_ns(item.frame, item.fg_gen_index, item.fg_burst_size, now);
+        const auto* pacing = active_pacing();
+        const uint64_t unforced = GeneratedFrameClock::unforced_ns(
+            present_->fg_card_busy_ns.load(std::memory_order_relaxed), pacing ? pacing->interval_ns() : 0);
+        const uint64_t delay =
+            present_->fg_clock.delay_ns(item.frame, item.fg_gen_index, item.fg_burst_size, now, unforced);
         if (delay && !present_->stop_worker.load(std::memory_order_acquire)) {
             if (!present_->fg_pacing_logged) {
                 DIAG_ALWAYS(gpu_present_info, "what=software_fg_pacing burst=%u index=%u interval_us=%llu delay_us=%llu",

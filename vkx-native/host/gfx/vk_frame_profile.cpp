@@ -81,12 +81,18 @@ void VkDeviceContext::init_frame_profiler() {
     if (!config_.profile.gpu_brackets)
         gpu_timeline_.set_enabled(false); // A/B measurements of their cost only
     // Adaptive resolution's GPU time per rendered frame (adaptive_res.h): the ledger's busy time; and q0's busy time
-    // and submit-to-start delay for the low-latency pacer (q0_pacer.h). Both on the completion thread.
+    // and submit-to-start delay for the low-latency pacer (q0_pacer.h); and what bounds the frame generation spacing
+    // (GeneratedFrameClock). All on the completion thread.
     const bool adaptive = adaptive_res_settings().on;
     q0_pacer_.start(gpu_timeline_.on() && config_.profile.gpu_brackets);
-    if (adaptive || q0_pacer_.measuring())
-        gpu_timeline_.set_row_observer([this, adaptive](const GpuLedger::Row& r) {
+    const bool spacing = config_.display.fg_pacing;
+    if (adaptive || spacing || q0_pacer_.measuring())
+        gpu_timeline_.set_row_observer([this, adaptive, spacing](const GpuLedger::Row& r) {
             q0_pacer_.observe(r);
+            if (spacing && r.busy_ns) {
+                const uint64_t was = present_->fg_card_busy_ns.load(std::memory_order_relaxed);
+                present_->fg_card_busy_ns.store(was ? (was * 3 + r.busy_ns) / 4 : r.busy_ns, std::memory_order_relaxed);
+            }
             if (!adaptive)
                 return;
             AdaptiveResFrame f;

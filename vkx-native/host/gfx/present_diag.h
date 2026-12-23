@@ -36,6 +36,11 @@ const char* present_skip_name(PresentSkip why) noexcept;
 // between it and the one before, generated ones first. The clock runs on when the first generated frame could be seen:
 // handed to the display and finished by the card. Timed from when the CPU queued it, the card was a frame behind and the
 // spacing had passed before there was a picture; bounded by the frame cap, it was too short for any game below its cap.
+//
+// The share is bounded by what a frame takes without this wait: the card's own busy time, or the frame cap's period. The
+// interval between bursts alone would feed on itself. The next frame may start only once this one is shown, so a few slow
+// frames made the wait longer, which made the next interval longer: the game ran at half speed for seconds, or at 10
+// frames a second, until the interval passed kMaxNs.
 class GeneratedFrameClock {
   public:
     // The burst's first generated frame can be seen since `shown`.
@@ -55,13 +60,19 @@ class GeneratedFrameClock {
         count_ = count;
     }
     // How long a later frame of that burst waits from `now`: its share of the interval after the first. 0 when late.
-    uint64_t delay_ns(uint64_t frame, uint32_t index, uint32_t count, uint64_t now) const {
+    // `unforced`: what a frame takes without the wait (unforced_ns); 0, unknown: nothing waits.
+    uint64_t delay_ns(uint64_t frame, uint32_t index, uint32_t count, uint64_t now, uint64_t unforced) const {
         if (index == 1 || index >= count || frame != frame_ || count != count_ || !filled_ || now < shown_)
             return 0;
         // Generated indices are 1..N-1. Index zero is the real frame, last in the burst.
-        const uint64_t target = interval_ns() * (index ? index - 1 : count - 1) / count;
+        const uint64_t target = std::min(interval_ns(), unforced) * (index ? index - 1 : count - 1) / count;
         const uint64_t elapsed = now - shown_;
         return target > elapsed ? target - elapsed : 0;
+    }
+    // What a frame takes without the wait, from the card's busy time a frame and the frame cap's period (0: none). The
+    // eighth covers the gaps between the card's jobs.
+    static uint64_t unforced_ns(uint64_t card_busy, uint64_t cap_period) {
+        return std::max(card_busy + card_busy / 8, cap_period);
     }
     // The usual time between bursts: the median of the last few, so that one slow frame does not hold back the next.
     uint64_t interval_ns() const {

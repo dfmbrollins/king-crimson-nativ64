@@ -541,6 +541,10 @@ if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_present_diag_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
+# What ends a Reflex sleep the driver does not (reflex_sleep_guard.h). No device, and not the library.
+add_executable(vkx_reflex_sleep_guard_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/reflex_sleep_guard_test.cpp)
+target_include_directories(vkx_reflex_sleep_guard_test PRIVATE ${H})
+
 # The performance HUD's layouts (perf_hud.h): the levels and F9's order, the bar, every level inside the picture at
 # every size. No device, and not the library: the HUD's arithmetic alone.
 add_executable(vkx_perf_hud_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/perf_hud_test.cpp ${G}/perf_hud.cpp

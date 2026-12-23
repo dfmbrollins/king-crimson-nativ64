@@ -131,25 +131,25 @@ int main() {
         constexpr uint64_t step = 36'000'000, start = 100'000'000;
         GeneratedFrameClock clock;
         clock.lead(4, count, start);
-        check(!clock.delay_ns(4, 0, count, start), "the first burst is not spaced");
+        check(!clock.delay_ns(4, 0, count, start, step), "the first burst is not spaced");
         clock.lead(5, count, start + step);
-        check(!clock.delay_ns(5, 1, count, start + step), "the first generated frame never waits");
+        check(!clock.delay_ns(5, 1, count, start + step, step), "the first generated frame never waits");
         for (uint32_t k = 1; k < count; ++k)
-            check(clock.delay_ns(5, (k + 1) % count, count, start + step + 1000) == step * k / count - 1000,
+            check(clock.delay_ns(5, (k + 1) % count, count, start + step + 1000, step) == step * k / count - 1000,
                   "even shares of the interval, less what has passed");
-        check(!clock.delay_ns(5, 0, count, start + 2 * step), "never wait when late");
-        check(!clock.delay_ns(6, 0, count, start + step), "another burst's frame does not wait");
-        check(!clock.delay_ns(5, 0, count == 6 ? 2 : count + 1, start + step), "nor one of another mode");
+        check(!clock.delay_ns(5, 0, count, start + 2 * step, step), "never wait when late");
+        check(!clock.delay_ns(6, 0, count, start + step, step), "another burst's frame does not wait");
+        check(!clock.delay_ns(5, 0, count == 6 ? 2 : count + 1, start + step, step), "nor one of another mode");
         clock.lead(6, count, start + step + 500'000'000);
-        check(!clock.delay_ns(6, 0, count, start + step + 500'000'000), "a loading stall is not a cadence");
+        check(!clock.delay_ns(6, 0, count, start + step + 500'000'000, step), "a loading stall is not a cadence");
         clock.lead(7, 0, start + 700'000'000);
-        check(!clock.interval_ns() && !clock.delay_ns(7, 0, 0, start + 700'000'000), "a frame without a burst clears it");
+        check(!clock.interval_ns() && !clock.delay_ns(7, 0, 0, start + 700'000'000, step), "a frame without a burst clears it");
     }
     // One slow frame: the next keep the usual spacing, and the interval follows a lasting change within three bursts.
     {
         GeneratedFrameClock clock;
         uint64_t at = 100'000'000, frame = 1;
-        auto burst = [&](uint64_t ms) { at += ms * 1'000'000; clock.lead(frame++, 2, at); return clock.delay_ns(frame - 1, 0, 2, at) / 1'000'000; };
+        auto burst = [&](uint64_t ms) { at += ms * 1'000'000; clock.lead(frame++, 2, at); return clock.delay_ns(frame - 1, 0, 2, at, 24'000'000) / 1'000'000; };
         burst(0);
         for (int i = 0; i < 6; ++i) check(burst(24) == 12, "24 ms bursts: 12 ms each");
         check(burst(60) == 12, "a 60 ms frame does not hold back its real one for 30");
@@ -161,6 +161,32 @@ int main() {
         check(burst(24) == 12, "a game below its cap");
         frame += 1;
         check(burst(24) == 0, "a missed burst starts over");
+    }
+    // The wait never feeds on itself. A game whose next frame starts only once the last is shown, with a card that needs
+    // 22 ms: after slow frames of any length the wait stays under what the card's own time allows, and so do the frames.
+    // By the interval alone, the same game would settle at twice its frame time.
+    for (const uint64_t slow : {47u, 64u, 95u}) {
+        constexpr uint64_t ms = 1'000'000, card = 22 * ms;
+        const uint64_t unforced = GeneratedFrameClock::unforced_ns(card, 16'666'667);
+        check(unforced == card * 9 / 8, "the card's time and an eighth");
+        for (const bool bounded : {true, false}) {
+            GeneratedFrameClock clock;
+            uint64_t at = 100 * ms, frame = 1;
+            for (int i = 0; i < 6; ++i) clock.lead(frame++, 2, at += slow * ms);
+            uint64_t took = 0;
+            for (int i = 0; i < 40; ++i) {
+                const uint64_t wait = clock.delay_ns(frame - 1, 0, 2, at, bounded ? unforced : UINT64_MAX);
+                took = wait + 24 * ms; // shown, and only then the next frame's 24 ms
+                clock.lead(frame++, 2, at += took);
+            }
+            check(bounded ? took <= 37 * ms : took >= 47 * ms, bounded ? "the frame time stays near its own" : "what the bound prevents");
+        }
+    }
+    check(GeneratedFrameClock::unforced_ns(5'000'000, 16'666'667) == 16'666'667, "a light frame follows the cap");
+    {
+        GeneratedFrameClock clock;
+        clock.lead(1, 2, 100'000'000), clock.lead(2, 2, 124'000'000);
+        check(clock.delay_ns(2, 0, 2, 124'000'000, 0) == 0, "nothing waits while the card's time is unknown");
     }
     NvPerfRangeNames names;
     NvPerfRangeMeta meta;

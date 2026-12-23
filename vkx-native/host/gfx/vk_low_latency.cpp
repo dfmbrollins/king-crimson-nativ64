@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "diag/diag.h"
+#include "os/clock.h"
 
 namespace host::gfx {
 
@@ -444,6 +445,26 @@ void LowLatencyNv::prune_closed_game_ids_locked() noexcept {
         closed_game_ids_.pop_front();
 }
 
+void LowLatencyNv::wait_sleep(VkSemaphore sem, uint64_t value, bool paces) {
+    const uint64_t from = os::mono_ns();
+    const bool signaled = ReflexSleepGuard::wait(
+        [&](uint64_t timeout_ns) {
+            return ops_.wait_sleep_semaphore(ops_.user, sem, value, timeout_ns) != VK_TIMEOUT;
+        },
+        [&] { return !paces && card_idle_ && card_idle_(); }, os::mono_ns, kSleepWaitTimeoutNs);
+    uint64_t cuts = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        sleep_guard_.note(signaled);
+        cuts = sleep_guard_.cuts();
+        if (--sleep_waiters_ == 0)
+            sleep_cv_.notify_all();
+    }
+    if (!signaled)
+        DIAG(gpu_reflex_sleep_cut, "n=%llu slept_ms=%.1f", static_cast<unsigned long long>(cuts),
+             double(os::mono_ns() - from) * 1e-6);
+}
+
 uint64_t LowLatencyNv::on_frame_origin(uint32_t min_interval_us) {
     VkSemaphore wait_sem = VK_NULL_HANDLE;
     uint64_t wait_val = 0;
@@ -458,7 +479,8 @@ uint64_t LowLatencyNv::on_frame_origin(uint32_t min_interval_us) {
         VkLatencySleepInfoNV sleep_info{VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
         sleep_info.signalSemaphore = sleep_semaphore_;
         sleep_info.value = next_val;
-        if (ops_.latency_sleep(ops_.user, swapchain_, &sleep_info) == VK_SUCCESS) {
+        const bool held = min_interval_us != 0 || !sleep_guard_.skip();
+        if (held && ops_.latency_sleep(ops_.user, swapchain_, &sleep_info) == VK_SUCCESS) {
             sleeps_.fetch_add(1, std::memory_order_relaxed);
             sleep_value_ = next_val;
             wait_sem = sleep_semaphore_;
@@ -468,12 +490,8 @@ uint64_t LowLatencyNv::on_frame_origin(uint32_t min_interval_us) {
         }
     }
     // Wait outside mu_ so present/submit threads are never blocked by Reflex sleep.
-    if (wait_sem != VK_NULL_HANDLE && ops_.wait_sleep_semaphore) {
-        ops_.wait_sleep_semaphore(ops_.user, wait_sem, wait_val, kSleepWaitTimeoutNs);
-        std::lock_guard<std::mutex> lk(mu_);
-        if (--sleep_waiters_ == 0)
-            sleep_cv_.notify_all();
-    }
+    if (wait_sem != VK_NULL_HANDLE && ops_.wait_sleep_semaphore)
+        wait_sleep(wait_sem, wait_val, /*paces=*/min_interval_us != 0);
 
     std::lock_guard<std::mutex> lk(mu_);
     if (!enabled_.load(std::memory_order_relaxed) || swapchain_ == VK_NULL_HANDLE)
@@ -509,6 +527,8 @@ bool LowLatencyNv::on_game_pace_wait(uint64_t game_frame_id, uint32_t min_interv
         last_game_sleep_frame_id_ = game_frame_id;
         if (min_interval_us != min_interval_us_)
             (void)apply_sleep_mode_locked(min_interval_us);
+        if (min_interval_us == 0 && sleep_guard_.skip())
+            return true; // this frame is not held (ReflexSleepGuard)
         const uint64_t next_val = sleep_value_ + 1;
         VkLatencySleepInfoNV sleep_info{VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
         sleep_info.signalSemaphore = sleep_semaphore_;
@@ -523,12 +543,8 @@ bool LowLatencyNv::on_game_pace_wait(uint64_t game_frame_id, uint32_t min_interv
                 ++sleep_waiters_;
         }
     }
-    if (wait_sem != VK_NULL_HANDLE && ops_.wait_sleep_semaphore) {
-        ops_.wait_sleep_semaphore(ops_.user, wait_sem, wait_val, kSleepWaitTimeoutNs);
-        std::lock_guard<std::mutex> lk(mu_);
-        if (--sleep_waiters_ == 0)
-            sleep_cv_.notify_all();
-    }
+    if (wait_sem != VK_NULL_HANDLE && ops_.wait_sleep_semaphore)
+        wait_sleep(wait_sem, wait_val, /*paces=*/min_interval_us != 0);
     return slept;
 }
 
