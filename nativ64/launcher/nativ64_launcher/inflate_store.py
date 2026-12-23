@@ -71,16 +71,35 @@ def free_bytes(path: Path) -> int | None:
     return st.f_bavail * st.f_frsize
 
 
-def own_files(path: Path) -> list[Path]:
-    """The store's own regular files in `path` (links and other files are left alone)."""
-    out = []
+# Unpacked textures, in the store's folder: a folder for each decoder, named by 16 hex digits (inflate_store.rs,
+# open_textures), with files like the store's.
+TEXTURES = "textures"
+DECODER = re.compile(r"[0-9a-f]{16}")
+
+
+def texture_folders(path: Path) -> list[Path]:
+    """The folders of unpacked textures in the store at `path` (links are left alone)."""
     try:
-        entries = list(os.scandir(path))
+        base = path / TEXTURES
+        if base.is_symlink():
+            return []
+        return sorted(Path(e.path) for e in os.scandir(base)
+                      if e.is_dir(follow_symlinks=False) and DECODER.fullmatch(e.name))
     except OSError:
-        return out
-    for e in entries:
-        if e.is_file(follow_symlinks=False) and (e.name == LOCK or e.name.endswith(SUFFIXES)):
-            out.append(Path(e.path))
+        return []
+
+
+def own_files(path: Path) -> list[Path]:
+    """The store's own regular files in `path`, the unpacked textures' too (links and other files are left alone)."""
+    out = []
+    for folder in (path, *texture_folders(path)):
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for e in entries:
+            if e.is_file(follow_symlinks=False) and (e.name == LOCK or e.name.endswith(SUFFIXES)):
+                out.append(Path(e.path))
     return sorted(out)
 
 
@@ -103,8 +122,9 @@ def usage(path: Path) -> Usage:
 
 
 def delete(path: Path) -> int:
-    """Deletes the store's own files and then the folder if it is empty. Returns the bytes freed."""
+    """Deletes the store's own files and then its folders if they are empty. Returns the bytes freed."""
     freed = 0
+    folders = [*texture_folders(path), path / TEXTURES, path]
     for p in own_files(path):
         try:
             size = p.stat().st_size
@@ -112,10 +132,11 @@ def delete(path: Path) -> int:
             freed += size
         except OSError:
             pass
-    try:
-        path.rmdir()
-    except OSError:
-        pass
+    for folder in folders:
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
     return freed
 
 

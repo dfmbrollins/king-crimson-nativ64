@@ -122,6 +122,7 @@ unsafe extern "C" {
     fn vkx_storage_host_write_begin(va: u64, bytes: u64) -> u64;
     fn vkx_storage_host_write_end(token: u64, written: i32);
     fn vkx_storage_completed(c: *const Completion);
+    fn vkx_storage_settle();
     fn vkx_storage_stats(out: *mut Stats) -> i32;
     fn vkx_storage_stage_texels(data: *const c_void, bytes: u64, tag: *const StreamTag) -> i32;
     fn vkx_texture_stats(out: *mut TextureStats) -> i32;
@@ -375,6 +376,12 @@ fn completed(c: &Completed) {
     push_hud_storage();
 }
 
+/// nativ64-gpu's [`PageHooks::settle`]: vkx uploads what the reads before staged.
+fn settle() {
+    // SAFETY: no arguments; it acts on what this thread staged.
+    unsafe { vkx_storage_settle() }
+}
+
 /// The streamed texture reads' line every 10 s while reads complete: how the tagged reads went
 /// (by destination and packing), what the staging did with them, and the texture manager's
 /// counters. A mip only completes in vkx's image from a staged read (or a GPU copy).
@@ -394,6 +401,9 @@ fn note_every_ten_seconds() {
     }
     eprintln!("{}", summary(&stats(), texture_stats().as_ref(), nativ64_gpu::xcrdapi::tagged_reads()));
     if let Some(line) = nativ64_gpu::xcrdapi::inflate_cache_summary() {
+        eprintln!("nativ64-vkx: {line}");
+    }
+    if let Some(line) = nativ64_gpu::xcrdapi::texture_store_summary() {
         eprintln!("nativ64-vkx: {line}");
     }
     if let Some(line) = nativ64_gpu::xcrdapi::inflate_store_summary() {
@@ -518,12 +528,19 @@ fn unpack_bc(bc: u8, source: &[u8], out: &mut [u8]) -> bool {
 /// decoder, and nativ64's host writes into title memory vkx's brackets. Once for the process;
 /// false if page hooks were already set.
 pub fn install() -> bool {
-    nativ64_gpu::xcrdapi::set_bc_decoder(unpack_bc);
+    // FNV-1a over the decoder's source and tables, and the one switch that changes its output.
+    let identity = crate::bcpack::IDENTITY
+        .iter()
+        .flat_map(|part| part.iter())
+        .chain([&u8::from(crate::bcpack::old_bc7_reading())])
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    nativ64_gpu::xcrdapi::set_bc_decoder(unpack_bc, identity);
     let set = nativ64_gpu::xcrdapi::set_page_hooks(PageHooks {
         tag: thread_tag,
         write,
         completed,
         stage,
+        settle,
     });
     nativ64::kernel_write::set_hook(Some(kernel_write));
     set

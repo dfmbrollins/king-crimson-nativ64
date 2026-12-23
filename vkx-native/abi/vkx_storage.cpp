@@ -33,8 +33,15 @@ struct Counters {
 } g_n;
 
 // A texel read of this thread went to the texture manager's staging and its GPU detile is queued: flushed before the
-// read's completion is reported (vkx_storage_completed), as their DirectStorage flushes before IsComplete.
+// title can see the read done (vkx_storage_settle), as their DirectStorage flushes before IsComplete.
 thread_local bool t_staged_pending = false;
+// This thread's page reads whose upload waits for vkx_storage_settle: reported to the registry after it. One upload for
+// each read was thousands of queue submissions a second, taken in turns by all the queues' threads. A group is bounded,
+// so that no upload holds the texture manager and the title's submissions for long.
+thread_local std::vector<host::storage::StorageRequestCompletedInfo> t_held;
+thread_local uint64_t t_held_bytes = 0;
+constexpr size_t kHeldReads = 32;
+constexpr uint64_t kHeldBytes = 4ull << 20;
 
 thread_local bool t_has_tag = false;
 thread_local VkxStreamTag t_tag{};
@@ -251,13 +258,9 @@ extern "C" void vkx_storage_completed(const VkxStorageCompletion* c) {
     if (!c || c->struct_size < sizeof(VkxStorageCompletion))
         return;
     g_n.completions.fetch_add(1, std::memory_order_relaxed);
-    if (t_staged_pending) {
-        t_staged_pending = false;
-        if (host::gfx::textures::StreamedTextureManager* stm = streamed_textures()) {
-            stm->flush_pending_uploads();
-            g_n.staged_flushes.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
+    const bool page_texels = c->frames != nullptr && c->frame_count != 0 && c->tag && to_tag(*c->tag).is_texel_upload();
+    if (t_staged_pending && !page_texels)
+        vkx_storage_settle(); // a read into title memory is reported at once
     auto& reg = host::gfx::textures::TextureRegistry::instance();
     const bool tagged = c->tag && to_tag(*c->tag).valid();
     if (tagged)
@@ -280,7 +283,35 @@ extern "C" void vkx_storage_completed(const VkxStorageCompletion* c) {
         info.is_ttpf = p.size() >= 5 && (p.substr(p.size() - 5) == ".ttpf" || p.substr(p.size() - 5) == ".TTPF");
     }
     info.hresult = c->hresult;
+    if (t_staged_pending) {
+        // The registry reads neither pointer for a texel read; both end with this call.
+        info.file_path = nullptr;
+        info.frame_ids = nullptr;
+        info.frame_count = 0;
+        t_held.push_back(info);
+        t_held_bytes += c->dest_size;
+        if (t_held.size() >= kHeldReads || t_held_bytes >= kHeldBytes)
+            vkx_storage_settle();
+        return;
+    }
     reg.on_storage_completed(info);
+}
+
+extern "C" void vkx_storage_settle(void) {
+    if (t_staged_pending) {
+        t_staged_pending = false;
+        if (host::gfx::textures::StreamedTextureManager* stm = streamed_textures()) {
+            stm->flush_pending_uploads();
+            g_n.staged_flushes.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (t_held.empty())
+        return;
+    auto& reg = host::gfx::textures::TextureRegistry::instance();
+    for (const host::storage::StorageRequestCompletedInfo& info : t_held)
+        reg.on_storage_completed(info);
+    t_held.clear();
+    t_held_bytes = 0;
 }
 
 extern "C" int32_t vkx_storage_stats(VkxStorageStats* out) {

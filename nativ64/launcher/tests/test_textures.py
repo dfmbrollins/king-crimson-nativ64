@@ -113,6 +113,34 @@ class Store(unittest.TestCase):
         st.delete(store)
         self.assertFalse(store.exists(), "an empty folder goes too")
 
+    def test_the_unpacked_textures_count_and_go_with_the_store(self):
+        store = self.dir / "store"
+        kept = store / "textures" / "0123456789abcdef"
+        other = store / "textures" / "my-folder"
+        kept.mkdir(parents=True)
+        other.mkdir()
+        (store / "a-1.seg").write_bytes(b"1" * 100)
+        (kept / "t-1.seg").write_bytes(b"2" * 30)
+        (kept / ".lock").write_bytes(b"")
+        (other / "t-2.seg").write_bytes(b"3" * 5)
+        u = st.usage(store)
+        self.assertEqual((u.segments, u.bytes), (2, 130))
+        self.assertEqual(st.delete(store), 130)
+        self.assertFalse(kept.exists())
+        self.assertTrue((other / "t-2.seg").exists(), "a folder that is not a decoder's stays")
+        (other / "t-2.seg").unlink()
+        other.rmdir()
+        st.delete(store)
+        self.assertFalse(store.exists(), "the empty folders go too")
+        # A link in place of the folder is not followed.
+        far = self.dir / "far" / "0123456789abcdef"
+        far.mkdir(parents=True)
+        (far / "x.seg").write_bytes(b"keep")
+        store.mkdir()
+        (store / "textures").symlink_to(self.dir / "far")
+        self.assertEqual(st.delete(store), 0)
+        self.assertTrue((far / "x.seg").exists())
+
     def test_the_runs_counts_come_from_its_log(self):
         log = ("nativ64: inflate store: /c (0 MiB, cap 200 GiB); reads it lacks are written to it as the game plays\n"
                "nativ64-vkx: inflate store: 12 MiB on disk, hits 3 (1 MiB), misses 40, written 30 (11 MiB), "

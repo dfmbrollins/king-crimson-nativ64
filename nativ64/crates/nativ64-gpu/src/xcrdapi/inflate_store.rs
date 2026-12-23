@@ -79,6 +79,16 @@ pub const MAX_ENV: &str = "NATIV64_STORAGE_INFLATE_STORE_MAX_GB";
 pub const FOLDER: &str = "nativ64/inflated-reads";
 /// The size cap without [`MAX_ENV`].
 pub const DEFAULT_MAX_GIB: u64 = 200;
+/// The store of unpacked textures: BCPack reads as the title gets them, in a folder and with a cap of their own. On
+/// when the inflate store is on, unless this is `0`.
+pub const TEXTURE_ENV: &str = "NATIV64_STORAGE_TEXTURE_STORE";
+/// The variable that sets its size cap in GB (10^9 bytes). `0` reads it and writes nothing.
+pub const TEXTURE_MAX_ENV: &str = "NATIV64_STORAGE_TEXTURE_STORE_MAX_GB";
+/// Its size cap without [`TEXTURE_MAX_ENV`].
+pub const DEFAULT_TEXTURE_MAX_GB: u64 = 30;
+/// Its folder in the inflate store's. Each decoder has a folder of its own in it: what one decoder wrote is never
+/// served as another's.
+pub const TEXTURE_FOLDER: &str = "textures";
 /// The write-behind queue's bound in bytes.
 pub const QUEUE_LIMIT: u64 = 256 << 20;
 /// A segment is finished once it holds this many bytes of data.
@@ -520,6 +530,8 @@ pub struct WriterConfig {
     pub free: Box<dyn Fn(&Path) -> Option<u64> + Send + Sync>,
     pub compact_at: usize,
     pub compact_idle: Duration,
+    /// A merge, which holds both copies for a while, stays under the cap too.
+    pub cap_merges: bool,
 }
 
 impl WriterConfig {
@@ -533,6 +545,7 @@ impl WriterConfig {
             free: Box::new(free_space),
             compact_at: COMPACT_AT,
             compact_idle: COMPACT_IDLE,
+            cap_merges: false,
         }
     }
 }
@@ -581,6 +594,8 @@ struct Writer {
 
 pub struct Store {
     dir: PathBuf,
+    /// What the log lines call it.
+    label: &'static str,
     names: Mutex<HashMap<u64, Vec<PathBuf>>>,
     loaded: Mutex<HashMap<FileId, Arc<Loaded>>>,
     /// Open segment files by [`SegFile::uid`], least recently used first.
@@ -699,6 +714,7 @@ impl Store {
         }
         Ok(Store {
             dir: dir.to_path_buf(),
+            label: "inflate store",
             any: AtomicBool::new(!names.is_empty()),
             names: Mutex::new(names),
             loaded: Mutex::new(HashMap::new()),
@@ -818,6 +834,12 @@ impl Store {
         Some(f)
     }
 
+    /// What the store's log lines call it.
+    pub fn with_label(mut self, label: &'static str) -> Store {
+        self.label = label;
+        self
+    }
+
     /// The most segment files kept open (at least one).
     pub fn with_open_limit(mut self, n: usize) -> Store {
         self.open_limit = n.max(1);
@@ -855,12 +877,15 @@ impl Store {
         let loaded = self.loaded(FileId::of(key));
         let &(n, e) = loaded.map.get(&ReadKey::of(key))?;
         let file = self.file_of(&loaded.files[n as usize])?;
-        let mut data: Arc<[u8]> = vec![0u8; e.len as usize].into();
+        // Zeroed in place: a `Vec` turned into an `Arc` is a second allocation and a copy.
+        // SAFETY: zero is a valid byte.
+        let mut data: Arc<[u8]> = unsafe { Arc::new_zeroed_slice(e.len as usize).assume_init() };
         let buf = Arc::get_mut(&mut data)?;
         if file.read_exact_at(buf, e.pos).is_err() || crc(buf) != e.crc {
             if self.bad.fetch_add(1, Relaxed) == 0 {
                 eprintln!(
-                    "nativ64: inflate store: an entry in {} is short or damaged: inflating instead",
+                    "nativ64: {}: an entry in {} is short or damaged: reading the title's files instead",
+                    self.label,
                     self.dir.display()
                 );
             }
@@ -993,7 +1018,8 @@ impl Store {
                         self.dropped.load(Relaxed),
                     );
                     eprintln!(
-                        "nativ64: inflate store: this run wrote {n} reads ({} MiB), dropped {d} (queue full)",
+                        "nativ64: {}: this run wrote {n} reads ({} MiB), dropped {d} (queue full)",
+                        self.label,
                         b >> 20
                     );
                     let mut q = lock(&w.q);
@@ -1278,6 +1304,9 @@ impl Store {
         if (w.cfg.free)(&self.dir).is_some_and(|f| f < w.cfg.free_reserve.saturating_add(old)) {
             return false;
         }
+        if w.cfg.cap_merges && self.store_bytes.load(Relaxed).saturating_add(old) > w.cfg.max_bytes {
+            return false;
+        }
         let Ok(mut out) = SegmentWriter::create(self.next_name(id), id, &source) else {
             return false;
         };
@@ -1356,8 +1385,9 @@ impl Store {
     pub fn summary(&self) -> String {
         let (hits, misses) = self.counts();
         let mut s = format!(
-            "inflate store: {} MiB on disk, hits {hits} ({} MiB), misses {misses}, written {} ({} MiB), \
+            "{}: {} MiB on disk, hits {hits} ({} MiB), misses {misses}, written {} ({} MiB), \
              queued {} MiB, dropped {}, damaged {}, open files {} of {}, reopened {}",
+            self.label,
             self.disk_bytes() >> 20,
             self.hit_bytes() >> 20,
             self.written.load(Relaxed),
@@ -1603,6 +1633,120 @@ fn flush_global() {
             eprintln!("nativ64: inflate store: the writer did not finish in time: its last reads are lost");
         }
     }
+}
+
+#[cfg(not(test))]
+static TEXTURES: std::sync::OnceLock<Option<Arc<Store>>> = std::sync::OnceLock::new();
+
+/// The store of the textures `decoder` unpacks ([`TEXTURE_ENV`]), when the inflate store is on. Tests set theirs with
+/// [`set_textures_for_test`].
+pub fn textures(decoder: u64) -> Option<Arc<Store>> {
+    #[cfg(test)]
+    {
+        let _ = decoder;
+        lock(&TEST_TEXTURES).clone()
+    }
+    #[cfg(not(test))]
+    {
+        TEXTURES
+            .get_or_init(|| {
+                if std::env::var(TEXTURE_ENV).is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+                    return None;
+                }
+                let base = configured_dir(super::inflate_cache::roots())?.join(TEXTURE_FOLDER);
+                let max = texture_max(std::env::var(TEXTURE_MAX_ENV).ok().as_deref());
+                match open_textures(&base, decoder, max) {
+                    Ok(s) => {
+                        let s = Arc::new(s);
+                        let writes = s.start_writer();
+                        if writes {
+                            nativ64::before_exit::register(flush_textures);
+                        }
+                        eprintln!(
+                            "nativ64: {}: {} ({} MiB, cap {} GB); {}",
+                            s.label,
+                            s.dir.display(),
+                            s.disk_bytes() >> 20,
+                            max / 1_000_000_000,
+                            if writes { "textures it lacks are written to it as the game plays" } else { "this run only reads it" }
+                        );
+                        Some(s)
+                    }
+                    Err(e) => {
+                        eprintln!("nativ64: unpacked textures: {}: {e}: off", base.display());
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+}
+
+/// The cap in bytes from [`TEXTURE_MAX_ENV`]'s value, with a line when the value is not used.
+pub fn texture_max(value: Option<&str>) -> u64 {
+    const GB: u64 = 1_000_000_000;
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => DEFAULT_TEXTURE_MAX_GB * GB,
+        Some(v) => v.parse::<u64>().ok().and_then(|g| g.checked_mul(GB)).unwrap_or_else(|| {
+            eprintln!("nativ64: {TEXTURE_MAX_ENV}={v} is not a whole number of GB: the cap is {DEFAULT_TEXTURE_MAX_GB} GB");
+            DEFAULT_TEXTURE_MAX_GB * GB
+        }),
+    }
+}
+
+/// Opens `decoder`'s store of unpacked textures below `base` and removes other decoders' (their 16-digit folders).
+pub fn open_textures(base: &Path, decoder: u64, max: u64) -> std::io::Result<Store> {
+    let name = format!("{decoder:016x}");
+    let dir = base.join(&name);
+    std::fs::create_dir_all(&dir)?;
+    keep_uncompressed(&dir);
+    for e in std::fs::read_dir(base)?.flatten() {
+        let other = e.file_name();
+        let Some(o) = other.to_str() else { continue };
+        if o != name && o.len() == 16 && o.bytes().all(|b| b.is_ascii_hexdigit()) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            // Not while another run still uses it.
+            if lock_store(&e.path()).is_some() {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let cfg = (max > 0).then(|| WriterConfig { cap_merges: true, ..WriterConfig::with_max(max) });
+    Ok(Store::open(&dir, cfg)?.with_label("unpacked textures").with_open_limit(configured_open()))
+}
+
+/// Asks the file system not to compress the new files of `dir` (btrfs): texture blocks hardly shrink, and each read
+/// would wait for them to be expanded. A file system without the flag refuses, which changes nothing.
+fn keep_uncompressed(dir: &Path) {
+    use std::os::fd::AsRawFd;
+    const FS_NOCOMP_FL: libc::c_long = 0x400;
+    let Ok(d) = File::open(dir) else { return };
+    let mut flags: libc::c_long = 0;
+    // SAFETY: both calls read or write one flag word of ours through a descriptor we hold open.
+    unsafe {
+        if libc::ioctl(d.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) == 0 && flags & FS_NOCOMP_FL == 0 {
+            flags |= FS_NOCOMP_FL;
+            libc::ioctl(d.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags);
+        }
+    }
+}
+
+/// At a clean exit, as [`flush_global`].
+#[cfg(not(test))]
+fn flush_textures() {
+    if let Some(Some(s)) = TEXTURES.get() {
+        if !s.flush(EXIT_WAIT) {
+            eprintln!("nativ64: {}: the writer did not finish in time: its last textures are lost", s.label);
+        }
+    }
+}
+
+#[cfg(test)]
+static TEST_TEXTURES: Mutex<Option<Arc<Store>>> = Mutex::new(None);
+
+/// Sets the store [`textures`] returns in tests.
+#[cfg(test)]
+pub fn set_textures_for_test(store: Option<Arc<Store>>) {
+    *lock(&TEST_TEXTURES) = store;
 }
 
 #[cfg(test)]
@@ -2268,5 +2412,53 @@ mod tests {
             parse_max(Some("99999999999999")),
             Err("99999999999999".into())
         );
+    }
+
+    /// The cap of the unpacked textures holds at every moment, also while segments are merged, and a run that starts
+    /// at the cap writes nothing more.
+    #[test]
+    fn the_texture_cap_holds_while_writing_and_merging() {
+        let dir = TempDir::new("texture-cap");
+        let source = dir.0.join("package.bin");
+        std::fs::write(&source, vec![1u8; 4096]).unwrap();
+        let file = File::open(&source).unwrap();
+        const MAX: u64 = 1_000_000;
+        const ONE: usize = 20_000;
+        let base = dir.0.join("textures");
+        let on_disk = |d: &Path| -> u64 { std::fs::read_dir(d).unwrap().flatten().map(|e| e.metadata().map_or(0, |m| m.len())).sum() };
+        let mut most = 0;
+        for run in 0..12u64 {
+            let mut s = open_textures(&base, 7, MAX).unwrap();
+            if let Some(w) = &mut s.writer {
+                // Small segments and eager merges, as many runs would leave them.
+                w.cfg.segment_limit = 60_000;
+                w.cfg.compact_idle = Duration::ZERO;
+                w.cfg.free = Box::new(|_| None);
+            }
+            let s = Arc::new(s);
+            let folder = s.dir.clone();
+            assert!(s.start_writer());
+            for n in 0..10u64 {
+                let k = super::super::inflate_cache::key_of(file.as_raw_fd(), run * 1000 + n, 10, ONE as u32).unwrap();
+                s.offer(file.as_raw_fd(), &k, &Arc::from(vec![(run * 10 + n) as u8; ONE]));
+                most = most.max(on_disk(&folder));
+            }
+            // Room for a merge to happen and be seen.
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(10));
+                most = most.max(on_disk(&folder));
+            }
+            assert!(s.flush(Duration::from_secs(10)));
+            most = most.max(on_disk(&folder));
+        }
+        assert!(most <= MAX, "{most} bytes at the most, over the cap of {MAX}");
+        assert!(most > MAX / 2, "the store was filled: {most}");
+        // What it holds is still whole.
+        let s = open_textures(&base, 7, 0).unwrap();
+        let k = super::super::inflate_cache::key_of(file.as_raw_fd(), 3, 10, ONE as u32).unwrap();
+        assert_eq!(s.get(&k).as_deref(), Some(&[3u8; ONE][..]));
+        assert_eq!(texture_max(None), 30_000_000_000);
+        assert_eq!(texture_max(Some("5")), 5_000_000_000);
+        assert_eq!(texture_max(Some("much")), 30_000_000_000);
     }
 }

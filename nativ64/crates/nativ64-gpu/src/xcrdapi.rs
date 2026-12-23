@@ -487,6 +487,12 @@ pub fn inflate_cache_summary() -> Option<String> {
     inflate_cache::global().map(|c| c.summary())
 }
 
+/// The line of the store of unpacked textures for the periodic storage log, when it is on.
+pub fn texture_store_summary() -> Option<String> {
+    BC_DECODER.get()?;
+    inflate_store::textures(BC_DECODER_ID.load(Ordering::Relaxed)).map(|s| s.summary())
+}
+
 /// The inflate store's line for the periodic storage log, when the store is on.
 pub fn inflate_store_summary() -> Option<String> {
     inflate_store::global().map(|s| s.summary())
@@ -574,6 +580,17 @@ pub struct PageHooks {
     /// takes them as it takes a page read's (the vkx renderer stages a streamed texture's
     /// texels from them). On the queue's thread, before [`completed`](Self::completed).
     pub stage: fn(data: &[u8], tag: &RequestTag),
+    /// Before the title can see that the reads before are done: before each status entry, signal and event, and at a
+    /// batch's end. The host may have put off work of the reads it heard of ([`completed`](Self::completed)) until
+    /// here. On the queue's thread.
+    pub settle: fn(),
+}
+
+/// Tells the page hooks that the title is about to see the reads before ([`PageHooks::settle`]).
+fn settle() {
+    if let Some(h) = page_hooks() {
+        guarded("page settle", h.settle);
+    }
 }
 
 /// Tagged reads by destination and packing, since the start: (page, plain), (page, packed),
@@ -1189,11 +1206,16 @@ fn inflate(src: &[u8], dst: &mut [u8]) -> Result<usize, HRESULT> {
 pub type BcDecode = fn(bc: u8, source: &[u8], out: &mut [u8]) -> bool;
 
 static BC_DECODER: std::sync::OnceLock<BcDecode> = std::sync::OnceLock::new();
+/// What identifies the registered decoder's output (see [`set_bc_decoder`]).
+static BC_DECODER_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Registers the BCPack decoder (once; later calls change nothing). Without one, requests
-/// with a BC format in their options fail with `E_NOTIMPL`.
-pub fn set_bc_decoder(decode: BcDecode) {
-    let _ = BC_DECODER.set(decode);
+/// with a BC format in their options fail with `E_NOTIMPL`. `identity` stands for everything its output depends on: what
+/// it unpacked is kept on disk between runs for this identity only ([`inflate_store::textures`]).
+pub fn set_bc_decoder(decode: BcDecode, identity: u64) {
+    if BC_DECODER.set(decode).is_ok() {
+        BC_DECODER_ID.store(identity, Ordering::Relaxed);
+    }
 }
 
 /// Whether a BCPack decoder is registered.
@@ -1289,7 +1311,7 @@ fn bc_count(done: bool, r: &Request) {
 
 /// A BCPack request's bytes, or its failure and whether the decoder refused the data (such a
 /// request is counted as failed; a read or an inflate that failed is not counted).
-type Unpacked = Result<Vec<u8>, (HRESULT, bool)>;
+type Unpacked = Result<Arc<[u8]>, (HRESULT, bool)>;
 
 /// The bytes a BCPack request writes, from the bytes it read: inflated first into
 /// `intermediate_size` bytes if the zlib option is set (the console's order), then unpacked
@@ -1303,32 +1325,56 @@ fn unpacked(r: &Request, bc: u8, decode: BcDecode, source: Vec<u8>) -> Unpacked 
     } else {
         source
     };
-    let mut out = vec![0u8; r.destination_size as usize];
+    // SAFETY: zero is a valid byte.
+    let mut out: Arc<[u8]> = unsafe { Arc::new_zeroed_slice(r.destination_size as usize).assume_init() };
+    let to = Arc::get_mut(&mut out).expect("the only reference");
     // A panic is a failed decode, including on an ahead thread: keep the failure
     // in the read's slot instead of retrying the decoder or unwinding past its status.
-    if guarded("BCPack decoder", || decode(bc, &packed, &mut out)) == Some(true) {
+    if guarded("BCPack decoder", || decode(bc, &packed, to)) == Some(true) {
         Ok(out)
     } else {
         Err((ERROR_INVALID_DATA, true))
     }
 }
 
-/// Reads a BCPack request's source and unpacks it ([`unpacked`]).
+/// The key of a BCPack read of a package file in the store of unpacked textures, and the file. The read's format and
+/// whether it is inflated first go into the offset's top bits, which no file reaches.
+unsafe fn texture_key(r: &Request, bc: u8) -> Option<(inflate_cache::Key, i32)> {
+    if r.options & (OPT_MEMORY_SOURCE | OPT_PHYSICAL_SOURCE | OPT_TRANSFORMS) != 0 || r.source.is_null() || r.offset >> 56 != 0 {
+        return None;
+    }
+    let fd = (*(r.source as *const FileObj)).data.fd.load(Ordering::Acquire);
+    let kind = u64::from(bc & 7) << 1 | u64::from(r.options & OPT_ZLIB != 0);
+    let key = inflate_cache::file_key(fd, inflate_cache::roots(), r.offset | kind << 60, r.source_size, r.destination_size)?;
+    Some((key, fd))
+}
+
+/// Reads a BCPack request's source and unpacks it ([`unpacked`]), or takes the unpacked bytes from the store of
+/// unpacked textures. What the store lacks is queued for its writer.
 ///
 /// # Safety
 /// `r`'s source is a file object or readable memory of `source_size` bytes.
 unsafe fn read_unpacked(r: &Request, bc: u8, decode: BcDecode) -> Unpacked {
     let started = std::time::Instant::now();
+    let store = inflate_store::textures(BC_DECODER_ID.load(Ordering::Relaxed));
+    let slot = store.as_ref().and_then(|s| texture_key(r, bc).map(|k| (s, k)));
+    if let Some(hit) = slot.as_ref().and_then(|(s, (key, _))| s.get(key)) {
+        UNPACK_TIMES[0].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        return Ok(hit);
+    }
     let mut source = vec![0u8; r.source_size as usize];
     read_source(r, &mut source).map_err(|hr| (hr, false))?;
     let out = unpacked(r, bc, decode, source);
+    if let (Some((s, (key, fd))), Ok(bytes)) = (&slot, &out) {
+        s.offer(*fd, key, bytes);
+    }
     UNPACK_TIMES[0].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     out
 }
 
 /// Counts and lists a BCPack request by how its unpacking went, at its turn in the batch, and
 /// gives its bytes or failure.
-fn bc_counted(r: &Request, bytes: Unpacked) -> Result<Vec<u8>, HRESULT> {
+fn bc_counted(r: &Request, bytes: Unpacked) -> Result<Arc<[u8]>, HRESULT> {
     match bytes {
         Ok(bytes) => {
             bc_count(true, r);
@@ -1556,11 +1602,13 @@ unsafe fn execute(
         if r.options & OPT_ZLIB == 0 && bc == 0 && len > cap {
             return Err(ERROR_INSUFFICIENT_BUFFER);
         }
+        let texture;
         let bytes: std::borrow::Cow<[u8]> =
             if let Some(hit) = slot.as_ref().and_then(|s| s.hit.as_deref()) {
                 hit.into()
             } else if let Some(decode) = unpack {
-                bc_counted(r, ahead.unwrap_or_else(|| read_unpacked(r, bc, decode)))?.into()
+                texture = bc_counted(r, ahead.unwrap_or_else(|| read_unpacked(r, bc, decode)))?;
+                (&*texture).into()
             } else {
                 let mut bytes = vec![0u8; len];
                 read_source(r, &mut bytes)?;
@@ -1842,6 +1890,7 @@ unsafe fn run(q: Q, cmds: Vec<Command>) {
     // An unexpected panic outside a completion hook discards unrun commands via
     // their owners. The caller still releases the batch reference and retires it.
     guarded("submitted batch", || run_commands(q, cmds));
+    settle();
     let pending = RUNNING.with_borrow_mut(|s| s.last_mut().unwrap().close.take());
     // Discard outside the original callback, still under the batch's lifetime and marker:
     // even a discarded token can reenter Close. No more pending work can be admitted.
@@ -1894,16 +1943,19 @@ unsafe fn run_commands(q: Q, cmds: Vec<Command>) {
                 }
             }
             Command::Status(a, i) => {
+                settle();
                 let entries = &(*a.0).data;
                 if let Some(e) = entries.get(i as usize) {
                     e.store(first_failure.take().unwrap_or(S_OK), Ordering::Release);
                 }
             }
             Command::Signal(fence, value) => {
+                settle();
                 // TODO: signal the ID3D12Fence once fences exist.
                 lock(&(*q).data).signals.push((fence, value));
             }
             Command::Event(h) => {
+                settle();
                 set_event(h);
             }
         }
@@ -2604,6 +2656,90 @@ mod tests {
             assert!(after[0] >= before[0] + 5 && after[1] > before[1], "{before:?} {after:?}");
             (vt::<FileVtbl>(file).close)(file as *mut FileObj);
             std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Unpacked textures come from their store the next time, byte for byte and without the decoder; the same file bytes in
+    /// another format or behind zlib are other entries; what the decoder refuses is never kept.
+    #[test]
+    fn unpacked_textures_are_kept_and_served_without_the_decoder() {
+        use std::sync::atomic::AtomicUsize;
+        static DECODED: AtomicUsize = AtomicUsize::new(0);
+        fn double(bc: u8, source: &[u8], out: &mut [u8]) -> bool {
+            DECODED.fetch_add(1, Ordering::Relaxed);
+            if out.len() != 2 * source.len() || source.first() == Some(&0xee) {
+                return false;
+            }
+            for (o, s) in out.as_chunks_mut::<2>().0.iter_mut().zip(source) {
+                o.fill(s.wrapping_add(bc));
+            }
+            true
+        }
+        const PIECE: usize = 48 << 10;
+        let _serial = serial();
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = false;
+            (*e.queue).data.decoder = Some(double);
+            let fv = vt::<FactoryVtbl>(e.factory as *mut c_void);
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let path = std::env::temp_dir().join(format!("nativ64-ds-textures-{}.bin", std::process::id()));
+            let data: Vec<u8> = (0..5u8).flat_map(|k| std::iter::repeat_n(if k == 2 { 0xee } else { 10 + k }, PIECE)).collect();
+            std::fs::write(&path, &data).unwrap();
+            let mut file = std::ptr::null_mut();
+            let w = wide(path.to_str().unwrap());
+            assert_eq!((fv.open_file)(e.factory, w.as_ptr(), std::ptr::null(), &mut file), S_OK);
+            let base = store_dir("textures");
+            // Pieces 0 to 4 in format `bc`: their bytes, the batch's result and how many were decoded.
+            let run = |bc: u8| {
+                let before = DECODED.load(Ordering::Relaxed);
+                let mut dst: Vec<Vec<u8>> = (0..5).map(|_| vec![0u8; 2 * PIECE]).collect();
+                for (k, d) in dst.iter_mut().enumerate() {
+                    (qv.enqueue_request)(e.queue, &request(d, file, u64::from(bc) << 1, (k * PIECE) as u64, PIECE as u32));
+                }
+                (qv.enqueue_status)(e.queue, e.status, 0);
+                submit(e.queue);
+                (dst, (sv.get_hresult)(e.status, 0), DECODED.load(Ordering::Relaxed) - before)
+            };
+            let off = run(7);
+            assert_eq!((off.1, off.2), (ERROR_INVALID_DATA, 5), "without a store each is decoded");
+            {
+                let s = Arc::new(inflate_store::open_textures(&base, 0xabc, 1_000_000_000).unwrap());
+                assert!(s.start_writer());
+                inflate_store::set_textures_for_test(Some(s.clone()));
+                assert!(run(7) == off, "the first run decodes and writes");
+                assert!(s.flush(std::time::Duration::from_secs(10)));
+                assert_eq!(s.written_dropped(), (4, 0), "the refused piece is not kept");
+                inflate_store::set_textures_for_test(None);
+            }
+            let s = Arc::new(inflate_store::open_textures(&base, 0xabc, 0).unwrap());
+            inflate_store::set_textures_for_test(Some(s.clone()));
+            for _ in 0..3 {
+                let kept = run(7);
+                assert!(kept.0 == off.0 && kept.1 == off.1, "the same bytes and the same failure");
+                assert_eq!(kept.2, 1, "only the refused piece is decoded again");
+            }
+            let other = run(3);
+            assert_eq!(other.2, 5, "another format of the same bytes is not served from it");
+            assert!(other.0[0].iter().all(|&b| b == 10 + 3));
+            // The key tells formats and zlib apart.
+            let mut d = vec![0u8; 2 * PIECE];
+            let k = |options| texture_key(&request(&mut d.clone(), file, options, 0, PIECE as u32), ((options & OPT_BCPACK) >> 1) as u8).map(|k| k.0.offset);
+            let keys = [k(7 << 1), k(3 << 1), k(7 << 1 | OPT_ZLIB)];
+            assert!(keys.iter().all(Option::is_some) && keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2]);
+            d.fill(1);
+            // Another decoder starts with a store of its own, and the old one's goes.
+            inflate_store::set_textures_for_test(None);
+            drop(s);
+            let keep = base.join("not-a-decoder");
+            std::fs::create_dir(&keep).unwrap();
+            let next = inflate_store::open_textures(&base, 0xdef, 1_000_000_000).unwrap();
+            assert_eq!(next.disk_bytes(), 0);
+            assert!(!base.join(format!("{:016x}", 0xabc)).exists() && keep.exists());
+            (vt::<FileVtbl>(file).close)(file as *mut FileObj);
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir_all(base).unwrap();
         }
     }
 
@@ -3577,7 +3713,10 @@ mod tests {
         fn stage(data: &[u8], tag: &RequestTag) {
             LOG.lock().unwrap().push(format!("stage {data:?} tag {}", tag[0]));
         }
-        static HOOKS: PageHooks = PageHooks { tag, write, completed, stage };
+        fn settle() {
+            LOG.lock().unwrap().push("settle".into());
+        }
+        static HOOKS: PageHooks = PageHooks { tag, write, completed, stage, settle };
         TEST_PAGE_HOOKS.with(|t| t.set(Some(&HOOKS)));
         unsafe {
             let e = env();
@@ -3615,10 +3754,86 @@ mod tests {
                 "done pages [1234] page_offset 100 destination 0 size 65536 fd -1 tag Some(122) hr 0x0",
                 "stage [9, 9, 9, 9] tag 122",
                 "done pages [] page_offset 0 destination 1 size 4 fd -1 tag Some(122) hr 0x0",
+                "settle", // once for both reads, before their status entry
+                "settle", // the batch's end
                 "write [1234] at 100: \"three versions\" tag Some(122)",
                 "done pages [1234] page_offset 100 destination 0 size 65536 fd -1 tag Some(122) hr 0x80070057",
+                "settle",
+                "settle",
             ]
         );
+    }
+
+    /// Whatever a title can see of a batch (a status entry, an event), the host has settled the reads before it by then,
+    /// and only once for all of them.
+    #[test]
+    fn reads_are_settled_before_the_title_can_see_them() {
+        let _serial = serial();
+        static STATUS: AtomicUsize = AtomicUsize::new(0);
+        static EVENT: AtomicUsize = AtomicUsize::new(0);
+        // Reads heard of and not settled yet, and how many settles found some.
+        static OPEN: AtomicUsize = AtomicUsize::new(0);
+        static SETTLED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        use std::sync::atomic::AtomicUsize;
+        fn tag(_: &Enqueued) -> Option<RequestTag> {
+            None
+        }
+        fn write(_: &[usize], _: usize, _: &[u8], _: Option<&RequestTag>) -> Result<(), HRESULT> {
+            Ok(())
+        }
+        fn completed(_: &Completed) {
+            OPEN.fetch_add(1, Ordering::Relaxed);
+        }
+        fn stage(_: &[u8], _: &RequestTag) {}
+        fn settle() {
+            let open = OPEN.swap(0, Ordering::Relaxed);
+            if open == 0 {
+                return;
+            }
+            // Not yet visible: the entry still pends and the event is not set.
+            let status = STATUS.load(Ordering::Relaxed) as *mut StatusObj;
+            let n = SETTLED.lock().unwrap().len();
+            // SAFETY: the test keeps both alive.
+            unsafe {
+                if n == 0 {
+                    assert_eq!((&(*status).data)[0].load(Ordering::Acquire), E_PENDING, "settled before the entry");
+                } else if n == 1 {
+                    let ev = EVENT.load(Ordering::Relaxed);
+                    assert_ne!(nativ64::handles::wait(&[ev as Handle], false, 0), 0, "settled before the event");
+                }
+            }
+            SETTLED.lock().unwrap().push(open);
+        }
+        static HOOKS: PageHooks = PageHooks { tag, write, completed, stage, settle };
+        TEST_PAGE_HOOKS.with(|t| t.set(Some(&HOOKS)));
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = false;
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let ev = create_event(None, true, false);
+            STATUS.store(e.status as usize, Ordering::Relaxed);
+            EVENT.store(ev as usize, Ordering::Relaxed);
+            let mut list = [1234usize];
+            let r = page_request(&mut list);
+            for _ in 0..5 {
+                (qv.enqueue_request)(e.queue, &r);
+            }
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            for _ in 0..3 {
+                (qv.enqueue_request)(e.queue, &r);
+            }
+            (qv.enqueue_set_event)(e.queue, ev);
+            for _ in 0..2 {
+                (qv.enqueue_request)(e.queue, &r);
+            }
+            (qv.submit)(e.queue);
+            assert_eq!(nativ64::handles::wait(&[ev], false, 0), 0, "the event was set");
+            assert_eq!((&(*e.status).data)[0].load(Ordering::Acquire), S_OK);
+            close_handle(ev);
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+        }
+        TEST_PAGE_HOOKS.with(|t| t.set(None));
+        assert_eq!(*SETTLED.lock().unwrap(), [5, 3, 2], "once for each group of reads");
     }
 
     #[test]

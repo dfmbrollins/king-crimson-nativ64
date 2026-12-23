@@ -1262,6 +1262,10 @@ How a run writes:
   run deletes them. When one package file has 8 cache files, an idle run merges them into one.
 - Only one run writes a cache at a time. A second run on the same folder only reads it.
 
+Textures packed in the console's own block format are kept too, in the folder `textures` inside the cache, up to 30 GB
+(`NATIV64_STORAGE_TEXTURE_STORE_MAX_GB`; `NATIV64_STORAGE_TEXTURE_STORE=0` turns only this part off). **Delete** removes
+them with the rest.
+
 Every 10 seconds the run log has an `inflate store:` line with the cache's size, hits, misses, reads
 written, megabytes waiting to be written, dropped reads, damaged entries, the files open and how many
 times a closed file was opened again. At the end of a run

@@ -1881,7 +1881,7 @@ group = "engine"
 page = "developer"
 section = "Cached textures"
 label = "Cached textures"
-description = "Keeps the unpacked texture and world data on disk as the game reads it, so later loads copy it instead of unpacking it again. Auto turns it on for processors with 8 cores or fewer when the drive has 30 GB free. The Cached Textures page shows the folder and size, and deletes the cache."
+description = "Keeps the unpacked texture and world data on disk as the game reads it, so later loads copy it instead of unpacking it again. Textures the game unpacks itself take up to 30 GB more. Auto turns it on for processors with 8 cores or fewer when the drive has 30 GB free. The Cached Textures page shows the folder and size, and deletes the cache."
 default = ""
 choices = [
   { value = "", label = "Auto" },

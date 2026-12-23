@@ -512,6 +512,11 @@ typedef struct VkxStorageCompletion {
 } VkxStorageCompletion;
 void vkx_storage_completed(const VkxStorageCompletion* c);
 
+/* The title is about to be able to see that the reads before are done (a status entry, a signal or an event of their
+ * queue comes next, or their batch ends): on the reads' queue thread, uploads what they staged and hands the reads
+ * vkx_storage_completed held for it to the registry. Without it each staged read had an upload of its own. */
+void vkx_storage_settle(void);
+
 typedef struct VkxStorageStats {
     uint32_t struct_size; /* sizeof(VkxStorageStats), set by the caller */
     uint64_t page_writes, pages_written, bytes_written, tagged_writes;
