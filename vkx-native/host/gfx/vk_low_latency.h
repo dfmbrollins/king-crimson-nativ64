@@ -8,6 +8,10 @@
 //   every swapchain recreation.
 // - Sleeps at the game's simulation origin (WaitFrameEventX type 0) via vkLatencySleepNV + timeline semaphore wait
 //   (never holding the internal mutex across the wait), then stamps SIMULATION_START + INPUT_SAMPLE.
+// - Once the game's frame marks drive it, vkx itself holds each frame's start (FrameStartLaw) instead of asking
+//   vkLatencySleepNV: with frame generation and this title's threads the driver mostly let frames start at once, about
+//   20 ms before their work could run, and at times held them for 100 ms with an idle card (ReflexSleepGuard). The sleep
+//   mode, Boost and all markers stay. GFX_FRAME_START_HOLD=0 (DisplayConfig::frame_start_hold) asks the driver again.
 // - Correlates PresentX submissions with strictly monotonic presentIDs (>= 1) via VkLatencySubmissionPresentIdNV
 //   and RENDERSUBMIT / PRESENT markers.
 // - Tags DLSS Frame Generation / MFG interpolated frames with OUT_OF_BAND_RENDERSUBMIT / OUT_OF_BAND_PRESENT markers
@@ -23,6 +27,7 @@
 #include <mutex>
 #include <vector>
 
+#include "gfx/frame_start_law.h"
 #include "gfx/reflex_sleep_guard.h"
 #include "gfx/vk_config.h"
 #include "memory/submitter.h"
@@ -50,6 +55,7 @@ struct LowLatencyTimingSummary {
 class LowLatencyNv {
   public:
     static constexpr uint64_t kSleepWaitTimeoutNs = 100'000'000ull; // 100 ms upper bound so a driver hiccup never hangs
+    static constexpr uint64_t kLongestHoldNs = 100'000'000ull;       // and for vkx's own hold
 
     // Adds VK_NV_low_latency2 (and VK_KHR_present_id when VK_KHR_present_id2 is not already enabled) to device_exts
     // and chains VkPhysicalDevicePresentIdFeaturesKHR onto features_pnext when requested and supported (call after
@@ -96,7 +102,21 @@ class LowLatencyNv {
     // Correlates pipelined Main (frame N+1) and Render (frame N) threads using presentID = game_frame_id + 1.
     // Returns true when vkLatencySleepNV ran (or had already run) for `game_frame_id`; false if skipped (e.g.
     // swapchain or sleep semaphore temporarily null during swapchain recreation) so callers can fall back.
+    // With holds_frame_start(): vkx's own hold in its place; a frame-rate cap is then the caller's.
     bool on_game_pace_wait(uint64_t game_frame_id, uint32_t min_interval_us);
+    // Whether vkx holds the title's frames itself (FrameStartLaw). It needs the card's times (GpuTimeline).
+    void set_frame_start_hold(bool on) noexcept { hold_start_.store(on, std::memory_order_release); }
+    bool holds_frame_start() const noexcept { return hold_start_.load(std::memory_order_acquire); }
+    // The card finished the real frame presented as `present_id` (completion thread); `spare_ns`: how much later its work
+    // could have come (GpuTimeline::frame_spare_ns).
+    void on_card_finished(uint64_t present_id, int64_t spare_ns);
+    // Of the frames finished since the last call, on average: from the simulation's start to the card finishing the frame,
+    // and how long the start was held.
+    struct FrameStarts {
+        uint32_t frames = 0;
+        double delay_ms = 0, held_ms = 0, lead_ms = 0, ahead_ms = 0, card_ms = 0, margin_ms = 0;
+    };
+    FrameStarts take_frame_starts();
     void on_game_sim_start(uint64_t game_frame_id);
     void on_game_input_sample();
     void on_game_sim_end(uint64_t game_frame_id);
@@ -151,6 +171,7 @@ class LowLatencyNv {
     bool apply_sleep_mode_locked(uint32_t min_interval_us);
     // Waits for the sleep `value`, off mu_. `paces`: the driver also holds the frame-rate cap, so an idle card is no
     // reason to end it.
+    void hold_frame_start();
     void wait_sleep(VkSemaphore sem, uint64_t value, bool paces);
     void mark_locked(uint64_t present_id, VkLatencyMarkerNV marker);
     uint64_t resolve_game_frame_id_locked(uint64_t game_frame_id, bool create_if_missing);
@@ -209,6 +230,14 @@ class LowLatencyNv {
     std::deque<uint64_t> closed_game_ids_;      // bounded FIFO of closed game render IDs awaiting PresentX
     GameFrameIdEntry game_frame_map_[kGameFrameMapSize]{};
     size_t game_frame_map_cursor_ = 0;
+
+    std::atomic<bool> hold_start_{false};
+    std::mutex start_mu_; // the rest; taken alone or after mu_, never before it
+    std::condition_variable start_cv_;
+    FrameStartLaw start_law_;
+    uint64_t held_until_ = 0, held_for_ = 0; // when the last hold ended (0: the last frame was not held), and its length
+    uint32_t starts_ = 0;                    // since take_frame_starts()
+    uint64_t starts_delay_ns_ = 0, starts_held_ns_ = 0;
 };
 
 } // namespace host::gfx

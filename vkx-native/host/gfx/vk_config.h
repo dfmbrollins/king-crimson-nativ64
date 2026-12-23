@@ -75,6 +75,9 @@ struct DisplayConfig {
     bool fullscreen = false;           // Start directly in borderless fullscreen (Alt+Enter still toggles)
     // NVIDIA Reflex (VK_NV_low_latency2): default ON (inactive when headless or when VK_NV_low_latency2 is absent).
     LowLatencyMode low_latency = LowLatencyMode::On;
+    // With Reflex on: vkx holds each frame's start itself instead of vkLatencySleepNV (vk_low_latency.h).
+    // GFX_FRAME_START_HOLD=0: the driver does.
+    bool frame_start_hold = true;
     // Blackwell hardware Flip Metering (VK_NV_present_metering) for DLSS 4 Multi-Frame Generation bursts; opt-in until
     // paired RTX 5080 measurements prove a net win.
     bool present_metering = false;

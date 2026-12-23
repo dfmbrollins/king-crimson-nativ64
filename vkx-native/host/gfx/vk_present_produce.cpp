@@ -1436,6 +1436,10 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         if (__builtin_expect(checking_mode(), 0))
             entry.exec_frame = cur_frame;
         entry.brackets = pbr.finish();
+        if (ll_present_id)
+            entry.callbacks.push_back([this, ll_present_id, present_frame] {
+                low_latency_.on_card_finished(ll_present_id, gpu_timeline_.frame_spare_ns(present_frame));
+            });
         src->retain(); // the blit reads it until this q0 submission completes
         entry.release_objects.push_back(src);
         if (iface_on && !frozen_ui) { // no generated frames or no copy support

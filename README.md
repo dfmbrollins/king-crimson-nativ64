@@ -33,6 +33,11 @@ decrypting them.
   together, so 80 frames a second looked like 40. They are now timed from when the card finishes them. In a scripted
   flight, uneven gaps went from 2,111 to 88 a minute at the same frame rate. It adds about half a frame of input delay;
   **Space generated frames** under Settings > Graphics turns it off.
+- **Less input delay.** Each frame used to start as early as it could, and its finished work then waited about 20 ms for
+  the graphics card. King Crimson now starts a frame just in time for the card, so it shows newer input. In a scripted
+  flight on an RTX 5070 the time from a frame's start to the screen went from 79 to 58 ms, and from 66 ms before
+  generated frames were spaced evenly. It works with **NVIDIA Reflex** on or on + Boost, and can cost about 1% of the
+  frame rate.
 
 The game program and its libraries are the ones from the official Nativ64 1.8.6 package, except for that menu plugin and
 the game program (`nativ64-run`), which is built from this source for the last four. The renderer work of

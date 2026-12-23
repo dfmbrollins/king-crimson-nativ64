@@ -114,6 +114,11 @@ class GpuTimeline {
     };
     void retire(const Retired& r);
     void calibrate_if_due();
+    // How much later the work of a finished frame could have come to queue 0 without the queue ever running dry; negative:
+    // how long it was dry for want of work. By the present's frame number, once its present copy has retired (the last few
+    // are kept); kNoSpare: not measured.
+    static constexpr int64_t kNoSpare = INT64_MAX;
+    int64_t frame_spare_ns(uint64_t present_frame);
 
     // The frame fence published as its Signal arrived (the work it covers had already completed, on `queue`): from
     // the later of that work's GPU end and the Signal's enqueue (tsc) to the publication (tsc).
@@ -211,6 +216,12 @@ class GpuTimeline {
     uint64_t last_calib_mono_ = 0;
     uint64_t calibrations_ = 0;
     uint64_t queue_end_[kQueues] = {};
+    struct FrameSpare {
+        uint64_t frame = 0;
+        int64_t ns = 0;
+    };
+    FrameSpare frame_spare_[16];
+    int64_t spare_ = kNoSpare, late_ = 0; // of the frame under way: the least so far, and what came late in all
     TicketStart tickets_[1024];
     struct Wanted {
         uint64_t frame, ticket;

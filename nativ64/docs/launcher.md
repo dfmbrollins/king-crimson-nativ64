@@ -458,6 +458,10 @@ Under **Settings > Graphics > vkx**:
   guard. Those slow every frame, so on RTX 30 and 40 series only the **vkx RTX 30/40
   diagnostics** profile turns them on.
 - **NVIDIA Reflex** defaults to On. Off can increase input lag. On + Boost requests higher GPU clocks.
+  King Crimson holds each frame's start itself, until just before the card can take its work, and
+  leaves the rest to Reflex; `GFX_FRAME_START_HOLD=0` lets the driver do that too. The run's log has
+  a `[frame start]` line every 5 s: how long a frame took from its start until the card had finished
+  it, and how long it was held.
 - **Space generated frames** is an experiment for uneven motion with DLSS frame generation.
   It spreads generated and real frames over a measured frame interval. It defaults to Off and
   has no effect when the game produces only real frames.

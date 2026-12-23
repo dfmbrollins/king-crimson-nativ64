@@ -95,6 +95,7 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
         config_.height = 720;
     apply_standalone_env(config_);
     apply_anti_lag_pacer_env(config_);
+    apply_frame_start_hold_env(config_);
     breadcrumbs_.mode.store(uint8_t(config_.diag.breadcrumb_mode), std::memory_order_relaxed);
     configure_bindless_checks();
     configure_checking_auditors();
@@ -666,6 +667,8 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
         }
     }
     init_frame_profiler();
+    low_latency_.set_frame_start_hold(config_.display.frame_start_hold && gpu_timeline_.on() &&
+                                      config_.profile.gpu_brackets);
     frame_capture_.init(this);
     completion_.stop = false;
     submit_q_.stop_worker.store(false, std::memory_order_release);

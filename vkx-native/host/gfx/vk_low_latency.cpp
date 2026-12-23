@@ -1,11 +1,13 @@
 #include "gfx/vk_low_latency.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "diag/diag.h"
+#include "diag/timeline.h"
 #include "os/clock.h"
 
 namespace host::gfx {
@@ -225,6 +227,11 @@ void LowLatencyNv::init_with_ops(LowLatencyOps ops, LowLatencyMode mode, bool ex
     for (auto& e : game_frame_map_)
         e = {};
     game_frame_map_cursor_ = 0;
+    {
+        std::lock_guard<std::mutex> start(start_mu_); // the ids begin again
+        start_law_ = {};
+        held_until_ = held_for_ = 0;
+    }
     if (enable) {
         if (ops_.create_timeline_semaphore(ops_.user, &sleep_semaphore_) != VK_SUCCESS ||
             sleep_semaphore_ == VK_NULL_HANDLE) {
@@ -511,7 +518,7 @@ bool LowLatencyNv::on_game_pace_wait(uint64_t game_frame_id, uint32_t min_interv
         return false;
     VkSemaphore wait_sem = VK_NULL_HANDLE;
     uint64_t wait_val = 0;
-    bool slept = false;
+    bool slept = false, own = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!enabled_.load(std::memory_order_relaxed) || swapchain_ == VK_NULL_HANDLE ||
@@ -525,15 +532,18 @@ bool LowLatencyNv::on_game_pace_wait(uint64_t game_frame_id, uint32_t min_interv
         if (last_game_sleep_frame_id_ == game_frame_id)
             return true;
         last_game_sleep_frame_id_ = game_frame_id;
+        own = holds_frame_start();
+        if (own)
+            min_interval_us = 0;
         if (min_interval_us != min_interval_us_)
             (void)apply_sleep_mode_locked(min_interval_us);
-        if (min_interval_us == 0 && sleep_guard_.skip())
+        if (!own && min_interval_us == 0 && sleep_guard_.skip())
             return true; // this frame is not held (ReflexSleepGuard)
         const uint64_t next_val = sleep_value_ + 1;
         VkLatencySleepInfoNV sleep_info{VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
         sleep_info.signalSemaphore = sleep_semaphore_;
         sleep_info.value = next_val;
-        if (ops_.latency_sleep(ops_.user, swapchain_, &sleep_info) == VK_SUCCESS) {
+        if (!own && ops_.latency_sleep(ops_.user, swapchain_, &sleep_info) == VK_SUCCESS) {
             sleeps_.fetch_add(1, std::memory_order_relaxed);
             sleep_value_ = next_val;
             wait_sem = sleep_semaphore_;
@@ -543,9 +553,62 @@ bool LowLatencyNv::on_game_pace_wait(uint64_t game_frame_id, uint32_t min_interv
                 ++sleep_waiters_;
         }
     }
+    if (own) {
+        hold_frame_start();
+        sleeps_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     if (wait_sem != VK_NULL_HANDLE && ops_.wait_sleep_semaphore)
         wait_sleep(wait_sem, wait_val, /*paces=*/min_interval_us != 0);
     return slept;
+}
+
+void LowLatencyNv::hold_frame_start() {
+    using clock = std::chrono::steady_clock; // CLOCK_MONOTONIC, as os::mono_ns
+    const uint64_t from = os::mono_ns();
+    uint64_t now = from;
+    std::unique_lock<std::mutex> lk(start_mu_);
+    held_until_ = held_for_ = 0;
+    // Asked again whenever a frame's work goes to the card or the card finishes one.
+    while (now - from < kLongestHoldNs) {
+        const uint64_t until = start_law_.next_start(now);
+        if (until <= now)
+            break;
+        TL_ZONE_B(host, "holding the next frame's start until the card is nearly free", pacing);
+        start_cv_.wait_until(lk, clock::time_point(std::chrono::nanoseconds(until)));
+        held_until_ = now = os::mono_ns();
+        held_for_ = now - from;
+    }
+}
+
+void LowLatencyNv::on_card_finished(uint64_t present_id, int64_t spare_ns) {
+    if (!holds_frame_start())
+        return;
+    {
+        const uint64_t now = os::mono_ns();
+        std::lock_guard<std::mutex> lk(start_mu_);
+        if (const uint64_t start = start_law_.finished(present_id, now, spare_ns)) {
+            ++starts_;
+            starts_delay_ns_ += now - start;
+        }
+    }
+    start_cv_.notify_all();
+}
+
+LowLatencyNv::FrameStarts LowLatencyNv::take_frame_starts() {
+    std::lock_guard<std::mutex> lk(start_mu_);
+    FrameStarts r;
+    r.frames = starts_;
+    const double each = 1e-6 / double(std::max(starts_, 1u));
+    r.delay_ms = double(starts_delay_ns_) * each;
+    r.held_ms = double(starts_held_ns_) * each;
+    r.lead_ms = double(start_law_.lead_ns()) * 1e-6;
+    r.ahead_ms = double(start_law_.ahead_ns()) * 1e-6;
+    r.card_ms = double(start_law_.card_ns()) * 1e-6;
+    r.margin_ms = double(start_law_.margin_ns()) * 1e-6;
+    starts_ = 0;
+    starts_delay_ns_ = starts_held_ns_ = 0;
+    return r;
 }
 
 void LowLatencyNv::on_game_sim_start(uint64_t game_frame_id) {
@@ -565,6 +628,14 @@ void LowLatencyNv::on_game_sim_start(uint64_t game_frame_id) {
         return; // deduplicate duplicate SIMULATION_START for the same frame
     active_game_sim_id_ = id;
     sim_open_id_ = id;
+    if (holds_frame_start()) {
+        const uint64_t now = os::mono_ns();
+        std::lock_guard<std::mutex> start(start_mu_);
+        // Held for longer since, by a frame-rate cap: then this hold cost the frame nothing.
+        const uint64_t held = held_until_ != 0 && now - held_until_ < 1'000'000 ? held_for_ : 0;
+        start_law_.started(id, now, held);
+        starts_held_ns_ += held;
+    }
     mark_locked(id, VK_LATENCY_MARKER_SIMULATION_START_NV);
 }
 
@@ -615,6 +686,13 @@ void LowLatencyNv::on_game_render_begin(uint64_t game_frame_id) {
     render_open_id_ = id;
     last_game_render_marked_id_ = id;
     mark_game_frame_render_locked(id);
+    if (holds_frame_start()) {
+        {
+            std::lock_guard<std::mutex> start(start_mu_);
+            start_law_.submits(id, os::mono_ns());
+        }
+        start_cv_.notify_all();
+    }
     mark_locked(id, VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
 }
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <time.h>
 
 #include "diag/diag.h"
@@ -367,6 +368,22 @@ void GpuTimeline::retire(const Retired& r) {
             ledger_.pending(post_ns, start_ns);
             ledger_.submit_delay(h.home_queue, start_ns, int64_t(start_ns - post_ns));
         }
+        if (h.home_queue == 0) {
+            // Handed over while the queue still ran the work before it: that much to spare. After it: that late. A gap
+            // beyond that is another queue's (a semaphore), not the title's.
+            if (mapped && queue_end_before) {
+                const int64_t left = int64_t(queue_end_before) - int64_t(post_ns);
+                if (left < 0)
+                    late_ -= left;
+                else
+                    spare_ = std::min(spare_, left);
+            }
+            if (h.present_frame) {
+                frame_spare_[h.present_frame % std::size(frame_spare_)] = {h.present_frame, late_ ? -late_ : spare_};
+                late_ = 0;
+                spare_ = kNoSpare;
+            }
+        }
         if (h.after_unbracketed && queue_end_before && queue_end_before < start_ns)
             ledger_.unknown(queue_end_before, start_ns);
         // the ticket's first batch, for the handoffs of the frame whose last execute it is
@@ -401,6 +418,12 @@ void GpuTimeline::retire(const Retired& r) {
     }
     vkResetQueryPool(device_, pool_, first, n);
     free_slots(first, n);
+}
+
+int64_t GpuTimeline::frame_spare_ns(uint64_t present_frame) {
+    std::lock_guard lk(retire_mu_);
+    const FrameSpare& f = frame_spare_[present_frame % std::size(frame_spare_)];
+    return f.frame == present_frame ? f.ns : kNoSpare;
 }
 
 void GpuTimeline::frame_handoffs_locked(uint64_t frame, const TicketStart& t) {

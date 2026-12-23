@@ -594,6 +594,10 @@ bool standalone_env_flag(const VkBackendConfig& cfg, const char* name, bool conf
     return v;
 }
 
+void apply_frame_start_hold_env(VkBackendConfig& cfg) {
+    flag("GFX_FRAME_START_HOLD", cfg.display.frame_start_hold);
+}
+
 void apply_anti_lag_pacer_env(VkBackendConfig& cfg) {
     const char* v = env("GFX_ANTI_LAG_PACER");
     if (!v)

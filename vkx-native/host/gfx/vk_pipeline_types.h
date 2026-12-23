@@ -260,6 +260,7 @@ bool push_menu_pad_key(uint32_t scancode, bool down, bool repeat);
 // GFX_ANTI_LAG_PACER (read whatever read_standalone_env says, an A/B switch over the host's setting): auto, driver or
 // vkx sets anti_lag_pacer and turns anti_lag on; off turns anti_lag off (vk_config.h AntiLagPacer).
 void apply_anti_lag_pacer_env(VkBackendConfig& cfg);
+void apply_frame_start_hold_env(VkBackendConfig& cfg); // GFX_FRAME_START_HOLD
 // Mesa's own MESA_VK_WSI_DEBUG (read whatever read_standalone_env says): set by the player, vkx never changes it.
 bool mesa_wsi_debug_set() noexcept;
 // MESA_VK_WSI_DEBUG=buffer for every Vulkan instance created from here on (Mesa reads it when an instance enumerates

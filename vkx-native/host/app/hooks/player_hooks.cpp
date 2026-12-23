@@ -1149,11 +1149,13 @@ void player_hooks_on_frame_trace_mark(uint64_t game_frame_id, uint32_t phase) no
         host::gfx::xs_detail::diag_maybe_inject_stall(); // DIAGNOSTIC (perf-frametime)
         if (reflex_active) {
             const bool fg_active = pacing && pacing->fg_multi_frame_count() > 0u;
-            uint32_t min_interval_us = (!fg_active && pacing) ? pacing->sim_origin_interval_us() : 0u;
-            if (!fg_active && min_interval_us == 0u)
+            // The frame-rate cap is the host pacing clock's with frame generation, and with vkx's own hold.
+            const bool host_cap = pacing && (fg_active || dev->low_latency().holds_frame_start());
+            uint32_t min_interval_us = (!host_cap && pacing) ? pacing->sim_origin_interval_us() : 0u;
+            if (!host_cap && min_interval_us == 0u)
                 min_interval_us = g_reflex_interval_us.load(std::memory_order_acquire);
             const bool reflex_paced = dev->low_latency().on_game_pace_wait(game_frame_id, min_interval_us);
-            if (fg_active) {
+            if (host_cap) {
                 // VK_NV_low_latency2's minimumIntervalUs gates consecutive vkQueuePresentKHR calls, which multiplies
                 // across DLSS FG/MFG out-of-band presents (e.g. quantizing 48 base FPS -> 24 base FPS at 144 Hz FG-3x).
                 // Keep Reflex sleep with min_interval_us=0 for GPU queue low latency and enforce the real-frame cap on

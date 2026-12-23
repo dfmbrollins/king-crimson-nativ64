@@ -275,6 +275,10 @@ GFX_MS_ABI int32_t queue_present_x(XsCommandQueue* self, uint32_t count, const D
                     } else {
                         logf("[frames] %s\n", describe(window).c_str());
                     }
+                    if (const auto s = ctx.low_latency().take_frame_starts(); s.frames)
+                        logf("[frame start] %u frames: %.1f ms from a frame's start to the card finishing it; held %.1f ms "
+                             "(the title needs %.1f, its recording %.1f ahead of the card, margin %.1f; the card %.1f)\n",
+                             s.frames, s.delay_ms, s.held_ms, s.lead_ms, s.ahead_ms, s.margin_ms, s.card_ms);
                 } else {
                     logf("[frames] %s\n", describe(window).c_str());
                 }

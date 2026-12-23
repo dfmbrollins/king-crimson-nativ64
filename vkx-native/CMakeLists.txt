@@ -541,6 +541,10 @@ if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_present_diag_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
+# When the title's next frame may start (frame_start_law.h). No device, and not the library.
+add_executable(vkx_frame_start_law_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/frame_start_law_test.cpp)
+target_include_directories(vkx_frame_start_law_test PRIVATE ${H})
+
 # What ends a Reflex sleep the driver does not (reflex_sleep_guard.h). No device, and not the library.
 add_executable(vkx_reflex_sleep_guard_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/reflex_sleep_guard_test.cpp)
 target_include_directories(vkx_reflex_sleep_guard_test PRIVATE ${H})
