@@ -2,8 +2,11 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
+#include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace fmport {
@@ -43,6 +46,37 @@ std::vector<std::pair<uint64_t, uint32_t>>& shared_index(int which)
 {
     static std::vector<std::pair<uint64_t, uint32_t>> index[2];
     return index[which ? 1 : 0];
+}
+
+bool port_preload_index(const char* path, int which)
+{
+    // The format of upstream's load_index: "LSIX", 1, the count, then the count's 12-byte records (key, value).
+    static const char kMagic[8] = {'L', 'S', 'I', 'X', 1, 0, 0, 0};
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    char hdr[12] = {};
+    uint32_t n = 0;
+    std::vector<uint8_t> raw;
+    bool ok = fread(hdr, 1, sizeof hdr, f) == sizeof hdr && memcmp(hdr, kMagic, sizeof kMagic) == 0;
+    if (ok) {
+        memcpy(&n, hdr + 8, 4);
+        // The count must be the file's own, so that a damaged one cannot ask for gigabytes.
+        ok = n > 0 && fseek(f, 0, SEEK_END) == 0 && (uint64_t)ftell(f) >= 12 + (uint64_t)n * 12 && fseek(f, 12, SEEK_SET) == 0;
+    }
+    if (ok) {
+        raw.resize((size_t)n * 12);
+        ok = fread(raw.data(), 1, raw.size(), f) == raw.size();
+    }
+    fclose(f);
+    if (!ok) return false;
+    std::vector<std::pair<uint64_t, uint32_t>> index(n);
+    for (size_t i = 0; i < n; ++i) {
+        memcpy(&index[i].first, &raw[i * 12], 8);
+        memcpy(&index[i].second, &raw[i * 12 + 8], 4);
+    }
+    if (!std::is_sorted(index.begin(), index.end())) std::sort(index.begin(), index.end());
+    shared_index(which).swap(index);
+    return true;
 }
 
 bool port_mapped(const void* p, size_t n, bool exec)

@@ -5,11 +5,14 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace fm {
 
 enum class PictureResult { Ok, Retry, Failed };
-// Uploads the 256x256 picture made from `path` under `name`. Retry: VISE is not ready for it yet.
-PictureResult picture_upload(LogFn log, const std::string& name, const std::string& path, uint64_t* out_key);
+// Uploads `rgba`, the 256x256 picture made from `path` (logo_load_rgba), under `name`. Retry: VISE is not ready for
+// it yet. Reads no file: decoding a picture takes several frames, and this runs on the game's thread.
+PictureResult picture_upload(LogFn log, const std::string& name, const std::string& path,
+                             const std::vector<uint8_t>& rgba, uint64_t* out_key);
 
 } // namespace fm

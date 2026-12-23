@@ -29,14 +29,16 @@
 #include <fstream>
 #include <mutex>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <thread>
 
 namespace N = vise::natives;
 namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kVersion = "0.3.1";
+constexpr const char* kVersion = "0.3.2";
 constexpr uint32_t kTemplateLabel = 0xFD094486u;   // a real station name, only read as a model
 constexpr uint32_t kFirstHash = 0xF60CF1EAu;      // joaat("VIP_RADIO_CUSTOM"), the first station (as upstream)
 
@@ -86,6 +88,8 @@ struct Station {
     double hold_wait = 0;
     int picture_state = 0;                  // 0 = to upload, 1 = done or none
     int picture_tries = 0;
+    std::vector<uint8_t> picture;           // decoded by prepare(), until it is uploaded
+    std::string picture_error;
     std::atomic<void*> settings{nullptr};   // what the game resolves its hash to
     std::atomic<void*> text{nullptr};       // its name's text object
     alignas(16) uint8_t text_mem[0x800];    // +0 the text object {vtable, text pointer}, +0x100 the text
@@ -336,19 +340,51 @@ void hold_hidden_song(const vise::game::NativeInvoker& inv, Station& s, double d
     s.hold_wait = 10.0;
 }
 
+// ---- the slow parts, off the game's thread ----
+// The fingerprints and the stations' pictures are read while the game starts. Read in on_tick they froze the first
+// second of the world for a quarter of a second.
+std::jthread g_prepare;                    // joins itself, also when the game ends without a shutdown call
+std::atomic<bool> g_prepared{false};       // set last: what prepare() filled may be read
+
+void prepare(std::stop_token stop)
+{
+    fm::port_preload_index((g_dir + "/custom-index.lsix").c_str(), 0);
+    fm::port_preload_index((g_dir + "/dj-index.lsix").c_str(), 1);
+    for (int k = 0, n = g_n.load(); k < n && !stop.stop_requested(); ++k) {
+        Station& s = g_st[k];
+        if (s.picture_state == 0 && !fm::logo_load_rgba(s.logo, s.picture, s.picture_error)) s.picture.clear();
+    }
+    g_prepared.store(true, std::memory_order_release);
+}
+
+// The two lookups the wheel's names and stations need. VISE stops the game's other threads for each, up to 0.1 s:
+// done at start, before there is anything to see. One that cannot be placed yet is tried once more at the first tick.
+bool g_lookup_settled = false;
+
+void place_lookup_hooks()
+{
+    vise_handle_t h{};
+    if (!g_meta_orig) {
+        const vise_status_t m = g_host.register_hook<MetaLookupFn>(kMetaLookupRva, &meta_detour, &g_meta_orig, &h, std::span<const uint8_t>(kMetaPrologue));
+        logf("meta: station lookup hook: %s", vise_status_name(m));
+    }
+    if (!g_dict_orig) {
+        const vise_status_t t = g_host.register_hook<DictLookupFn>(kDictLookupRva, &dict_detour, &g_dict_orig, &h, std::span<const uint8_t>(kDictPrologue));
+        logf("text: label lookup hook: %s", vise_status_name(t));
+        if (t == VISE_OK) g_text_state = 1;
+    }
+}
+
 void VISE_CALL on_tick(void*, double dt)
 {
     const vise::game::NativeInvoker inv(g_host);
     const int n = g_n.load();
 
     // The stations' names: text objects of our own, modelled on a real station's.
-    if (g_text_state == 0) {
-        vise_handle_t h{};
-        const vise_status_t m = g_host.register_hook<MetaLookupFn>(kMetaLookupRva, &meta_detour, &g_meta_orig, &h, std::span<const uint8_t>(kMetaPrologue));
-        logf("meta: station lookup hook: %s", vise_status_name(m));
-        const vise_status_t t = g_host.register_hook<DictLookupFn>(kDictLookupRva, &dict_detour, &g_dict_orig, &h, std::span<const uint8_t>(kDictPrologue));
-        logf("text: label lookup hook: %s", vise_status_name(t));
-        g_text_state = t == VISE_OK ? 1 : 2;
+    if (!g_lookup_settled) {
+        g_lookup_settled = true;
+        if (!g_meta_orig || !g_dict_orig) place_lookup_hooks();
+        if (g_text_state == 0) g_text_state = 2;   // no names of our own: borrowed ones
     }
     if (g_text_state == 1) {
         (void)inv.call<bool>(N::HUD::DOES_TEXT_LABEL_EXIST, kTemplateLabel);   // makes the game look the model up
@@ -368,7 +404,8 @@ void VISE_CALL on_tick(void*, double dt)
     }
 
     // The game's sound decoder: one set of hooks per station, at start or once a second until the game has it.
-    if (!g_sound_all && g_sound_tries > 0 && (g_sound_retry -= dt) <= 0.0) {
+    const bool prepared = g_prepared.load(std::memory_order_acquire);
+    if (prepared && !g_sound_all && g_sound_tries > 0 && (g_sound_retry -= dt) <= 0.0) {
         g_sound_retry = 1.0;
         --g_sound_tries;
         const std::wstring index(g_dir.begin(), g_dir.end());   // the folder's path is kept as bytes
@@ -386,17 +423,23 @@ void VISE_CALL on_tick(void*, double dt)
     }
 
     // Pictures of the stations after the first: handed to VISE before the stations go on the wheel.
-    bool pictures_settled = true;
-    for (int k = 0; k < n; ++k) {
+    bool pictures_settled = prepared;
+    for (int k = 0; k < n && prepared; ++k) {
         Station& s = g_st[k];
         if (s.picture_state != 0) continue;
+        if (s.picture.empty()) {
+            logf("pictures: %s: %s", s.logo.c_str(), s.picture_error.c_str());
+            s.picture_state = 1;
+            continue;
+        }
         uint64_t key = 0;
-        const fm::PictureResult r = fm::picture_upload(&logf, "custom_radio_logo_" + std::to_string(k + 1), s.logo, &key);
+        const fm::PictureResult r = fm::picture_upload(&logf, "custom_radio_logo_" + std::to_string(k + 1), s.logo, s.picture, &key);
         if (r == fm::PictureResult::Ok) { s.wheel.logo = key; s.picture_state = 1; }
         else if (r == fm::PictureResult::Failed || ++s.picture_tries > 1200) {
             if (r != fm::PictureResult::Failed) logf("pictures: VISE never took %s; \"%s\" shows a stock logo", s.logo.c_str(), s.name.c_str());
             s.picture_state = 1;
         } else pictures_settled = false;
+        if (s.picture_state == 1) std::vector<uint8_t>().swap(s.picture);
     }
 
     // The radio wheel: add the stations once names, sound and pictures are settled.
@@ -522,11 +565,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     fs::create_directories(g_cfg.music, ec);
     logf("settings: shuffle %d, volume %d%%, boost %.1f dB", g_cfg.shuffle, g_cfg.volume, g_cfg.boost_db);
     find_stations(g_dir);
+    place_lookup_hooks();
+    g_prepare = std::jthread(&prepare);
 
     vise_handle_t h{};
     const vise_status_t tick = g_host.register_tick(&on_tick, nullptr, &h);
     if (tick != VISE_OK) {
         logf("cannot register the tick: %s", vise_status_name(tick));
+        g_prepare = {};
         return tick;
     }
     if (host->register_key) logf("keys: %s", vise_status_name(host->register_key(host->ctx, &on_key, nullptr, &h)));
@@ -537,6 +583,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1*)
 {
+    g_prepare = {};
     for (int k = 0, n = g_n.load(); k < n; ++k) g_st[k].player.stop();
     fm::logo_stop();
     // The stations' decoder hooks are chained: taken out in the reverse order they went in.

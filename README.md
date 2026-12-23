@@ -1,13 +1,13 @@
 # King Crimson
 
-**King Crimson 2.1.0** is [Nativ64 for Linux](https://git.gtahub.st/Panzanella/linux-native) **1.8.5** with a custom
+**King Crimson 3.0.0** is [Nativ64 for Linux](https://git.gtahub.st/Panzanella/linux-native) **1.8.6** with a custom
 shader pack, tuned settings and its own launcher theme. It runs an Xbox Series title's x86-64 code directly on Linux.
 You need your own unpacked game files: this repository contains no game files or instructions for obtaining or
 decrypting them.
 
 **Download:** see [Releases](../../releases).
 
-## What it adds to Nativ64 1.8.5
+## What it adds to Nativ64 1.8.6
 
 - **Shader pack** (`lib/vkx-shaders`), used for compute shaders only. Nativ64's own translator handles every graphics
   stage. It is the same pack as in King Crimson 1.0.2.
@@ -19,8 +19,13 @@ decrypting them.
 - **Its own folder:** the launcher keeps its settings and state in `config/` and `state/` beside it, so a regular
   Nativ64 is not affected. Saves, mods and the cached textures are shared with Nativ64.
 
-The game program and its libraries are the ones from the official Nativ64 1.8.5 package, unchanged. The renderer work of
-King Crimson 1.0.x is not carried over as separate code: Nativ64 1.8.5 has its own split geometry and ray tracing pool
+- **Fewer hitches with mods on.** VISE's menu plugin checked the player's outfit twice a second with its menu closed,
+  and each check made a frame late. The fix is VISE 0.9.1's own, brought to the 0.9.0 that Nativ64 1.8.6 includes. Custom
+  Radio no longer freezes the game for a moment when the world loads.
+
+The game program and its libraries are the ones from the official Nativ64 1.8.6 package, unchanged except for that menu
+plugin. The renderer work of
+King Crimson 1.0.x is not carried over as separate code: Nativ64 1.8.6 has its own split geometry and ray tracing pool
 options, and King Crimson turns both on.
 
 Everything else is Nativ64's: see [its README](NATIV64-README.md) for mods, scripting, controls and known issues, and
@@ -29,9 +34,9 @@ Everything else is Nativ64's: see [its README](NATIV64-README.md) for mods, scri
 ## Install
 
 ```sh
-sha256sum -c king-crimson-2.1.0-x86_64.tar.zst.sha256
-tar --zstd -xf king-crimson-2.1.0-x86_64.tar.zst
-cd king-crimson-2.1.0-x86_64
+sha256sum -c king-crimson-3.0.0-x86_64.tar.zst.sha256
+tar --zstd -xf king-crimson-3.0.0-x86_64.tar.zst
+cd king-crimson-3.0.0-x86_64
 ./"King Crimson"
 ```
 
@@ -45,7 +50,7 @@ You need Linux x86-64 with glibc 2.44 or later, Python 3.11 or later with PySide
 **Coming from 1.0.x?** Start fresh instead of copying your old `config/` and `state/` folders: the renderer is
 newer, and the old shader cache does not fit it. Your saves are found by themselves.
 
-**Coming from 2.0.0?** Copy your `config/` and `state/` folders into the new folder to keep your settings and shaders.
+**Coming from 2.x?** Copy your `config/` and `state/` folders into the new folder to keep your settings and shaders.
 
 ## Settings
 
@@ -73,7 +78,7 @@ series only.
 
 ## Source
 
-The history holds Nativ64's commits up to 1.8.5, the King Crimson 1.0.x work, and the 2.x changes on top.
+The history holds Nativ64's commits up to 1.8.6, the King Crimson 1.0.x work, and the 2.x and 3.x changes on top.
 `packaging/king-crimson/assemble.sh` makes the release from the official Nativ64 package, this launcher and the pack.
 To build the game program yourself, see [Build from source](NATIV64-README.md#build-from-source).
 

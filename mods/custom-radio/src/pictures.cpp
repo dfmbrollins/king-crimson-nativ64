@@ -1,5 +1,4 @@
 #include "pictures.hpp"
-#include "logo.hpp"
 
 #include <vise.h>
 #include <vise/game_ui.hpp>
@@ -36,7 +35,8 @@ GetGameUi find_get()
 
 } // namespace
 
-PictureResult picture_upload(LogFn log, const std::string& name, const std::string& path, uint64_t* out_key)
+PictureResult picture_upload(LogFn log, const std::string& name, const std::string& path,
+                             const std::vector<uint8_t>& rgba, uint64_t* out_key)
 {
     const GetGameUi get = find_get();
     if (!get) { log("pictures: this VISE has no game UI table; %s is not shown", path.c_str()); return PictureResult::Failed; }
@@ -46,9 +46,6 @@ PictureResult picture_upload(LogFn log, const std::string& name, const std::stri
         log("pictures: this VISE cannot take pictures from a plugin; %s is not shown", path.c_str());
         return PictureResult::Failed;
     }
-    std::vector<uint8_t> rgba;
-    std::string error;
-    if (!logo_load_rgba(path, rgba, error)) { log("pictures: %s: %s", path.c_str(), error.c_str()); return PictureResult::Failed; }
     uint64_t key = 0;
     const vise_status_t st = ui.picture_rgba(ui.ctx, name.c_str(), 256, 256, rgba.data(), rgba.size(), &key);
     if (st == VISE_ERR_UNAVAILABLE) return PictureResult::Retry;

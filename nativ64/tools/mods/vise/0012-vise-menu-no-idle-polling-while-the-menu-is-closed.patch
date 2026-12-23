@@ -1,0 +1,309 @@
+From: letilav0 <280785812+letilav0@users.noreply.github.com>
+Subject: [PATCH 12/12] vise-menu: no idle polling while the menu is closed
+
+Part of VISE 0.9.1's "fix(perf): eliminate idle and per-frame VirtualQuery stalls across core and menu (#322)"
+(4c72ba04c2844c51e13ad248f2d423eba0a0813b, MIT), brought back to 0.9.0 by King Crimson. Drop it with VISE 0.9.1.
+
+Every half second the menu read the player's outfit, with the menu closed too, for DevBridge, which the Linux core does
+not have. Under Linux each reading parses all of /proc/self/maps (win32_shim_linux.cpp keeps it a quarter second), on
+the game's script thread: frames 12 ms late (median), more than half of the hitches of a recorded session.
+
+Left out of it: the region caches in scarlett_runtime.cpp and core_dll.cpp. They read a remembered region without
+asking again and count on __try when it has gone, which GCC does not have.
+---
+diff --git a/plugins/vise-menu/src/plugin_entry.cpp b/plugins/vise-menu/src/plugin_entry.cpp
+index 98c4f2b..cd04253 100644
+--- a/plugins/vise-menu/src/plugin_entry.cpp
++++ b/plugins/vise-menu/src/plugin_entry.cpp
+@@ -397,6 +397,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_state(
+         return VISE_ERR_UNAVAILABLE;
+     }
+     try {
++        g_runtime->trainer.note_dev_state_requested();
+         const std::string json = g_runtime->trainer.dev_state_json();
+         *out_len = json.size();
+         if (out_json == nullptr || out_cap < json.size() + 1u) {
+diff --git a/plugins/vise-menu/src/tick_poll_guards.hpp b/plugins/vise-menu/src/tick_poll_guards.hpp
+new file mode 100644
+index 0000000..590a661
+--- /dev/null
++++ b/plugins/vise-menu/src/tick_poll_guards.hpp
+@@ -0,0 +1,50 @@
++#pragma once
++
++#include <string_view>
++
++namespace vise_menu {
++
++inline constexpr double kDevOutfitPollIntervalSec = 0.5;
++inline constexpr double kDevStateDemandWindowSec = 5.0;
++
++[[nodiscard]] inline bool is_wardrobe_menu_page(std::string_view page_id) noexcept {
++    return page_id.starts_with("wardrobe");
++}
++
++[[nodiscard]] inline bool should_poll_dev_outfit_state(bool ped_valid,
++                                                       bool image_ready,
++                                                       bool dev_watch_active,
++                                                       bool wardrobe_activity,
++                                                       bool menu_open,
++                                                       std::string_view open_page,
++                                                       bool event_sig_changed,
++                                                       double timer_sec) noexcept {
++    if (!ped_valid || !image_ready) {
++        return false;
++    }
++    const bool needed = dev_watch_active || wardrobe_activity ||
++                        (menu_open && is_wardrobe_menu_page(open_page));
++    if (!needed) {
++        return false;
++    }
++    return event_sig_changed || timer_sec >= kDevOutfitPollIntervalSec;
++}
++
++[[nodiscard]] inline bool should_poll_mission_replay_page(bool menu_open,
++                                                          std::string_view open_page,
++                                                          bool stream_active) noexcept {
++    if (stream_active) {
++        return true;
++    }
++    if (!menu_open) {
++        return false;
++    }
++    return open_page == "world" || open_page == "world_missions" ||
++           open_page.starts_with("mission_detail_");
++}
++
++[[nodiscard]] inline bool should_refresh_menu_diagnostics(bool menu_open) noexcept {
++    return menu_open;
++}
++
++} // namespace vise_menu
+diff --git a/plugins/vise-menu/src/trainer.cpp b/plugins/vise-menu/src/trainer.cpp
+index 586bd3d..2993b4e 100644
+--- a/plugins/vise-menu/src/trainer.cpp
++++ b/plugins/vise-menu/src/trainer.cpp
+@@ -1386,10 +1386,37 @@ void Trainer::on_script_tick(double dt_seconds) {
+             hp.preview_count + (hp.restore_count << 16u) + (hp.strip_count << 32u) +
+             (hp.reapply_count << 48u);
+         const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+-        dev_outfit_poll_timer_sec_ += safe_dt;
+-        const bool should_refresh_outfit =
+-            ped.valid() && scarlett::game_image_base() != 0u &&
+-            (dev_outfit_poll_timer_sec_ >= 0.5 || event_sig != dev_outfit_last_event_sig_);
++        const bool menu_open = menu_open_.load(std::memory_order_acquire);
++        std::string open_page;
++        if (menu_open) {
++            std::lock_guard<std::mutex> slk(state_mutex_);
++            open_page = open_menu_page_;
++        }
++        const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
++        const bool dev_watch_active =
++            now_ns < dev_state_requested_until_ns_.load(std::memory_order_acquire);
++        const bool wardrobe_activity =
++            pending_live_dress_cleanup_.active ||
++            pending_outfit_strip_.phase != OutfitStripPhase::Idle ||
++            pending_wardrobe_op_.phase != WardrobeOpPhase::Idle ||
++            hp.activated || hp.kind == HoverPreviewKind::Wardrobe;
++        const bool outfit_needed = dev_watch_active || wardrobe_activity ||
++                                   (menu_open && is_wardrobe_menu_page(open_page));
++        if (outfit_needed) {
++            dev_outfit_poll_timer_sec_ += safe_dt;
++        } else {
++            // Prime the timer so the first tick after DevBridge or wardrobe opens refreshes immediately.
++            dev_outfit_poll_timer_sec_ = kDevOutfitPollIntervalSec;
++        }
++        const bool should_refresh_outfit = should_poll_dev_outfit_state(
++            ped.valid(),
++            scarlett::game_image_base() != 0u,
++            dev_watch_active,
++            wardrobe_activity,
++            menu_open,
++            open_page,
++            event_sig != dev_outfit_last_event_sig_,
++            dev_outfit_poll_timer_sec_);
+         std::vector<uint32_t> refreshed_items;
+         bool refreshed_ok = false;
+         uint32_t protag_hash = 0u;
+@@ -6211,8 +6238,16 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
+ 
+     const std::string zone_name = classify_leonida_region(pos.x, pos.y);
+     const bool veh_changed = !handles_equal(veh, diag_last_veh_);
++    const bool menu_open_now = menu_open_.load(std::memory_order_acquire);
++    const bool menu_just_opened = menu_open_now && !prev_hud_menu_open_;
++    prev_hud_menu_open_ = menu_open_now;
++    const bool refresh_diag = should_refresh_menu_diagnostics(menu_open_now);
+ 
+-    hud_clock_timer_ = std::min(hud_clock_timer_ + 1.0, 15.0);
++    if (menu_just_opened) {
++        hud_clock_timer_ = 15.0;
++    } else {
++        hud_clock_timer_ = std::min(hud_clock_timer_ + 1.0, 15.0);
++    }
+     const bool refresh_due = hud_clock_timer_ >= 15.0;
+     const bool can_refresh = (refresh_due || veh_changed) && gameplay_ped_ready(inv_, ped);
+     const bool slow_refresh = refresh_due && can_refresh;
+@@ -6287,9 +6322,13 @@ void Trainer::update_hud_snapshot(vise::NativeHandle ped) {
+         } else {
+             fuel_pct = -1.0f;
+         }
+-        std::string live_plate;
+-        if (scarlett::read_vehicle_plate_text(veh, live_plate)) {
+-            plate_text = std::move(live_plate);
++        if (refresh_diag) {
++            std::string live_plate;
++            if (scarlett::read_vehicle_plate_text(veh, live_plate)) {
++                plate_text = std::move(live_plate);
++            } else if (veh_changed) {
++                plate_text.clear();
++            }
+         } else if (veh_changed) {
+             plate_text.clear();
+         }
+@@ -7519,6 +7558,13 @@ void Trainer::set_hover_preview_selection(HoverPreviewSelection selection) {
+     hover_preview_selection_ = selection;
+ }
+ 
++void Trainer::note_dev_state_requested() noexcept {
++    const auto until = std::chrono::steady_clock::now() +
++                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                           std::chrono::duration<double>(kDevStateDemandWindowSec));
++    dev_state_requested_until_ns_.store(until.time_since_epoch().count(), std::memory_order_release);
++}
++
+ std::string Trainer::dev_state_json() const {
+     auto append_escaped = [](std::string& dst, std::string_view sv) {
+         dst.push_back('"');
+@@ -23397,19 +23443,32 @@ void Trainer::advance_mission_replay_tick(double dt) {
+         }
+     }
+ 
+-    // Periodically sample live mission flag & active mission threads (1 Hz).
+-    mission_poll_timer_sec_ -= safe_dt;
+-    if (mission_poll_timer_sec_ <= 0.0) {
+-        mission_poll_timer_sec_ = 1.0;
+-        bool mflag = false;
+-        const bool readable = missions::read_mission_flag_1021(mflag);
+-        const auto active_threads = missions::scan_active_mission_threads(inv_);
++    // Periodically sample live mission flag & active mission threads (1 Hz) only while
++    // viewing World / Mission Replay pages or streaming a mission launch.
++    const bool menu_open = menu_open_.load(std::memory_order_acquire);
++    std::string open_page;
++    if (menu_open) {
+         std::lock_guard<std::mutex> lk(state_mutex_);
+-        mission_flag_readable_ = readable;
+-        if (readable) {
+-            mission_flag_live_ = mflag;
++        open_page = open_menu_page_;
++    }
++    const bool poll_missions = should_poll_mission_replay_page(
++        menu_open, open_page, mission_stream_.phase != missions::MissionStreamPhase::Idle);
++    if (poll_missions) {
++        mission_poll_timer_sec_ -= safe_dt;
++        if (mission_poll_timer_sec_ <= 0.0) {
++            mission_poll_timer_sec_ = 1.0;
++            bool mflag = false;
++            const bool readable = missions::read_mission_flag_1021(mflag);
++            const auto active_threads = missions::scan_active_mission_threads(inv_);
++            std::lock_guard<std::mutex> lk(state_mutex_);
++            mission_flag_readable_ = readable;
++            if (readable) {
++                mission_flag_live_ = mflag;
++            }
++            active_mission_threads_cache_ = active_threads;
+         }
+-        active_mission_threads_cache_ = active_threads;
++    } else {
++        mission_poll_timer_sec_ = 0.0;
+     }
+ 
+     // Advance single-script async streaming request.
+diff --git a/plugins/vise-menu/src/trainer.hpp b/plugins/vise-menu/src/trainer.hpp
+index 52e2478..4a49e7f 100644
+--- a/plugins/vise-menu/src/trainer.hpp
++++ b/plugins/vise-menu/src/trainer.hpp
+@@ -27,6 +27,7 @@
+ #include "sandbox_toys.hpp"
+ #include "saved_locations.hpp"
+ #include "scarlett_runtime.hpp"
++#include "tick_poll_guards.hpp"
+ #include "hid_gamepad.hpp"
+ #include "training_levels.hpp"
+ #include "vehicle_favorites.hpp"
+@@ -576,6 +577,7 @@ public:
+     // uses it to skip story-node polling on every other menu.
+     void set_open_menu_page(std::string_view page_id);
+     void set_hover_preview_selection(HoverPreviewSelection selection);
++    void note_dev_state_requested() noexcept;
+     [[nodiscard]] std::string dev_state_json() const;
+     void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
+     [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept;
+@@ -1902,6 +1904,8 @@ private:
+     DevStateSnapshot dev_state_snapshot_{};
+     double dev_outfit_poll_timer_sec_ = 0.0;
+     uint64_t dev_outfit_last_event_sig_ = 0u;
++    std::atomic<int64_t> dev_state_requested_until_ns_{0};
++    bool prev_hud_menu_open_ = false;
+ 
+     friend struct TrainerTestAccess;
+ };
+diff --git a/plugins/vise-menu/tests/portable_logic_tests.cpp b/plugins/vise-menu/tests/portable_logic_tests.cpp
+index c1e0f68..5b620a8 100644
+--- a/plugins/vise-menu/tests/portable_logic_tests.cpp
++++ b/plugins/vise-menu/tests/portable_logic_tests.cpp
+@@ -26,6 +26,7 @@
+ #include "saved_locations.hpp"
+ #include "scenario_catalog.hpp"
+ #include "scarlett_runtime.hpp"
++#include "tick_poll_guards.hpp"
+ #include "sdl3_gamepad.hpp"
+ #include "title_tls_decode.hpp"
+ #include "vehicle_catalog.hpp"
+@@ -5075,6 +5076,39 @@ void test_menu_chrome_studio() {
+     CHECK(history.knobs().accent_lift == -1.0f);
+ }
+ 
++void test_tick_poll_guards() {
++    using namespace vise_menu;
++    // 1. Dev outfit poll stays completely idle when menu is closed, DevBridge is idle,
++    //    and no wardrobe/preview activity is running (prevents 2 Hz VirtualQuery stalls).
++    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "", false, 1.0));
++    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "", true, 1.0));
++    CHECK(!should_poll_dev_outfit_state(true, true, false, false, true, "self", false, 1.0));
++    CHECK(!should_poll_dev_outfit_state(false, true, true, true, true, "wardrobe_all", true, 1.0));
++    CHECK(!should_poll_dev_outfit_state(true, false, true, true, true, "wardrobe_all", true, 1.0));
++
++    // Active DevBridge demand, wardrobe page, or wardrobe/preview activity enables polling.
++    CHECK(!should_poll_dev_outfit_state(true, true, true, false, false, "", false, 0.25));
++    CHECK(should_poll_dev_outfit_state(true, true, true, false, false, "", false, kDevOutfitPollIntervalSec));
++    CHECK(should_poll_dev_outfit_state(true, true, true, false, false, "", true, 0.0));
++    CHECK(should_poll_dev_outfit_state(true, true, false, true, false, "", false, kDevOutfitPollIntervalSec));
++    CHECK(should_poll_dev_outfit_state(true, true, false, false, true, "wardrobe_clothing", false, kDevOutfitPollIntervalSec));
++    CHECK(should_poll_dev_outfit_state(true, true, false, false, true, "wardrobe_cat_3", false, kDevOutfitPollIntervalSec));
++    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "wardrobe_clothing", false, 1.0));
++
++    // 2. Mission replay poll runs only on World/Mission pages or during an active mission stream.
++    CHECK(!should_poll_mission_replay_page(false, "", false));
++    CHECK(!should_poll_mission_replay_page(false, "world_missions", false));
++    CHECK(!should_poll_mission_replay_page(true, "self", false));
++    CHECK(should_poll_mission_replay_page(true, "world", false));
++    CHECK(should_poll_mission_replay_page(true, "world_missions", false));
++    CHECK(should_poll_mission_replay_page(true, "mission_detail_0", false));
++    CHECK(should_poll_mission_replay_page(false, "", true));
++
++    // 3. Vehicle plate diagnostics refresh is gated on menu_open.
++    CHECK(!should_refresh_menu_diagnostics(false));
++    CHECK(should_refresh_menu_diagnostics(true));
++}
++
+ int main() {
+     {
+         ScopedTempDir fixture("addon_profiles");
+@@ -5140,6 +5174,7 @@ int main() {
+     test_row_key_bindings_portable();
+     test_menu_banner_geometry_and_theme_colors();
+     test_menu_chrome_studio();
++    test_tick_poll_guards();
+ 
+     if (g_failures != 0) {
+         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

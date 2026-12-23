@@ -24,7 +24,7 @@ VISE_URL=https://github.com/letilav0/VISE.git
 VISE_TAG=v0.9.0
 VISE_COMMIT=67ddc83d2fb10d6a43e71c4c5e5bd8ace34ad308
 # Our build of a pinned VISE: a new value makes the launcher copy it again over a player's copy of the same version.
-VISE_BUILD=linux-port-10
+VISE_BUILD=linux-port-10-kc1  # Nativ64 1.8.6's port and patch 0012
 # Luau, as VISE's plugins/luau/CMakeLists.txt pins it (FetchContent URL and URL_HASH).
 LUAU_URL=https://codeload.github.com/luau-lang/luau/tar.gz/3d91c9d5c280c95bfc4be63aac46012cf861d394
 LUAU_SHA256=4d88a27f5811761fced8ac81b5191dbeef2803b07127fc866272fb53f1c2ec90

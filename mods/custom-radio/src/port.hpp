@@ -17,6 +17,9 @@ bool port_mapped(const void* p, size_t n, bool exec);
 bool port_swap_pointer(void** slot, void* fn, void** old);
 // The fingerprint indexes every station's copy of game_audio.cpp shares: 0 the songs, 1 the DJ's lines.
 std::vector<std::pair<uint64_t, uint32_t>>& shared_index(int which);
+// Fills shared_index(which) from an .lsix file ahead of game_audio_install, which then does not read it again. For a
+// worker thread, before any station's sound is installed. False leaves the index empty: the install reports it.
+bool port_preload_index(const char* path, int which);
 
 } // namespace fmport
 
