@@ -1,11 +1,16 @@
 # King Crimson
 
-**King Crimson 3.0.0** is [Nativ64 for Linux](https://git.gtahub.st/Panzanella/linux-native) **1.8.6** with a custom
+**King Crimson 3.0.0 beta 1** is [Nativ64 for Linux](https://git.gtahub.st/Panzanella/linux-native) **1.8.6** with a custom
 shader pack, tuned settings and its own launcher theme. It runs an Xbox Series title's x86-64 code directly on Linux.
 You need your own unpacked game files: this repository contains no game files or instructions for obtaining or
 decrypting them.
 
 **Download:** see [Releases](../../releases).
+
+> **This is a beta.** It has been tested on one PC (GeForce RTX 5070, Ryzen 5 7600X, Arch Linux), mostly in scripted
+> flights with mods off. The last stable version is
+> [2.1.0](https://github.com/dfmbrollins/king-crimson-nativ64/releases/tag/v2.1.0): keep its folder, so that you can
+> go back. See [Help test the beta](#help-test-the-beta).
 
 ## What it adds to Nativ64 1.8.6
 
@@ -18,6 +23,8 @@ decrypting them.
   optional: see [how to use it](mods/custom-radio/HOW%20TO%20USE.md).
 - **Its own folder:** the launcher keeps its settings and state in `config/` and `state/` beside it, so a regular
   Nativ64 is not affected. Saves, mods and the cached textures are shared with Nativ64.
+
+New in 3.0:
 
 - **Fewer hitches with mods on.** VISE's menu plugin checked the player's outfit twice a second with its menu closed,
   and each check made a frame late. The fix is VISE 0.9.1's own, brought to the 0.9.0 that Nativ64 1.8.6 includes. Custom
@@ -40,7 +47,7 @@ decrypting them.
   frame rate.
 
 The game program and its libraries are the ones from the official Nativ64 1.8.6 package, except for that menu plugin and
-the game program (`nativ64-run`), which is built from this source for the last four. The renderer work of
+the game program (`nativ64-run`), which is built from this source for the last five. The renderer work of
 King Crimson 1.0.x is not carried over as separate code: Nativ64 1.8.6 has its own split geometry and ray tracing pool
 options, and King Crimson turns both on.
 
@@ -50,9 +57,9 @@ Everything else is Nativ64's: see [its README](NATIV64-README.md) for mods, scri
 ## Install
 
 ```sh
-sha256sum -c king-crimson-3.0.0-x86_64.tar.zst.sha256
-tar --zstd -xf king-crimson-3.0.0-x86_64.tar.zst
-cd king-crimson-3.0.0-x86_64
+sha256sum -c king-crimson-3.0.0-beta.1-x86_64.tar.zst.sha256
+tar --zstd -xf king-crimson-3.0.0-beta.1-x86_64.tar.zst
+cd king-crimson-3.0.0-beta.1-x86_64
 ./"King Crimson"
 ```
 
@@ -67,6 +74,26 @@ You need Linux x86-64 with glibc 2.44 or later, Python 3.11 or later with PySide
 newer, and the old shader cache does not fit it. Your saves are found by themselves.
 
 **Coming from 2.x?** Copy your `config/` and `state/` folders into the new folder to keep your settings and shaders.
+Then turn on **Space generated frames** under **Settings > Graphics** if you use frame generation: copied settings do
+not have it, only a first start does.
+
+## Help test the beta
+
+Play as you normally do, and tell us how it runs compared with 2.1.0: hitches, how smooth frame generation looks, input
+delay, and anything that crashes or looks wrong. Please try the same place with **mods off** when something is wrong.
+
+To report a problem, [open an issue](https://github.com/dfmbrollins/king-crimson-nativ64/issues) with your graphics
+card, driver version, processor and distribution. Attach the zip that **Zip logs for a report** on the **Play** page
+makes. It holds no saves, and it masks your user name and home folder.
+
+Known in this beta:
+
+- In about 1 of 55 starts here, the game closed by itself a few seconds in. Start it again.
+- With **Cached textures** on, the unpacked textures alone can take up to 30 GB of disk space, and the whole cache more.
+  The launcher turns it on by itself on processors with 8 cores or fewer when the drive has 30 GB free. It also shows
+  the cache's size, and can delete it.
+- Evenly spaced frames add about half a frame of input delay; the earlier input makes up for more than that, but only
+  with Reflex on.
 
 ## Settings
 

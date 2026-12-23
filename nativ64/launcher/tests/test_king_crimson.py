@@ -54,6 +54,11 @@ class KingCrimson(unittest.TestCase):
         self.assertEqual(theme.THEME_ORDER[0], theme.FIRST)
         self.assertEqual(set(theme.THEMES["crimson"]), set(theme.THEMES["default"]))
 
+    def test_a_beta_is_older_than_its_final_version(self):
+        with mock.patch.object(updates, "__version__", "3.0.0-beta.1"):
+            for tag, newer in (("v3.0.0", True), ("v3.0.0-beta.2", True), ("v3.0.0-beta.1", False), ("v2.1.0", False)):
+                self.assertEqual(bool(updates.newer_release(tag)), newer, tag)
+
     def test_the_release_check_asks_githubs_api_host(self):
         answer = mock.MagicMock(status=200, length=0)
         answer.read.return_value = b'[{"tag_name": "v2.1.0", "draft": false, "prerelease": false}]'
@@ -61,6 +66,11 @@ class KingCrimson(unittest.TestCase):
         answer.__enter__.return_value = answer
         with mock.patch.object(updates.client, "HTTPSConnection") as conn:
             conn.return_value.getresponse.return_value = answer
+            self.assertEqual(updates.latest_release("https://github.com/a/b", False), "v2.1.0")
+            # A beta looks at betas and is offered the final version; anyone else is offered neither beta.
+            answer.read.return_value = (b'[{"tag_name": "v3.0.0-beta.2", "draft": false, "prerelease": true},'
+                                        b' {"tag_name": "v2.1.0", "draft": false, "prerelease": false}]')
+            self.assertEqual(updates.latest_release("https://github.com/a/b", True), "v3.0.0-beta.2")
             self.assertEqual(updates.latest_release("https://github.com/a/b", False), "v2.1.0")
         self.assertEqual(conn.call_args.args[0], "api.github.com")
         self.assertEqual(conn.return_value.request.call_args.args[1], "/repos/a/b/releases?per_page=50&page=1")
