@@ -311,10 +311,9 @@ fn without_the_file_imports_come_from_nativ64() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-#[cfg(feature = "larp")]
 #[test]
-fn package_dlls_cannot_shadow_larp_graphics_modules() {
-    let dir = temp_dir("larp-graphics");
+fn package_dlls_cannot_shadow_the_host_graphics_modules() {
+    let dir = temp_dir("host-graphics");
     for (module, export) in [
         ("D3D12_XS.dll", "D3D12XboxCreateDevice"),
         ("XG_XS.dll", "XGCreateTextureComputer"),
@@ -329,11 +328,6 @@ fn package_dlls_cannot_shadow_larp_graphics_modules() {
         .unwrap();
         let img = Image::load(&build_exe(module, Imp::Name(export)), &opts(&dir)).unwrap();
         assert!(img.dlls().is_empty(), "mapped package {module}");
-        let slot = img.bytes_at((TEXT_RVA + IAT) as u32, 8).unwrap();
-        assert_eq!(
-            u64::from_le_bytes(slot.try_into().unwrap()),
-            nativ64_larp::lookup(module, export).unwrap().addr as u64
-        );
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

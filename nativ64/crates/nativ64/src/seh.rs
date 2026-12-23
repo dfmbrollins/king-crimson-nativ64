@@ -652,6 +652,13 @@ pub type FatalHook = fn(*const ExceptionRecord, *const u8);
 
 static FATAL_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+static UNHANDLED_NOTE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Installs what says an unhandled exception before the title's top-level filter gets it.
+pub fn set_unhandled_note_hook(hook: FatalHook) {
+    UNHANDLED_NOTE.store(hook as usize, std::sync::atomic::Ordering::Release);
+}
+
 /// Installs the unhandled-exception reporter.
 pub fn set_fatal_hook(hook: FatalHook) {
     FATAL_HOOK.store(hook as usize, std::sync::atomic::Ordering::Release);
@@ -864,6 +871,12 @@ unsafe fn filter_verdict(info: *const ExceptionPointers) -> i32 {
     let f = crate::api_ms_win_core_errorhandling::top_level_filter();
     if f == 0 {
         return 0;
+    }
+    // Said before the filter runs: a filter that faults itself would leave only its own fault.
+    let note = UNHANDLED_NOTE.load(std::sync::atomic::Ordering::Acquire);
+    if note != 0 {
+        let note: FatalHook = std::mem::transmute(note);
+        note((*info).record, (*info).context);
     }
     let f: unsafe extern "win64" fn(*const ExceptionPointers) -> i32 = std::mem::transmute(f);
     match f(info) {
@@ -1781,7 +1794,9 @@ mod tests {
     unsafe fn round_trip(gen_at: usize, patch_at: usize) -> (u32, [u64; 8], u64) {
         let mut a = Context::new();
         let mut b = Context::new();
-        let mut res = Box::new([0u64; 8]);
+        // The capture returns twice, which Rust does not model: keep `res` opaque (black_box)
+        // and read it back volatile, or a release build assumes it still holds zeros.
+        let res: *mut [u64; 8] = std::hint::black_box(Box::leak(Box::new([0u64; 8])));
         let scratch = Stack::new(16);
         let flag: *mut u32 = Box::leak(Box::new(0u32));
         nativ64_rtl_capture_context(a.0.as_mut_ptr());
@@ -1790,7 +1805,7 @@ mod tests {
             *((patch_at) as *mut u64) = a.0.as_ptr() as u64;
             b.0 = a.0;
             b.set_gp(RAX, 0xaaaa_bbbb_cccc_dddd);
-            b.set_gp(RBX, res.as_mut_ptr() as u64);
+            b.set_gp(RBX, res as u64);
             b.set_gp(12, 0x1212);
             let pat: [u8; 16] = std::array::from_fn(|i| 0xa0 + i as u8);
             let o = CONTEXT_XMM0_OFF + 48;
@@ -1800,7 +1815,7 @@ mod tests {
             b.set(CONTEXT_EFLAGS_OFF, 0x45);
             nativ64_rtl_restore_context(b.0.as_ptr(), std::ptr::null());
         }
-        (std::ptr::read_volatile(flag), *res, scratch.p(8))
+        (std::ptr::read_volatile(flag), std::ptr::read_volatile(res), scratch.p(8))
     }
 
     #[test]
@@ -2292,6 +2307,11 @@ mod tests {
         #[test]
         fn unhandled_exception_goes_to_the_top_level_filter() {
             let _lock = FILTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            static NOTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+            fn note(rec: *const ExceptionRecord, _ctx: *const u8) {
+                NOTED.lock().unwrap().push(unsafe { (*rec).code });
+            }
+            set_unhandled_note_hook(note);
             unsafe {
                 let prev = SetUnhandledExceptionFilter(uef as *const () as usize);
                 let no_args = std::ptr::null();
@@ -2327,6 +2347,12 @@ mod tests {
                     "no filter: report and stop"
                 );
                 assert_eq!(take_stopped().len(), 1);
+                // Each exception the filter got was said first; none without a filter.
+                assert_eq!(
+                    *NOTED.lock().unwrap(),
+                    [0xe004_0001, 0xe004_0002, 0xe004_0003, 0xe004_0001, 0xe004_0002, 0xe004_0003]
+                );
+                UNHANDLED_NOTE.store(0, std::sync::atomic::Ordering::Release);
                 SetUnhandledExceptionFilter(prev);
             }
         }

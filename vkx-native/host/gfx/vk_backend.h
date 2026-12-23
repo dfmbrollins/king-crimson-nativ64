@@ -6,6 +6,7 @@
 // presentation.
 
 #include <vulkan/vulkan.h>
+#include "gfx/q0_pacer.h"
 #include "gfx/vk_anti_lag.h"
 #include "gfx/present_capture.h"
 
@@ -296,7 +297,7 @@ class VkDeviceContext {
     CameraMatricesSnapshot camera_matrices() const noexcept;
     DlssFgMode dlss_fg_mode() const noexcept { return config_.dlss_fg_mode; }
     uint32_t dlss_fg_multi_frame_count() const noexcept { return dlss_fg_multi_frame_count_; }
-    // King Crimson: the menu's frame-generation switch, live (presents at 1x while paused; FG history resets).
+    // the menu's frame-generation switch, live (presents at 1x while paused; FG history resets).
     bool dlss_fg_running() const noexcept { return dlss_fg_active_ && dlss_fg_multi_frame_count_ > 0; }
     void set_fg_user_paused(bool paused) noexcept { fg_user_paused_.store(paused, std::memory_order_release); }
     bool fg_user_paused() const noexcept { return fg_user_paused_.load(std::memory_order_acquire); }
@@ -365,6 +366,7 @@ class VkDeviceContext {
     IndirectSentinel& indirect_sentinel() noexcept { return indirect_sentinel_; }
     std::atomic<bool> batch_exclusion_seen{false};
     std::atomic<bool> held_indirect_scaled_seen{false};
+    std::atomic<bool> discard_zero_fill_seen{false};
     RenderSanitySentinel& render_sanity_sentinel() noexcept { return render_sanity_sentinel_; }
     const RenderSanitySentinel& render_sanity_sentinel() const noexcept { return render_sanity_sentinel_; }
     // Checking-mode per-frame DLSS hook freshness & parameter sanity invariants (zero overhead when `--no-checking`).
@@ -497,6 +499,9 @@ class VkDeviceContext {
             dump_burst_remaining_.store(backbuffer_frames, std::memory_order_release);
         if (pass_frames > 0 && frame_capture_.enabled())
             frame_capture_.arm_next_frames(pass_frames, backbuffer_frames, conservative_barriers());
+        // and the next DLSS evaluation's inputs (motion vectors, colour, depth) into the capture folder
+        if (pass_frames > 0 && !config_.capture.dir.empty())
+            render_sanity_sentinel_.arm_dlss_input_dump(config_.capture.dir);
     }
     FaultHistory& fault_history() noexcept { return fault_history_; }
     const FaultHistory& fault_history() const noexcept { return fault_history_; }
@@ -558,6 +563,7 @@ class VkDeviceContext {
     void query_planned_buffer_memory_requirements(uint64_t bytes, RtPlannedMemoryReqs& out) const;
     const char* vk_device_name() const noexcept { return phys_props_.deviceName; }
     uint32_t vk_vendor_id() const noexcept { return phys_props_.vendorID; }
+    float max_sampler_lod_bias() const noexcept { return phys_props_.limits.maxSamplerLodBias; }
     uint32_t display_width() const noexcept;
     uint32_t display_height() const noexcept;
     PlacedVramCensus& placed_census() noexcept { return placed_census_; }
@@ -575,6 +581,7 @@ class VkDeviceContext {
     void encode_sampled_view_bytes(const Image* img, const ViewKey* key, std::vector<uint8_t>& out_bytes) const;
     DescriptorHeapStore& descriptor_heaps() noexcept { return heaps_; }
     AntiLag& anti_lag() noexcept { return anti_lag_; }
+    Q0Pacer& q0_pacer() noexcept { return q0_pacer_; }
     LowLatencyNv& low_latency() noexcept { return low_latency_; }
     RootTableArena& root_tables() noexcept { return root_tables_; }
     SafePage& safe_page() noexcept { return safe_page_; }
@@ -616,7 +623,11 @@ class VkDeviceContext {
     bool f2i_saturates() const;
     bool log2_edges_exact() const;
     bool minmax_orders_zero() const;
+    bool pack_half_rtz() const;
+    uint32_t shift_add_carry_wrong() const;
     bool quad_divergent_implicit_lod() const noexcept { return caps_.quad_divergent_implicit_lod; }
+    uint8_t subgroup_32_stages() const noexcept { return caps_.subgroup_32_stages; }
+    bool drops_flat_on_per_vertex() const noexcept { return caps_.drops_flat_on_per_vertex; }
     bool float16_szinp() const noexcept { return caps_.float16_szinp; }
     const uint32_t (&denormal_probe_results() const)[3];
     const MeshLimits& mesh_limits() const noexcept { return caps_.mesh_limits; }
@@ -741,6 +752,11 @@ class VkDeviceContext {
     void set_native_display_extent(uint32_t w, uint32_t h) noexcept;
     VkExtent2D native_display_extent() const noexcept;
     void request_screenshot(std::string png_path);
+    // The title's photo mode (vkx_screenshot_take): the next presented frame as a PNG at png_path, waiting up to
+    // timeout_ms. 0 written, 1 no frame in time, -2 the frame could not be read back or written, -1 no path.
+    int32_t take_screenshot(std::string png_path, uint32_t timeout_ms);
+    // Ends a take_screenshot wait for png_path (nothing for F12 or a wait that ended).
+    void finish_screenshot(const std::string& png_path, bool written);
     bool zrop_cbv_backing_live(uint64_t address, uint64_t bytes);
     bool supports_copy_memory_indirect() const noexcept {
         return procs_.cmd_copy_memory_indirect_khr != nullptr || procs_.cmd_copy_memory_indirect_nv != nullptr;
@@ -760,6 +776,10 @@ class VkDeviceContext {
     }
     uint32_t max_compute_work_group_count_x() const noexcept {
         return std::max<uint32_t>(1u, phys_props_.limits.maxComputeWorkGroupCount[0]);
+    }
+    // maxComputeWorkGroupCount for each axis (at least 1).
+    uint32_t max_compute_work_group_count(int axis) const noexcept {
+        return std::max<uint32_t>(1u, phys_props_.limits.maxComputeWorkGroupCount[axis]);
     }
     NativeBufferHeapStats native_buffer_stats() const noexcept;
     std::string format_native_buffer_stats() const;
@@ -1261,6 +1281,10 @@ class VkDeviceContext {
     using MarkerHistory = vk_detail::MarkerHistory;
 
     bool create_instance_and_device();
+    // RADV on a window, MESA_VK_WSI_DEBUG not set by the player: whether its direct swapchain is refused (a probe on a
+    // throwaway device, wsi_probe.h), so the instance has to be made again with the driver's copy path. Logs the
+    // decision.
+    bool wsi_needs_copy_path();
     void configure_bindless_checks() noexcept;
     bool create_boundary_command_buffer(VkCommandPool pool, VkCommandBuffer& cmd);
     bool create_fault_host_command_buffer(VkCommandPool pool, VkCommandBuffer& cmd);
@@ -1534,6 +1558,7 @@ class VkDeviceContext {
 
     VkPipelineLayout program_layout_ = VK_NULL_HANDLE;
     AntiLag anti_lag_;
+    Q0Pacer q0_pacer_;
     LowLatencyNv low_latency_;
     FeatureUseCounters feature_use_;
     std::mutex stale_mutex_;
@@ -1674,7 +1699,7 @@ class VkDeviceContext {
     bool dlss_nr_active_ = false;
     bool dlss_fg_active_ = false;
     uint32_t dlss_fg_multi_frame_count_ = 0;
-    std::atomic<bool> fg_user_paused_{false}; // King Crimson
+    std::atomic<bool> fg_user_paused_{false}; // From King Crimson
     uint32_t dlss_fg_multi_frame_count_max_ = 0;
     std::atomic<uint32_t> dlss_sr_render_w_{0};
     std::atomic<uint32_t> dlss_sr_render_h_{0};

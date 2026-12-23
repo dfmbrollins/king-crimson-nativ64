@@ -1,7 +1,6 @@
 //! vkx phases 2-3, checks that need the title's executable but run none of its code: they map and
 //! bind it (and its package DLLs) only, with no DllMain and no entry point. Run with
 //! `NATIV64_TITLE_EXE=... cargo test -p nativ64-loader --features vkx --test vkx_check -- --ignored`.
-//! The runner test also needs the `larp` feature (the runner binary requires it).
 #![cfg(feature = "vkx")]
 
 use nativ64_loader::{Image, LoadOptions, import_hook};
@@ -75,7 +74,7 @@ fn the_title_binds_its_graphics_and_xmem_imports_to_vkx() {
     let count = |g: &str| placed.iter().filter(|p| p.group == g).count();
     assert_eq!(count("stream"), 26, "the stream group has 26 rules");
     assert_eq!(count("memory"), 55, "the memory group has 55 rules");
-    assert_eq!(count("graphics"), 79, "the graphics group has 79 rules");
+    assert_eq!(count("graphics"), 80, "the graphics group has 80 rules");
     assert_eq!(unported, 0);
     assert!(not.is_empty(), "not placed: {not:?}");
     assert!(placed.iter().all(|p| p.wanted));
@@ -88,7 +87,7 @@ fn the_title_binds_its_graphics_and_xmem_imports_to_vkx() {
     // Bink's seven imports, the ray-tracing builder's seven (served by the host) and the FidelityFX
     // loader's four (the DLSS seam is on) bound to vkx's wrappers.
     assert_eq!(nativ64_vkx::patches::wrapped_imports(), 18);
-    // Where the display layout rules write (for comparing with nativ64-larp's own output profile).
+    // Where the display layout rules write (for comparing with larp's old output profile).
     for p in placed.iter().filter(|p| {
         p.name.starts_with("graphics.native-")
             || p.name.starts_with("graphics.ultrawide-")
@@ -168,9 +167,7 @@ fn the_title_binds_its_graphics_and_xmem_imports_to_vkx() {
 }
 
 /// The runner with `NATIV64_D3D12=vkx`: its memory manager starts before the image is mapped,
-/// nativ64's own XMem never starts, every graphics and XMem import is bound to vkx, and the
-/// unresolved imports are those of the same runner on larp.
-#[cfg(feature = "larp")]
+/// nativ64's own XMem never starts, and every graphics and XMem import is bound to vkx.
 #[test]
 #[ignore = "needs NATIV64_TITLE_EXE"]
 fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
@@ -226,11 +223,10 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
     assert!(opts.contains("no_batch_shader=1234567890abcdef"));
     assert!(opts.contains("render target overlap lookback 2 phases"));
     assert!(opts.contains("vkx refusal:  none"));
-    let (larp, larp_err) = run("larp");
-    for (backend, stock) in [("larp", &larp_err), ("vkx", &vkx_err)] {
+    for (backend, stock) in [("vkx", &vkx_err)] {
         assert!(!stock.contains("hook set pad-effects:"), "{stock}");
         for (style, expected) in [("keys", "keyboard key caps"), ("playstation", "PlayStation symbols")] {
-            let (_, log) = run_with(backend, &[("LARP_PROMPTS", style), ("NATIV64_DS_TRIGGERS", "1"),
+            let (_, log) = run_with(backend, &[("NATIV64_VKX_PROMPTS", style), ("NATIV64_DS_TRIGGERS", "1"),
                                               ("NATIV64_DS_LIGHTBAR", "title")]);
             assert!(log.lines().any(|l| l.contains("hook set prompts:") && l.contains(expected)), "{log}");
             assert!(log.contains("hook set pad-effects: DualSense triggers and light bar"), "{log}");
@@ -245,10 +241,8 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
             .map(|l| l.trim().to_string())
             .collect()
     };
-    let (u_vkx, u_larp) = (unresolved(&vkx), unresolved(&larp));
-    let new: Vec<&String> = u_vkx.iter().filter(|u| !u_larp.contains(u)).collect();
     eprintln!("{vkx}");
-    assert!(new.is_empty(), "unresolved on vkx only: {new:?}");
+    eprintln!("unresolved: {:?}", unresolved(&vkx));
     assert!(vkx_err.contains("renderer vkx"), "{vkx_err}");
     assert!(vkx.contains("vkx startup:  memory, image\n"), "{vkx}");
     assert!(vkx.contains("nativ64 xmem: not started\n"), "{vkx}");
@@ -259,7 +253,7 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
     // graphics without its DLSS, captures, camera hook, display layout and preset rules (22);
     // timing's 12 only with a frame-rate cap above 30.
     assert!(
-        vkx.contains("vkx rules:    125 of 125 placed (stream,memory,graphics,timing), 47 off with these switches, 0 not ported yet\n"),
+        vkx.contains("vkx rules:    126 of 126 placed (stream,memory,graphics,timing), 47 off with these switches, 0 not ported yet\n"),
         "{vkx}"
     );
     // Bink's video hooks wrap its seven imports; the host serves the ray-tracing builder's seven.
@@ -278,31 +272,26 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
         "vkx setting:  rules: display off ultrawide 0 preset medium checking 0 reflex 1 viewport 0 dlss_sr 0 rr_capture 0 hudless 0 pretransp 0\n",
         "vkx setting:  frame rate the game's (timing rules off), fov the game's scale 100%\n",
         "vkx setting:  game settings: the preset's\n",
-        "vkx setting:  overlay off at top-left (F9 steps it: off, fps, frame, full), building-shaders line on, background transparency 10%\n",
+        "vkx setting:  overlay off at top-left (F9 steps it: off, bar, fps, frame, full), building-shaders line on, background transparency 10%\n",
     ] {
         assert!(vkx.contains(line), "{line}{vkx}");
     }
     assert!(!vkx.contains("vkx note:"), "{vkx}");
-    assert!(
-        !larp.contains("vkx setting:"),
-        "larp's check has no vkx lines"
-    );
     // The launcher's settings drive the rules: DLSS, an ultrawide display, a preset, frame generation.
     let (set, _) = run_with(
         "vkx",
         &[
             ("NATIV64_GPU", "GeForce RTX 5090"),
             ("NATIV64_WINDOW", "fullscreen"),
-            ("LARP_UPSCALER", "dlss"),
-            ("LARP_UPSCALER_SCALE", "0.5"),
-            ("LARP_DLSS_PRESET", "K"),
-            ("LARP_RESOLUTION", "3440x1440"),
-            ("LARP_HUD_PLACEMENT", "screen edges"),
+            ("NATIV64_VKX_UPSCALER", "dlss"),
+            ("NATIV64_VKX_UPSCALER_SCALE", "0.5"),
+            ("NATIV64_VKX_DLSS_PRESET", "K"),
+            ("NATIV64_VKX_RESOLUTION", "3440x1440"),
             ("NATIV64_VKX_PRESET", "ultra"),
             ("NATIV64_VKX_DLSS_FG", "2x"),
             ("NATIV64_VKX_SHADERS", "/srv/vkx-shaders"),
             ("NATIV64_VKX_PIPELINE_CACHE", "/srv/vkx-pipelines"),
-            ("LARP_FRAME_RATE", "60"),
+            ("NATIV64_VKX_FRAME_RATE", "60"),
             ("NATIV64_VKX_FOV_SCALE", "115"),
             ("NATIV64_VKX_MOTION_BLUR", "off"),
             ("NATIV64_VKX_LOD_SCALE", "150"),
@@ -321,8 +310,7 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
         "vkx setting:  rules: display 3440x1440 ultrawide 1 preset ultra checking 0 reflex 1 viewport 1 dlss_sr 1 rr_capture 0 hudless 1 pretransp 0\n",
         "vkx setting:  frame rate 60 fps (timing rules on), fov the game's scale 115%\n",
         "vkx setting:  game settings: motion_blur off, lod_scale 150\n",
-        "vkx setting:  overlay frame at top-right (F9 steps it: off, fps, frame, full), building-shaders line on, background transparency 75%\n",
-        "vkx note:     LARP_HUD_PLACEMENT=screen edges: no counterpart under vkx; the HUD stays centred\n",
+        "vkx setting:  overlay frame at top-right (F9 steps it: off, bar, fps, frame, full), building-shaders line on, background transparency 75%\n",
     ] {
         assert!(set.contains(line), "{line}{set}");
     }

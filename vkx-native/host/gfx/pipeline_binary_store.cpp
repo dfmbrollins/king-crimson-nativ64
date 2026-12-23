@@ -1,10 +1,12 @@
 #include "gfx/pipeline_binary_store.h"
+#include "gfx/prepare_stats.h"
 #include "os/file.h"
 #include "os/lock.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 
@@ -345,7 +347,55 @@ bool PipelineBinaryStore::open(const std::string& dir, const StoreFingerprint& f
     fp_ = fp;
     idx_end_ = aligned_idx;
     dat_end_ = dat_size;
+    {
+        const char* e = std::getenv("VKX_ALIAS_SHADOW");
+        shadow_ = shadow_requested_ || (e && e[0] == '1' && !e[1]);
+    }
+    if (shadow_) {
+        std::lock_guard<std::mutex> slk(shadow_mu_);
+        shadow_aliases_.swap(aliases_);
+        alias_epochs_.clear();
+        std::fprintf(stderr, "[gfx] pipeline store: alias shadow check: %zu aliases held aside\n",
+                     shadow_aliases_.size());
+    }
     return true;
+}
+
+void PipelineBinaryStore::shadow_note_put(const StoreKey& alias_key, const StoreKey& content_key) {
+    std::lock_guard<std::mutex> slk(shadow_mu_);
+    if (shadow_seen_.count(alias_key))
+        return; // the first put of an alias decides
+    const auto it = shadow_aliases_.find(alias_key);
+    if (it == shadow_aliases_.end()) {
+        shadow_seen_.emplace(alias_key, true);
+        ++shadow_fresh_;
+        return;
+    }
+    const bool same = it->second == content_key;
+    shadow_seen_.emplace(alias_key, same);
+    if (!same) {
+        ++shadow_differ_;
+        if (shadow_first_differ_.size() < 8)
+            shadow_first_differ_.push_back(alias_key);
+    }
+}
+
+PipelineBinaryStore::ShadowStats PipelineBinaryStore::shadow_stats() const {
+    ShadowStats st;
+    std::lock_guard<std::mutex> slk(shadow_mu_);
+    st.on = shadow_;
+    st.held = shadow_aliases_.size();
+    st.differ = shadow_differ_;
+    st.fresh = shadow_fresh_;
+    for (const auto& [key, same] : shadow_seen_) {
+        if (!shadow_aliases_.count(key))
+            continue;
+        ++st.checked;
+        st.same += same;
+    }
+    st.unchecked = st.held - st.checked;
+    st.first_differ = shadow_first_differ_;
+    return st;
 }
 
 size_t PipelineBinaryStore::entry_count() const {
@@ -439,6 +489,7 @@ bool read_entry_from_dat(os::Fd dfd, uint64_t dat_offset, uint32_t dat_bytes, ui
 
 bool PipelineBinaryStore::lookup_alias(const StoreKey& alias_key, std::vector<uint8_t>& out_sidecar,
                                        std::vector<PipelineBinaryBlob>& out_blobs, bool* alias_present) const {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::store_lookup);
     if (alias_present)
         *alias_present = false;
     Entry e{};
@@ -487,6 +538,7 @@ bool read_sidecar_from_dat(os::Fd dfd, uint64_t dat_offset, uint32_t dat_bytes, 
 } // namespace
 
 bool PipelineBinaryStore::lookup_sidecar(const StoreKey& key, std::vector<uint8_t>& out_sidecar) const {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::store_lookup);
     Entry e{};
     os::Fd dfd = -1;
     {
@@ -504,6 +556,7 @@ bool PipelineBinaryStore::lookup_sidecar(const StoreKey& key, std::vector<uint8_
 
 bool PipelineBinaryStore::lookup_alias_sidecar(const StoreKey& alias_key, std::vector<uint8_t>& out_sidecar,
                                                bool* alias_present) const {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::store_lookup);
     if (alias_present)
         *alias_present = false;
     Entry e{};
@@ -528,6 +581,7 @@ bool PipelineBinaryStore::lookup_alias_sidecar(const StoreKey& alias_key, std::v
 
 bool PipelineBinaryStore::ensure_alias(const StoreKey& active, const StoreKey& reusable, StoreKey* out_content,
                                        bool* out_promoted_active) {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::store_put);
     if (out_promoted_active)
         *out_promoted_active = false;
     StoreKey content{};
@@ -585,6 +639,7 @@ bool PipelineBinaryStore::ensure_alias(const StoreKey& active, const StoreKey& r
 
 bool PipelineBinaryStore::lookup(const StoreKey& key, std::vector<uint8_t>& out_sidecar,
                                  std::vector<PipelineBinaryBlob>& out_blobs) const {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::store_lookup);
     Entry e{};
     os::Fd dfd = os::kNoFd;
     {
@@ -602,6 +657,7 @@ bool PipelineBinaryStore::lookup(const StoreKey& key, std::vector<uint8_t>& out_
 
 bool PipelineBinaryStore::put(const StoreKey& key, const uint8_t* sidecar, size_t sidecar_bytes,
                               const std::vector<PipelineBinaryBlob>& blobs, bool replace) {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::store_put);
     if (blobs.empty() || blobs.size() > 64)
         return false;
     bool any_shared = false;
@@ -769,6 +825,7 @@ bool PipelineBinaryStore::alias_target(const StoreKey& alias_key, StoreKey& out_
 }
 
 bool PipelineBinaryStore::rewrite_sidecar(const StoreKey& key, const uint8_t* sidecar, size_t sidecar_bytes) {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::store_put);
     std::lock_guard<std::mutex> wlk(write_mu_);
     if (idx_fd_ == os::kNoFd || dat_fd_ == os::kNoFd || fail_writes_for_test_)
         return false;
@@ -848,6 +905,9 @@ bool PipelineBinaryStore::ensure_disk_epoch_locked(uint64_t epoch) {
 }
 
 bool PipelineBinaryStore::put_alias(const StoreKey& alias_key, const StoreKey& content_key) {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::store_put);
+    if (shadow_)
+        shadow_note_put(alias_key, content_key);
     const uint64_t epoch = active_epoch_.load(std::memory_order_acquire);
     {
         std::shared_lock<std::shared_mutex> mlk(map_mu_);

@@ -402,7 +402,7 @@ void Translator::cmd_dispatch(uint32_t slot, uint32_t x, uint32_t y, uint32_t z,
         }
         has_lowering_fallback = true;
     }
-    bind_arguments(true);
+    prepare_compute_binder();
     uint32_t disp_groups[3]{};
     shape.groups(compute_info_.console_group, disp_groups);
     const bool has_groups = (disp_groups[0] && disp_groups[1] && disp_groups[2] && compute_info_.wave_groups != 0u);
@@ -436,7 +436,6 @@ void Translator::cmd_dispatch(uint32_t slot, uint32_t x, uint32_t y, uint32_t z,
         if (cap_pre_idx != UINT32_MAX && ctx_.frame_capture().captures_refs_at(this_op)) {
             bound_compute_ = VK_NULL_HANDLE;
             bind_flags_ |= kBindNoInitial;
-            bind_arguments(true);
         }
         launch_packet_dispatch(&c, shape, ntwins == 0 && pending_twin_count_ == 0, cap_pre_idx);
     } else {

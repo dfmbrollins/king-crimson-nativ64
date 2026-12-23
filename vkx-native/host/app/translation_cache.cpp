@@ -10,9 +10,11 @@
 #include "runlog.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <list>
 #include <memory>
@@ -204,9 +206,32 @@ void clear_provide_cache() {
 }
 
 #ifdef HOST_WITH_TRANSLATOR
+namespace {
+thread_local bool tl_qsm_pair = false;
+std::atomic<uint64_t> g_qsm_pair_stats[4];
+} // namespace
+
+bool qsm_pair_hint() noexcept {
+    return tl_qsm_pair;
+}
+void count_qsm_pair(int which) noexcept {
+    g_qsm_pair_stats[which].fetch_add(1, std::memory_order_relaxed);
+}
+
 bool provide(uint64_t hash, const void* bytes, uint64_t size, const gfx::TranslationContext& ctx,
              gfx::ProgramTranslation& out) {
     const ProvideCacheKey key = make_provide_cache_key(hash, size, ctx);
+    // QsmPairScope: a cold plain pixel translation also makes the quad-sample-mask sibling the next build asks for,
+    // unless that sibling is already cached or being made.
+    const bool want_pair = tl_qsm_pair && ctx.stage == gfx::ProgramStage::Pixel && !ctx.quad_sample_mask;
+    gfx::TranslationContext qctx;
+    ProvideCacheKey qkey{};
+    std::shared_ptr<ProvideInFlight> qflight;
+    if (want_pair) {
+        qctx = ctx;
+        qctx.quad_sample_mask = true;
+        qkey = make_provide_cache_key(hash, size, qctx);
+    }
 
     std::shared_ptr<const ProvideDone> hit;
     std::shared_ptr<ProvideInFlight> flight;
@@ -225,6 +250,10 @@ bool provide(uint64_t hash, const void* bytes, uint64_t size, const gfx::Transla
             flight = std::make_shared<ProvideInFlight>();
             g_provide_cache.in_flight.emplace(key, flight);
             ++g_provide_cache.misses;
+            if (want_pair && !g_provide_cache.index.count(qkey) && !g_provide_cache.in_flight.count(qkey)) {
+                qflight = std::make_shared<ProvideInFlight>();
+                g_provide_cache.in_flight.emplace(qkey, qflight);
+            }
         }
     }
     if (!flight) {
@@ -250,11 +279,47 @@ bool provide(uint64_t hash, const void* bytes, uint64_t size, const gfx::Transla
             flight->cv.notify_all();
         }
     } guard{key, flight};
+    struct QsmFlightGuard {
+        const ProvideCacheKey& key;
+        std::shared_ptr<ProvideInFlight> flight;
+        ~QsmFlightGuard() {
+            if (!flight || flight->ready)
+                return;
+            {
+                std::lock_guard lk(g_provide_cache.mu);
+                flight->ready = true;
+                g_provide_cache.in_flight.erase(key);
+            }
+            flight->cv.notify_all();
+        }
+    } qguard{qkey, qflight};
 
     auto made = std::make_shared<ProvideDone>();
-    made->ok = translate_program(hash, bytes, size, ctx, made->t, made->samplers);
+    std::shared_ptr<ProvideDone> qmade;
+    if (qflight) {
+        qmade = std::make_shared<ProvideDone>();
+        bool paired = false;
+        made->ok = translate_program_qsm_pair(hash, bytes, size, ctx, qctx, made->t, made->samplers, qmade->t,
+                                              qmade->samplers, qmade->ok, paired);
+        if (!paired) // the sibling's own translation, as its build would have made it (waiters may hold its flight)
+            qmade->ok = translate_program(hash, bytes, size, qctx, qmade->t, qmade->samplers);
+        qmade->bytes = estimate_provide_done_bytes(*qmade);
+    } else {
+        made->ok = translate_program(hash, bytes, size, ctx, made->t, made->samplers);
+    }
     made->bytes = estimate_provide_done_bytes(*made);
     out = made->t;
+    if (qmade) {
+        {
+            std::lock_guard lk(g_provide_cache.mu);
+            qflight->result = qmade;
+            qflight->ready = true;
+            g_provide_cache.in_flight.erase(qkey);
+            g_provide_cache.insert_locked(qkey, qmade);
+        }
+        qflight->cv.notify_all();
+        count_qsm_pair(1);
+    }
 
     bool first_log = false;
     {
@@ -277,6 +342,33 @@ bool provide(uint64_t hash, const void* bytes, uint64_t size, const gfx::Transla
 #endif
 
 } // namespace translation_detail
+
+QsmPairScope::QsmPairScope(bool pair) noexcept {
+#ifdef HOST_WITH_TRANSLATOR
+    // VKX_QSM_PAIR=0: every translation on its own, as before (A/B timing, or to rule the pairing out)
+    static const bool off = [] {
+        const char* e = std::getenv("VKX_QSM_PAIR");
+        return e && *e == '0';
+    }();
+    prev_ = translation_detail::tl_qsm_pair;
+    translation_detail::tl_qsm_pair = pair && !off;
+#else
+    prev_ = pair;
+#endif
+}
+QsmPairScope::~QsmPairScope() {
+#ifdef HOST_WITH_TRANSLATOR
+    translation_detail::tl_qsm_pair = prev_;
+#endif
+}
+void qsm_pair_stats(uint64_t out[4]) noexcept {
+    for (int i = 0; i < 4; ++i)
+#ifdef HOST_WITH_TRANSLATOR
+        out[i] = translation_detail::g_qsm_pair_stats[i].load(std::memory_order_relaxed);
+#else
+        out[i] = 0;
+#endif
+}
 
 std::string translation_refusal(uint64_t program_hash) {
     if (!translation_provider_registered())

@@ -54,7 +54,7 @@ inline bool async_windows_conflict(const RtPlanInput& a, const RtPlanInput& b,
 inline bool can_share_bytes(std::span<const RtPlanInput> inputs, size_t a, size_t b,
                             std::span<const RtPlanSubSchedule> sub_schedules,
                             std::span<const RtPlanAsyncOverlapWindow> async_windows) noexcept {
-    if (!inputs[a].has_lifetime || !inputs[b].has_lifetime)
+    if (!inputs[a].has_lifetime || !inputs[b].has_lifetime || inputs[a].no_share || inputs[b].no_share)
         return false;
     if (intervals_overlap(inputs[a].first_phase, inputs[a].last_phase, inputs[b].first_phase, inputs[b].last_phase))
         return false;
@@ -410,6 +410,11 @@ bool verify_rt_pool_plan(std::span<const RtPlanInput> inputs, const RtPlanResult
             }
             continue;
         }
+        if (a.no_share) {
+            if (out_reason)
+                *out_reason = "no_share item placed in a shared group";
+            return false;
+        }
         if (pa.group_index >= plan.groups.size()) {
             if (out_reason)
                 *out_reason = "group_index out of bounds";
@@ -441,9 +446,10 @@ bool verify_rt_pool_plan(std::span<const RtPlanInput> inputs, const RtPlanResult
                                                           b.is_buffer, buffer_image_granularity);
             if (!conflict)
                 continue;
-            if (!a.has_lifetime || !b.has_lifetime) {
+            if (!a.has_lifetime || !b.has_lifetime || a.no_share || b.no_share) {
                 if (out_reason)
-                    *out_reason = "missing lifetime on overlapping pair";
+                    *out_reason = (a.no_share || b.no_share) ? "no_share item on overlapping pair"
+                                                             : "missing lifetime on overlapping pair";
                 return false;
             }
             if (!pa.shares_memory || !pb.shares_memory) {
@@ -467,6 +473,104 @@ bool verify_rt_pool_plan(std::span<const RtPlanInput> inputs, const RtPlanResult
                 return false;
             }
         }
+    }
+    return true;
+}
+
+RtPlanResult rt_plan_remove_sharing(std::span<const RtPlanInput> inputs, const RtPlanResult& base,
+                                    std::span<const RtPlanSubSchedule> sub_schedules,
+                                    std::span<const RtPlanAsyncOverlapWindow> extra_windows, size_t* out_moved) {
+    RtPlanResult res = base;
+    const size_t n = std::min(inputs.size(), res.placements.size());
+    std::vector<bool> moved(n, false);
+    size_t moved_count = 0;
+    for (size_t a = 0; a < n; ++a) {
+        if (moved[a] || !base.placements[a].shares_memory)
+            continue;
+        for (size_t b : base.placements[a].alias_input_indices) {
+            if (b <= a || b >= n || moved[b])
+                continue;
+            if (can_share_bytes(inputs, a, b, sub_schedules, extra_windows))
+                continue;
+            const size_t out = inputs[b].size < inputs[a].size ? b : (inputs[a].size < inputs[b].size ? a : b);
+            moved[out] = true;
+            ++moved_count;
+            if (out == a)
+                break;
+        }
+    }
+    if (out_moved)
+        *out_moved = moved_count;
+    if (moved_count == 0)
+        return res;
+
+    for (size_t i = 0; i < n; ++i) {
+        RtPlanPlacement& pl = res.placements[i];
+        if (moved[i]) {
+            const RtPlanInput& t = inputs[i];
+            pl.offset = 0;
+            pl.group_index = UINT32_MAX;
+            pl.dedicated = true;
+            pl.shares_memory = false;
+            pl.alias_input_indices.clear();
+            ++res.dedicated_count;
+            res.dedicated_bytes += rt_plan_align_up(t.size, std::max<uint64_t>(t.alignment, 4096u));
+            continue;
+        }
+        std::erase_if(pl.alias_input_indices, [&](size_t j) { return j < n && moved[j]; });
+        pl.shares_memory = !pl.alias_input_indices.empty();
+    }
+
+    // The groups lose their moved members; offsets stay, so a group only shrinks to its last remaining byte.
+    res.aliased_heap_bytes = 0;
+    res.chromatic_lower_bound_bytes = 0;
+    for (RtPlanGroup& g : res.groups) {
+        std::erase_if(g.input_indices, [&](size_t j) { return j < n && moved[j]; });
+        g.logical_sum_bytes = 0;
+        g.has_buffers = false;
+        uint64_t end = 0;
+        for (size_t j : g.input_indices) {
+            g.logical_sum_bytes += inputs[j].size;
+            g.has_buffers = g.has_buffers || inputs[j].is_buffer;
+            end = std::max(end, res.placements[j].offset + inputs[j].size);
+        }
+        g.planned_bytes = end ? rt_plan_align_up(end, 4096u) : 0;
+        auto [peak, peak_phase] = compute_chromatic_peak(inputs, g.input_indices);
+        g.chromatic_peak_bytes = peak;
+        g.peak_phase = peak_phase;
+        res.aliased_heap_bytes += g.planned_bytes;
+        res.chromatic_lower_bound_bytes += g.chromatic_peak_bytes;
+    }
+    res.chromatic_lower_bound_bytes += res.dedicated_bytes;
+    res.total_planned_bytes = res.aliased_heap_bytes + res.dedicated_bytes;
+
+    res.aliased_image_count = 0;
+    res.non_aliased_image_count = 0;
+    uint64_t ends = 0;
+    for (size_t i = 0; i < n; ++i) {
+        ends += res.placements[i].alias_input_indices.size();
+        if (inputs[i].is_buffer)
+            continue;
+        if (res.placements[i].shares_memory)
+            ++res.aliased_image_count;
+        else
+            ++res.non_aliased_image_count;
+    }
+    res.total_shared_pairs = ends / 2;
+    return res;
+}
+
+bool rt_plan_sharing_subset(const RtPlanResult& base, const RtPlanResult& plan) noexcept {
+    if (base.placements.size() != plan.placements.size())
+        return false;
+    for (size_t i = 0; i < plan.placements.size(); ++i) {
+        const RtPlanPlacement& p = plan.placements[i];
+        const RtPlanPlacement& b = base.placements[i];
+        if (!p.dedicated && (p.group_index != b.group_index || p.offset != b.offset || b.dedicated))
+            return false;
+        for (size_t j : p.alias_input_indices)
+            if (std::find(b.alias_input_indices.begin(), b.alias_input_indices.end(), j) == b.alias_input_indices.end())
+                return false;
     }
     return true;
 }

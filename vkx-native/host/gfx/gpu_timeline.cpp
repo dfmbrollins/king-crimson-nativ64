@@ -363,8 +363,10 @@ void GpuTimeline::retire(const Retired& r) {
         const uint64_t post = h.post_tsc.load(std::memory_order_acquire);
         uint64_t post_ns = 0, enq_ns = 0;
         const bool mapped = post && tl::gpu_ns_of_mono(tl::mono_ns_of(post), &post_ns);
-        if (mapped)
+        if (mapped) {
             ledger_.pending(post_ns, start_ns);
+            ledger_.submit_delay(h.home_queue, start_ns, int64_t(start_ns - post_ns));
+        }
         if (h.after_unbracketed && queue_end_before && queue_end_before < start_ns)
             ledger_.unknown(queue_end_before, start_ns);
         // the ticket's first batch, for the handoffs of the frame whose last execute it is
@@ -450,7 +452,14 @@ void GpuTimeline::set_ledger_sink_for_test(GpuLedger::Sink sink) {
     test_sink_ = std::move(sink);
 }
 
+void GpuTimeline::set_row_observer(GpuLedger::Sink observer) {
+    std::lock_guard lk(retire_mu_);
+    observer_ = std::move(observer);
+}
+
 void GpuTimeline::ledger_row(const GpuLedger::Row& row) {
+    if (observer_)
+        observer_(row);
     if (test_sink_) {
         test_sink_(row);
         return;

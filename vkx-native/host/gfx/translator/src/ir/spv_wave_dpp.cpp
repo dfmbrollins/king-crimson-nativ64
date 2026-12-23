@@ -155,6 +155,8 @@ uint32_t emit_f16_add_lo16(SpvEmitCtx& ctx, uint32_t a_u32, uint32_t b_u32) {
     const uint32_t fb = ctx.m.op(spv::OpCompositeExtract, f32, {ctx.glsl(G_UnpackHalf2x16, v2f, {b_u32}), 0});
     const uint32_t raw = ctx.bin_op(spv::OpFAdd, f32, fa, fb);
     const uint32_t sum = ctx.allow_fp_contraction ? ctx.contractible(raw) : ctx.no_contraction(raw);
+    if (ctx.opts.device_pack_half_rtz) // PackHalf2x16 rounds toward zero there
+        return ctx.f32_to_f16_rne(ctx.bitcast(u32, sum));
     const uint32_t v2 = ctx.m.op(spv::OpCompositeConstruct, v2f, {sum, ctx.cf32(0u)});
     return ctx.bin_op(spv::OpBitwiseAnd, u32, ctx.glsl(G_PackHalf2x16, u32, {v2}), ctx.c32(0xffffu));
 }

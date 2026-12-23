@@ -1,5 +1,503 @@
 # Release notes
 
+## 1.8.5
+
+### Mods
+
+**The launcher now includes [VISE](https://github.com/letilav0/VISE), a script extender, and the
+mods built on it run on Linux.** Turn on **Mods** on the new Mods page, click **Add mod…** and
+pick a Luau script, a Linux plugin (`.so`) or a mod's archive. The page lists what you added,
+turns mods off and on, and removes them. Mods run inside the game with its access, so add only
+mods you trust. Benchmarks and Prepare never load mods.
+
+- **VISE is built from its source with our Linux port.** It covers VISE's Windows core,
+  natives, game hooks and plugins. Scripts draw menus and HUD lines, read hotkeys and the
+  controller, show pictures and play sounds through the game's sound output. They can use
+  the game's own notices, alert pages, prompts, settings and pause menu rows, the phone, the
+  map, the radio and pictures.
+- **Insert opens VISE's menu**, a trainer with weather, weapons, vehicles, a free camera and
+  more. On a controller, press RB and D-pad Left. Villain Wear uses the same buttons, so with
+  both on, pick another pair in the menu's settings. Its settings are in `~/.local/share/VISE`.
+  Not on Linux yet: Fast Run, the menu's click sounds, Chinese, Japanese and Korean text, and
+  controller rumble.
+- **` (the key left of 1) opens VISE's console**, where you can call the game's functions by
+  name and read VISE's log. `vise-vfs` loads replacement game files from VISE's `mods` folder.
+- **[Villain Wear](https://github.com/Villain-GH/Villain-Wear)**, a studio for outfits, hair,
+  face and body, and its adult add-on [NSFWear](https://github.com/Villain-GH/NSFWear) are
+  included too, built from their source. Pick them in the **Villain Wear** row. F5 opens the
+  studio, or RB and then D-pad Left on a controller. **Download pictures** fetches the
+  pictures of clothes and accessories from Villain Wear's asset repository. Without them the
+  studio shows icons.
+- A log zip of a run with mods holds the mod list and the end of VISE's log.
+
+### Scripting
+
+- **221 new Lua functions in 10 tables** (`ped`, `vehicle`, `entity`, `weapon`, `clock` and
+  others), each calling one of the game's functions, for example `entity.alpha(entity)` or
+  `vehicle.has_door(vehicle, door)`. `help("ped")` lists a table. `nativ64/docs/scripting.md`
+  describes them.
+
+### AMD Radeon
+
+**Run Prepare once after updating on a Radeon card.** vkx's shader translator changed for
+RADV.
+
+- **Anti-Lag has four choices: On, Off, vkx's own pacer and the driver's.** On RADV, On uses
+  vkx's pacer. Mesa's Anti-Lag never empties the queue's backlog, and vkx's pacer cut input to
+  done from 23.8 to 16.9 ms in our device test. It also works with frame generation, so the
+  row stays available there.
+- Shaders run on 32-lane waves on RADV, where the driver's default is wider.
+- vkx checks at start-up how the driver rounds half-precision packing and adds a 64-bit
+  carry, and works around a Mesa 26.3 compiler bug that gets that carry wrong.
+- Timed presents on Mesa no longer snap to the nearest refresh.
+- New video memory blocks are touched before their first copy, which cut a 64 MiB upload
+  from 37 to 8 ms on an RX 9070 XT.
+- The performance overlay and the metrics show how much video memory the kernel moved out.
+  **Advanced > Diagnostics** has two Radeon rows: memory steering (off) and the carry guard
+  (on).
+
+These changes come from studying PengVIn's Radeon work. We measured them on an RX 9070 XT but
+haven't played long sessions with them yet. Please report what you see.
+
+### Fixes
+
+- **Crashes a few minutes into a game with a GPU hang, a lost device or an out-of-memory
+  error are fixed** (#44, #48). The cached textures kept every one of their files open, and a
+  full cache reached the open-file limit many desktops start programs with (1024). The game
+  now raises its limit to the system's maximum and keeps at most 64 cached-texture files open.
+  The Cached Textures page shows the limit. If the page shows it in orange, it also shows the
+  two ways to raise it.
+- **Cached textures survive a reboot on btrfs** (#50). The cache recognized the game's files
+  partly by the disk's device number, which btrfs can change from one boot to the next, so
+  the first run after a reboot deleted the whole cache. It now ignores the device number, and
+  the first run of 1.8.5 converts a 1.8.0 cache instead of refilling it.
+- **Closing the AppImage launcher during a run no longer crashes the game.** The game's files
+  go away with the launcher, so the launcher now minimizes and says why.
+- **Auto and Prepare use the card you picked** when a computer has two NVIDIA cards. They used
+  to read the other card's facts.
+- **On NVIDIA 620 drivers, the log zip holds the driver's kernel messages**, and the Play page
+  says when a run met the driver's mapping bug, which can freeze the whole desktop.
+
+### Launcher
+
+- **A new look.** The launcher has flat, dark panels, one accent colour and new line icons.
+  The brush button next to the version switches between three themes: Telemetry, GTA 6 Vice
+  City and Amber Avionics. Right-click it for a menu.
+- **The Play page shows the frame rate, frame time, median and play time** of the running
+  game, or of the last run when nothing is running.
+- **The Benchmark chart has a crosshair**, and with two runs selected it shows the change in
+  average fps, 1% low and p99 frame time from the first to the second.
+- **The launcher checks for a newer release when it starts** and says so on the Play page.
+
+### Credits
+
+Thanks to letilav0 for VISE, to Villain-GH for Villain Wear and NSFWear, to DES for the Lua
+function tables, and to kaptan_gofret for the launcher's new look, the themes, the
+Play page figures and the benchmark comparison (PR #49). Thanks to PengVIn for the Radeon work
+vkx learned from, to R3tr0 for the crash report and the open-file test (#48), to lunarpolitiks
+for the crash report (#44), to Tr3s for finding why the cached textures vanished after a
+reboot (#50), and to the player who reported the card choice on a two-card computer.
+
+## 1.8.0
+
+### Lua scripting
+
+**Lua scripts can set the time and the weather, move the player, fly cameras along paths, thin
+out traffic, read the pad and run benchmarks.** When a script ends, fails or is stopped, the
+game undoes its changes to the camera, the clock, the weather, the traffic and the player.
+
+- **A Lua console in the F10 menu.** Turn on **Settings > Sound and game > Cheats**, open F10
+  and go to the Cheats page. **Lua console** is its first row. Type a line such as
+  `world.time(22, 30)` or `return player.position()` and press Enter. The page shows what the
+  line printed and returned, or the error. Typing follows your keyboard layout. `help` lists
+  the library, `help("world")` one part of it and `help("world.weather")` one function.
+- **Scripts** on the same page starts and stops the `.lua` files in your scripts folder and the
+  examples that come with the launcher. **Freeroam camera** flies a free camera with the
+  keyboard and mouse or a pad and saves camera points, and **Camera points** plays them back as
+  one path.
+- **From a terminal**, start the game with `./run.sh --play --script-console`, then send it
+  scripts from a second terminal with `./run.sh --script-start show.lua`. `--script-stop`,
+  `--script-watch`, `--script-status`, `--script-log` and `--lua 'LINE'` stop, restart on save,
+  report and run one line. With the AppImage, use its file name in place of `./run.sh`.
+- **Up to 8 scripts can run at once.** Each script holds whichever of the camera, clock,
+  weather, traffic, player and pad it changes, and a second script that asks for the same one
+  gets an error. All scripts share 4 ms of each frame, and a script stuck in a loop is stopped.
+- **The weather can change gradually.** `world.weather("rain", { seconds = 20 })` blends into
+  rain over 20 seconds.
+- **Benchmarks can follow a script.** `./run.sh --bench --bench-script five_places.lua` visits
+  five places and measures each one standing still and turning.
+- **Scripting** is a new page under **About** in the launcher. It explains the console, the
+  command-line options and how to write a script, and it has buttons that open your scripts
+  folder and the examples. The source tree's `nativ64/docs/scripting.md` describes the whole
+  library.
+
+### Cached textures
+
+- **Runs keep the textures they unpack on disk.** The game ships its textures compressed and
+  unpacks them while it plays. With **Cached textures** on, each run writes what it unpacked
+  to a folder, and later runs read from that folder instead of unpacking again. The folder
+  fills as you play. It stops at 200 GB, or when less than 10 GB of the disk is free.
+- **Cached Textures** is a new page in the launcher's left-hand list. Auto turns it on for
+  processors with 8 cores or fewer when the disk has 30 GB free. Your own choice on that page
+  wins. You can move the folder under **Maintenance > Folders**.
+- **Unpacking is faster.** nativ64 now unpacks with libdeflate. On a Ryzen 7 7800X3D that
+  doubled the unpacking speed, from 415 to 831 MB/s. Two optional storage switches are on the
+  Developer page: a RAM cache of unpacked reads and a low priority for the storage threads.
+
+### Performance overlay
+
+- **F9 starts with a bar across the top of the screen.** It now steps through off, bar, fps,
+  frame and full.
+- **With frame generation on, the rate the game renders always sits beside the rate you
+  see**, at every level. The Frame Gen row shows only the amount and the technique.
+- The panels are glass with no coloured line, a **Storage** section shows disk reads and the
+  read cache, and the Full level uses two columns on short screens.
+
+### Fixes
+
+- **White shapes around the sun on GeForce RTX 30 cards are gone** (#40). NVIDIA's compiler on
+  Ampere cards simplified one of vkx's number conversions away, so very bright values turned
+  into infinity and the lens flare drew them as solid white. The new conversion doesn't depend
+  on that step. It may also fix the coloured flashes in tire smoke on RTX 40 cards (#36):
+  please tell us if you still see them.
+- **Button prompts follow a PlayStation controller on every distribution** (#38). The labels
+  were drawn with a font that Fedora and some other distributions keep in a different folder.
+  When it wasn't found, the prompts stayed Xbox. nativ64 now carries its own copy of the font.
+- **Stop in the launcher ends the game when you run the AppImage** (#37).
+- **The game no longer stops after a long session when vkx meets character geometry it can't
+  read** (#17). It builds that piece empty for one update instead.
+- **Two sound fixes are now on by default.** One restores the game's music and most sound
+  effects for players who heard none. The other decodes Opus sound on a thread of its own, as
+  the console does. Both were switches you had to turn on. They stay on the Developer page if
+  you need to turn them off.
+
+### Launcher
+
+- **Run Prepare once after updating.** vkx's shader translator changed, so the shader cache
+  from 1.7.5 is rebuilt. The Play page says so.
+- The game files check moved from its own page to a **Game files** box on **Maintenance >
+  Folders**.
+- For benchmarks, `--bench-turn` replaces `--bench-pan`, and `--bench-shots` is gone.
+
+### Credits
+
+Thanks to DES for Lua scripting, running several scripts at once, weather blends and the
+faster unpacking with libdeflate, and to yanek for finding and fixing the white shapes around
+the sun (#40, PR #42). Thanks to lunarpolitiks for the reports on button prompts (#38), the
+Stop button (#37) and tire smoke (#36), and to Tr3s for the long-session logs (#17).
+
+## 1.7.5
+
+### Settings: Auto picks your graphics settings
+
+**Press Play and the launcher chooses settings that fit your card.** Settings: Auto is the
+new default on the Play page. It looks at your card's model, its video memory and your
+screen, then sets the graphics preset, the upscaler, texture quality, a 60 fps cap and
+adaptive resolution. The line under Settings says what it picked and for which card.
+
+- **Under Auto, the Play page asks three things instead of a profile.** Resolution is the size
+  the game draws at. Screen, the default, picks the largest size that fits the screen the
+  launcher is on.
+  Target is the frame rate you want to see, and Frame generation lists the amounts your card
+  can run.
+- **Auto upscales with XeSS and generates frames with ANR** wherever the package can run them.
+  Those gave the best picture and pacing in our tests on Radeon and GeForce. Frame generation
+  stays off until you pick an amount.
+- **Cards with less video memory get lighter presets.** 8 GB cards and slower cards such as
+  the RX 6700 XT get the Series S preset. GeForce RTX 30 cards with 12 GB or more, such as the
+  RTX 3060 12 GB, get at least Medium. Slower cards draw at 1920x1080 at most and the window scales that up,
+  so a 4K screen doesn't put a 4K load on an RTX 3060. On our RTX 3060 12 GB, Auto runs
+  Medium with XeSS at about 20 fps in the benchmark scene, twice what Medium gave at 4K.
+- **Adaptive resolution** measures how long the card takes for each frame during play. At the
+  next start, the launcher renders at the size that held 60 fps for most of the last
+  session. The game fixes its render size when it starts, so each change waits for the next
+  start.
+- **Auto learns how much your card's memory holds.** If video memory ran short for 10 seconds
+  or more, the next start is one preset lighter, and the Play page says so. After a long
+  session with 2 GB to spare, it goes one step back up.
+- **Custom runs your own settings.** It starts from what Auto picked. Changing a graphics
+  setting in Settings or in the F10 menu, or loading a profile, switches to Custom. If you
+  already chose settings or loaded a profile in an older version, you start on Custom with
+  everything as you left it.
+
+### Fixes
+
+- **vkx starts on NVIDIA 595 drivers** (#30). 1.7.1 fixed the first `ReBAR placement failed`
+  stop, but on 595 a second buffer, the one vkx shares between its threads, can't live in
+  ReBAR memory. vkx now checks which memory that buffer may use and puts it in system memory
+  when ReBAR isn't allowed, as it already did on systems with a small BAR.
+- **Putting on a diving suit while carrying a bag no longer stops the game after a while**
+  (#23). The fix in 1.6.1 covered the first form of this stop. The second form, a stale
+  piece of character geometry read while it was being swapped out, now builds that geometry
+  empty for one update instead of stopping.
+- **vkx leaves some video memory free for the driver** (#31). It keeps 384 MB free, or a
+  sixteenth of the budget on smaller cards. The NVIDIA driver crashed in a long session on a 12 GB card when
+  the game used its memory up to the last few megabytes. Buffers that don't fit under the
+  new limit go to system memory instead.
+- **The Low and Series S presets start.** They stopped half a second in, before the first
+  frame. The game sized a menu memory pool for the Series X layout while drawing the Series S
+  one. vkx now gives that pool the room it needs.
+- **XeSS no longer crashes on PCs with an Intel GPU**, including the graphics built into many
+  Intel CPUs. The XeSS library looked for Intel's driver through a Windows device list that
+  nativ64 returned empty in a form the library misread. It now gets a clear "not found" and
+  uses its own code.
+- **Prepare says when the graphics driver can't run vkx** (#35). It used to stop with "the
+  Vulkan device did not start". Now it names the driver and what it lacks, for example:
+  "NVIDIA 580.95.05 does not have VK_EXT_descriptor_heap, which vkx needs. NVIDIA drivers
+  from the 595 series have it." On Radeon it names Mesa RADV 26.2 or newer.
+
+### Launcher
+
+- **Run Prepare once after updating.** vkx's shader translator changed, so the shader cache
+  from 1.7.1 is rebuilt. The Play page says so.
+- **The F10 menu works from a controller** (#33). Press Start and View together to open or
+  close it. The d-pad or left stick moves, LB and RB change the page, A is Enter and B is
+  Escape. The game doesn't see these presses while the menu is open.
+- **Hardware** is a new page under **Maintenance**. It shows what vkx sees on your card: its
+  memory and budget, Resizable BAR, the queues vkx uses, the features it needs and the
+  defaults the launcher and vkx apply to that card. With more than one graphics device, a list at the top
+  picks which one to show, and the card Play uses is marked. **Copy report** puts it on the
+  clipboard, and issue reports include it.
+- **The performance overlay names the build, the card and the driver.** The version leads the
+  footer, and at the Full level (F9) the Display section has a GPU row with the card and its
+  driver version. A screenshot of the overlay now says what it ran on.
+- **Benchmarks always show the performance overlay**, for that run only.
+- The Play page row that holds Auto and Custom is now called **Settings**.
+
+### Credits
+
+Thanks to sagaro for the RTX 3090 report on driver 595 (#30), uesto for the diving suit logs
+(#23), Tr3s for the long 12 GB session that showed the driver crash (#31), cantk0d for the
+RTX 3070 reports (#18), bunnypig for asking for the F10 menu on a controller (#33) and
+whale-food for the driver report (#35).
+
+## 1.7.1
+
+### larp is gone: vkx is the only engine
+
+**We dropped larp to focus on improving our own engine, vkx.** vkx has been the default on
+Radeon and GeForce since 1.6.0, and almost every fix in the last releases went into it. Keeping
+larp meant testing every change twice and shipping a second renderer most players no longer
+used. From now on all our renderer work goes into vkx.
+
+larp got this port to its first playable builds, and its texture, audio and save code still
+runs inside vkx. Thanks to its authors and contributors.
+
+What this means for you:
+
+- **The engine choice on Play is gone.** If you had larp selected, the launcher now starts vkx
+  with your vkx settings.
+- **Your settings carry over by themselves.** Settings, your presets, imported profiles,
+  **Extra variables** and the in-game menu's choices that use the old `LARP_` names load under
+  their new `NATIV64_VKX_` names. Settings that only larp read are dropped. Nothing is written
+  back until you save. If you start the runner yourself with an old `LARP_` variable set, its
+  log names that variable once.
+- **Built-in profiles lose the "vkx " prefix.** `vkx 1440p DLSS` is now `1440p DLSS`, and
+  `vkx diagnostics` is `Diagnostics`. Your saved choice and any preset you saved in place of a
+  built-in follow the new name.
+- **No built-in profile uses DLSS frame generation any more**, on GeForce or through Radeon
+  DLSS-G. Both kinds are still settings under **Settings > Graphics > vkx**.
+- **The ANR profiles upscale with XeSS, and there are 1440p ones now.** `1440p XeSS + ANR 2x`,
+  `1440p XeSS + ANR 4x`, `4K XeSS + ANR 2x` and `4K XeSS + ANR 4x` are for GeForce RTX 30, 40
+  and 50. Radeon has the same four, starting with `AMD`. All use XeSS Quality: 1707x960 for
+  a 1440p display, 2560x1440 for 4K.
+- **Your larp presets stay on disk but are no longer listed.** Save the settings you want to
+  keep as a vkx preset.
+- **Saves don't change.** Import from larp builds still works.
+- **The vehicle speed readout is gone.** Only larp's F9 panel drew it. We plan to bring it
+  back in vkx's overlay.
+- **The download is smaller.** It no longer carries vkd3d-proton, dxil-spirv, larp's
+  replacement shaders or the shader compiler's library.
+
+If vkx doesn't start on a card where you used larp, please open an issue with the log ZIP.
+
+### Fixes
+
+- **vkx no longer stops half a second after starting with `ReBAR placement failed` on some
+  NVIDIA drivers.** Seen on an RTX 3090 with driver 595.45 (#30). vkx chose the memory type for
+  a large buffer by the memory's properties alone, and that driver doesn't allow buffers in the
+  type it chose. vkx now only picks types the buffer allows, and logs which ones those are.
+- **The Play page's Frame rate row works with vkx.** It read only larp's log lines, so it
+  stayed empty with vkx. It now shows vkx's rate each second, and with frame
+  generation both the shown and the rendered rate.
+- Four date and time conversions the game imports were missing and are now in, and a text
+  comparison handles a missing string the way Windows does. Both come from upstream nativ64
+  (Ybucaille, with FJKiXfaR).
+
+### Launcher
+
+- **Benchmark** is a new page under **Maintenance**. It measures a minute of play with your
+  current settings and keeps a history, so you can compare runs after changing a setting or a
+  driver. On a machine that has already played, it continues your latest save from a copy
+  and slowly turns the camera. Otherwise it measures the title screen. Your saves aren't
+  touched.
+- **No new Prepare is needed.** vkx's shader translator is the same as in 1.7.0, so your shader
+  cache stays valid.
+
+### Credits
+
+Thanks to sagaro for the RTX 3090 report (#30), to Ybucaille and FJKiXfaR for the upstream
+nativ64 fixes, and to larp's authors and contributors.
+
+## 1.7.0
+
+### DLSS and FSR 4 are still being refined
+
+DLSS and FSR 4 both run in vkx, but we are still tuning them. Fine foliage is the clearest
+case: when either one renders below your screen resolution, swaying leaves can flash even
+with the camera still. Buildings, roads and still bushes don't. The game was made for FSR 3.1,
+which blurs over this, while DLSS and FSR 4 keep the detail sharp and show it as flashing. At
+DLAA (100% render scale) the flashing is gone or close to it.
+
+- **DLSS:** when **DLSS model preset** is on **Default** and DLSS renders below 100%, vkx now
+  asks for model **E**. It was the steadiest on foliage in our tests, ahead of M and K. It is a
+  little softer. DLAA still lets the driver choose. Any preset you pick yourself overrides this,
+  including **NGX default**.
+- **FSR 4 (experimental):** has no model to choose, so foliage still flashes below 100%. If it
+  bothers you, use FSR 3.1 or a higher render scale until we improve it.
+
+Expect more changes to both in the next releases. Reports of other scenes that flash or smear
+under DLSS or FSR 4 help, with the profile and resolution you used.
+
+### Prepare
+
+- **The first start after updating runs a full Prepare once.** vkx's shader translator changed,
+  so every shader is translated again. The Play page now checks which translator a Prepare was
+  made with. If it differs, it asks you to prepare again instead of letting the first runs
+  freeze while shaders compile.
+- **A full Prepare is faster.** On our RTX 5090 test machine it went from 320 to 254 seconds.
+  vkx builds two versions of each pixel shader and now decodes the shader once for both. Prepare
+  also leaves one CPU thread free on machines with up to 16 threads, and two above that.
+- **A fix to a single shader no longer translates everything again.** Only the shaders a fix
+  names get new cache entries. In our test such a Prepare took 2 seconds.
+- The end of the Prepare log has a timing summary: where the time went and which shaders took
+  longest.
+
+### Rendering
+
+- **vkx starts again on Radeon with some newer Mesa builds.** A Mesa 26.3.2 update (seen on
+  CachyOS) refuses every direct Wayland swapchain, and the game didn't open. vkx now tries one
+  at startup and, if the driver refuses, switches to Mesa's copy path by itself. The check
+  takes a few milliseconds. Nothing needs to be set.
+- Black ground and square holes in the terrain are fixed. A shader that records mesh work wrote
+  zero groups where it needed one.
+- Coloured edges along water are gone. vkx clears an image the game discards before reusing it.
+- Texture flicker seen on an RTX 5080 is fixed. Shaders now wait for descriptor updates after
+  every dependency.
+- **Split geometry** and **Ray tracing pool overlap** are new under **Settings > Graphics > vkx**,
+  both experimental and on **Auto**. Split geometry runs six heavy geometry programs in two parts
+  so more of their work is in flight, about 1 ms per frame on an RTX 5090 at 4K. Ray tracing
+  pool overlap stops ray-tracing buffers the GPU can use at the same time from sharing memory.
+  Auto turns it on for cards with 15 GB of video memory or more.
+- Ray-tracing buffers move to system memory when video memory runs out, instead of stopping the
+  game. This was seen on a 12 GB RTX 5070.
+- A character update that names geometry on a streaming page the game has already unloaded no
+  longer stops the game. That geometry is built empty for the frame.
+- The ray-tracing page pool grows when it fills, instead of stopping the game. This was seen with
+  XeSS Native and ANR at 4K.
+- **With ANR frame generation, scene cuts show the real frame** instead of a frame generated
+  across the cut. **Hold frames at scene cuts** is on by default.
+- One of the game's internal memory pools grows from 20,000 to 80,000 entries. Busy scenes could
+  run it dry, and the game then crashed.
+- The HDR calibration you saved now applies from the start of a run. Before, it was lost until you
+  changed it in the game's menu.
+- Under vkx, photos from the game's photo mode are saved as PNG files. HDR pictures are converted
+  to SDR. **Open photos folder** on the Saves page opens them.
+- vkx lists 16:10 output sizes from 1280x800 to 3840x2400, alongside the 3:2 sizes.
+
+### Ultrawide
+
+- **The HUD sits at the screen edges at ultrawide resolutions.** **HUD placement** defaults to
+  **Automatic**, which uses the edges when the output is wider than 16:9 and Menu and HUD
+  scaling is on. **Centered** keeps the 16:9 layout.
+- Full-screen movies stay 16:9 and centred when the HUD is at the edges.
+
+### GeForce RTX 30 and 40 series
+
+**Support is still alpha.** With these fixes the game runs on an RTX 3080, but performance on
+RTX 30 series still needs work and we are working on it. They come from giaki3003's patch for
+the RTX 3080, reviewed and rewritten in our tree:
+
+- On every card, vkx binds a draw's pipeline before sending its shader parameters, and drops
+  cached shader parameters after work that can change them.
+- With **Safe Vulkan Paths** on, which is always the case on RTX 30 and 40 series:
+  - each draw's parameters go out as one block;
+  - the character skinning shaders are translated without a construct the RTX 3080's driver
+    compiled wrongly;
+  - post-processing images that keep their contents across frames no longer share memory,
+    which showed as black 8x8 tiles.
+- The indirect dispatch guard uses the card's own limits.
+- On every card, the game's hang detector keeps getting fed while vkx translates a shader on the
+  game's thread.
+
+The crash in issue 18 is also fixed: vkx sent only half of a 64-bit table address when it
+resent shader parameters, and now always sends whole 8-byte words. The checks that slow the
+game, such as the graphics state refresh and the indirect dispatch guard, now come only with the
+**vkx RTX 30/40 diagnostics** profile. Use it when you report a problem, and a normal profile
+for play.
+
+### In-game menu and keys
+
+- **F10 opens an in-game settings menu** under vkx with Upscaling, Frame generation, Display,
+  Game settings and Performance pages. With Cheats on, a last page holds the cheats. Rows start
+  at the values the game started with. Rows marked "now" apply at once, and the others at the
+  next launch. Enter applies, and Esc or F10 closes.
+- **F11** releases the mouse in both engines. **Alt+Enter** switches fullscreen. **F9** steps the
+  performance overlay through Off, FPS, Frame timing and Full. F8 no longer opens the cheats:
+  they are the last page of the F10 menu.
+- The cheats add **God mode** and **Vehicle god mode**.
+- Keys you hold when the vkx window gets the keyboard, such as the Alt of Alt+Tab, reach the game
+  only after you release them.
+
+### Saves
+
+- **One Saves page** under **Maintenance** lists your saves with the strongest check the launcher
+  can make, the editing tools and the backups.
+- **Save editor (alpha).** After a one-time **Save keys** setup, **Edit…** opens a gameplay save
+  and shows every value in it. **Compare with…** lists what differs between two saves.
+  **Save as copy…** writes an edited save to a new slot with the game's own signature. Your
+  original is never changed. Back up your saves before you use it.
+- **Edit in game** raises your cash when you load a save, through the game itself. Save in the
+  game to keep it.
+- **Folders** under **Maintenance** moves the vkx pipeline cache, the driver shader caches and the
+  run logs to another folder or drive, with a checked copy. It also sets which folder the game
+  uses for its saves, without moving them.
+
+### PlayStation pads
+
+- Pressing the touchpad presses View.
+- **DualSense haptics** (on by default) play the game's haptic effects on a DualSense over USB.
+  The pad's sound card needs its 4-channel profile.
+- **DualSense speaker** and **DualSense throttle notch** are experimental and off by default.
+- Button prompts switch to PlayStation symbols automatically when a PlayStation pad is connected
+  at startup.
+- The package includes `udev/70-nativ64-dualsense.rules` for pad access. See the launcher guide.
+
+### Launcher
+
+- The Play page warns when Resizable BAR looks off or the card's PCIe link runs on fewer lanes
+  than it can use. The issue report lists both for every card.
+- Diagnostic switches moved to the **Developer** page. The DLSS frame generation profiles show
+  only for RTX 40 and 50 series, and the 3x profile only for RTX 50.
+- The engine picker shows **larp (legacy)**. larp still works but gets no new features.
+
+### Thanks
+
+This release uses patches and pull requests from:
+
+- **giaki3003**: the RTX 30 and 40 series fixes above, from their RTX 3080 patch.
+- **somberstraw**: traced the RTX 30 and 40 crash in issue 18 to half-written table addresses
+  and sent a patch.
+- **DES**: pull request 28, the terrain, water-edge and texture flicker fixes.
+- **vodka**: pull request 1596, which the water-edge fix in pull request 28 adapts.
+- **mattebad**: the original work that vodka's pull request 1596 is adapted from.
+- **dfmbrollins**: the performance work from their fork: split geometry, ray tracing pool
+  overlap, the F10 settings menu and scripted stick input for testing.
+- **PengVIn**: the memory pool and HDR calibration fixes, photo mode, the scene-cut hold,
+  ray-tracing pool growth, God mode, held keys at focus, 16:10 sizes and the Resizable BAR check
+  are ported from or modelled on their mod. The PlayStation pad features come from PengVIn and
+  larp.
+
 ## 1.6.1
 
 - vkx: the game no longer closes when you put on a diving suit while carrying a bag.

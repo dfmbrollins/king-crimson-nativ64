@@ -27,7 +27,44 @@ bool fail(std::string& why, const char* what) {
     return false;
 }
 
+uint64_t fnv1a(std::span<const uint8_t> b) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const uint8_t x : b)
+        h = (h ^ x) * 0x100000001b3ull;
+    return h;
+}
+
+// A fix applies to the program a record names (its runtime hash) and only when the trimmed code is the one the record
+// describes, word for word where it changes. The records are data outside the digest (code_patches/code_patch_table.h):
+// this matcher is what keeps them sound, so it stays here, inside it.
+bool code_matches(std::span<const uint8_t> code, const CodePatch& p, uint64_t code_fnv) {
+    if (code.size() != p.len || code_fnv != p.fnv || p.from.size() != p.to.size() ||
+        p.at + 4 * size_t(p.to.size()) > code.size())
+        return false;
+    for (size_t k = 0; k < p.from.size(); k++)
+        if (u32(code.data() + p.at + 4 * k) != p.from[k])
+            return false;
+    return true;
+}
+
 } // namespace
+
+std::span<const CodePatch> code_patches() { return vkx_code_patches::records(); }
+
+uint64_t program_hash(std::span<const uint8_t> container) {
+    uint64_t h = 14695981039346656037ull; // hash_shader_bytes (desc/pipeline_desc.cpp): FNV-1a 64, then the length
+    for (const uint8_t x : container)
+        h = (h ^ x) * 1099511628211ull;
+    h ^= uint64_t(container.size());
+    return h * 1099511628211ull;
+}
+
+bool apply_code_patch(std::span<uint8_t> code, const CodePatch& p, uint64_t program) {
+    if (program != p.program || code.size() != p.len || !code_matches(code, p, fnv1a(code)))
+        return false;
+    memcpy(code.data() + p.at, p.to.data(), 4 * p.to.size());
+    return true;
+}
 
 uint32_t dxbc_size(std::span<const uint8_t> b) {
     if (b.size() < 32 || memcmp(b.data(), "DXBC", 4) != 0)
@@ -89,7 +126,9 @@ bool parse_container(std::span<const uint8_t> dxbc, Container& out, std::string&
         if (unpacked < 0x110 || memcmp(blob.data(), "FSSM", 4) != 0)
             return fail(why, "XBCH payload is not an FSSM blob");
     }
-    for (const std::vector<uint8_t>& b : out.inflated) {
+    out.patch_candidates = out.patches_applied = 0;
+    uint64_t program = 0; // the container's runtime hash, only once a payload's code matches a record
+    for (std::vector<uint8_t>& b : out.inflated) {
         Fssm f;
         f.blob = b;
         const uint64_t code_off = u64(b.data() + 0xc0), code_size = u64(b.data() + 0xc8);
@@ -99,6 +138,26 @@ bool parse_container(std::span<const uint8_t> dxbc, Container& out, std::string&
         size_t words = (end - start) / 4;
         while (words && u32(b.data() + start + 4 * (words - 1)) == kCodeEnd)
             words--;
+        const std::span<uint8_t> code = std::span<uint8_t>(b).subspan(start, words * 4);
+        uint64_t code_fnv = 0;
+        bool candidate = false;
+        for (const CodePatch& p : code_patches()) {
+            if (code.size() != p.len)
+                continue;
+            if (!code_fnv)
+                code_fnv = fnv1a(code);
+            if (!code_matches(code, p, code_fnv))
+                continue;
+            out.patch_candidates += !candidate;
+            candidate = true;
+            if (!program)
+                program = program_hash(dxbc);
+            if (p.program != program)
+                continue; // the same code in a container no record names: left as it is (vkx_census lists these)
+            memcpy(code.data() + p.at, p.to.data(), 4 * p.to.size());
+            out.patches_applied++;
+            break;
+        }
         f.code = std::span<const uint8_t>(b).subspan(start, words * 4);
         f.code_end_words = uint32_t((end - start) / 4 - words);
         f.stage_byte = b[0x100];

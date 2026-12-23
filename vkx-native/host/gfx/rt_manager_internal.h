@@ -75,24 +75,44 @@ inline RtDiagCounters& rt_diag() noexcept {
 // Build flags of a native BLAS: the D3D12 flags, ALLOW_DATA_ACCESS while position fetch is on, and ALLOW_UPDATE BLASes
 // (skinned meshes refit every frame) built PREFER_FAST_BUILD instead of PREFER_FAST_TRACE, for both the initial build
 // and every refit so blas_sig_matches() stays exact.
+// `pref_mode` is rt_updatable_pref_mode(): 0 forces PREFER_FAST_BUILD, 1 keeps the game's own preference bits, 2 forces
+// PREFER_FAST_TRACE.
 inline VkBuildAccelerationStructureFlagsKHR blas_vk_build_flags(uint32_t inputs_flags, bool position_fetch,
-                                                               bool no_update_compaction = false) noexcept {
+                                                               bool no_update_compaction = false,
+                                                               int pref_mode = rt_updatable_pref_mode()) noexcept {
     VkBuildAccelerationStructureFlagsKHR out = d3d12_to_vk_build_flags(inputs_flags);
     if (position_fetch)
         out |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_KHR;
     if ((out & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0) {
         if (no_update_compaction)
             out &= ~VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
-        const int mode = rt_updatable_pref_mode(); // perf-frametime diagnostic: 2 = PREFER_FAST_TRACE; else upstream's
-        if (mode == 2) {
+        if (pref_mode == 2) {
             out &= ~VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
             out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-        } else {
+        } else if (pref_mode == 0) {
             out &= ~VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
             out |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
         }
     }
     return out;
+}
+
+// The memory type a host-visible RT buffer moves to when its device-local allocation fails: the first type the
+// buffer allows that is HOST_VISIBLE | HOST_COHERENT and not DEVICE_LOCAL, so it lands in system RAM instead of
+// stopping the run (public issue 20: "BLAS map allocation failed" on a 12 GB card). UINT32_MAX when there is none or
+// the failed type was not device-local.
+inline uint32_t rt_sysmem_fallback_type(const VkPhysicalDeviceMemoryProperties& mem, uint32_t type_bits,
+                                        uint32_t failed_type) noexcept {
+    if (failed_type >= mem.memoryTypeCount ||
+        !(mem.memoryTypes[failed_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        return UINT32_MAX;
+    const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
+        const VkMemoryPropertyFlags f = mem.memoryTypes[i].propertyFlags;
+        if ((type_bits & (1u << i)) && (f & hv) == hv && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            return i;
+    }
+    return UINT32_MAX;
 }
 
 // Build flags of a native TLAS (rebuilt every frame): prefer fast trace over fast build so RayQuery traversal

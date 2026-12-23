@@ -42,6 +42,12 @@ pub(crate) fn add_late(tls: Option<(usize, TlsInfo)>, module: Module) {
     nativ64::process::guest_modules_changed();
 }
 
+/// The static TLS of the modules loaded after the start, in load order.
+pub(crate) fn late_tls() -> Vec<(usize, TlsInfo)> {
+    let late = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    late.iter().filter_map(|(t, _)| t.clone()).collect()
+}
+
 /// What a thread attached now gets: the installed images (none before `run_main`), the late
 /// modules, and `extra`'s TLS (a module being initialised, without its notifications).
 fn current(extra: Option<&(usize, TlsInfo)>) -> Arc<ThreadImages> {

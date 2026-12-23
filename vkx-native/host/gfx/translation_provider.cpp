@@ -1,5 +1,7 @@
 #include "gfx/translation_provider.h"
+#include "gfx/prepare_stats.h"
 #include "gfx/d3d12_xs.h"
+#include "gfx/memory/compile_activity.h"
 #include "gfx/rtx_compat.h"
 
 #include <algorithm>
@@ -76,8 +78,17 @@ bool find_translation(uint64_t program_hash, const void* bytes, uint64_t size, c
         std::lock_guard<std::mutex> lock(g_provider_mutex);
         p = g_provider;
     }
-    if (!p || !p(program_hash, bytes, size, context, out))
+    if (!p)
         return false;
+    {
+        const prepare_stats::Scope timed(prepare_stats::Bucket::translate);
+        // A CPU translation counts as shader work, like a driver compile: the title's hang detector is fed while it
+        // runs. When the binaries restore from the store after a translator change, translation is the only work left
+        // on the title's thread (from a player's RTX 3080 patch).
+        const memory::ScopedCompileActivity activity;
+        if (!p(program_hash, bytes, size, context, out))
+            return false;
+    }
     // Apply after the provider cache returns a private copy and before any
     // pipeline content hash is calculated. Never mutate the shared translation.
     if (out.stage == ProgramStage::Compute && !out.native_abi &&

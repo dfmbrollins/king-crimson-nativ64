@@ -8,7 +8,7 @@
 
 #include "diag/frame_spec.h"
 
-#include <xlat/heap_trace.h>
+#include "census/spv_census.h"
 
 #include <algorithm>
 #include <atomic>

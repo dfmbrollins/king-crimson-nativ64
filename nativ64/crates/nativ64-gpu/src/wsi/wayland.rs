@@ -97,7 +97,7 @@
 //! asks for a one-shot pointer lock on the surface under the pointer; once `locked`, the
 //! unaccelerated relative motion goes to `gameinput::add_mouse_motion` (the right stick) and the
 //! mouse buttons are triggers and a stick click (left = right trigger, right = left trigger,
-//! middle = right stick click). The capturing click presses nothing. F10, keyboard `leave`,
+//! middle = right stick click). The capturing click presses nothing. F11, keyboard `leave`,
 //! `unlocked` (the compositor ends a one-shot lock on focus changes) and destroying the window
 //! end the capture. Cursor visibility is independent of capture (see the wsi module).
 //!
@@ -105,13 +105,13 @@
 //! fallback) replaces the key map above with `gameinput::bindings`' PC one, and while captured
 //! adds the side buttons (`BTN_SIDE` LB, `BTN_EXTRA` RB) and the wheel: each notch of
 //! `wl_pointer.axis_discrete` (a pointer of version 5; `axis` events, one notch each, below
-//! it) on the vertical axis goes to `gameinput::add_wheel`. F10 still ends the capture.
+//! it) on the vertical axis goes to `gameinput::add_wheel`. F11 still ends the capture.
 //!
 //! With Darner's mouse and keyboard on (`gameinput::mnk`, a title's patches turn it on) the
 //! keys and mouse buttons held go to `gameinput::set_keys_held`, `[` and `]` step the mouse
 //! sensitivity while captured, and the capture follows the title: let go while
 //! `gameinput::mnk::in_menu` (a menu, pause or the map) and asked for again when it is over, as
-//! long as the window has the keyboard and the pointer is over it, and F10 has not let the
+//! long as the window has the keyboard and the pointer is over it, and F11 has not let the
 //! mouse go since the last capturing click. The first capture comes the same way, without a
 //! click (Darner's).
 
@@ -1707,7 +1707,7 @@ impl Dispatch<ZwpLockedPointerV1, ()> for State {
         match event {
             zwp_locked_pointer_v1::Event::Locked if ours => {
                 st.input.set_captured(true);
-                gameinput::set_mouse_captured(true, "pointer locked; F10 releases");
+                gameinput::set_mouse_captured(true, "pointer locked; F11 releases");
             }
             // A one-shot lock is over for good (focus moved, the compositor's own escape):
             // the object only waits to be destroyed.
@@ -1846,7 +1846,7 @@ mod tests {
         assert!(wants_ui_arrow(true, Some(Menu), false, false));
         assert!(!wants_ui_arrow(true, Some(Map), true, false));
         assert!(!wants_ui_arrow(true, None, true, false)); // menu closed before capture
-        assert!(!wants_ui_arrow(true, None, false, false)); // F10
+        assert!(!wants_ui_arrow(true, None, false, false)); // F11
         assert!(wants_ui_arrow(false, Some(Map), false, false));
         assert!(wants_ui_arrow(false, None, true, false));
         assert!(!wants_ui_arrow(false, None, true, true));
@@ -2196,11 +2196,11 @@ mod tests {
             KEY_D,
             KEY_R,
             KEY_F,
-            KEY_F10,
+            KEY_F11,
         ] {
             assert_eq!(key_button(code, false), 0, "code {code}");
         }
-        for code in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_R, KEY_F, KEY_F10] {
+        for code in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_R, KEY_F, KEY_F11] {
             assert_eq!(
                 key_button(code, true),
                 0,
@@ -2265,13 +2265,13 @@ mod tests {
     }
 
     #[test]
-    fn f10_and_a_click_say_whether_the_player_wants_the_mouse() {
+    fn f11_and_a_click_say_whether_the_player_wants_the_mouse() {
         // (Darner's mode follows the title with this; the mode itself is off in tests)
         let mut i = Input::new(true);
         i.mouse_look = true;
         assert!(i.resume, "taken without a click at first");
         i.set_captured(true);
-        assert_eq!(i.key(KEY_F10, true), Want::Release("F10"));
+        assert_eq!(i.key(KEY_F11, true), Want::Release("F11"));
         assert!(!i.resume);
         i.set_captured(false);
         assert_eq!(i.button(BTN_LEFT, true), Want::Capture);
@@ -2311,7 +2311,7 @@ mod tests {
         assert_eq!(i.button(BTN_LEFT, true), Want::Publish);
         assert_eq!(i.axes().right_trigger, 1.0);
         assert!(i.wheel(-1) && !i.wheel(0));
-        assert_eq!(i.key(KEY_F10, true), Want::Release("F10"));
+        assert_eq!(i.key(KEY_F11, true), Want::Release("F11"));
         i.set_captured(false);
         assert_eq!(i.buttons(), 0);
         // the classic map ignores the side buttons, and so does the PC map without the fallback
@@ -2491,9 +2491,9 @@ mod tests {
         assert_eq!(i.buttons(), LEFT_THUMB | RIGHT_THUMB);
         assert_eq!(i.button(BTN_RIGHT, false), Want::Publish);
         assert_eq!(i.axes(), axes(0.0, 0.0, 0.0, 1.0));
-        // F10 ends the capture (and only asks to: the state follows the lock going)
-        assert_eq!(i.key(KEY_F10, true), Want::Release("F10"));
-        assert_eq!(i.key(KEY_F10, false), Want::Nothing);
+        // F11 ends the capture (and only asks to: the state follows the lock going)
+        assert_eq!(i.key(KEY_F11, true), Want::Release("F11"));
+        assert_eq!(i.key(KEY_F11, false), Want::Nothing);
         i.set_captured(false);
         assert_eq!(
             (i.buttons(), i.axes()),
@@ -2535,9 +2535,9 @@ mod tests {
         assert_eq!(off.buttons(), LEFT_SHOULDER);
         assert_eq!(off.axes(), gameinput::KeyAxes::default());
         assert_eq!(
-            off.key(KEY_F10, true),
+            off.key(KEY_F11, true),
             Want::Publish,
-            "F10 is an ordinary key"
+            "F11 is an ordinary key"
         );
         assert_eq!(off.button(BTN_LEFT, true), Want::Nothing);
         assert_eq!(off.keyboard_left(), Want::Publish);

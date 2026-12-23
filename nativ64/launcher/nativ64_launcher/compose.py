@@ -1,8 +1,8 @@
 """The environment of a run.
 
 Order (a later step wins): the table's defaults, the launcher's own
-choices, the fixed run variables (host binary, vkd3d-proton, timeout), the frame
-captures, then the extra VAR=value line. The input variables are always unset.
+choices, the fixed run variables (host binary, timeout), then the extra VAR=value line.
+The input variables are always unset.
 
 The Graphics card setting gives NATIV64_GPU, the detected or configured part of the
 card's Vulkan name, and the driver's shader cache variables: NVIDIA's
@@ -15,48 +15,34 @@ still wins.
 
 from __future__ import annotations
 
-import hashlib
-import os
 import re
 import shlex
-import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import WINDOW_TITLE, cards
-from .paths import CARDS, Paths
-from .settings import LEGACY_NAMES, Table
+from . import WINDOW_TITLE, card_policy, cards
+from .paths import CARDS, DRIVER_CACHES, SCRIPTS_VAR, SHIPPED_SCRIPTS, Paths
+from .settings import Table, new_name
 
 INPUT_VARS = ("NATIV64_INPUT_SCRIPT", "NATIV64_INPUT_SOCKET")
-# larp-gpu does not implement the alternate layout in nativ64-larp/src/xg.rs.
-LARP_UNSET = ("NATIV64_XG_CONSOLE_DEFAULTS",)
 RUN_DIR = "<run dir>"
+# The run's in-game menu description, in its run folder (vkx).
+INGAME_MENU = "ingame-menu.txt"
 # The Graphics card setting's id and values (switches.toml).
 CARD_ID = "card"
 NVIDIA, AMD = CARDS
 ANR_MODES = {"anr", "anr3", "anr4", "anr5", "anr6"}
 # Keep saved DLSS choices for a switch back to NVIDIA.
 VKX_DLSS_SWITCHES = ("NATIV64_VKX_DLSS_FG", "NATIV64_VKX_DLSS_RR",
-                     "NATIV64_VKX_DLSS_RR_PRETRANSP", "NATIV64_VKX_DLSS_NR")
-VKX_AMD_OFF = (*VKX_DLSS_SWITCHES, "NATIV64_VKX_FAULT_CHECKPOINTS")
-VKX_AMD_UNSET = ("NATIV64_VKX_REFLEX",
-                 "LARP_DLSS_PRESET", "LARP_DLSS_PATH",
-                 "NATIV64_VKX_DLSS_NR_DLL", "NVPRESENT_ENABLE_SMOOTH_MOTION")
+                     "NATIV64_VKX_DLSS_RR_PRETRANSP", "NATIV64_VKX_DLSS_NR", "NATIV64_VKX_DLSS_COMPUTE")
+# The card policy's (card_policy.txt) NVIDIA-only switches: off or unset with the AMD card.
+VKX_AMD_OFF = card_policy.rule("nvidia-only-off").switches
+VKX_AMD_UNSET = card_policy.rule("nvidia-only-unset").switches
 VKX_NVIDIA_ONLY = frozenset(VKX_AMD_OFF + VKX_AMD_UNSET)
-VKX_CUSTOM_ONLY = ("NATIV64_VKX_CUSTOM_SCOPE", "NATIV64_VKX_HEAP_WATCH")
+VKX_CUSTOM_ONLY = card_policy.rule("custom-shader-switches-rtx50").switches
 # run-native.sh's NATIV64_GPU when none is given.
 RUN_NATIVE_GPU = "RTX 5090"
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
-
-def captures(run_dir: str) -> list[tuple[str, str]]:
-    return [
-        ("LARP_CAPTURE", f"{run_dir}/frames"),
-        ("LARP_CAPTURE_WORLD", "1"),
-        ("LARP_CAPTURE_BEFORE_WORLD", "0"),
-        ("LARP_CAPTURE_WORLD_EVERY", "64"),
-        ("LARP_CAPTURE_FRAMES", "150,300,600,1200"),
-    ]
 
 
 def parse_extra(text: str) -> tuple[list[tuple[str, str | None]], list[str]]:
@@ -84,73 +70,34 @@ def parse_extra(text: str) -> tuple[list[tuple[str, str | None]], list[str]]:
     return items, errors
 
 
-def geforce_series(name: str) -> int | None:
-    """Use a concrete GeForce model, not the vendor or a workstation RTX 4000/5000."""
-    match = re.fullmatch(r"(?:NVIDIA )?(?:GeForce )?RTX (30|40|50)([1-9])0(?:D|Ti)?(?: .*)?", name.strip())
-    if not match or (match[1] != "50" and int(match[2]) < 5):
-        return None
-    return int(match[1])
-
-
-def dlss_fg_modes(name: str) -> tuple[str, ...]:
-    series = geforce_series(name)
-    if series == 50:
-        return ("off", "2x", "3x", "4x", "5x", "6x")
-    return ("off", "2x") if series == 40 else ("off",)
-
-
 @dataclass
 class Composed:
     set: dict[str, str] = field(default_factory=dict)
     unset: list[str] = field(default_factory=list)
     source: dict[str, str] = field(default_factory=dict)
-    vkd3d_prefix: str = "prefix-player"
     hang_watch: bool = False
     errors: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     header: list[str] = field(default_factory=list)  # more comment lines for run.env
     card: str = NVIDIA  # the Graphics card setting
     run_dir: str = RUN_DIR
-    engine: str = "larp"  # the engine the run uses
     warnings: list[str] = field(default_factory=list)
-
-    preload_link: tuple[Path, Path] | None = None  # (link, target) planned by compose
 
     @property
     def custom_shaders_available(self) -> bool:
         # Match the final Vulkan name filter, not any installed GPU or run-native.sh's fallback.
         # A vendor-only filter is ambiguous on a machine with two NVIDIA generations.
-        return self.card == NVIDIA and geforce_series(self.set.get("NATIV64_GPU", "")) == 50
+        return card_policy.offers(self.card, self.set.get("NATIV64_GPU", ""), "NATIV64_VKX_SHADERS", "custom")
 
     @property
     def safe_vulkan_paths_fixed(self) -> bool:
-        return self.card == NVIDIA and geforce_series(self.set.get("NATIV64_GPU", "")) in (30, 40)
-
-    def ensure_preload_link(self) -> None:
-        if self.preload_link is None:
-            return
-        link, target = self.preload_link
-        link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            if link.readlink() == target:
-                return
-        except FileNotFoundError:
-            pass
-        # Publish in one rename, even when repairing a stale symlink. A non-link
-        # at the destination is an error from readlink, not ours to overwrite.
-        with tempfile.TemporaryDirectory(dir=link.parent) as tmp:
-            staged = Path(tmp) / "link"
-            staged.symlink_to(target)
-            staged.replace(link)
+        return card_policy.fixed(self.card, self.set.get("NATIV64_GPU", "")).get("NATIV64_VKX_PROVEN_PATHS") == "on"
 
     def generates_frames(self, base: dict) -> bool:
-        if self.engine != "vkx":
-            return False
-
         def value(key: str) -> str:
             return self.set.get(key, "" if key in self.unset else base.get(key, "")).strip().lower()
 
-        provider = value("LARP_UPSCALER")
+        provider = value("NATIV64_VKX_UPSCALER")
         interp = value("NATIV64_VKX_MOTION_FG")
         if provider in {"fsr", "fsr4", "2", "xess", "d4r"}:
             return interp in {"on", "1", "amd", "xefg", "radeon", *ANR_MODES}
@@ -171,15 +118,7 @@ class Composed:
                            source={**self.source, smooth: "engine"},
                            unset=[k for k in self.unset if k != smooth] + [smooth],
                            notes=[*self.notes, note], header=[*self.header, note])
-        if self.engine != "larp" or effective("NATIV64_VKD3D_DESCRIPTOR_HEAP", "") == "1":
-            return self  # vkx has no vkd3d-proton
-        key = "VKD3D_CONFIG"
-        config = effective(key, "")
-        if "no_descriptor_heap" in (flag.strip() for flag in config.split(",")):
-            return self
-        value = f"{config},no_descriptor_heap" if config else "no_descriptor_heap"
-        return replace(self, set={**self.set, key: value}, source={**self.source, key: "engine"},
-                       unset=[k for k in self.unset if k != key])
+        return self
 
     def environ(self, base: dict) -> dict:
         resolved = self.for_base(base)
@@ -198,20 +137,22 @@ DRIVER_CACHE_BYTES = 16 * 1024 ** 3
 DRIVER_CACHE_DIRS = ("__GL_SHADER_DISK_CACHE_PATH", "MESA_SHADER_CACHE_DIR")
 
 
-def driver_cache(state: Path, card: str = NVIDIA) -> list[tuple[str, str]]:
+def driver_cache(state: Path, card: str = NVIDIA, parent: Path | None = None) -> list[tuple[str, str]]:
     """The variables that give a run and a prepare the title's own shader cache of the card's
-    driver, 16 GiB, the folder first. NVIDIA: `larp-cache/nvidia-glcache`, no cleanup.
-    AMD (Mesa): `larp-cache/mesa-cache`. Other drivers ignore them."""
+    driver, 16 GiB, the folder first. NVIDIA: `<DRIVER_CACHES>/nvidia-glcache`, no cleanup.
+    AMD (Mesa): `<DRIVER_CACHES>/mesa-cache`. Other drivers ignore them. `parent`: the folder
+    Maintenance > Folders chose instead of DRIVER_CACHES."""
+    parent = parent or state / DRIVER_CACHES
     if card == AMD:
-        return [("MESA_SHADER_CACHE_DIR", str(state / "larp-cache" / "mesa-cache")),
+        return [("MESA_SHADER_CACHE_DIR", str(parent / "mesa-cache")),
                 ("MESA_SHADER_CACHE_MAX_SIZE", f"{DRIVER_CACHE_BYTES // 1024 ** 3}G")]
-    return [("__GL_SHADER_DISK_CACHE_PATH", str(state / "larp-cache" / "nvidia-glcache")),
+    return [("__GL_SHADER_DISK_CACHE_PATH", str(parent / "nvidia-glcache")),
             ("__GL_SHADER_DISK_CACHE_SIZE", str(DRIVER_CACHE_BYTES)),
             ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")]
 
 
-# NVIDIA's driver variables, unset with the AMD card.
-NVIDIA_PREFIXES = ("NVPRESENT_", "__GL_")
+# NVIDIA's driver variables, unset with the AMD card (card policy).
+NVIDIA_PREFIXES = tuple(s.rstrip("*") for s in card_policy.rule("nvidia-driver-variables").switches)
 # The loader's layers of NVIDIA's driver, off with the AMD card.
 NVIDIA_LAYERS = "VK_LAYER_NV_*,VK_LAYER_NVIDIA_*"
 
@@ -256,17 +197,11 @@ def make_driver_cache(env: dict[str, str]) -> None:
                 pass  # the driver then keeps no cache; the run goes on
 
 
-def preload(lib: Path) -> str:
-    return f"{lib}/libvkd3d-proton-d3d12core.so {lib}/libvkd3d-proton-d3d12.so"
-
-
-def compose(paths: Paths, table: Table, values: dict[str, str],
-            extra: str, run_dir: str = RUN_DIR, engine: str = "larp") -> Composed:
-    """The run's environment for the engine: only its switches (switches.toml `engines`) are
-    written; the others keep their saved values and send nothing."""
-    c = Composed(run_dir=run_dir, engine=engine)
+def compose(paths: Paths, table: Table, values: dict[str, str], extra: str, run_dir: str = RUN_DIR) -> Composed:
+    """The run's environment."""
+    c = Composed(run_dir=run_dir)
     unset: list[str] = list(INPUT_VARS)
-    switches = table.for_engine(engine)
+    switches = table.switches
 
     def put(k: str, v: str, src: str) -> None:
         c.set.pop(k, None)
@@ -279,18 +214,13 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
         unset.append(k)
 
     for s in switches:
-        # Only larp inherits its upscaler. A vkx native profile must actually request Off.
-        if engine == "larp" and s.var == "LARP_UPSCALER":
-            continue
         if s.apply == "env" and s.var and s.default:
             put(s.var, s.default, "default")
 
     # The launcher's own choices.
     for s in switches:
         value = values.get(s.id, s.default)
-        if s.apply == "vkd3d-prefix":
-            c.vkd3d_prefix = value or s.default
-        elif s.apply == "hang-watch":
+        if s.apply == "hang-watch":
             c.hang_watch = value == "on"
         elif s.apply == "card":
             if value in CARDS:
@@ -303,39 +233,39 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
             else:
                 drop(s.var, "launcher")
 
-    # vkx has no larp-settings.ini. Explicit Off and Extra variables still win.
-    if engine == "vkx" and not values.get("LARP_MNK"):
-        put("LARP_MNK", "1", "default")
+    # Mouse and keyboard on unless the profile says Off. Explicit Off and Extra variables still win.
+    if not values.get("NATIV64_VKX_MNK"):
+        put("NATIV64_VKX_MNK", "1", "default")
 
     # The run's fixed variables (they came after the settings file in play-run.sh too).
-    lib = paths.vkd3d / c.vkd3d_prefix / "lib"
-    if engine == "larp":
-        put("LD_PRELOAD", preload(lib), "fixed")
-    elif c.card == AMD:
-        if c.set.get("LARP_UPSCALER") not in ("fsr", "fsr4", "2", "xess", "d4r"):
-            put("LARP_UPSCALER", "off", "card")
+    if c.card == AMD:
+        upscaler = c.set.get("NATIV64_VKX_UPSCALER")
+        if upscaler in (None, "off") or not card_policy.offers(c.card, "", "NATIV64_VKX_UPSCALER", upscaler):
+            put("NATIV64_VKX_UPSCALER", "off", "card")
         for k in VKX_AMD_OFF:
             put(k, "off", "card")
         for k in VKX_AMD_UNSET:
             drop(k, "card")
-    put("NATIV64_RUN", str(paths.larp_binary), "engine")
-    put("NATIV64_D3D12", engine, "engine")
+    put("NATIV64_RUN", str(paths.runner_binary), "engine")
+    # vkx is the only engine; a runner from before larp went still needs to be told.
+    put("NATIV64_D3D12", "vkx", "engine")
+    # The game runs as a plain child process of the launcher, so it sees the same folder.
+    put(SCRIPTS_VAR, str(SHIPPED_SCRIPTS), "engine")
     # The release bundles the DLSS feature libraries (SR/FG/RR) in lib/dlss beside the nativ64
     # folder. Use them when the player has not set a search path: most Linux installs have no
     # system model folder, so DLSS would otherwise find nothing. DLSS 5's nvngx_dlssnr.dll is a
     # separate user drop-in and is not bundled. A set switch or extra line still wins.
     bundled_dlss = paths.repo.parent / "lib" / "dlss"
-    if (engine == "larp" or c.card == NVIDIA) and not c.set.get("LARP_DLSS_PATH") and bundled_dlss.is_dir():
-        put("LARP_DLSS_PATH", str(bundled_dlss), "engine")
+    if c.card == NVIDIA and not c.set.get("NATIV64_VKX_DLSS_PATH") and bundled_dlss.is_dir():
+        put("NATIV64_VKX_DLSS_PATH", str(bundled_dlss), "engine")
     # The card's variables: "fixed" with NVIDIA, as before the setting, "card" with AMD.
     card_src = "fixed" if c.card == NVIDIA else "card"
     put("NATIV64_GPU", paths.card_name(c.card), card_src)
     put("NATIV64_WINDOW_TITLE", WINDOW_TITLE, "fixed")
-    # King Crimson: the in-game menu (F10) writes its choices beside the launcher's settings, and the
-    # pipeline store lives in its folder (a set switch still wins)
-    put("KING_CRIMSON_CONFIG", str(paths.config), "fixed")
-    if engine != "larp" and not c.set.get("NATIV64_VKX_PIPELINE_CACHE"):
-        put("NATIV64_VKX_PIPELINE_CACHE", str(paths.state / "vkx-pipelines"), "engine")
+    # The in-game settings menu (F10) writes its choices to ingame.conf beside settings.json; its pages are the
+    # run folder's ingame-menu.txt, which the launcher writes at the start (settings.ingame_menu).
+    put("NATIV64_INGAME_CONFIG", str(paths.config), "fixed")
+    put("NATIV64_INGAME_MENU", f"{run_dir}/{INGAME_MENU}", "fixed")
     if paths.window_icon.is_file():
         put("NATIV64_WINDOW_ICON_PNG", str(paths.window_icon), "fixed")
     put("NATIV64_TIMEOUT", "0", "fixed")
@@ -343,8 +273,48 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
     # every program that starts applies its own size limit to all of it and removes what is
     # over (2026-11-30: the title's 1 GB was gone at the next start, and the run after it
     # compiled 3,900 pipelines while the opening played: two minutes of dropped draws).
-    for k, v in driver_cache(paths.state, c.card):
-        put(k, v, "engine" if k in DRIVER_CACHE_DIRS else card_src)
+    drivers = paths.folders.get("drivers")
+    for k, v in driver_cache(paths.state, c.card, drivers):
+        put(k, v, ("folders" if drivers else "engine") if k in DRIVER_CACHE_DIRS else card_src)
+    if drivers and not drivers.is_dir():
+        c.errors.append(f"The driver shader cache folder {drivers} is missing. Connect its drive, "
+                        "or choose another folder in Maintenance > Folders.")
+    saves = paths.folders.get("saves")
+    if saves:
+        from .paths import SAVE_DIR_VAR
+        put(SAVE_DIR_VAR, str(saves), "folders")
+        if not saves.is_dir():
+            c.errors.append(f"The saves folder {saves} is missing. Connect its drive, "
+                            "or choose another folder in Maintenance > Folders.")
+    textures = paths.folders.get("textures")
+    if textures:
+        from .inflate_store import DIR_VAR
+        put(DIR_VAR, str(textures), "folders")
+        if not textures.parent.is_dir():
+            c.errors.append(f"The cached textures folder {textures} is missing. Connect its drive, "
+                            "or choose another folder in Maintenance > Folders.")
+    # Mods built on VISE (Mods page): the runner opens the folder's library itself.
+    if paths.vise:
+        from . import mods
+        put(mods.VAR, str(paths.vise), "mods")
+        if not paths.vise.is_dir():
+            c.warnings.append(f"The VISE folder {paths.vise} is missing: the game starts without mods. Connect its "
+                              "drive, or choose the folder again on the Mods page.")
+    # Villain Wear (and NSFWear), hosted by the runner: the mods folder and the mods to load.
+    if paths.wear:
+        from . import mods
+        home = mods.mods_home(paths.data)
+        put(mods.PENGVIN_DIR_VAR, str(home), "mods")
+        put(mods.PENGVIN_MODS_VAR, ",".join(paths.wear), "mods")
+        missing = [m for m in paths.wear if not (home / m / "mod.toml").is_file()]
+        if missing:
+            c.warnings.append(f"{', '.join(missing)} is not installed in {home}: the game starts without it.")
+    store = paths.folders.get("vkx_store")
+    if store:
+        put("NATIV64_VKX_PIPELINE_CACHE", str(store), "folders")
+        if not store.is_dir():
+            c.errors.append(f"The vkx pipeline cache folder {store} is missing. Connect its drive, "
+                            "or choose another folder in Maintenance > Folders.")
     if c.card == AMD:
         found, notes = amd_card(paths)
         for k, v in found:
@@ -356,75 +326,51 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
             drop(k, "card")
     items, errors = parse_extra(extra)
     c.errors += errors
-    try:
-        cap = table.by_id("captures")
-        if cap.applies(engine) and values.get(cap.id, cap.default) == "on":
-            for k, v in captures(run_dir):
-                put(k, v, "captures")
-    except KeyError:
-        pass
 
     for k, v in items:
-        k = LEGACY_NAMES.get(k, k)
+        k = new_name(k) or k  # the saved line is already renamed; a typed old name still finds its variable
         if k in INPUT_VARS:
             c.notes.append(f"{k} is always unset for a run (manual input only); ignored")
             continue
-        if k == "NATIV64_D3D12" and v is not None and v != engine:
-            c.warnings.append(f"{k}={v} ignored: the engine is chosen on the Play page ({engine})")
+        if k == "NATIV64_D3D12" and v is not None and v != "vkx":
+            c.warnings.append(f"{k}={v} ignored: vkx is the only engine")
             continue
         if v is None:
             drop(k, "extra")
         else:
             put(k, v, "extra")
-    if engine == "vkx":
-        if c.card != AMD:
-            drop("NATIV64_VKX_ANTI_LAG", "card")
-        if c.set.get("LARP_UPSCALER") in ("fsr", "fsr4", "2", "xess", "d4r"):
-            for k in VKX_DLSS_SWITCHES:
-                put(k, "off", "engine")
-        # A preset from another GPU may request an unsupported multiplier.
-        # Do not silently substitute another generator or overwrite the saved choice.
-        fg = "NATIV64_VKX_DLSS_FG"
-        if (c.card == NVIDIA and c.source.get(fg) != "extra" and
-                c.set.get(fg, "off") not in dlss_fg_modes(c.set.get("NATIV64_GPU", ""))):
-            c.notes.append("DLSS frame generation needs RTX 40 or 50 series for 2x and RTX 50 for higher modes. Off for this run.")
-            put(fg, "off", "card")
-    if engine == "vkx" and not c.custom_shaders_available:
+    if c.set.get("NATIV64_VISE_DIR") and "libvise_core.so" in c.set.get("LD_PRELOAD", ""):
+        c.notes.append("VISE is also in LD_PRELOAD (Extra variables): that copy runs and the Mods page's folder is "
+                       "not loaded a second time. Remove it from the Extra line to use the Mods page.")
+    for k in (*card_policy.rule("radeon-anti-lag").switches, *card_policy.rule("radeon-checks").switches):
+        if not card_policy.offers(c.card, c.set.get("NATIV64_GPU", ""), k):
+            drop(k, "card")
+    if c.set.get("NATIV64_VKX_UPSCALER") in ("fsr", "fsr4", "2", "xess", "d4r"):
+        for k in VKX_DLSS_SWITCHES:
+            put(k, "off", "engine")
+    # A preset from another GPU may request an unsupported multiplier.
+    # Do not silently substitute another generator or overwrite the saved choice.
+    fg = "NATIV64_VKX_DLSS_FG"
+    if (c.card == NVIDIA and c.source.get(fg) != "extra" and
+            c.set.get(fg, "off") not in card_policy.dlss_fg_modes(c.set.get("NATIV64_GPU", ""))):
+        c.notes.append("DLSS frame generation needs RTX 40 or 50 series for 2x and RTX 50 for higher modes. Off for this run.")
+        put(fg, "off", "card")
+    if not c.custom_shaders_available:
         if c.set.get("NATIV64_VKX_SHADERS") not in (None, "", "off"):
             c.notes.append("A custom shader folder requires a GeForce RTX 50-series card. Using Translated.")
         put("NATIV64_VKX_SHADERS", "off", "card")
         for k in VKX_CUSTOM_ONLY:
             drop(k, "card")
-    if engine == "vkx" and c.set.get("NATIV64_VKX_SHADERS") == "king-crimson":
-        # King Crimson's mixed pack beside the launcher's folder (else Translated)
-        pack = paths.repo.parent / "lib" / "vkx-shaders"
-        put("NATIV64_VKX_SHADERS", str(pack) if pack.is_dir() else "off", "engine")
-    if engine == "vkx" and c.safe_vulkan_paths_fixed:
-        # GeForce RTX 30 and 40 series always take Safe Vulkan Paths (the runner forces it too).
-        put("NATIV64_VKX_PROVEN_PATHS", "on", "card")
-    # ld.so splits LD_PRELOAD on spaces and colons with no escaping. Keep
-    # absolute names: a bare soname can pick up the runner's DT_RPATH build.
-    if c.source.get("LD_PRELOAD") == "fixed" and any(ch in str(lib) for ch in " :"):
-        if any(ch in str(paths.state) for ch in " :"):
-            c.errors.append(f"Cannot create a vkd3d preload link in {paths.state}: "
-                            "set XDG_STATE_HOME to a path without spaces or colons.")
-        else:
-            target = lib.absolute()
-            # Two installations sharing state must not retarget each other's links.
-            key = hashlib.sha256(os.fsencode(target)).hexdigest()
-            link = paths.state / "vkd3d-links" / key
-            c.preload_link = link, target
-            c.set["LD_PRELOAD"] = preload(link)
-
+    # The card policy's fixed values (GeForce RTX 30/40: Safe Vulkan Paths); the runner applies them too.
+    gpu = c.set.get("NATIV64_GPU", "")
+    for k, v in card_policy.fixed(c.card, gpu).items():
+        put(k, v, "card")
+    for r in card_policy.rules_for(c.card, gpu, "fixed"):
+        c.header += [f"card policy: {r.id} {k}={v[0]} (fixed): {r.why}" for k, v in r.settings.items()]
     gpu = c.set.get("NATIV64_GPU", RUN_NATIVE_GPU)  # unset: run-native.sh's
     if c.source.get("NATIV64_GPU") == "extra" and gpu != paths.card_name(c.card):
         c.notes.append(f"NATIV64_GPU={gpu} from the extra line picks the card; the driver's cache variables "
                        f"still follow the Graphics card setting ({c.card})")
-
-    for k in LARP_UNSET:
-        if k in c.set:
-            c.warnings.append(f"larp: {k}={c.set[k]} ignored to keep XG and renderer texture layouts in sync")
-        drop(k, "engine")
 
     for k in INPUT_VARS:
         c.set.pop(k, None)
@@ -440,19 +386,24 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
     return c
 
 
-def defaults(paths: Paths, table: Table, run_dir: str = RUN_DIR, engine: str = "larp") -> Composed:
-    return compose(paths, table, {s.id: s.default for s in table.switches}, "", run_dir, engine)
+def defaults(paths: Paths, table: Table, run_dir: str = RUN_DIR) -> Composed:
+    return compose(paths, table, {s.id: s.default for s in table.switches}, "", run_dir)
 
 
 def display_value(key: str, value: str) -> str:
     # The runner needs the list, but previews, saved run environments and reports don't.
-    return "<local list>" if key == "LARP_OWNED_DURABLES" else value
+    return "<local list>" if key == "NATIV64_VKX_OWNED_DURABLES" else value
+
+
+# Facts about the run rather than choices: never a difference from the defaults.
+RUN_FACTS = ("NATIV64_VERSION",)
 
 
 def differences(now: Composed, base: Composed) -> list[str]:
     """What `now` does that `base` does not, one line each, with where it comes from."""
     out = []
-    now_set, base_set = now.set, base.set
+    now_set = {k: v for k, v in now.set.items() if k not in RUN_FACTS}
+    base_set = {k: v for k, v in base.set.items() if k not in RUN_FACTS}
     for k, v in now_set.items():
         if base_set.get(k) != v:
             out.append(f"{k}={display_value(k, v)}    [{now.source.get(k, '?')}]")
@@ -463,8 +414,6 @@ def differences(now: Composed, base: Composed) -> list[str]:
     for k in base_set:
         if k not in now_set and k not in now.unset:
             out.append(f"{k} not set (default {k}={display_value(k, base_set[k])})")
-    if now.vkd3d_prefix != base.vkd3d_prefix:
-        out.append(f"vkd3d-proton from {now.vkd3d_prefix} (default {base.vkd3d_prefix})")
     if now.hang_watch != base.hang_watch:
         out.append("hang watcher " + ("on" if now.hang_watch else "off"))
     return out

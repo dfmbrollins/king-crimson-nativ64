@@ -133,8 +133,69 @@ class Support(TempHome):
         self.assertIn("Could not check", card.status.text())
         self.assertFalse(card.download.isEnabled())
 
+    def startup_check(self, *replies):
+        """Runs one StartupCheck to its end; the tags it found."""
+        found = []
+        self.conn.getresponse.side_effect = list(replies)
+        check = updates.StartupCheck(PROJECT)
+        check.found.connect(found.append)
+        self.assertTrue(check.start())
+        self.assertFalse(check.start(), "one check per start")
+        done = lambda: not any(t.name == "release-check" for t in threading.enumerate())
+        self.assertTrue(wait_for(lambda: (APP.processEvents(), done())[1]))
+        APP.processEvents()
+        self.assertEqual(self.https.call_count, 1)
+        return found
+
+    def test_the_check_at_start_finds_a_newer_release_and_nothing_else(self):
+        # A prerelease build (2.5.0-rc2) looks at prereleases too.
+        self.assertEqual(self.startup_check(response([release("v2.4.0"), release("v2.5.0-rc10", True)])),
+                         ["v2.5.0-rc10"])
+        self.https.reset_mock()
+        with patch.object(updates, "__version__", "2.5.0"):
+            self.assertEqual(self.startup_check(response([release("v2.5.0"), release("v2.4.9")])), [], "up to date")
+        self.https.reset_mock()
+        stderr = io.StringIO()
+        with patch("sys.stderr", stderr):
+            self.assertEqual(self.startup_check(TimeoutError("private error")), [], "a failed check says nothing")
+        self.assertIn("release check failed", stderr.getvalue())
+        self.assertNotIn("private error", stderr.getvalue())
+        self.browser.assert_not_called()
+
+    def test_a_newer_release_shows_a_line_on_the_play_page(self):
+        core, _ = self.core()
+        window = gui.MainWindow(core)
+        self.addCleanup(close_window, window)
+        self.https.assert_not_called()  # the window alone checks nothing: run_gui starts the check
+        note = window.run_page.update_note
+        self.assertFalse(note.isVisibleTo(window))
+        window.run_page.show_update("v2.6.0")
+        self.assertTrue(note.isVisibleTo(window))
+        self.assertIn("nativ64 v2.6.0 is available.", note.text())
+        self.assertIn(f'href="{PROJECT}/releases/tag/v2.6.0"', note.text())
+
+    def test_launcher_start_checks_once_and_shows_the_line(self):
+        core, _ = self.core()
+        self.conn.getresponse.side_effect = [response([release("v2.4.0"), release("v2.6.0")])]
+        seen = {}
+
+        def exec_():
+            window = next(w for w in APP.topLevelWidgets() if isinstance(w, gui.MainWindow) and w.isVisible())
+            note = window.run_page.update_note
+            seen["shown"] = wait_for(lambda: (APP.processEvents(), note.isVisible())[1])
+            seen["text"] = note.text()
+            close_window(window)
+            return 0
+
+        with patch.object(QtWidgets.QApplication, "exec", side_effect=exec_):
+            self.assertEqual(gui.run_gui(core), 0)
+        self.assertTrue(seen["shown"])
+        self.assertIn("nativ64 v2.6.0 is available.", seen["text"])
+        self.assertEqual(self.https.call_count, 1)
+
     def test_play_preview_preserves_inventory_and_only_opens_empty_form_after_consent(self):
         core, _ = self.core()
+        core.store.set("NATIV64_WINDOW", "windowed")  # a settings.json to list
         window = gui.MainWindow(core)
         self.addCleanup(close_window, window)
         self.assertTrue(wait_for(lambda: (APP.processEvents(), not window.history.loading)[1]))
@@ -152,7 +213,7 @@ class Support(TempHome):
         dialog.description.setPlainText(f"Tester, ALIAS: {self.home}/tmp /media/tester-drive/a C:\\alias\\b\n"
                                         "<b>raw text</b> ?token=synthetic")
         text = dialog.preview.toPlainText()
-        for item in ("~/tmp", "/media/user-drive/a", "<b>raw text</b>", "Selected engine: larp", "8192 MiB",
+        for item in ("~/tmp", "/media/user-drive/a", "<b>raw text</b>", "Engine: vkx", "8192 MiB",
                      "title.log", "run.env", "stacks-1.txt", "events.jsonl", "timings.tsv", "settings.json"):
             self.assertIn(item, text)
         for item in ("tester", "alias", str(self.home), "pic.png", "link.log", "synthetic run contents"):
@@ -173,7 +234,7 @@ class Support(TempHome):
     def test_no_run_or_invalid_pin_still_allows_local_preview(self):
         parent = QtWidgets.QWidget()
         self.addCleanup(close_window, parent)
-        dialog = issue_report.ReportDialog(PROJECT + "?test", self.paths, "vkx", parent)
+        dialog = issue_report.ReportDialog(PROJECT + "?test", self.paths, parent)
         self.assertIn("No run logs", dialog.preview.toPlainText())
         self.assertFalse(dialog.consent.isEnabled())
         dialog.open_form()

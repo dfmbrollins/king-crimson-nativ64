@@ -41,10 +41,7 @@ void ensure_mc_atfork_registered() {
 }
 
 size_t default_memcpy_worker_count() {
-    const unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0)
-        return 4;
-    return std::clamp<size_t>(static_cast<size_t>(hw) / 4u, 1u, 6u);
+    return memcpy_workers_for(std::thread::hardware_concurrency());
 }
 
 } // namespace

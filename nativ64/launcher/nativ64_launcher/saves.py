@@ -33,8 +33,19 @@ class Entry:
     is_dir: bool
 
 
+# The title's photo mode pictures (<title>.photos) sit beside its saves but are not saves: no
+# backup, restore or import takes or replaces them.
+PHOTOS_SUFFIX = ".photos"
+# The save editor stages a copied save here (save_copy.WORK_PREFIX); it is never a live save.
+COPY_WORK = ".copy-work-"
+# The save cipher keys the Save keys guide captures (save_keys.KEYS_DIR): never listed, backed
+# up, restored over or exported.
+KEYS_DIR = "save-keys"
+
+
 def _skip(name: str) -> bool:
-    return name == BACKUPS or name.startswith((".restore-", ".import-"))
+    return (name in (BACKUPS, KEYS_DIR) or name.startswith((".restore-", ".import-", COPY_WORK))
+            or name.endswith(PHOTOS_SUFFIX))
 
 
 def listing(root: Path) -> list[Entry]:
@@ -143,6 +154,8 @@ def recovery_notice(root):
     notices = [f'Import workspace: {work}. Check next and prior for previous saves.'
                for work in pending_imports(root)]
     notices.extend(f'Previous saves from restore: {old}' for old in sorted(root.glob('.restore-old-*')))
+    notices.extend(f'Unfinished save copy: {work}. It holds no live save and can be deleted.'
+                   for work in sorted(root.glob(COPY_WORK + '*')))
     if _has_regular_marker(root / COMPLETED_RESTORE):
         notices.append('Restore succeeded. The recovery notice could not be cleared.')
         return '\n'.join(notices)

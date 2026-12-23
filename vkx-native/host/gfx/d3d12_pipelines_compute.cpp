@@ -9,7 +9,7 @@
 #include "gfx/storage_twin.h"
 #include "os/thread.h"
 
-#include <xlat/heap_trace.h>
+#include "census/spv_census.h"
 #include "gfx/vk_census.h"
 #include <condition_variable>
 #include <deque>

@@ -1,4 +1,5 @@
 #include "xlat/heap_trace.h"
+#include "gfx/prepare_stats.h"
 #include "gfx/vk_census.h"
 #include <zstd.h>
 
@@ -19,7 +20,7 @@
 #include "gfx/memory/heavy_compile_lock.h"
 #include "gfx/root_binding.h"
 #include "gfx/vk_backend.h"
-#include <xlat/heap_trace.h>
+#include "census/spv_census.h"
 
 namespace host::gfx {
 void dump_pipeline_exec_stats(VkDevice device, VkPipeline pipe, uint64_t hash); // DIAGNOSTIC (perf-frametime)
@@ -511,6 +512,7 @@ uint32_t VkDeviceContext::heap_mappings(VkDescriptorSetAndBindingMappingEXT (&ma
 }
 
 bool VkDeviceContext::extract_and_release_binaries(VkPipeline pipe, std::vector<PipelineBinaryBlob>& out) {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::binary_extract);
     out.clear();
     if (!caps_.pipeline_binary || !pipe)
         return false;
@@ -567,6 +569,7 @@ bool VkDeviceContext::extract_and_release_binaries(VkPipeline pipe, std::vector<
 
 bool VkDeviceContext::create_binary_handles(const std::vector<PipelineBinaryBlob>& blobs,
                                             std::vector<VkPipelineBinaryKHR>& out, std::string& why) {
+    const prepare_stats::Scope timed(prepare_stats::Bucket::binary_handles);
     out.clear();
     if (!caps_.pipeline_binary || blobs.empty()) {
         why = !caps_.pipeline_binary ? "device lacks VK_KHR_pipeline_binary" : "empty binary list";
@@ -731,7 +734,7 @@ VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslatio
     // a prebuild) never waits behind another engineer's compile (the game's own watchdog ends it at 30 s).
     if (!capture && (in_cache || t.spirv.size() >= memory::HeavyCompileLock::words)) {
         f2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-        const VkResult r = vkCreateComputePipelines(device_, use_cache, 1, &ci, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateComputePipelines(device_, use_cache, 1, &ci, nullptr, &pipe); });
         f2.flags &= ~VkPipelineCreateFlags2(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
         if (in_cache)
             *in_cache = r == VK_SUCCESS;
@@ -747,7 +750,7 @@ VkPipeline VkDeviceContext::create_heap_compute_pipeline(const ProgramTranslatio
         *in_cache = false;
     }
     memory::HeavyCompileLock compile_lock({t.spirv.size()}, name, memory::heavy_compile_ticket);
-    if (vkCreateComputePipelines(device_, use_cache, 1, &ci, nullptr, &pipe) != VK_SUCCESS) {
+    if (prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateComputePipelines(device_, use_cache, 1, &ci, nullptr, &pipe); }) != VK_SUCCESS) {
         why = "vkCreateComputePipelines failed";
         pipe = VK_NULL_HANDLE;
     }
@@ -801,7 +804,7 @@ VkPipeline VkDeviceContext::restore_heap_compute_pipeline(const ComputeBinaryRes
         ci.stage.pNext = &rss;
     }
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult r = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe);
+    const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_restore, [&] { return vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe); });
     destroy_binary_handles(handles);
     if (r != VK_SUCCESS) {
         why = "vkCreateComputePipelines (binary restore) failed (" + std::to_string(int(r)) + ")";
@@ -1012,7 +1015,7 @@ VkPipeline VkDeviceContext::create_or_restore_heap_graphics_pipeline(
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
     if (restore_blobs) {
-        const VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_restore, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); });
         destroy();
         if (r != VK_SUCCESS) {
             why = "vkCreateGraphicsPipelines (binary restore) failed (" + std::to_string(int(r)) + ")";
@@ -1025,7 +1028,7 @@ VkPipeline VkDeviceContext::create_or_restore_heap_graphics_pipeline(
     // lock: a cache hit never waits behind another engineer's compile.
     if (!capture && (in_cache || largest >= memory::HeavyCompileLock::words)) {
         f2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-        const VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); });
         f2.flags &= ~VkPipelineCreateFlags2(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
         if (in_cache)
             *in_cache = r == VK_SUCCESS;
@@ -1038,7 +1041,7 @@ VkPipeline VkDeviceContext::create_or_restore_heap_graphics_pipeline(
         *in_cache = false;
     }
     memory::HeavyCompileLock compile_lock(largest, name, memory::heavy_compile_ticket);
-    if (VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines failed (" + std::to_string(int(r)) + ")";
         pipe = VK_NULL_HANDLE;
     }
@@ -1123,7 +1126,7 @@ VkPipeline VkDeviceContext::create_gpl_vertex_input(const GplVertexInputDesc& d,
     gi.pInputAssemblyState = &ia;
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_other, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL VI) failed (" + std::to_string(int(r)) + ")";
         return VK_NULL_HANDLE;
     }
@@ -1243,7 +1246,7 @@ VkPipeline VkDeviceContext::create_gpl_pre_raster_impl(const GplPreRasterDesc& d
     VkPipeline pipe = VK_NULL_HANDLE;
     if (!capture && (in_cache || largest >= memory::HeavyCompileLock::words)) {
         f2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-        const VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); });
         f2.flags &= ~VkPipelineCreateFlags2(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
         if (in_cache)
             *in_cache = r == VK_SUCCESS;
@@ -1256,7 +1259,7 @@ VkPipeline VkDeviceContext::create_gpl_pre_raster_impl(const GplPreRasterDesc& d
         *in_cache = false;
     }
     memory::HeavyCompileLock compile_lock(largest, name, memory::heavy_compile_ticket);
-    if (VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL PR) failed (" + std::to_string(int(r)) + ")";
         pipe = VK_NULL_HANDLE;
     }
@@ -1368,7 +1371,7 @@ VkPipeline VkDeviceContext::restore_gpl_pre_raster_impl(const GplPreRasterDesc& 
     gi.pRasterizationState = &rs;
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe);
+    const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_restore, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); });
     destroy_binary_handles(handles);
     if (r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL PR binary restore) failed (" + std::to_string(int(r)) + ")";
@@ -1442,7 +1445,7 @@ VkPipeline VkDeviceContext::create_gpl_fragment_shader_impl(const GplFragmentSha
     VkPipeline pipe = VK_NULL_HANDLE;
     if (!capture && d.has_stage && (in_cache || words >= memory::HeavyCompileLock::words)) {
         f2.flags |= VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
-        const VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe);
+        const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); });
         f2.flags &= ~VkPipelineCreateFlags2(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
         if (in_cache)
             *in_cache = r == VK_SUCCESS;
@@ -1457,7 +1460,7 @@ VkPipeline VkDeviceContext::create_gpl_fragment_shader_impl(const GplFragmentSha
         *in_cache = !d.has_stage;
     }
     memory::HeavyCompileLock compile_lock(words, name, memory::heavy_compile_ticket);
-    if (VkResult r = vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_create, [&] { return vkCreateGraphicsPipelines(device_, use_cache, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL FS) failed (" + std::to_string(int(r)) + ")";
         pipe = VK_NULL_HANDLE;
     }
@@ -1531,7 +1534,7 @@ VkPipeline VkDeviceContext::restore_gpl_fragment_shader_impl(const GplFragmentSh
     gi.pDepthStencilState = &ds;
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe);
+    const VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_restore, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); });
     destroy_binary_handles(handles);
     if (r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL FS binary restore) failed (" + std::to_string(int(r)) + ")";
@@ -1583,7 +1586,7 @@ VkPipeline VkDeviceContext::create_gpl_fragment_output(const GplFragmentOutputDe
     gi.pColorBlendState = &cb;
     gi.pDynamicState = &dyn;
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_other, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL FO) failed (" + std::to_string(int(r)) + ")";
         return VK_NULL_HANDLE;
     }
@@ -1598,7 +1601,7 @@ VkPipeline VkDeviceContext::link_gpl_pipeline_impl(const VkPipeline* libs, uint3
     f2.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &f2};
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (VkResult r = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); r != VK_SUCCESS) {
+    if (VkResult r = prepare_stats::timed(prepare_stats::Bucket::driver_other, [&] { return vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe); }); r != VK_SUCCESS) {
         why = "vkCreateGraphicsPipelines (GPL link) failed (" + std::to_string(int(r)) + ")";
         return VK_NULL_HANDLE;
     }

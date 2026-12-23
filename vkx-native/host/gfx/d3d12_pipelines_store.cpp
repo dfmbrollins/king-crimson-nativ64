@@ -1,6 +1,7 @@
 #include "diag/diag.h"
 #include "gfx/d3d12_pipelines_internal.h"
 #include "gfx/fssm_used_resources.h"
+#include "gfx/texture_lod_bias.h"
 #include "loader/import_registry.h"
 #include "os/file.h"
 
@@ -500,8 +501,7 @@ void record_gpl_library_stages(XsDevice* dev, const StoreKey& key, uint32_t kind
 void record_gpl_manifest_pr(XsDevice* dev, const GplCache::PrSlot& slot) {
     if (slot.store_key.lo == 0 && slot.store_key.hi == 0)
         return;
-    if (!slot.prk.ignore_overrides) // its key alone leads to the stock alias (prewarm_library_alias_key)
-        record_gpl_library_stages(dev, slot.store_key, 0u, pr_library_stages(slot.prk));
+    record_gpl_library_stages(dev, slot.store_key, 0u, pr_library_stages(slot.prk));
     const GplManifestRecord rec{slot.store_key.lo,
                                 slot.store_key.hi,
                                 0u,
@@ -517,8 +517,7 @@ void record_gpl_manifest_fs(XsDevice* dev, const GplCache::FsSlot& slot) {
     const bool has_stage = slot.fsk.has_ps || slot.fsk.quad_sample_mask;
     if (!has_stage || (slot.store_key.lo == 0 && slot.store_key.hi == 0))
         return;
-    if (!slot.fsk.ignore_overrides)
-        record_gpl_library_stages(dev, slot.store_key, 1u, fs_library_stages(slot.fsk));
+    record_gpl_library_stages(dev, slot.store_key, 1u, fs_library_stages(slot.fsk));
     const GplManifestRecord rec{slot.store_key.lo,
                                 slot.store_key.hi,
                                 1u,
@@ -772,6 +771,10 @@ uint32_t install_sampler(XsDevice* dev, const HwSamplerDescriptor& unindexed, co
     return heaps.sampler_for(hw_sampler_full_dedup_key(unindexed, st), [&] {
         VkSamplerHeapData data;
         decoded_sampler_to_vk_heap(st, data, rip, dev->ctx->non_seamless_cube_map_enabled());
+        // GFX_TEXTURE_LOD_BIAS (developer): the title's bias plus the resolved addition, for samplers with
+        // mips. The dedup key is the title's state, so the addition is fixed for the process (texture_lod_bias.h).
+        if (const float add = texture_lod_bias_add(); add != 0.0f && texture_lod_bias_applies(st))
+            data.info.mipLodBias = biased_lod(data.info.mipLodBias, add, dev->ctx->max_sampler_lod_bias());
         const uint32_t index = heaps.add_sampler(data);
         std::lock_guard lk(dev->sampler_file_mu);
         if (dev->sampler_fd != os::kNoFd && !dev->sampler_installing) {

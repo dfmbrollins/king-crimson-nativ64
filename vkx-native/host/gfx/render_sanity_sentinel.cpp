@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 
@@ -808,6 +809,69 @@ uint32_t RenderSanitySentinel::try_record_dlss_inputs(VkCommandBuffer cmd, uint6
     const uint64_t eval_idx = dlss_eval_count_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (!should_check_frame(eval_idx))
         return UINT32_MAX;
+    return record_dlss_copies(cmd, present_frame, op, nullptr, false, nullptr);
+}
+
+void RenderSanitySentinel::arm_dlss_input_dump(const std::string& dir) noexcept {
+    if (dir.empty())
+        return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        dump_dir_ = dir;
+        ++dump_pair_id_;
+    }
+    dump_remaining_.store(kDumpFrames, std::memory_order_release);
+}
+
+uint32_t RenderSanitySentinel::try_record_dlss_input_dump(VkCommandBuffer cmd, uint64_t present_frame,
+                                                          const DlssEvaluateDesc& op, bool rr) {
+    uint32_t left = dump_remaining_.load(std::memory_order_acquire);
+    do {
+        if (left == 0)
+            return UINT32_MAX;
+    } while (!dump_remaining_.compare_exchange_weak(left, left - 1, std::memory_order_acq_rel));
+    const uint32_t pair_index = kDumpFrames - left; // 0 = first of the pair
+    std::string dir;
+    dlss_dump::Meta pair;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        dir = dump_dir_;
+        if (pair_index == 0)
+            dump_pair_first_ = present_frame;
+        pair.pair_id = dump_pair_id_;
+        pair.pair_first_frame = dump_pair_first_;
+        pair.pair_index = pair_index;
+    }
+    const uint32_t slot = record_dlss_copies(cmd, present_frame, op, &dir, rr, &pair);
+    if (slot == UINT32_MAX) {
+        if (pair_index == 0) // no point in a lone second frame
+            dump_remaining_.store(0, std::memory_order_release);
+        auto why = [](const Image* img, uint32_t bpp) -> const char* {
+            if (!img || img->image == VK_NULL_HANDLE)
+                return "none";
+            if (!bpp)
+                return "format";
+            if (img->samples != 1u)
+                return "multisampled";
+            if ((img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0)
+                return "no_transfer_src";
+            return "ok";
+        };
+        DIAG_ALWAYS(gfx_capture_burst,
+                    "what=dlss_inputs written=0 frame=%llu pair=%llu pair_index=%u color=%s depth=%s mv=%s (no "
+                    "staging slot or nothing copyable)",
+                    static_cast<unsigned long long>(present_frame), static_cast<unsigned long long>(pair.pair_id),
+                    pair_index,
+                    why(op.color, op.color ? sanity_color_format_bpp(op.color->format) : 0u),
+                    why(op.depth, op.depth ? sanity_depth_format_bpp(op.depth->format) : 0u),
+                    why(op.motion_vectors, op.motion_vectors ? sanity_mv_format_bpp(op.motion_vectors->format) : 0u));
+    }
+    return slot;
+}
+
+uint32_t RenderSanitySentinel::record_dlss_copies(VkCommandBuffer cmd, uint64_t present_frame,
+                                                  const DlssEvaluateDesc& op, const std::string* dump_dir, bool rr,
+                                                  const dlss_dump::Meta* pair) {
     if (!ctx_ || cmd == VK_NULL_HANDLE)
         return UINT32_MAX;
 
@@ -910,6 +974,32 @@ uint32_t RenderSanitySentinel::try_record_dlss_inputs(VkCommandBuffer cmd, uint6
     slot.mv_h = m_h;
     slot.mv_scale_x = op.mv_scale_x;
     slot.mv_scale_y = op.mv_scale_y;
+
+    slot.dump = dump_dir != nullptr;
+    slot.dump_dir = dump_dir ? *dump_dir : std::string();
+    slot.color_bpp = do_color ? c_bpp : 0u;
+    slot.depth_bpp = do_depth ? d_bpp : 0u;
+    slot.mv_bpp = do_mv ? m_bpp : 0u;
+    if (dump_dir) {
+        dlss_dump::Meta& m = slot.meta;
+        m.frame = present_frame;
+        m.rr = rr;
+        m.render_w = op.render_width;
+        m.render_h = op.render_height;
+        m.output_w = op.output_width;
+        m.output_h = op.output_height;
+        m.jitter_x = op.jitter_x;
+        m.jitter_y = op.jitter_y;
+        m.mv_scale_x = op.mv_scale_x;
+        m.mv_scale_y = op.mv_scale_y;
+        m.low_res_mv = op.low_res_mv;
+        m.mv_jittered = op.mv_jittered;
+        m.inverted_depth = op.inverted_depth;
+        m.reset = op.reset;
+        m.pair_id = pair ? pair->pair_id : 0;
+        m.pair_first_frame = pair ? pair->pair_first_frame : present_frame;
+        m.pair_index = pair ? pair->pair_index : 0;
+    }
 
     VkImageMemoryBarrier2 pre_imgs[3]{};
     uint32_t pre_img_n = 0;
@@ -1118,11 +1208,116 @@ void RenderSanitySentinel::process_color_slot(uint32_t slot_idx) {
     }
 }
 
+namespace {
+bool write_file(const std::string& path, const void* data, size_t n) {
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f)
+        return false;
+    const bool ok = (n == 0 || std::fwrite(data, 1, n, f) == n);
+    if (std::fclose(f) != 0 || !ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+void RenderSanitySentinel::write_dlss_dump(uint32_t slot_idx) {
+    const DlssSlot& slot = dlss_slots_[slot_idx];
+    const auto* base = static_cast<const uint8_t*>(slot.buf.map);
+    if (!base || slot.dump_dir.empty())
+        return;
+    char prefix[64];
+    std::snprintf(prefix, sizeof prefix, "/dlss-f%llu-", static_cast<unsigned long long>(slot.frame));
+    const std::string stem = slot.dump_dir + prefix;
+    std::string written;
+    unsigned files = 0;
+    auto put = [&](const std::string& name, const void* data, size_t n) {
+        if (write_file(stem + name, data, n)) {
+            ++files;
+            if (!written.empty())
+                written += ',';
+            written += name;
+        }
+    };
+    auto put_png = [&](const std::string& name, uint32_t w, uint32_t h, const std::vector<uint8_t>& rgba) {
+        if (rgba.size() < size_t(w) * h * 4)
+            return;
+        const std::vector<uint8_t> png = dlss_dump::encode_png_rgba(w, h, rgba.data());
+        if (!png.empty())
+            put(name, png.data(), png.size());
+    };
+    unsigned long long zero = 0, moving = 0, nonfinite = 0;
+    double p99 = 0.0;
+    if (slot.has_mv && slot.mv_bytes > 0) {
+        const uint8_t* px = base + slot.mv_offset;
+        std::vector<float> xy;
+        const bool decoded = dlss_dump::decode_mv(slot.mv_fmt, slot.mv_w, slot.mv_h, px, size_t(slot.mv_bytes), xy);
+        dlss_dump::MvPicture pic;
+        if (decoded) {
+            pic = dlss_dump::picture_mv(xy, slot.mv_w, slot.mv_h, slot.mv_scale_x, slot.mv_scale_y);
+            put_png("mv.png", slot.mv_w, slot.mv_h, pic.heat_rgba);
+            put_png("mv-zero.png", slot.mv_w, slot.mv_h, pic.zero_rgba);
+            zero = pic.zero, moving = pic.moving, nonfinite = pic.nonfinite, p99 = pic.robust_max;
+        }
+        put("mv.bin", px, size_t(slot.mv_bytes));
+        const std::string txt = dlss_dump::describe("motion_vectors", slot.mv_fmt, slot.mv_w, slot.mv_h, slot.mv_bpp,
+                                                    slot.meta, decoded ? &pic : nullptr);
+        put("mv.txt", txt.data(), txt.size());
+    }
+    if (slot.has_color && slot.color_bytes > 0) {
+        const uint8_t* px = base + slot.color_offset;
+        put_png("color.png", slot.color_w, slot.color_h,
+                dlss_dump::picture_color(slot.color_fmt, slot.color_w, slot.color_h, px, size_t(slot.color_bytes)));
+        put("color.bin", px, size_t(slot.color_bytes));
+        const std::string txt =
+            dlss_dump::describe("color", slot.color_fmt, slot.color_w, slot.color_h, slot.color_bpp, slot.meta);
+        put("color.txt", txt.data(), txt.size());
+    }
+    if (slot.has_depth && slot.depth_bytes > 0) {
+        const uint8_t* px = base + slot.depth_offset;
+        put_png("depth.png", slot.depth_w, slot.depth_h,
+                dlss_dump::picture_depth(slot.depth_fmt, slot.depth_w, slot.depth_h, px, size_t(slot.depth_bytes),
+                                         slot.meta.inverted_depth));
+        put("depth.bin", px, size_t(slot.depth_bytes));
+        const std::string txt =
+            dlss_dump::describe("depth", slot.depth_fmt, slot.depth_w, slot.depth_h, slot.depth_bpp, slot.meta);
+        put("depth.txt", txt.data(), txt.size());
+    }
+    char quoted[768];
+    DIAG_ALWAYS(gfx_capture_burst,
+                "what=dlss_inputs written=%u frame=%llu upscaler=%s prefix=%s files=%s mv=%ux%u fmt=%d "
+                "mv_scale=%.3fx%.3f zero=%llu moving=%llu nonfinite=%llu p99_px=%.3f",
+                files, static_cast<unsigned long long>(slot.frame), slot.meta.rr ? "dlss_rr" : "dlss_sr",
+                diag::quote(quoted, sizeof quoted, stem.c_str()), written.c_str(), slot.mv_w, slot.mv_h,
+                int(slot.mv_fmt), double(slot.mv_scale_x), double(slot.mv_scale_y), zero, moving, nonfinite, p99);
+    if (slot.meta.pair_index == 1) {
+        // One line per pair: what tools/vkx_mv_reproject takes (the two prefixes).
+        char first[64];
+        std::snprintf(first, sizeof first, "/dlss-f%llu-", static_cast<unsigned long long>(slot.meta.pair_first_frame));
+        const std::string first_stem = slot.dump_dir + first;
+        char q1[768];
+        DIAG_ALWAYS(gfx_capture_burst,
+                    "what=dlss_input_pair pair=%llu first=%llu second=%llu consecutive=%d "
+                    "jitter1=%.4f,%.4f mv_jittered=%d first_prefix=%s second_prefix=%s",
+                    static_cast<unsigned long long>(slot.meta.pair_id),
+                    static_cast<unsigned long long>(slot.meta.pair_first_frame),
+                    static_cast<unsigned long long>(slot.frame), int(slot.frame == slot.meta.pair_first_frame + 1),
+                    double(slot.meta.jitter_x), double(slot.meta.jitter_y), int(slot.meta.mv_jittered),
+                    diag::quote(q1, sizeof q1, first_stem.c_str()), diag::quote(quoted, sizeof quoted, stem.c_str()));
+    }
+}
+
 void RenderSanitySentinel::process_dlss_slot(uint32_t slot_idx) {
     const DlssSlot& slot = dlss_slots_[slot_idx];
     const auto* base = static_cast<const uint8_t*>(slot.buf.map);
     if (!base)
         return;
+    if (slot.dump) {
+        write_dlss_dump(slot_idx);
+        return;
+    }
     dlss_checks_.fetch_add(1, std::memory_order_relaxed);
     if (slot.has_color && slot.color_bytes > 0) {
         const ColorSanityReport rep = analyze_color_sanity(slot.color_fmt, slot.color_w, slot.color_h,

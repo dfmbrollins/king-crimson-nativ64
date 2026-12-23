@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "diag/diag.h"
+#include "gfx/adaptive_res.h"
 #include "gfx/d3d12_xs.h"
 #include "loader/import_registry.h"
 #include "loader/pe_image.h"
@@ -124,6 +126,8 @@ bool query_optimal_render(const DlssSeamHooks& hooks, uint32_t out_w, uint32_t o
                                         : host::gfx::dlss_sr_query_optimal(out_w, out_h, rw, rh, sharpness);
     if (!ok || rw == 0 || rh == 0)
         return ok;
+    // Adaptive resolution's start for this run (no larger than the mode's own size; the same answer all run long).
+    host::gfx::adaptive_res_render_size(out_w, out_h, rw, rh);
     rw = dlss_align_rage_render_width(rw, out_w);
     rh = dlss_align_rage_render_dim(rh, out_h);
     return true;
@@ -263,8 +267,11 @@ uint64_t __attribute__((ms_abi)) dlss_alloc_rt_pool_frames() {
     // memPagePool_MapGraphicsPage (0x142474660) into a no-op ret. grcRtPool_CommitGroup only reads
     // mem_graphics_physical_frames[i] to compare frame IDs while building its alias lists, so unique synthetic IDs
     // avoid allocating physical memfd frames (0 host_XMemAllocatePhysicalPages calls, 0 title_budget charge).
-    std::vector<uint64_t> frames(target_frames);
-    for (uint64_t i = 0; i < target_frames; ++i)
+    // The array holds the whole reserve from the start, so graphics.rt-pool-grow only raises the count the game
+    // checks: the pointer the commit's readers load never changes.
+    const uint64_t array_frames = std::max(target_frames, kRtPoolReserveFrames);
+    std::vector<uint64_t> frames(array_frames);
+    for (uint64_t i = 0; i < array_frames; ++i)
         frames[i] = kSyntheticRtPoolFrameTag | i;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -275,6 +282,30 @@ uint64_t __attribute__((ms_abi)) dlss_alloc_rt_pool_frames() {
          static_cast<unsigned long long>(target_frames),
          static_cast<double>(target_frames) * 65536.0 / (1024.0 * 1024.0));
     return target_frames;
+}
+
+RtPoolGrowth dlss_rt_pool_grow(uint64_t* held, uint64_t asked_bytes) noexcept {
+    RtPoolGrowth g;
+    if (!held)
+        return g;
+    g.asked_frames = (asked_bytes + 0xffffull) >> 16;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g.held_before = g.held_after = __atomic_load_n(held, __ATOMIC_ACQUIRE);
+    if (asked_bytes <= (g.held_before << 16)) {
+        g.fits = true;
+        return g;
+    }
+    // Only the synthetic array vkx filled and published can grow; the game's own array (the expand rules not placed)
+    // ends at its boot size.
+    if (g_rt_pool_ptr_slot && !g_rt_pool_frames.empty() && *g_rt_pool_ptr_slot == g_rt_pool_frames.data())
+        g.reserve = g_rt_pool_frames.size();
+    if (g.asked_frames > g.reserve)
+        return g;
+    const uint64_t chunked = (g.asked_frames + kRtPoolChunkFrames - 1) / kRtPoolChunkFrames * kRtPoolChunkFrames;
+    g.held_after = std::min(chunked, g.reserve);
+    __atomic_store_n(held, g.held_after, __ATOMIC_RELEASE);
+    g.fits = g.grew = true;
+    return g;
 }
 
 void __attribute__((ms_abi)) dlss_sizing_slot10(void* self, uint32_t* out_w, uint32_t* out_h, uint32_t supply_w,
@@ -652,15 +683,27 @@ uint32_t __attribute__((ms_abi)) dlss_ffx_dispatch(void** context, FfxApiHeader*
         DIAG(run_config,
              "dlss_first_dispatch=1 ctx=%llu render=%ux%u upscale=%ux%u "
              "color_vk=%d depth_vk=%d mv_vk=%d out_vk=%d exp=%d pre_exp=%.3f dt_ms=%.2f reset=%d create_flags=0x%x "
-             "dispatch_flags=0x%x",
+             "dispatch_flags=0x%x mv_scale=%.3fx%.3f",
              static_cast<unsigned long long>(eval.ctx_id), eval.render_width, eval.render_height, eval.output_width,
              eval.output_height, int(color->format), int(depth->format), int(mv->format), int(output->format),
              int(exposure != nullptr), eval.pre_exposure, eval.frame_time_delta_ms, int(eval.reset),
-             owned->create_flags, d->flags);
+             owned->create_flags, d->flags, eval.mv_scale_x, eval.mv_scale_y);
     } else if (upscale_resized) {
         DIAG(run_config, "dlss_dispatch_resize=1 ctx=%llu render=%ux%u max_render=%ux%u upscale=%ux%u",
              static_cast<unsigned long long>(eval.ctx_id), eval.render_width, eval.render_height, eval.max_render_width,
              eval.max_render_height, eval.output_width, eval.output_height);
+    }
+
+    {
+        // The game's motion vector scale goes to DLSS as given (InMVScaleX/Y): log it whenever it changes, so a scale
+        // built from the output size rather than the render size shows (it only matters below DLAA).
+        static std::atomic<uint64_t> last_mv_scale{0};
+        const uint64_t now = (uint64_t(std::bit_cast<uint32_t>(eval.mv_scale_x)) << 32) |
+                             std::bit_cast<uint32_t>(eval.mv_scale_y);
+        if (last_mv_scale.exchange(now, std::memory_order_relaxed) != now)
+            DIAG(run_config, "dlss_mv_scale=%.3fx%.3f ctx=%llu render=%ux%u upscale=%ux%u", eval.mv_scale_x,
+                 eval.mv_scale_y, static_cast<unsigned long long>(eval.ctx_id), eval.render_width,
+                 eval.render_height, eval.output_width, eval.output_height);
     }
 
     if (!record_eval(hooks, d->command_list, eval)) {

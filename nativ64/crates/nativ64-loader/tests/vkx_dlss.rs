@@ -3,7 +3,7 @@
 //! headless device started with the DLSS features the launcher's settings ask for (the runner's
 //! own mapping, `settings::from_env_at`), then each feature created once and released
 //! (`vkx_dlss_probe`). Uses the GPU, so it runs only when asked:
-//! `NATIV64_VKX_GPU_TEST=1 NATIV64_GPU="GeForce RTX 5090" LARP_UPSCALER=dlss ... cargo test -p
+//! `NATIV64_VKX_GPU_TEST=1 NATIV64_GPU="GeForce RTX 5090" NATIV64_VKX_UPSCALER=dlss ... cargo test -p
 //! nativ64-loader --features vkx --test vkx_dlss -- --ignored`. One device per process: run it
 //! once per combination of settings.
 #![cfg(feature = "vkx")]
@@ -66,7 +66,6 @@ fn the_dlss_features_the_settings_ask_for_start_and_create() {
 }
 
 
-#[cfg(feature = "larp")]
 #[test]
 #[ignore = "uses the GPU and the native FSR SDK: NATIV64_VKX_FSR_TEST=1"]
 fn fidelityfx_starts_without_advertising_ngx_features() {
@@ -83,7 +82,7 @@ fn fidelityfx_starts_without_advertising_ngx_features() {
         } else {
             nativ64_vkx::device::Window::Headless
         },
-        disable_anti_lag: settings.disable_anti_lag,
+        anti_lag: settings.anti_lag,
         title: "vkx FidelityFX test".into(), width: 1280, height: 720,
         fsr: settings.fsr.clone(), motion_fg: settings.motion_fg, amd_fg: settings.amd_fg,
         ..settings.device_base()
@@ -147,7 +146,7 @@ fn radeon_preset_m() {
     device::stop();
 }
 
-/// Run once per setting in a fresh process. LARP_UPSCALER=fsr or dlss,
+/// Run once per setting in a fresh process. NATIV64_VKX_UPSCALER=fsr or dlss,
 /// NATIV64_VKX_MOTION_FG=anr, anr3..anr6. The native comparison uses
 /// VKX_TEST_NATIVE_DLSSG=1 and NATIV64_VKX_DLSS_FG=2x or 4x instead.
 /// VKX_TEST_FG_TIMING=1 measures 12 rendered intervals after warmup;

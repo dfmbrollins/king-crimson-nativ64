@@ -83,7 +83,7 @@ system_lib() {
     return 1
 }
 
-# The release's own libraries (vkd3d-proton, the shader compilers, the upscalers): never a copy
+# The release's own libraries (the upscalers and frame generation providers): never a copy
 # in runtime/lib, which comes first in the library path.
 declare -A own=()
 own_dirs=""
@@ -118,7 +118,7 @@ done
 glibc=$("$sysld" --version | awk 'NR == 1 { sub(/\.$/, "", $NF); print $NF }')
 
 # Python: the interpreter, its standard library without the parts the launcher never uses, and
-# PySide6's QtCore, QtGui and QtWidgets with shiboken6.
+# PySide6's QtCore, QtGui, QtWidgets and QtSvg (the launcher's icons) with shiboken6.
 stdlib=$(find "$sys/usr/lib" -maxdepth 1 -type d -name 'python3.*' | sort -V | tail -n 1)
 pyver=${stdlib##*/python}
 dynload="$stdlib/lib-dynload"
@@ -139,7 +139,7 @@ cp -a "$site/PySide6" "$site/shiboken6" "$pylib/site-packages/"
 (
     cd "$pylib/site-packages/PySide6"
     for m in Qt*.so; do
-        case $m in QtCore.*|QtGui.*|QtWidgets.*) ;; *) rm -f -- "$m" ;; esac
+        case $m in QtCore.*|QtGui.*|QtWidgets.*|QtSvg.*) ;; *) rm -f -- "$m" ;; esac
     done
     rm -rf -- include typesystems glue scripts *.pyi lupdate* *designer* Qt*.pyi
 )
@@ -169,7 +169,7 @@ for p in "${plugins[@]}"; do
     cp -L "$qt_plugins/$p" "$rt/lib/$plugin_rel/$p"
 done
 
-# The libraries all of that needs, and those nativ64-run, vkd3d-proton and the other release
+# The libraries all of that needs, and those nativ64-run and the other release
 # libraries need.
 mapfile -t rt_elves < <(find "$rt" -type f -exec file {} + | grep -E ':.*ELF' | cut -d: -f1 | sort)
 mapfile -t app_elves < <(find "$app" -type f -exec file {} + | grep -E ':.*ELF' | cut -d: -f1 | sort)

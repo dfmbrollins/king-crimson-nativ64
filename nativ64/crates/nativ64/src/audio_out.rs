@@ -54,6 +54,16 @@ const METER_EVERY: Duration = Duration::from_secs(5);
 /// A device that requests nothing for this long is given up.
 const STALL: Duration = Duration::from_secs(2);
 
+/// What a mod host adds to each period (stereo float32, `PERIOD` frames at `RATE`), on the output
+/// thread after the title's streams: the mods' own sounds.
+pub type MixHook = fn(&mut [f32]);
+static MIX_HOOK: OnceLock<MixHook> = OnceLock::new();
+
+/// Sets the mods' mix (once per run). False if one is set already.
+pub fn set_mix_hook(hook: MixHook) -> bool {
+    MIX_HOOK.set(hook).is_ok()
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -710,6 +720,9 @@ fn run(e: &'static Engine) {
                 s.take_into(&mut mix, LATE_WAIT);
             }
         }
+        if let Some(hook) = MIX_HOOK.get() {
+            hook(&mut mix);
+        }
         meter.finish_period(&mut mix);
         if peak(&mix) > 0.0 {
             first_sound(Producer::Device, || {
@@ -818,6 +831,32 @@ pub(crate) mod tests {
         assert_eq!(s.late.load(Ordering::Relaxed), 0);
         assert_eq!(s.dropped.load(Ordering::Relaxed), 0);
         crate::handles::close_handle(ev);
+    }
+
+    static TEST_MIX: AtomicBool = AtomicBool::new(false);
+    fn test_mix(period: &mut [f32]) {
+        if TEST_MIX.load(Ordering::Acquire) {
+            assert_eq!(period.len(), PERIOD * 2);
+            period.iter_mut().for_each(|x| *x += 0.125);
+        }
+    }
+
+    #[test]
+    fn the_mods_mix_is_added_to_what_the_device_plays() {
+        let _g = serial();
+        let _ = set_mix_hook(test_mix);
+        let s = Source::new(0);
+        s.start();
+        std::thread::sleep(Duration::from_millis(50));
+        take_recorded();
+        TEST_MIX.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(100));
+        TEST_MIX.store(false, Ordering::Release);
+        s.close();
+        std::thread::sleep(Duration::from_millis(30));
+        let got = take_recorded();
+        let added = got.iter().filter(|&&x| x == 0.125).count();
+        assert!(added >= PERIOD * 2 * 4, "{added} samples carried the mods' sound");
     }
 
     #[test]

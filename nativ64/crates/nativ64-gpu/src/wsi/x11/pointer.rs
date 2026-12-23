@@ -110,7 +110,7 @@ impl Server {
         self.pointer.reset();
         self.pointer.since = seq;
         self.input.set_captured(true);
-        gameinput::set_mouse_captured(true, "X11 pointer grabbed; F10 releases");
+        gameinput::set_mouse_captured(true, "X11 pointer grabbed; F11 releases");
         Ok(())
     }
     pub(super) fn follow(&mut self) -> Result<()> {

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -769,20 +770,48 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
             {0x6fu, 0x6fu, 0x7cu}, // async compute 0x6f vs q0 0x70..0x7c
         };
 
+        if (pool_index == 0 && ctx->config().diag.proven_paths) {
+            // kTitleViCrossFramePostFxFirstPhase (rt_pool_plan.h): Safe Vulkan Paths (RTX 30/40) only for now, as the
+            // tiles were seen on an RTX 3080 and the dedicated memory costs about 18.8 MiB at 720p (more at 4K).
+            uint64_t bytes = 0;
+            const size_t taken =
+                rt_plan_no_share_first_phase(plan_inputs, kTitleViCrossFramePostFxFirstPhase, &bytes);
+            static std::atomic<bool> said{false};
+            if (taken && !said.exchange(true, std::memory_order_relaxed))
+                DIAG_ALWAYS(gpu_rt_registry_info, "kind=cross_frame_no_share pool=%u first=0x%x items=%zu bytes=%llu",
+                            pool_index, kTitleViCrossFramePostFxFirstPhase, taken,
+                            static_cast<unsigned long long>(bytes));
+        }
         if (pool_index == 0 && ctx->vk_vendor_id() == 0x1002) {
             // kTitleViKeepApart (rt_pool_plan.h): the run the Radeon bottom-centre tile was bisected to. Radeon only:
             // the plan follows each card's memory sizes, and the RTX 5090 never showed the tile.
-            uint64_t bytes = 0;
-            for (size_t i = kTitleViKeepApart.lo; i <= kTitleViKeepApart.hi && i < plan_inputs.size(); ++i)
-                bytes += plan_inputs[i].size;
+            // The run is found by its anchors' phases, moved together when other targets register before it.
             const char* why = nullptr;
-            const size_t taken = rt_plan_keep_apart(plan_inputs, kTitleViKeepApart, &why);
-            if (taken)
-                DIAG_ALWAYS(gpu_rt_registry_info, "kind=keep_apart pool=%u lo=%u hi=%u items=%zu bytes=%llu", pool_index,
-                            kTitleViKeepApart.lo, kTitleViKeepApart.hi, taken, static_cast<unsigned long long>(bytes));
-            else
-                DIAG_ALWAYS(gpu_rt_registry_info, "kind=keep_apart pool=%u skipped=%s targets=%zu", pool_index,
-                            why ? why : "?", plan_inputs.size());
+            int shift = 0;
+            const size_t taken = rt_plan_keep_apart(plan_inputs, kTitleViKeepApart, &why, &shift);
+            if (taken) {
+                uint64_t bytes = 0;
+                for (long i = long(kTitleViKeepApart.lo) + shift;
+                     i <= long(kTitleViKeepApart.hi) + shift && size_t(i) < plan_inputs.size(); ++i)
+                    bytes += plan_inputs[size_t(i)].size;
+                DIAG_ALWAYS(gpu_rt_registry_info,
+                            "kind=keep_apart pool=%u lo=%ld hi=%ld shift=%d items=%zu bytes=%llu targets=%zu", pool_index,
+                            long(kTitleViKeepApart.lo) + shift, long(kTitleViKeepApart.hi) + shift, shift, taken,
+                            static_cast<unsigned long long>(bytes), plan_inputs.size());
+            } else {
+                // Where each anchor's phases are now (index or -1), for the next anchor update.
+                char found[160];
+                size_t at = 0;
+                for (const RtPlanAnchor& a : kTitleViKeepApart.anchors) {
+                    const int n = std::snprintf(found + at, sizeof found - at, "%s%u:%u-%u@%ld", at ? "," : "",
+                                                a.index, a.first_phase, a.last_phase,
+                                                rt_plan_find_anchor(plan_inputs, a));
+                    if (n > 0 && size_t(n) < sizeof found - at)
+                        at += size_t(n);
+                }
+                DIAG_ALWAYS(gpu_rt_registry_info, "kind=keep_apart pool=%u skipped=%s targets=%zu anchors=%s",
+                            pool_index, why ? why : "?", plan_inputs.size(), at ? found : "-");
+            }
         }
         if (ctx->config().diag.rt_pool_no_alias) {
             const RtPlanIsolate filter = RtPlanIsolate::decode(ctx->config().diag.rt_pool_isolate);
@@ -819,9 +848,14 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
             {0x20u, 0x20u, 0x28u, 0x00u}, // 0x20 released by previous-frame cells: overlaps q0 from the frame start
             {0x6fu, 0x6fu, 0x7cu, 0x51u}, // 0x6f runs behind q2's in-order chain (after q0 0x50): overlaps q0 0x51..
         };
-        static const bool backward_windows = [] {
+        static const bool backward_windows = [ctx] {
             const char* v = std::getenv("GFX_RT_POOL_BACKWARD_WINDOWS");
-            return v && v[0] == '1';
+            const uint64_t heap = ctx->gpu_memory().card().device_heap_size();
+            const bool on = rt_pool_overlap_enabled(v, heap);
+            DIAG_ALWAYS(gpu_rt_registry_info, "kind=pool_overlap setting=%s vram_mib=%llu threshold_mib=%llu result=%s",
+                        v && *v ? v : "unset", static_cast<unsigned long long>(heap >> 20),
+                        static_cast<unsigned long long>(kRtPoolOverlapAutoMinHeapBytes >> 20), on ? "on" : "off");
+            return on;
         }();
         // perf-frametime M3 (GFX_RT_POOL_ASYNC_EXCLUDE, on unless =0): a member alive during an async pass (the planner's
         // async overlap windows, plus the passes earlier runs saw make a pool hand-off wait) never shares bytes, so no target handed to the
@@ -868,7 +902,7 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
                 std::vector<size_t> ex;
                 for (size_t ii = 0; ii < plan_inputs.size(); ++ii) {
                     const RtPlanInput& t = plan_inputs[ii];
-                    if (!t.has_lifetime || t.first_phase > t.last_phase)
+                    if (t.no_share || !t.has_lifetime || t.first_phase > t.last_phase)
                         continue;
                     bool alive = false;
                     for (uint32_t pb = t.first_phase; pb <= t.last_phase && pb < 256 && !alive; ++pb)
@@ -894,20 +928,30 @@ void RtRegistry::on_commit_end(uint32_t pool_index, uint64_t pool_base, uint64_t
         std::span<const RtPlanAsyncOverlapWindow> windows = kTitleViAsyncOverlapWindows;
         RtPlanResult plan = plan_rt_pool(plan_inputs, gran, dev_local_mask, kTitleViSubSchedules, windows);
         if (backward_windows) {
+            // The base plan with the sharing the backward windows forbid taken away, nothing re-placed: a re-plan
+            // under kBackwardWindows packed the pool differently and shared more images than the base plan (run
+            // HTNiQE: 428 -> 458 aliased images), and water and thin edges shimmered.
             const uint64_t base_bytes = plan.total_planned_bytes;
             const uint32_t base_aliased = plan.aliased_image_count;
-            RtPlanResult ext = plan_rt_pool(plan_inputs, gran, dev_local_mask, kTitleViSubSchedules, kBackwardWindows);
+            size_t moved = 0;
+            RtPlanResult ext = rt_plan_remove_sharing(plan_inputs, plan, kTitleViSubSchedules, kBackwardWindows, &moved);
             const char* ext_bad = nullptr;
-            const bool ext_ok =
+            bool ext_ok =
                 verify_rt_pool_plan(plan_inputs, ext, gran, &ext_bad, kTitleViSubSchedules, kBackwardWindows) &&
                 verify_rt_pool_plan(plan_inputs, ext, gran, &ext_bad, kTitleViSubSchedules, kTitleViAsyncOverlapWindows);
+            if (ext_ok && !rt_plan_sharing_subset(plan, ext)) {
+                ext_ok = false;
+                ext_bad = "sharing not a subset of the base plan";
+            }
             std::fprintf(stderr,
                          "[gfx] rtplan: pool=%u items=%zu backward_windows=%s base_bytes=%llu ext_bytes=%llu "
-                         "base_aliased=%u ext_aliased=%u%s%s\n",
+                         "extra_bytes=%lld base_aliased=%u ext_aliased=%u left_sharing=%zu%s%s\n",
                          pool_index, plan_inputs.size(), ext_ok ? "on" : "REJECTED(fallback to base)",
                          static_cast<unsigned long long>(base_bytes),
-                         static_cast<unsigned long long>(ext.total_planned_bytes), base_aliased,
-                         ext.aliased_image_count, ext_ok ? "" : " why=", ext_ok ? "" : (ext_bad ? ext_bad : "?"));
+                         static_cast<unsigned long long>(ext.total_planned_bytes),
+                         static_cast<long long>(ext.total_planned_bytes) - static_cast<long long>(base_bytes),
+                         base_aliased, ext.aliased_image_count, moved, ext_ok ? "" : " why=",
+                         ext_ok ? "" : (ext_bad ? ext_bad : "?"));
             if (ext_ok) {
                 plan = std::move(ext);
                 windows = kBackwardWindows;

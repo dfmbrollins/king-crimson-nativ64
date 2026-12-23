@@ -193,4 +193,22 @@ ASM_STUB_BEGIN(rt_pool_placed_alias_scope_stub)
     jmp *rt_pool_placed_alias_resume(%rip)
 ASM_STUB_END(rt_pool_placed_alias_scope_stub)
 
+// graphics.rt-pool-grow (grcRtPool_CommitGroup 0x142473e74..0x142473e87; the int3 at 0x142473e88 stays).
+// Entry: rax = the group's peak bytes, rbp = the commit's frame, rsp 16B aligned. Replays `mov [rbp-0x20], rax`
+// (the covered `mov rcx, [count]; shl rcx, 16; cmp rax, rcx; jbe` is what rt_pool_grow_resume decides), then goes to
+// the address it returns: the instruction after the int3, or the int3 itself. rax and rcx are dead at both (the
+// commit's next instructions write them), so the target travels in rax.
+.p2align 4
+ASM_STUB_BEGIN(rt_pool_grow_stub)
+    mov %rax, -0x20(%rbp)
+    GUEST_HOOK_ENTER_ALL
+    mov -8(%rbp), %rcx               // entry rax (the asked bytes)
+    sub $32, %rsp
+    call rt_pool_grow_resume
+    add $32, %rsp
+    mov %rax, -8(%rbp)               // LEAVE pops it into rax
+    GUEST_HOOK_LEAVE_ALL
+    jmp *%rax
+ASM_STUB_END(rt_pool_grow_stub)
+
 ASM_NOTE_GNU_STACK

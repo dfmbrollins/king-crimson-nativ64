@@ -101,6 +101,9 @@ void Translator::forget_bound_state() {
     st_.dirty = ~0u;
     st_.targets_changed = true;
     bind_flags_ |= kBindNoInitial;
+    known_push_bytes_ = 0;
+    if (binder_)
+        binder_->invalidate_pushed();
     last_pushed_zero_span_addr_ = 0;
     last_pushed_heap_words_valid_ = false;
     last_pushed_quad_sample_mask_ = 0;

@@ -156,7 +156,6 @@ void ensure_pr_lib(XsDevice* dev, GplCache::PrSlot& slot) {
         }
         std::vector<RecordedLiteralSampler> recorded_samplers;
         TranslationContext tc = make_translation_context(dev, store ? &recorded_samplers : nullptr);
-        tc.ignore_overrides = slot.prk.ignore_overrides;
         ProgramTranslation t[4];
         GplPreRasterDesc prd{};
         prd.polygon_mode = slot.prk.polygon_mode;
@@ -201,7 +200,7 @@ void ensure_pr_lib(XsDevice* dev, GplCache::PrSlot& slot) {
                     return;
                 }
             const bool full_sg = ds.stage == ProgramStage::Mesh && t[i].full_subgroups;
-            const uint32_t req_sg = ds.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0;
+            const uint32_t req_sg = graphics_required_subgroup(ds.stage, t[i]);
             prd.stages[prd.stage_count++] = {ds.vk,   &t[i].spirv, &t[i].specialisation,
                                              full_sg, req_sg,      t[i].native_abi};
             sc_out.stages.push_back({ds.vk, full_sg, req_sg, t[i].program_id, ref.hash_fnv1a, t[i].specialisation});
@@ -398,7 +397,6 @@ void ensure_fs_lib(XsDevice* dev, GplCache::FsSlot& slot) {
             tc.stage = ProgramStage::Pixel;
             tc.dual_src_blend = slot.fsk.dual_src_blend;
             tc.full_precision_rt_mask = slot.fsk.full_precision_rt_mask;
-            tc.ignore_overrides = slot.fsk.ignore_overrides;
             if (!find_translation(ref.hash_fnv1a, ref.guest_ptr, ref.size_bytes, tc, tps)) {
                 slot.refusal = std::string("no translated GPU program for ") + program_identity("PS", ref) +
                                (tps.refusal.empty() ? "" : ": " + tps.refusal);
@@ -425,7 +423,8 @@ void ensure_fs_lib(XsDevice* dev, GplCache::FsSlot& slot) {
                 return;
             }
             guard_sw_bvh_fallback_under_elision(dev->ctx, tps.sw_bvh_fallback, slot.fsk.ps_hash, tps.program_id, "PS");
-            fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0};
+            fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                         graphics_required_subgroup(ProgramStage::Pixel, tps)};
             fsd.stage.native_v1 = tps.native_abi;
         }
         const PipelineRtUse fs_rt_use = slot.fsk.has_ps ? spirv_uses_ray_query(tps.spirv) : PipelineRtUse::NoRt;
@@ -621,10 +620,8 @@ void materialize_graphics(XsDevice* dev, PipelineEntry& entry) {
         const DiagConfig& diag = runtime_config().vk.diag;
         const bool stage_overridden =
             diag.shader_override &&
-            ((link->fs_slot->fsk.has_ps && !link->fs_slot->fsk.ignore_overrides &&
-              diag.shader_is_overridden(link->fs_slot->fsk.ps_hash)) ||
-             (pr_slot->prk.main_hash != 0 && !pr_slot->prk.ignore_overrides &&
-              diag.shader_is_overridden(pr_slot->prk.main_hash)));
+            ((link->fs_slot->fsk.has_ps && diag.shader_is_overridden(link->fs_slot->fsk.ps_hash)) ||
+             (pr_slot->prk.main_hash != 0 && diag.shader_is_overridden(pr_slot->prk.main_hash)));
         const bool want_upgrade = link->upgrade_prk.prune_outputs;
         const bool want_retry = link->retry_prune_on_materialize && !stage_overridden && !pr_slot->prk.prune_outputs &&
                                 link->fs_slot->fsk.has_ps && link->fs_slot->ps_bytes &&

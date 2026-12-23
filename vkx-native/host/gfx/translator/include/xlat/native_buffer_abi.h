@@ -219,6 +219,7 @@ struct DeclaredBufferSlot {
     ViewKind want_kind = ViewKind::None; // desired native descriptor class
     uint16_t access_flags = 0;           // bitmask of kDeclaredBufferAccess{Read,Write}; 0 => conservative R|W
     uint32_t byte_offset = 0;            // byte offset from the table base (32-byte slot multiple)
+    bool operator==(const DeclaredBufferSlot&) const = default;
 };
 
 // Device capability & alignment facts for native buffer descriptors (populated by vk_init.cpp and descriptor_heap.cpp).

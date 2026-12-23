@@ -7,11 +7,15 @@
 // reports as `not resident`, at least: where heapUsage counts what is resident (Linux), our bytes above it; under
 // WDDM, where heapUsage counts every device-local allocation whether resident or not (RTX 5090, NVIDIA 617.42: 16 GiB
 // demoted to system memory left heapUsage at card_bytes), our bytes past heapBudget, the most WDDM keeps resident.
+// On amdgpu, where heapUsage counts what the process allocated and never moves on a page-out, the kernel's own count of
+// this process's evicted VRAM (amdgpu_sampler.h) stands in, beside the card's VRAM and GTT use.
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <memory>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -22,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "gfx/memory/amdgpu_sampler.h"
 #include "os/thread.h"
 #include "os/thread_safety.h"
 
@@ -71,24 +76,54 @@ class CardMemory {
     }
     struct HeapSample {
         uint64_t usage = 0;  // the driver's heapUsage of the main device-local heap (this process)
-        uint64_t budget = 0; // its heapBudget
+        uint64_t budget = 0; // its heapBudget, less the share kept free for the driver (driver_sample)
         bool valid = false;
+        uint64_t driver_budget = 0; // heapBudget as the driver reported it (0: same as `budget`)
+        uint64_t raw_budget() const noexcept { return driver_budget ? driver_budget : budget; }
     };
+    // Video memory vkx leaves unused under the driver's budget, for the driver's own allocations: a sixteenth of the
+    // budget, at most kDriverReserveCap. Public issue 31 (RTX 5070 12 GB, driver 621.73.03): with vkx's steering
+    // aiming at the budget itself, usage reached 37 MiB under it, the kernel then failed to map the driver's own
+    // objects (dmaAllocMapping "can't update VA space") and a driver worker thread crashed on a null object.
+    static constexpr uint64_t kDriverReserveCap = 384ull << 20;
+    static constexpr uint64_t driver_reserve_of(uint64_t driver_budget, uint64_t cap) noexcept {
+        return std::min<uint64_t>(cap, driver_budget / 16);
+    }
+    // The sample every budget decision reads: `budget` is the driver's figure less driver_reserve_of().
+    static constexpr HeapSample driver_sample(uint64_t usage, uint64_t driver_budget, uint64_t cap) noexcept {
+        const uint64_t keep = driver_reserve_of(driver_budget, cap);
+        return HeapSample{usage, driver_budget - keep, driver_budget > 0, driver_budget};
+    }
+    // Whether `bytes` more on top of `base` (max(heapUsage, ours)) and `reserved` reaches into the kept share.
+    static constexpr bool driver_reserve_crossed(const HeapSample& h, uint64_t base, uint64_t reserved,
+                                                 uint64_t bytes) noexcept {
+        if (!h.valid || h.raw_budget() == h.budget)
+            return false;
+        const uint64_t need = base + reserved;
+        return need > h.budget || bytes > h.budget - need;
+    }
     // At least this much of ours (`card` bytes on the main device-local heap) is not resident there. Resident-usage
     // drivers: what heapUsage leaves out, trusted only when `usage_covers` (queried after every current allocation, so
     // a fresh allocation against a stale heapUsage is not taken for a page-out). Logical-usage drivers (WDDM): what of
-    // ours lies past heapBudget. Allocations queued for an async free are left out either way.
+    // ours lies past heapBudget. Allocations queued for an async free are left out either way. `evicted`: the kernel's
+    // count of this process's VRAM held elsewhere (amdgpu fdinfo), at most `card` of it taken as ours; 0 without one.
     static uint64_t not_resident_of(const HeapSample& h, uint64_t card, uint64_t pending_free, bool usage_is_logical,
-                                    bool usage_covers) noexcept {
+                                    bool usage_covers, uint64_t evicted = 0) noexcept {
         if (!h.valid)
             return 0;
         uint64_t gap = 0;
         if (usage_is_logical) {
+            // Paging starts past the driver's own budget, not past the share vkx keeps free under it.
             const uint64_t effective = h.usage > card ? h.usage : card;
-            if (effective > h.budget)
-                gap = effective - h.budget < card ? effective - h.budget : card;
-        } else if (usage_covers && card > h.usage) {
-            gap = card - h.usage;
+            const uint64_t budget = h.raw_budget();
+            if (effective > budget)
+                gap = effective - budget < card ? effective - budget : card;
+        } else {
+            if (usage_covers && card > h.usage)
+                gap = card - h.usage;
+            const uint64_t ev = evicted < card ? evicted : card;
+            if (ev > gap)
+                gap = ev;
         }
         return gap > pending_free ? gap - pending_free : 0;
     }
@@ -187,10 +222,23 @@ class CardMemory {
         uint64_t peak_reserved_bytes = 0;
         HeapSample heap;
         bool usage_is_logical = false; // heapUsage counts allocations, not residency (WDDM)
-        // Ours on the card the driver does not hold there: at least this much was paged out (not_resident_of).
+        amdgpu::Sample amd;            // the kernel's figures on amdgpu (amd.valid false elsewhere)
+        bool amd_steer = false;        // set_amdgpu_steer(): the kernel's figures steer, not only report
+        // Ours on the card the driver does not hold there: at least this much was paged out (not_resident_of). What
+        // the steering reads: the amdgpu eviction count is in it only with `amd_steer`.
         uint64_t not_resident() const {
-            return not_resident_of(heap, card_bytes, pending_free_bytes, usage_is_logical, /*usage_covers=*/true);
+            return not_resident_of(heap, card_bytes, pending_free_bytes, usage_is_logical, /*usage_covers=*/true,
+                                   amd_steer && amd.valid ? amd.evicted : 0);
         }
+        // The same with the amdgpu eviction count always in it: what reports (the HUD) show.
+        uint64_t paged_out() const {
+            return not_resident_of(heap, card_bytes, pending_free_bytes, usage_is_logical, /*usage_covers=*/true,
+                                   amd.valid ? amd.evicted : 0);
+        }
+        // GTT use past amdgpu::gtt_deficit()'s limits, with `amd_steer` only.
+        uint64_t gtt_deficit() const { return amd_steer ? amdgpu::gtt_deficit(amd) : 0; }
+        // What the budget steering treats as memory the card is short of: paged out, or GTT short.
+        uint64_t steer_short() const { return std::max(not_resident(), gtt_deficit()); }
         uint64_t over_budget() const {
             if (!heap.valid)
                 return 0;
@@ -204,6 +252,14 @@ class CardMemory {
     // `priority`: VK_EXT_memory_priority is enabled on the device; `budget`: VK_EXT_memory_budget is.
     void init(VkPhysicalDevice physical_device, VkDevice device, bool priority, bool budget) HOST_EXCLUDES(mu_);
     void set_zero_initialize_memory(bool enabled) noexcept { zero_init_memory_ = enabled; }
+    // Caps the video memory kept free for the driver (driver_reserve_of); 0, the default, keeps none. Set before the
+    // first heap sample: a sample already cached keeps its budget until the next refresh.
+    void set_driver_reserve_cap(uint64_t bytes) noexcept { driver_reserve_cap_.store(bytes, std::memory_order_release); }
+    uint64_t driver_reserve_cap() const noexcept { return driver_reserve_cap_.load(std::memory_order_acquire); }
+    // True when a device-local allocation of `bytes` in `memory_type` would take vkx's usage into the share kept free
+    // for the driver. Callers with a system-memory fallback take it instead of calling the driver. Reads the cached
+    // heap sample; false without a sample, without a reserve, or for host-only types.
+    bool crosses_driver_reserve(uint32_t memory_type, uint64_t bytes) const HOST_EXCLUDES(mu_);
     bool zero_initialize_memory() const noexcept { return zero_init_memory_; }
     void start_async_free() HOST_EXCLUDES(mu_, free_mu_);
     void stop_async_free() HOST_EXCLUDES(mu_, free_mu_, driver_alloc_mu_);
@@ -250,6 +306,15 @@ class CardMemory {
     // which only Windows drivers do). Residency is then read against heapBudget (not_resident_of).
     bool usage_is_logical() const noexcept { return usage_is_logical_.load(std::memory_order_acquire); }
     uint64_t device_heap_size() const noexcept { return device_heap_size_; }
+    // The amdgpu sampler (Linux, Radeon, VK_EXT_pci_bus_info): set up by init(), sampled with the driver's heap figures
+    // (at most every 250 ms). Its eviction count and GTT use steer the budget only after set_amdgpu_steer(true);
+    // otherwise they are reported (ledger().amd, ledger().paged_out()) and nothing else.
+    bool has_amdgpu_sampler() const noexcept { return amd_ != nullptr; }
+    const amdgpu::Sampler* amdgpu_sampler() const noexcept { return amd_.get(); }
+    void set_amdgpu_steer(bool on) noexcept { amd_steer_.store(on, std::memory_order_release); }
+    bool amdgpu_steer() const noexcept { return amd_steer_.load(std::memory_order_acquire); }
+    // Tests only: replaces the sampler (null: none); its samples are taken at the next heap refresh.
+    void set_amdgpu_sampler_for_test(std::unique_ptr<amdgpu::Sampler> s) noexcept { amd_ = std::move(s); }
 
     // One host-pointer import (VK_EXT_external_memory_host): `bytes` of this process's memory at `host`, for a buffer
     // whose memory requirements allow `type_bits`.
@@ -386,6 +451,13 @@ class CardMemory {
     void observe_sample_locked(const HeapSample& sample, uint64_t now, uint64_t sample_age_ns,
                                bool usage_covers_allocs) const HOST_REQUIRES(mu_);
     void push_pressure_sample_locked(const PressureSample& s) const HOST_REQUIRES(mu_);
+    void init_amdgpu_sampler(uint32_t vendor_id);
+    // Takes an amdgpu sample (rate-limited by the sampler) into cached_amd_.
+    void sample_amdgpu_unlocked() const HOST_EXCLUDES(mu_);
+    // The amdgpu eviction count the pressure figures take: 0 unless steering is on.
+    uint64_t steer_evicted_locked() const noexcept HOST_REQUIRES(mu_) {
+        return amd_steer_.load(std::memory_order_acquire) && cached_amd_.valid ? cached_amd_.evicted : 0;
+    }
     struct PendingFree {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -421,6 +493,7 @@ class CardMemory {
     uint64_t device_heap_size_ = 0;
     bool priority_ = false, budget_ = false, zero_init_memory_ = false, nvidia_ = false;
     std::atomic<bool> usage_is_logical_{false}; // the model in use
+    std::atomic<uint64_t> driver_reserve_cap_{0};
     bool device_usage_is_logical_ = false;      // the device's own
     PFN_vkSetDeviceMemoryPriorityEXT set_memory_priority_ = nullptr;
     std::atomic<uint64_t> priority_updates_{0};
@@ -484,6 +557,9 @@ class CardMemory {
     std::function<bool(MemClass, uint64_t)> alloc_fail_hook_for_test_ HOST_GUARDED_BY(mu_);
     std::atomic<bool> has_alloc_fail_hook_{false};
     mutable HeapSample cached_ HOST_GUARDED_BY(mu_);
+    std::unique_ptr<amdgpu::Sampler> amd_;
+    std::atomic<bool> amd_steer_{false};
+    mutable amdgpu::Sample cached_amd_ HOST_GUARDED_BY(mu_);
     mutable uint64_t cached_ns_ HOST_GUARDED_BY(mu_) = 0;
     uint64_t alloc_seq_ HOST_GUARDED_BY(mu_) = 0;
     mutable uint64_t cached_alloc_seq_ HOST_GUARDED_BY(mu_) = 0;

@@ -13,7 +13,9 @@
 #include "dlss_seam.h"
 #include "entity_batch_commit.h"
 #include "game_events.h"
+#include "gfx/adaptive_res.h"
 #include "gfx/memory/game_budgets.h"
+#include "gfx/memory/memory_fit.h"
 #include "gfx/memory/gpu_memory.h"
 #include "gfx/textures/texture_registry.h"
 #include "gfx/d3d12_xs.h"
@@ -46,6 +48,7 @@
 #include <span>
 #include <charconv>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
 #include <map>
@@ -222,6 +225,7 @@ const HostFunction kFunctions[] = {
     {"graphics.rt-pool-decommit", &rt_pool_decommit_entry, &rt_pool_on_decommit_applied},
     {"graphics.render-pass-id", &rt_pool_render_pass_id_entry, &rt_pool_on_render_pass_id_applied},
     {"graphics.rt-pool-placed-alias-scope", &rt_pool_placed_alias_scope_entry, &rt_pool_on_placed_alias_scope_applied},
+    {"graphics.rt-pool-grow", &rt_pool_grow_entry, &rt_pool_on_grow_applied},
     {"graphics.texture-readback-copy", &texture_readback_copy_entry, &texture_readback_on_copy_applied},
     {"graphics.texture-readback-detile", &texture_readback_detile_entry, &texture_readback_on_detile_applied},
     {"graphics.texture-readback-jpeg", &texture_readback_jpeg_entry, &texture_readback_on_jpeg_applied},
@@ -302,6 +306,10 @@ struct HostPatchRow {
 };
 #include "host_patch_rules.inc"
 constexpr size_t kHostPatchRowCount = sizeof(kHostPatchRows) / sizeof(kHostPatchRows[0]);
+// vkx's own rules (rules/*.toml, after theirs in rules.inc), placed after their Feature rows.
+constexpr HostPatchRow kOwnPatchRows[] = {
+    {"graphics.rt-pool-grow", true, ""}, // with the RT pool expand rules: grows their synthetic array's count
+};
 
 enum class When {
     always,
@@ -321,6 +329,7 @@ enum class When {
     rt_pool_expand,     // main.cpp:1483 (no DLSS seam) or 1425 (apply_dlss_exe_patches): the RT pool's readers/alloc
     dlss_seam,          // main.cpp:1423, dlss_sr != off (selector, sizing slot 10, FSR slot 15)
     native_display,     // main.cpp:1324, native_display_mode (mode table, buffer budget, TAA2 scale)
+    ui_pool,            // the buffer budget alone: native display mode, or a preset on the Series S baseline
     ultrawide,          // main.cpp:1351, ultrawide != off at an ultrawide native display size
     preset_select,      // main.cpp:1398, a preset other than medium
     preset_fields,      // main.cpp:1398, per-field overrides (native display resolution)
@@ -333,7 +342,8 @@ constexpr std::string_view kDirectFrameArenaRules[] = {
 };
 constexpr std::string_view kDlssSeamRules[] = {"graphics.dlss-selector", "graphics.dlss-sizing-slot10",
                                                "graphics.dlss-fsr-slot15"};
-constexpr std::string_view kRtPoolExpandRules[] = {"graphics.dlss-rt-pool-readers", "graphics.dlss-rt-pool-alloc"};
+constexpr std::string_view kRtPoolExpandRules[] = {"graphics.dlss-rt-pool-readers", "graphics.dlss-rt-pool-alloc",
+                                                   "graphics.rt-pool-grow"};
 constexpr std::string_view kNativeDisplayRules[] = {"graphics.native-display-mode-table",
                                                     "graphics.native-display-buffer-budget",
                                                     "graphics.native-taa2-scale"};
@@ -357,6 +367,8 @@ When when_of(const HostPatchRow& row) {
             return When::rt_pool_expand;
         if (listed(kDlssSeamRules, n))
             return When::dlss_seam;
+        if (n == "graphics.native-display-buffer-budget")
+            return When::ui_pool;
         if (listed(kNativeDisplayRules, n))
             return When::native_display;
         if (n == "graphics.preset-select")
@@ -420,6 +432,8 @@ std::string apply_preset_fields(PresetOverrideConfig& c, std::string_view spec) 
         {"water_quality", &PresetOverrideConfig::water_quality, kLevels},
         {"particle_quality", &PresetOverrideConfig::particle_quality, kLevels},
         {"population_density", &PresetOverrideConfig::population_density, kLevels},
+        {"ped_density", &PresetOverrideConfig::ped_density, kLevels},
+        {"vehicle_density", &PresetOverrideConfig::vehicle_density, kLevels},
         {"ai_quality", &PresetOverrideConfig::ai_quality, kLevels},
         {"physics_quality", &PresetOverrideConfig::physics_quality, kLevels},
         {"motion_blur", &PresetOverrideConfig::motion_blur, kOnOff},
@@ -466,7 +480,16 @@ PresetOverrideConfig preset_config(const VkxHookSwitches& sw) {
     c.fps_limit = sw.fps_limit;
     if (sw.preset_fields)
         (void)apply_preset_fields(c, sw.preset_fields); // checked at bind (-2)
+    // DIAGNOSTIC (perf-frametime): GFX_PRESET_FIELDS adds per-field overrides ("key=value,...", after the runner's) for
+    // A/B measurements of one family at a time; an unparsable list is ignored from its first bad item.
+    if (const char* extra = std::getenv("GFX_PRESET_FIELDS"); extra && extra[0])
+        (void)apply_preset_fields(c, extra);
     return c;
+}
+
+// Low and Series S select the Series S baseline (preset_overrides_base_key 0xDEADBEEF).
+bool series_s_baseline(const VkxHookSwitches& sw) {
+    return preset_overrides_base_key(preset_config(sw).preset) == 0xDEADBEEFu;
 }
 
 // Their predicates (host_patches.cpp always/checking_only/...) and their main's feature decisions: nullptr when
@@ -504,9 +527,13 @@ const char* unwanted_by(When when, const VkxHookSwitches& sw) {
         return sw.dlss_sr ? nullptr : "dlss_sr";
     case When::native_display:
         return display ? nullptr : "display_width/display_height (native display mode)";
+    case When::ui_pool:
+        return display || series_s_baseline(sw) ? nullptr
+                                                : "display_width/display_height (native display mode) or a Series S "
+                                                  "baseline preset";
     case When::ultrawide:
         return sw.ultrawide && display && (is_ultrawide_resolution(sw.display_width, sw.display_height) ||
-                                            is_three_two(sw.display_width, sw.display_height))
+                                            is_native_tall(sw.display_width, sw.display_height))
                    ? nullptr
                    : "ultrawide (at an ultrawide display_width/display_height)";
     case When::preset_select:
@@ -898,11 +925,27 @@ std::string g_ui_pool_why; // optional extension only; failure must not unbind t
 // With the interface plane (preset_overrides.h interface_plane_wanted) the UI pool holds its two 3840x2160 buffers
 // as well as the display size's targets: both of the pool's sizes become what that takes, written with the budget
 // rule, whose slack assert stands in the same function.
+// The HUD at the screen edges (VkxHookSwitches::hud_edges): with the interface plane on an ultrawide display, the plane
+// takes the canvas size of interface_plane_size.
+bool hud_edges_wanted(const VkxHookSwitches& sw) {
+    return sw.hud_edges && sw.ultrawide && host::app::is_ultrawide_resolution(sw.display_width, sw.display_height);
+}
+
+host::app::InterfacePlaneSize plane_size(const VkxHookSwitches& sw) {
+    return host::app::interface_plane_size(sw.display_width, sw.display_height, hud_edges_wanted(sw),
+                                           sw.hud_scale_pct);
+}
+
 void size_ui_pool(const std::vector<Section>& image, Bound& b, const VkxHookSwitches& sw) {
-    const bool plane = sw.interface_plane && host::app::interface_plane_wanted(
+    const bool display = sw.display_width && sw.display_height;
+    const bool plane = display && sw.interface_plane && host::app::interface_plane_wanted(
         sw.display_width, sw.display_height, sw.frame_generation != 0);
-    if (!plane && !(host::app::is_three_two(sw.display_width, sw.display_height) &&
-                    host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, false) > (64u << 20)))
+    // The Series S baseline (Low, Series S) lays out the Series S display targets, which need the Series S pool
+    // (0x5200000); on this machine the title picks the Series X size (0x4000000) and its UI allocator stops at
+    // start (int3 at image+0x56a2afd, 0x870000 asked with 0x40000 left). Both sizes take at least the Series S one.
+    if (!plane && !series_s_baseline(sw) &&
+        !(host::app::is_native_tall(sw.display_width, sw.display_height) &&
+          host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, false) > (64u << 20)))
         return;
     uint32_t rva = 0;
     const uint8_t* m = nullptr;
@@ -913,8 +956,10 @@ void size_ui_pool(const std::vector<Section>& image, Bound& b, const VkxHookSwit
         g_ui_pool_why = "the sizes are not within reach before the budget assert";
         return;
     }
+    const auto canvas = plane_size(sw);
     const uint32_t bytes = std::max(82u << 20,
-        host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, plane));
+        host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, plane ? canvas.width : 0u,
+                                                 plane ? canvas.height : 0u));
     for (const auto& [at, expect] : {std::pair{rva + 1u, kUiPoolSeriesS}, std::pair{rva + 6u, kUiPoolSeriesX}}) {
         VkxHookWrite vw{};
         vw.rva = at;
@@ -958,6 +1003,8 @@ void feature_bytes(const std::vector<Section>& image, Bound& b, const VkxHookSwi
 
 constexpr size_t kHookSwitchesV17 = offsetof(VkxHookSwitches, interface_plane);
 constexpr size_t kInterfacePlaneEnd = kHookSwitchesV17 + sizeof(VkxHookSwitches::interface_plane);
+// 0.44: hud_edges lies in an 0.43 struct's tail padding, so both fields are read only when hud_scale_pct is covered.
+constexpr size_t kHudEdgesEnd = offsetof(VkxHookSwitches, hud_scale_pct) + sizeof(VkxHookSwitches::hud_scale_pct);
 
 // Their host's defaults for a run with graphics (host_config.h and main.cpp; phase4.md lists each source line).
 extern "C" void vkx_hooks_default_switches(VkxHookSwitches* out) {
@@ -965,6 +1012,10 @@ extern "C" void vkx_hooks_default_switches(VkxHookSwitches* out) {
         return;
     if (out->struct_size >= kInterfacePlaneEnd)
         out->interface_plane = 1;
+    if (out->struct_size >= kHudEdgesEnd) {
+        out->hud_edges = 0;
+        out->hud_scale_pct = 100;
+    }
     out->checking = 0;           // host_config.h:133 `bool checking = false`
     out->demand_slot2 = 1;       // host_config.h:158 `bool demand_slot2 = true`, main.cpp:764 (with graphics)
     out->range_e = 1;            // main.cpp:1302 `/*range_e_rebar=*/true`
@@ -1013,7 +1064,10 @@ extern "C" int32_t vkx_hooks_bind(const void* pe_file, uint64_t size, const char
     vkx_hooks_default_switches(&g_switches);
     if (switches) {
         const uint32_t n = std::min<uint32_t>(switches->struct_size, sizeof(VkxHookSwitches));
-        std::memcpy(&g_switches, switches, n < kInterfacePlaneEnd ? std::min<size_t>(n, kHookSwitchesV17) : n);
+        std::memcpy(&g_switches, switches,
+                    n < kInterfacePlaneEnd ? std::min<size_t>(n, kHookSwitchesV17)
+                    : n < kHudEdgesEnd     ? kInterfacePlaneEnd
+                                           : n);
         g_switches.struct_size = sizeof(VkxHookSwitches);
     }
     const VkxHookSwitches& sw = g_switches;
@@ -1036,10 +1090,11 @@ extern "C" int32_t vkx_hooks_bind(const void* pe_file, uint64_t size, const char
         host::app::slot2_demand_configure(sw.demand_slot2 != 0);
     // Their order: the Host rows of their table (one session, apply_host_patches), then the Feature rows (their main
     // applies those after it).
-    for (const bool feature : {false, true})
-        for (size_t r = 0; r < kHostPatchRowCount; ++r) {
-            const HostPatchRow& row = kHostPatchRows[r];
-            if (row.feature != feature)
+    // vkx's own rows last (kOwnPatchRows).
+    for (const int pass : {0, 1, 2})
+        for (size_t r = 0; r < (pass < 2 ? kHostPatchRowCount : std::size(kOwnPatchRows)); ++r) {
+            const HostPatchRow& row = pass < 2 ? kHostPatchRows[r] : kOwnPatchRows[r];
+            if (pass < 2 && row.feature != (pass == 1))
                 continue;
             const HookRule* rule = nullptr;
             for (size_t i = 0; i < kRuleCount && !rule; ++i)
@@ -1065,7 +1120,7 @@ extern "C" int32_t vkx_hooks_bind(const void* pe_file, uint64_t size, const char
     // Their native display mode's size check (apply_native_display_mode_patches): even, within the 64 MiB display block.
     if (sw.display_width || sw.display_height) {
         const uint32_t w = sw.display_width, h = sw.display_height;
-        if (!host::app::is_three_two(w, h) && (w < 320u || h < 200u || w > 5120u || h > 2160u || (w & 1u) ||
+        if (!host::app::is_native_tall(w, h) && (w < 320u || h < 200u || w > 5120u || h > 2160u || (w & 1u) ||
             (h & 1u) || uint64_t(w) * uint64_t(h) > 3840ull * 2160ull))
             g_refusal = "native display size " + std::to_string(w) + "x" + std::to_string(h) +
                         " out of the supported range (even dimensions, at most 3840x2160 pixels, e.g. 5120x1440)";
@@ -1222,6 +1277,8 @@ extern "C" int32_t vkx_hooks_finish(uint64_t image_base, char* why, uint64_t why
     const VkxHookSwitches& sw = g_switches;
     host::app::dlss_seam_set_camera_reader(&host::app::player_hooks_read_current_guest_viewport_camera);
     host::app::dlss_seam_set_session_loading_detector(&host::app::player_hooks_is_session_loading_postfx_context);
+    host::gfx::adaptive_res_set_loading_probe(&host::app::player_hooks_session_loading_screen);
+    host::gfx::memory::memory_fit_set_loading_probe(&host::app::player_hooks_session_loading_screen);
     if (sw.dlss_sr || sw.dlss_rr_capture || sw.dlss_hudless_capture)
         host::app::player_hooks_set_game_base(image_base);
     if (placed("graphics.dlss-rr-capture")) {
@@ -1243,15 +1300,15 @@ extern "C" int32_t vkx_hooks_finish(uint64_t image_base, char* why, uint64_t why
         host::app::player_hooks_set_reflex_interval_us(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX)));
     }
     // The host applies a rule's writes all or none. A pattern match alone says nothing about placement.
-    if (host::app::is_three_two(sw.display_width, sw.display_height)) {
+    if (host::app::is_native_tall(sw.display_width, sw.display_height)) {
         if (!placed("graphics.native-display-resolution") || !placed("graphics.ultrawide-aspect-ratio"))
-            return refuse("3:2 display needs resolution and aspect hooks");
+            return refuse("3:2 or 16:10 display needs resolution and aspect hooks");
         if (host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height, false) > (64u << 20)) {
             bool budget = false;
             for (const Bound& b : g_bound)
                 if (std::string_view(b.rule->name) == "graphics.native-display-buffer-budget")
                     budget = b.told && b.writes.size() == b.rule->write_count + 2;
-            if (!budget) return refuse("3:2 display needs the larger checked display pool");
+            if (!budget) return refuse("3:2 or 16:10 display needs the larger checked display pool");
         }
     }
     bool plane = false;
@@ -1264,11 +1321,28 @@ extern "C" int32_t vkx_hooks_finish(uint64_t image_base, char* why, uint64_t why
             host::app::runlog_line(true, "vkx: interface plane off: UI pool: %s",
                                    g_ui_pool_why.empty() ? "budget writes not placed" : g_ui_pool_why.c_str());
     }
+    const auto canvas = plane_size(sw);
+    const bool edges = plane && hud_edges_wanted(sw);
+    if (edges)
+        host::app::runlog_line(true, "vkx: HUD at the screen edges: interface plane %ux%u (HUD %u%%), UI pool %u MiB",
+                               canvas.width, canvas.height, sw.hud_scale_pct ? sw.hud_scale_pct : 100u,
+                               std::max(82u << 20, host::app::interface_plane_ui_pool_bytes(
+                                                       sw.display_width, sw.display_height, canvas.width,
+                                                       canvas.height)) >> 20);
+    else if (sw.hud_edges)
+        host::app::runlog_line(true, "vkx: HUD at the screen edges not applied (%s): HUD in the centred 16:9 area",
+                               !hud_edges_wanted(sw) ? "needs an ultrawide display" : "needs the interface plane");
     if (placed("graphics.ultrawide-aspect-ratio"))
-        host::app::ultrawide_layout_configure(sw.display_width, sw.display_height, plane);
+        host::app::ultrawide_layout_configure(sw.display_width, sw.display_height, plane, edges,
+                                              plane ? canvas.width : host::app::kInterfacePlaneWidth,
+                                              plane ? canvas.height : host::app::kInterfacePlaneHeight);
     if (placed("graphics.preset-select") || placed("graphics.native-display-resolution")) {
         auto cfg = preset_config(sw);
         cfg.interface_plane = plane;
+        if (plane) {
+            cfg.plane_width = canvas.width;
+            cfg.plane_height = canvas.height;
+        }
         host::app::preset_overrides_configure(cfg);
     }
     if (placed("graphics.dlss-hudless-capture")) {

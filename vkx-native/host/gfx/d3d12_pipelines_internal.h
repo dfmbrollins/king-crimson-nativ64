@@ -3,6 +3,7 @@
 // Internal GPL cache, sidecar/manifest structs, and cross-unit declarations for d3d12_pipelines.
 
 #include "diag/diag.h"
+#include "gfx/prepare_stats.h"
 #include "gfx/d3d12_xs_internal.h"
 #include "gfx/program_ids.h"
 
@@ -102,9 +103,6 @@ struct GplCache {
         InterfaceWords live_outputs;
         // Tier 1 Multi-Draw Mesh-Shader Folding: companion `.batched.spv` PR library (false = exact generic key).
         bool batched = false;
-        // The pipeline mixes native-v1 overrides with stages that have none, and this library holds an overridden
-        // stage: it is built from the translation instead (false = exact generic key).
-        bool ignore_overrides = false;
         bool operator==(const PrKey&) const = default;
     };
     struct FsKey {
@@ -124,9 +122,6 @@ struct GplCache {
         bool quad_sample_mask = false;
         // Tier 1 Multi-Draw Mesh-Shader Folding: companion `.batched.spv` FS library (false = exact generic key).
         bool batched = false;
-        // The pipeline mixes native-v1 overrides with stages that have none, and this library holds an overridden
-        // stage: it is built from the translation instead (false = exact generic key).
-        bool ignore_overrides = false;
         bool operator==(const FsKey&) const = default;
     };
     struct FoKey {
@@ -248,8 +243,6 @@ struct GplCache {
                 h = mix(mix(mix(h, 0x5052554e45505231ull), k.live_outputs.bits[0]), k.live_outputs.bits[1]);
             if (k.batched)
                 h = mix(h, 0x42415443484d5331ull);
-            if (k.ignore_overrides)
-                h = mix(h, 0x53544f434b505231ull);
             return size_t(h);
         }
     };
@@ -268,8 +261,6 @@ struct GplCache {
                 h = mix(h, 0x51534d41534b4653ull);
             if (k.batched)
                 h = mix(h, 0x4241544348465331ull);
-            if (k.ignore_overrides)
-                h = mix(h, 0x53544f434b465331ull);
             return size_t(h);
         }
     };
@@ -833,6 +824,7 @@ struct ContentBuild {
     GplCache& cache;
     StoreKey key;
     ContentBuild(GplCache& cache, StoreKey key) : cache(cache), key(key) {
+        const prepare_stats::Scope timed(prepare_stats::Bucket::content_wait);
         std::unique_lock lock(cache.content_mu);
         cache.content_cv.wait(lock, [&] { return cache.building_content.insert(key).second; });
     }
@@ -890,6 +882,8 @@ void guard_sw_bvh_fallback_under_elision(VkDeviceContext* ctx, uint8_t sw_bvh_fa
                                          uint32_t prog_id, const char* stage);
 uint64_t mix2(uint64_t h, uint64_t v) noexcept;
 inline constexpr uint64_t kStoreKindComputeBatchedLoTag = 0x4241544348435331ull;
+// `hi` keyed apart for a program a code patch record names (code_patches/code_patch_table.h); 0 names none.
+uint64_t mix_code_patches(uint64_t hi, uint64_t program) noexcept;
 StoreKey store_key_compute(uint64_t hash, uint64_t size) noexcept;
 StoreKey store_key_compute_batched(uint64_t hash, uint64_t size) noexcept;
 uint64_t mix2_buffer_meta_facts(uint64_t hi, uint64_t domain, const std::vector<BufferMetaFact>& facts) noexcept;
@@ -906,8 +900,6 @@ StoreKey store_key_pr(const GplCache::PrKey& k) noexcept;
 StoreKey store_key_fs(const GplCache::FsKey& k) noexcept;
 StoreKey store_key_mono_gfx(const GraphicsPipelineDesc& desc, uint64_t desc_hash, uint32_t root_key,
                             bool depth_clip_enable_ext, uint32_t eds3_fo_mask) noexcept;
-// The pipeline has native-v1 overrides for some stages only: every stage is translated (one root-view form).
-bool ignores_overrides(const GraphicsPipelineDesc& desc) noexcept;
 bool stage_is_overridden(const GraphicsPipelineDesc& desc) noexcept;
 // Overridden mesh pipelines compile monolithically (deferred + PipelineBinaryStore cached) so the driver prunes dead
 // mesh outputs, unused components, and dead MS arithmetic across the MS<->PS boundary (eliminating the Blackwell
@@ -946,6 +938,11 @@ bool fragment_reads_within(XsDevice* dev, const GplCache::PrKey& prk, const GplC
 void upgrade_fs_sidecar_input_words(XsDevice* dev, const StoreKey& ckey, const ProgramTranslation& t);
 void upgrade_fs_sidecar_input_words(XsDevice* dev, const StoreKey& ckey, FsSidecar& sc, const ProgramTranslation& t);
 StoreKey alias_key_for(const StoreKey& console_key, uint64_t translator_version) noexcept;
+// The subgroup size a graphics stage asks for: mesh and pixel translations carry one (translation.cpp asks for 32 where
+// the driver's default subgroup is wider, as RADV's 64), every other stage runs at the driver's size.
+inline uint32_t graphics_required_subgroup(ProgramStage stage, const ProgramTranslation& t) noexcept {
+    return stage == ProgramStage::Mesh || stage == ProgramStage::Pixel ? t.required_subgroup_size : 0;
+}
 // The alias of a graphics library (PR or FS console key): alias_key_for, plus the device's VRS mode when on.
 StoreKey library_alias_key(const StoreKey& library_key, uint64_t translator_version, bool vrs) noexcept;
 

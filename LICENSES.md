@@ -1,47 +1,58 @@
 # Licences
 
-Larp and the parts of nativ64 copied from it use GPL-3.0-or-later. The NGX library linked
-by the build is proprietary. Do not assume the GPL grants rights to redistribute NGX.
+Code copied from larp uses GPL-3.0-or-later. That is `nativ64/crates/nativ64-title/` and a few
+files elsewhere in nativ64, and it makes the runner GPL-3.0-or-later as a whole. The NGX library
+linked by the build is proprietary. Do not assume the GPL grants rights to redistribute NGX.
 Section 4(e) of the NVIDIA RTX SDKs licence restricts use with open source licences.
 Review the terms before distributing a linked binary.
 
 | Folder | Licence of the files there | Licence files |
 | --- | --- | --- |
-| `larp-native/` (larp's crates) | GPL-3.0-or-later | `larp-native/LICENSE` |
-| `larp-native/crates/larp-gpu/d3d12ma/D3D12MemAlloc.{cpp,h}` (AMD D3D12 Memory Allocator) | MIT | `larp-native/crates/larp-gpu/d3d12ma/NOTICES.txt` |
-| `larp-native/crates/larp-formats/src/texture.rs` | AMD addrlib via Mesa, MIT | file header |
-| `larp-native/crates/larp-shader/src/gfx10/opcodes.rs` | Mesa ACO tables (Valve), MIT | file header |
-| `larp-native/crates/larp-formats/src/xma.rs`, `src/xma/tables.rs` in that crate | FFmpeg WMA Pro, LGPL-2.1-or-later, used here under GPL-3.0-or-later | file headers |
-| `nativ64/crates/nativ64-larp/` | GPL-3.0-or-later | `LICENSE` |
+| `nativ64/crates/nativ64-title/` (title support ported from larp: hooks, tables, texture and audio formats) | GPL-3.0-or-later | `LICENSE` |
+| `nativ64/crates/nativ64-title/src/formats/xma.rs`, `src/formats/xma/tables.rs` | FFmpeg WMA Pro, LGPL-2.1-or-later, used here under GPL-3.0-or-later | file headers |
+| `nativ64/crates/nativ64-vkx/src/bcpack.rs` and `bcpack-tables.bin` (texture unpacking, from larp) | GPL-3.0-or-later | `LICENSE` |
 | `nativ64/` (the other crates and the launcher) | MIT OR Apache-2.0, with files that hold code copied from larp under GPL-3.0-or-later | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE`, `nativ64/THIRD_PARTY.md` |
-| `nativ64/crates/nativ64-vkx/` | MIT OR Apache-2.0 | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE` |
 | `vkx-native/` (the donated vkx renderer) | Donated by the shared port's author; no separate licence file. Built into `libvkx.a` and linked into the GPL-3.0-or-later runner. | provenance in the tree's notes |
-| `native-d3d12/dxgi-wayland/` | MIT OR Apache-2.0 | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE` |
-| `native-d3d12/patches/windows-rs/` (changes to the `windows` crates) | MIT OR Apache-2.0, as those crates | the crates' own licence files |
-| `patches/vkd3d-proton/` (changes to vkd3d-proton) | LGPL-2.1-or-later, as vkd3d-proton | vkd3d-proton's `COPYING` |
-| `larp-native/crates/larp-gpu/src/nis/` | NVIDIA Image Scaling, MIT | `src/nis/LICENSE.txt` in that crate |
-| `larp-native/crates/larp-gpu/fsr-vk/sdk.patch` | FSR 3.1.6 and Vulkan backend context from AMD, MIT | `fsr-vk/LICENSE-AMD` in that crate |
+| `vkx-native/sdk/fsr-compat/` (FSR 3.1 and Vulkan backend compatibility, from larp's FSR integration) | MIT, from AMD | `sdk/fsr-compat/LICENSE-AMD` |
+| `vkx-native/sdk/sr/` and `vkx-native/tools/sr_shaders.py` (FSR 3.1 upscaling glue, from larp's FSR integration) | GPL-3.0-or-later | `LICENSE` |
 | NVIDIA DLSS SDK v310.9.16 (build input) | NVIDIA RTX SDKs licence, not GPL. The build uses NGX headers and links `libnvsdk_ngx.a`. | SDK `LICENSE.txt` |
 | FidelityFX SDK v2.4.0 (build input) | MIT for the FSR 3 and Vulkan backend sources. Other SDK files have separate terms. | SDK `Kits/FidelityFX/docs/license.md` and `3rdpartynotice.md` |
+| `vkx-native/third_party/imgui/` (Dear ImGui 1.91.6, the in-game interface mods draw on) | MIT | `third_party/imgui/LICENSE.txt` |
+| `vkx-native/third_party/stb/stb_image.h` (stb_image 2.30, pictures for mods) | Public domain or MIT, your choice | the end of the file |
+| `nativ64/tools/mods/` (the build script of the included mods, our VISE patches) | `build-mods.sh`: MIT OR Apache-2.0. The patches in `vise/`: MIT, like VISE | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE` |
 | `build.sh`, `package.sh`, `run.sh`, `scripts/`, `packaging/` | GPL-3.0-or-later | `LICENSE` |
 
 What `build.sh` downloads and the release tarball carries, each under its own licence (the
 texts are in the tarball's `licenses/` folder):
 
-- larp's replacement shaders (HLSL, compiled to DXIL in the tarball), GPL-3.0-or-later:
-  <https://github.com/gamingwithhomie/larp>
-- vkd3d-proton, LGPL-2.1-or-later: <https://github.com/HansKristian-Work/vkd3d-proton>
-- dxil-spirv, MIT: <https://github.com/HansKristian-Work/dxil-spirv>
 - the DLSS feature libraries (SR/FG/RR) in `lib/dlss/`, from the NVIDIA DLSS SDK v310.9.16,
   under the NVIDIA RTX SDKs licence (`licenses/NVIDIA-RTX-SDK.txt`): redistributed as object
   code incorporated in this application, not as a stand-alone product. DLSS 5's
-  `nvngx_dlssnr.dll` is not bundled — it is a user drop-in (see the README)
-- the DirectX Shader Compiler's `libdxcompiler.so` and `libdxil.so`, release v1.9.2609, under
-  the licences of that release (LLVM's and Microsoft's):
+  `nvngx_dlssnr.dll` is not bundled. It is a user drop-in (see the README)
+- the DirectX Shader Compiler, release v1.9.2609, a build tool only: it compiles the frame
+  generation shaders. The release carries none of its files:
   <https://github.com/microsoft/DirectXShaderCompiler>
 - the Rust crates of `Cargo.lock`, each under its own licence (MIT or Apache-2.0 for most)
 - the GCC C++ runtime (`libstdc++`, `libgcc_s`), GPL-3.0 with the GCC Runtime Library
   Exception
+- libdeflate 1.27 (MIT) and Lua 5.4.9 (MIT), compiled from their crates' C sources and linked
+  into the runner. Their license texts are in `licenses/nativ64-THIRD_PARTY.md`
+- VISE 0.8.0 (MIT) in `mods/vise`, built from its source with the patches in
+  `nativ64/tools/mods/vise/`: <https://github.com/letilav0/VISE> (`licenses/VISE-MIT.txt`). Its
+  Luau plugin carries Luau (MIT, `licenses/Luau-MIT.txt`, with Lua's part in
+  `licenses/Luau-Lua-MIT.txt`), its menu Dear ImGui 1.91.6 (MIT, `licenses/DearImGui-MIT.txt`),
+  and its core stb_image 2.30 (public domain or MIT)
+- Villain Wear 0.2.1 in `mods/villain-wear` and NSFWear 0.1.0 in `mods/nsfwear`, both
+  GPL-3.0-or-later (`licenses/VillainWear-GPL-3.0.txt`, `licenses/NSFWear-GPL-3.0.txt`, and
+  Villain Wear's crate licences in `licenses/VillainWear-THIRD-PARTY-LICENSES.txt`). Their
+  sources: <https://github.com/Villain-GH/Villain-Wear/releases/tag/v0.2.1> and
+  <https://github.com/Villain-GH/NSFWear/tree/v0.1.0>. Villain Wear's item pictures are not in
+  the release. The launcher downloads them from Villain Wear's asset repository when you ask
+- a cut of DejaVu Sans Bold for the button prompts' labels, built into the runner, under the
+  Bitstream Vera and Arev font licenses (`licenses/DejaVu-LICENSE.txt`)
+
+Up to 1.7.0 the release also carried the larp renderer, vkd3d-proton, dxil-spirv, larp's
+replacement shaders and DXC's library. Since 1.7.1 it carries none of them.
 
 ## Bundled FSR 4 (experimental) provider and assets
 

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "gfx/backing_span.h"
+#include "gfx/barrier_rules.h"
 #include "gfx/cmd_recorder.h"
 #include "gfx/vk_backend.h"
 
@@ -390,6 +391,7 @@ struct PendingHandoffImage {
     Image* image = nullptr;
     VkImageMemoryBarrier2 barrier{};
     bool full_image = false;
+    bool zero_fill = false; // cleared to zero right after its layout transition (discard_needs_zero_fill)
 };
 
 struct DiscardedAtt {
@@ -499,6 +501,7 @@ constexpr VkPipelineStageFlags2 kGraphicsShaderStages =
 
 // D3D12 Enhanced Barriers bitmasks (GDK 2026.10 d3d12_xs.h).
 constexpr uint32_t kEnhSyncSplit = 0x80000000u;
+static_assert(kEnhSyncSplit == kBarrierSyncSplit);
 constexpr uint32_t kEnhSyncKnown = 0x0180FFFFu;
 constexpr uint32_t kEnhSyncIndirect = 0x1u | 0x2u | 0x800u; // SYNC_ALL | SYNC_DRAW | SYNC_EXECUTE_INDIRECT
 constexpr uint32_t kEnhAccessNoAccess = 0x80000000u;

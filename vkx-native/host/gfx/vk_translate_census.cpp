@@ -4,7 +4,7 @@
 #include "gfx/fssm_used_resources.h"
 #include "gfx/desc/root_signature.h"
 
-#include <xlat/heap_trace.h>
+#include "census/spv_census.h"
 
 #include <algorithm>
 

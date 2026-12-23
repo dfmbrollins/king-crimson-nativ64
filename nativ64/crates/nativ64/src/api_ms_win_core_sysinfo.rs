@@ -1,8 +1,7 @@
 use crate::api_ms_win_core_errorhandling::set_last_error;
 use crate::api_ms_win_core_profile::monotonic_ns;
 
-/// 100 ns intervals between 1601-01-01 and 1970-01-01.
-const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+use crate::filetime::UNIX_EPOCH_AS_FILETIME;
 
 /// The current UTC time as a FILETIME value (100 ns intervals since 1601).
 fn filetime_now() -> u64 {
@@ -181,6 +180,114 @@ fn reported_cores() -> Vec<u64> {
     }
 }
 
+/// A Linux cpu list ("0-7,16-23") as processor numbers; None when malformed.
+fn parse_cpu_list(list: &str) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for part in list.trim().split(',').filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b) = (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?);
+                if b < a || b - a > 4096 {
+                    return None;
+                }
+                out.extend(a..=b);
+            }
+            None => out.push(part.trim().parse().ok()?),
+        }
+    }
+    Some(out)
+}
+
+/// The host's CPU layout as sysfs and /proc/cpuinfo describe it.
+#[derive(Debug, PartialEq, Eq)]
+struct CpuTopology {
+    model: Option<String>,
+    /// Online logical processors.
+    logical: usize,
+    /// Distinct (package, core) pairs among them; 0 when sysfs has no topology.
+    cores: usize,
+    /// "on", "off", "forceoff", "notsupported", ... from smt/control, else inferred.
+    smt: String,
+    /// Distinct L3 domains (CCDs on Ryzen); 0 when unknown.
+    l3: usize,
+    /// Intel hybrid: logical processors on performance and efficiency cores.
+    hybrid: Option<(usize, usize)>,
+}
+
+/// The topology read through `read` (a sysfs or procfs path to its contents). Pure, so the
+/// tests feed it fixtures.
+fn cpu_topology(read: &dyn Fn(&str) -> Option<String>) -> CpuTopology {
+    let model = read("/proc/cpuinfo").and_then(|t| {
+        t.lines()
+            .find(|l| l.starts_with("model name"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_string())
+    });
+    let online = read("/sys/devices/system/cpu/online")
+        .and_then(|l| parse_cpu_list(&l))
+        .unwrap_or_default();
+    let mut cores = std::collections::BTreeSet::new();
+    let mut l3 = std::collections::BTreeSet::new();
+    for cpu in &online {
+        let at = |leaf: &str| read(&format!("/sys/devices/system/cpu/cpu{cpu}/{leaf}"));
+        let pkg = at("topology/physical_package_id").map(|v| v.trim().to_string());
+        if let (Some(pkg), Some(core)) = (pkg, at("topology/core_id")) {
+            cores.insert((pkg, core.trim().to_string()));
+        }
+        if let Some(list) = at("cache/index3/shared_cpu_list") {
+            l3.insert(list.trim().to_string());
+        }
+    }
+    let smt = match read("/sys/devices/system/cpu/smt/control").map(|v| v.trim().to_string()) {
+        Some(c) if !c.is_empty() => c,
+        _ if cores.is_empty() => "unknown".into(),
+        _ if cores.len() < online.len() => "on".into(),
+        _ => "off".into(),
+    };
+    let count = |p: &str| read(p).and_then(|l| parse_cpu_list(&l)).map(|v| v.len());
+    let hybrid = match (count("/sys/devices/cpu_core/cpus"), count("/sys/devices/cpu_atom/cpus")) {
+        (Some(p), Some(e)) => Some((p, e)),
+        _ => None,
+    };
+    CpuTopology { model, logical: online.len(), cores: cores.len(), smt, l3: l3.len(), hybrid }
+}
+
+/// One line: the host's CPU layout and how many processors the title is told about.
+fn cpu_line(t: &CpuTopology, allowed: u32, game: u32, limit: &str) -> String {
+    let mut line = format!(
+        "nativ64: cpu model=\"{}\" logical={} allowed={allowed} cores={} smt={} l3={}",
+        t.model.as_deref().unwrap_or("unknown"),
+        t.logical,
+        t.cores,
+        t.smt,
+        t.l3
+    );
+    if let Some((p, e)) = t.hybrid {
+        line += &format!(" p_cpus={p} e_cpus={e}");
+    }
+    line += &format!(" game_cpus={game} limit={limit}");
+    line
+}
+
+/// Prints [`cpu_line`] once, after the title's image is registered (the console layout
+/// depends on its config). Reads a few small sysfs files; nothing at frame time.
+pub fn log_cpu_topology() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let t = cpu_topology(&|p: &str| std::fs::read_to_string(p).ok());
+    let game: u32 = reported_cores().iter().map(|c| c.count_ones()).sum();
+    let limit = if console_cpus().is_some() {
+        "console"
+    } else if std::env::var("NATIV64_CPU_LIMIT").is_ok_and(|v| v.trim().parse::<usize>().is_ok()) {
+        "env"
+    } else {
+        "default"
+    };
+    eprintln!("{}", cpu_line(&t, processor_mask().count_ones(), game, limit));
+}
+
 /// One core entry per reported core (its SMT flag set when it has two logical processors),
 /// then one package entry.
 unsafe fn logical_processor_information(buffer: *mut u8, length: *mut u32) -> i32 {
@@ -289,6 +396,106 @@ win32! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(files: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> =
+            files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |p: &str| map.get(p).cloned()
+    }
+
+    /// `n` logical processors, `per_core` to a core, `l3` processors to an L3 domain.
+    fn cpus(n: u32, per_core: u32, l3: u32) -> Vec<(String, String)> {
+        let mut v = vec![("/sys/devices/system/cpu/online".into(), format!("0-{}\n", n - 1))];
+        for c in 0..n {
+            let base = format!("/sys/devices/system/cpu/cpu{c}");
+            v.push((format!("{base}/topology/physical_package_id"), "0\n".into()));
+            // Linux numbers SMT siblings n/2 apart (cpu0 and cpu8 share core 0).
+            let core = if per_core == 2 { c % (n / 2) } else { c };
+            v.push((format!("{base}/topology/core_id"), format!("{core}\n")));
+            let d = (c % (n / per_core)) / (l3 / per_core);
+            v.push((format!("{base}/cache/index3/shared_cpu_list"), format!("dom{d}\n")));
+        }
+        v
+    }
+
+    fn read_of(v: &[(String, String)], extra: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let mut all: Vec<(&str, &str)> = v.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        all.extend_from_slice(extra);
+        fixture(&all)
+    }
+
+    /// The host this runs on: sysfs gives at least one online processor and core.
+    #[test]
+    fn this_host() {
+        let t = cpu_topology(&|p: &str| std::fs::read_to_string(p).ok());
+        assert!(t.logical > 0 && t.cores > 0 && t.cores <= t.logical, "{t:?}");
+        eprintln!("{}", cpu_line(&t, processor_mask().count_ones(), 0, "test"));
+    }
+
+    #[test]
+    fn cpu_lists() {
+        assert_eq!(parse_cpu_list("0-3,8,10-11\n"), Some(vec![0, 1, 2, 3, 8, 10, 11]));
+        assert_eq!(parse_cpu_list("5"), Some(vec![5]));
+        assert_eq!(parse_cpu_list("3-1"), None);
+        assert_eq!(parse_cpu_list("x"), None);
+    }
+
+    #[test]
+    fn smt_on_two_ccds() {
+        let info = "processor\t: 0\nmodel name\t: AMD Ryzen 9 7950X3D 16-Core Processor\n";
+        let t = cpu_topology(&read_of(
+            &cpus(32, 2, 16),
+            &[("/proc/cpuinfo", info), ("/sys/devices/system/cpu/smt/control", "on\n")],
+        ));
+        assert_eq!(t.model.as_deref(), Some("AMD Ryzen 9 7950X3D 16-Core Processor"));
+        assert_eq!((t.logical, t.cores, t.smt.as_str(), t.l3, t.hybrid), (32, 16, "on", 2, None));
+        assert_eq!(
+            cpu_line(&t, 32, 31, "default"),
+            "nativ64: cpu model=\"AMD Ryzen 9 7950X3D 16-Core Processor\" logical=32 allowed=32 \
+             cores=16 smt=on l3=2 game_cpus=31 limit=default"
+        );
+    }
+
+    #[test]
+    fn smt_off() {
+        let t = cpu_topology(&read_of(
+            &cpus(8, 1, 8),
+            &[("/sys/devices/system/cpu/smt/control", "off\n")],
+        ));
+        assert_eq!((t.logical, t.cores, t.smt.as_str(), t.l3), (8, 8, "off", 1));
+        assert_eq!(t.model, None);
+        assert!(cpu_line(&t, 8, 7, "env").contains("model=\"unknown\" logical=8"));
+    }
+
+    #[test]
+    fn smt_inferred_without_control_file() {
+        assert_eq!(cpu_topology(&read_of(&cpus(16, 2, 16), &[])).smt, "on");
+        assert_eq!(cpu_topology(&read_of(&cpus(6, 1, 6), &[])).smt, "off");
+        assert_eq!(cpu_topology(&fixture(&[])).smt, "unknown");
+    }
+
+    #[test]
+    fn intel_hybrid() {
+        // 8 P-cores with SMT (cpu0-15, siblings adjacent) and 8 E-cores (cpu16-23).
+        let mut files = vec![("/sys/devices/system/cpu/online".to_string(), "0-23".to_string())];
+        for c in 0..24u32 {
+            let base = format!("/sys/devices/system/cpu/cpu{c}");
+            let core = if c < 16 { c / 2 * 4 } else { 32 + c };
+            files.push((format!("{base}/topology/physical_package_id"), "0".into()));
+            files.push((format!("{base}/topology/core_id"), core.to_string()));
+            files.push((format!("{base}/cache/index3/shared_cpu_list"), "0-23".into()));
+        }
+        let t = cpu_topology(&read_of(
+            &files,
+            &[
+                ("/sys/devices/cpu_core/cpus", "0-15\n"),
+                ("/sys/devices/cpu_atom/cpus", "16-23\n"),
+                ("/sys/devices/system/cpu/smt/control", "on"),
+            ],
+        ));
+        assert_eq!((t.logical, t.cores, t.l3, t.hybrid), (24, 16, 1, Some((16, 8))));
+        assert!(cpu_line(&t, 24, 23, "default").contains("l3=1 p_cpus=16 e_cpus=8 game_cpus=23"));
+    }
 
     #[test]
     fn host_cores_never_reach_32() {

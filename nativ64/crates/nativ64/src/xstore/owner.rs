@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 pub(super) static IDS: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let ids: Vec<_> = std::env::var("LARP_OWNED_DURABLES")
+    let ids: Vec<_> = std::env::var("NATIV64_VKX_OWNED_DURABLES")
         .unwrap_or_default()
         .split(',')
         .map(str::trim)

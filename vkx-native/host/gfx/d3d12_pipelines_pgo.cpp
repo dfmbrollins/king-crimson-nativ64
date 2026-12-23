@@ -1,6 +1,9 @@
 #include "diag/diag.h"
 #include "gfx/d3d12_pipelines_pgo_internal.h"
+#include "gfx/memory/memcpy_worker_pool.h"
 #include "os/thread.h"
+
+#include <thread>
 
 namespace host::gfx {
 
@@ -12,7 +15,24 @@ static PipelineSchedulerConfig make_gpl_scheduler_config() {
     return cfg;
 }
 
-GplCache::GplCache() : scheduler(make_gpl_scheduler_config()) {}
+GplCache::GplCache() : scheduler(make_gpl_scheduler_config()) {
+    // Once per device; a few reads, nothing at frame time.
+    const PipelineSchedulerStats s = scheduler.stats();
+    const unsigned hw = std::thread::hardware_concurrency();
+    host::os::CpuSet mask{};
+    // the process mask now (capture_initial_process_affinity is never called in a run, so read it directly)
+    const int affinity = os::get_process_affinity(mask) ? os::cpu_count(mask) : 0;
+    int bg_cpus = 0;
+    if (const BackgroundCcdAffinityFn fn = background_ccd_affinity_provider()) {
+        host::os::CpuSet bg{};
+        if (fn(bg))
+            bg_cpus = os::cpu_count(bg);
+    }
+    DIAG_ALWAYS(cpu_workers,
+                "hw=%u affinity=%d boot=%zu play=%zu critical=%zu memcpy=%zu bg_ccd_cpus=%d boot_auto=%d play_auto=%d",
+                hw, affinity, s.boot_budget, s.play_budget, PipelineSchedulerConfig{}.critical_workers,
+                memory::memcpy_workers_for(hw), bg_cpus, int(s.boot_auto), int(s.play_auto));
+}
 GplCache::~GplCache() = default;
 
 namespace pipeline_detail {
@@ -249,6 +269,7 @@ StoreKey pgo_stage_marker_key(bool is_compute, uint64_t stage_hash, uint64_t tra
         const uint64_t ov = stage_override_digest(stage_hash, /*batched=*/false);
         eff_ver = ov ? mix2(translator_version ^ 0x50474f4f56443031ull, ov) : runtime_config().translator_version;
     }
+    eff_ver = mix_code_patches(eff_ver, stage_hash); // a patched program's facts are its own (as its store keys)
     const uint64_t tag = uint64_t(is_compute ? 1u : 0u) << 8;
     return {mix2(mix2(0x50474f5354473031ull, stage_hash), eff_ver ^ (tag << 48)),
             mix2(mix2(0x70676f5f7374675full, stage_hash ^ (tag * 0x517cc1b727220a95ull)), eff_ver)};
@@ -540,7 +561,6 @@ void pgo_build_fragment_library(XsDevice* dev, const ShaderProgramRef& program, 
     tc.stage = ProgramStage::Pixel;
     tc.dual_src_blend = spec_fsk.dual_src_blend;
     tc.full_precision_rt_mask = spec_fsk.full_precision_rt_mask;
-    tc.ignore_overrides = spec_fsk.ignore_overrides;
     tc.user_data_consts = facts.user_data_consts;
     if (!find_translation(program.hash_fnv1a, program.guest_ptr, program.size_bytes, tc, tps))
         return;
@@ -550,7 +570,8 @@ void pgo_build_fragment_library(XsDevice* dev, const ShaderProgramRef& program, 
         tps.launch != LaunchLayout::RootRegisters)
         return;
     guard_sw_bvh_fallback_under_elision(dev->ctx, tps.sw_bvh_fallback, program.hash_fnv1a, tps.program_id, "PS");
-    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0};
+    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                 graphics_required_subgroup(ProgramStage::Pixel, tps)};
     fsd.stage.native_v1 = tps.native_abi;
     const PipelineRtUse fs_rt_use = spirv_uses_ray_query(tps.spirv);
     StoreKey fs_ckey{};
@@ -645,7 +666,6 @@ static VkPipeline build_non_gpl_pgo_pipeline(XsDevice* dev, const GplCache::PgoS
                                              const PgoSpecFacts& facts) {
     const GraphicsPipelineDesc& desc = rec.non_gpl_desc;
     TranslationContext tc = make_translation_context(dev);
-    tc.ignore_overrides = ignores_overrides(desc);
     struct Named {
         const ShaderProgramRef* ref;
         ProgramStage stage;
@@ -681,7 +701,7 @@ static VkPipeline build_non_gpl_pgo_pipeline(XsDevice* dev, const GplCache::PgoS
                                      &t[i].spirv,
                                      &t[i].specialisation,
                                      n.stage == ProgramStage::Mesh && t[i].full_subgroups,
-                                     n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0,
+                                     graphics_required_subgroup(n.stage, t[i]),
                                      t[i].native_abi};
         if (tc.rect_list_stage) {
             if (t[i].rect_stage.empty())

@@ -111,6 +111,8 @@ struct EmitOptions {
     bool device_contracts_const_mul = false;
     bool device_f2i_saturates = false;
     bool device_log2_edges_exact = false;
+    bool device_pack_half_rtz = false;
+    bool device_shift_add_carry_wrong = false;
     bool device_quad_divergent_implicit_lod = false;
     bool device_storage_8_16bit = false;
     bool dual_src_blend = false;        // pixel: mrt0 is Location 0 Index 0, mrt1 Location 0 Index 1
@@ -551,6 +553,7 @@ void emit_outlined_shared_body(SpvEmitCtx& ctx, StageShell& shell, const std::ve
 struct SpvOptConfig {
     bool shorten_live_ranges = true; // Step 8d: pressure-gated post-loop sinking & rematerialization
     bool pack_uniform_bools = true;  // Step 8e: uniform-predicate (UP) bit-test remat & bool packing
+    bool state_kill_fences = true;   // Step 7a2 (spv_gvn_kill_fences.cpp); off with TargetCaps::no_state_kill_fences
 };
 void gvn_spirv_module(spv::Module& m, const SpvOptConfig& cfg = {});
 

@@ -6,10 +6,14 @@ mod error;
 mod exports;
 pub mod fault;
 mod image;
+pub mod mods;
+pub mod pengvin;
+pub mod vise_overlay;
 pub mod module;
 #[cfg(feature = "vkx")]
 pub mod sdk;
 mod pe;
+pub mod save_tag;
 mod stubs;
 pub mod teb;
 mod threads;

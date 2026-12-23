@@ -380,7 +380,6 @@ void build_batched_mesh_pipeline_for_entry(XsDevice* dev, PipelineEntry& e) {
                 std::vector<RecordedLiteralSampler> recorded_samplers;
                 TranslationContext tc = make_translation_context(dev, store ? &recorded_samplers : nullptr);
                 configure_stage_translation(tc, ProgramStage::Mesh, 0, false);
-                tc.ignore_overrides = prk.ignore_overrides;
                 tc.batched_compute_dispatch = true;
                 ProgramTranslation t;
                 if (!find_translation(prk.main_hash, ms_ptr, prk.main_size, tc, t) || t.stage != ProgramStage::Mesh ||
@@ -499,7 +498,6 @@ void build_batched_mesh_pipeline_for_entry(XsDevice* dev, PipelineEntry& e) {
                     tc.stage = ProgramStage::Pixel;
                     tc.dual_src_blend = fsk.dual_src_blend;
                     tc.full_precision_rt_mask = fsk.full_precision_rt_mask;
-                    tc.ignore_overrides = fsk.ignore_overrides;
                     tc.batched_compute_dispatch = true;
                     ProgramTranslation tps;
                     if (!find_translation(fsk.ps_hash, ps_ptr, ps_sz, tc, tps) || tps.stage != ProgramStage::Pixel ||
@@ -515,7 +513,8 @@ void build_batched_mesh_pipeline_for_entry(XsDevice* dev, PipelineEntry& e) {
                     fsd.samples = fsk.samples;
                     fsd.sample_shading = fsk.sample_shading;
                     fsd.min_sample_shading = info->min_sample_shading;
-                    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0, true};
+                    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                                 graphics_required_subgroup(ProgramStage::Pixel, tps), true};
                     const PipelineRtUse fs_rt_use = spirv_uses_ray_query(tps.spirv);
                     StoreKey fs_ckey{};
                     if (store) {
@@ -617,7 +616,8 @@ void build_batched_mesh_pipeline_for_entry(XsDevice* dev, PipelineEntry& e) {
         gp.stages[0] = {VK_SHADER_STAGE_MESH_BIT_EXT, &t.spirv, &t.specialisation, t.full_subgroups,
                         t.required_subgroup_size,     true};
         if (desc.ps.present()) {
-            gp.stages[1] = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0, true};
+            gp.stages[1] = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                            graphics_required_subgroup(ProgramStage::Pixel, tps), true};
             gp.stage_count = 2u;
         }
         std::string why;
@@ -768,7 +768,6 @@ QsmFsBuildOutcome build_or_restore_qsm_fs(XsDevice* dev, const GplCache::FsKey& 
         tc.stage = ProgramStage::Pixel;
         tc.dual_src_blend = fsk.dual_src_blend;
         tc.full_precision_rt_mask = fsk.full_precision_rt_mask;
-        tc.ignore_overrides = fsk.ignore_overrides;
         tc.quad_sample_mask = true;
         if (!find_translation(fsk.ps_hash, ps_ptr, ps_sz, tc, tps) || tps.stage != ProgramStage::Pixel) {
             out.refusal = tps.refusal.empty() ? "no translated pixel shader for quad_sample_mask" : tps.refusal;
@@ -864,7 +863,8 @@ QsmFsBuildOutcome build_or_restore_qsm_fs(XsDevice* dev, const GplCache::FsKey& 
         }
     }
 
-    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0};
+    fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                 graphics_required_subgroup(ProgramStage::Pixel, tps)};
 
     fsd.stage.native_v1 = tps.native_abi;
     std::string why;

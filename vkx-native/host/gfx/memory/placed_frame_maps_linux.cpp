@@ -160,9 +160,11 @@ PlacedBuffer* GpuMemory::Impl::allocate_placed_locked(uint64_t va, uint64_t size
         if (out_fail)
             *out_fail = {reason, r};
     };
-    const uint32_t target_type = use_sysmem ? placed_wb_sysmem_type : rebar_type;
+    // The twin-mapped buffer is exportable, so its type comes from the exportable mask (issue 30).
+    const uint32_t target_type = want_twin_map ? (use_sysmem ? twin_types.sysmem : twin_types.rebar)
+                                               : (use_sysmem ? placed_wb_sysmem_type : rebar_type);
     if (unified_memory || !has_placed || target_type == UINT32_MAX || !size || (va & (kSub - 1)) ||
-        (size & (kSub - 1)) || (want_twin_map && ((use_sysmem && !small_bar_host) || !get_memory_fd))) {
+        (size & (kSub - 1)) || (want_twin_map && !get_memory_fd)) {
         set_fail("placed_unavailable_or_misaligned", VK_ERROR_FEATURE_NOT_PRESENT);
         return nullptr;
     }
@@ -327,6 +329,9 @@ void GpuMemory::Impl::unmap_placed_locked(PlacedBuffer* pb, bool restore_memfd, 
 
 // [lo, hi) (64 KiB aligned, in rs) newly placed: the card's memory holds anything, so the pages get what the frame
 // file held (zeros where it was never written; a hole is not read, which would fill it).
+// Not prefaulted (rebar_prefault.h): the memset walks up, so on amdgpu it already takes one fault per 64 KiB and leaves
+// the copies none, on the same thread a prefault would run on (commit_demand_span's caller, the title's; measured
+// 9.6 ms for 64 MiB as it is, 10.4 ms read in first).
 void GpuMemory::Impl::copy_frame_data_locked(RegionState* rs, uint64_t lo, uint64_t hi) {
     std::memset(reinterpret_cast<void*>(lo), 0, hi - lo);
     const int fd = host::mem::frame_file();

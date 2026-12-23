@@ -169,19 +169,30 @@ EV(input_sdl_failed,     "input.sdl_failed",    W, "-",     "An SDL input operat
                                                             "op= and text= carry the SDL call and SDL_GetError().")
 EV(metrics_host_rss,   "metrics.host_rss",   I, "-",        "The host process's resident memory (/proc/self/statm), VMA count (/proc/self/maps vs max_map_count), and open FD/handle/async/thread counts, sampled every 5 s.", "-")
 EV(metrics_pipelines,  "metrics.pipelines",  I, "-",        "Pipeline binary store and shader translation counts at run end (compiled=0 and translated=0 for a fully warm run).", "-")
+EV(cpu_workers,        "cpu.workers",        I, "-",        "The host threads vkx sizes from the CPU, once when the pipeline cache starts.",
+                                                            "hw= hardware threads (std::thread), affinity= processors this process may use; boot= and play= pipeline compile workers during loading and play, critical= the reserved compile workers for blocking pipelines; memcpy= copy workers; bg_ccd_cpus= processors of a background CCD for play workers (0 = none). *_auto=1 means sized from hw, 0 from a config or test budget.")
 EV(memory_budgets,     "memory.budgets",     I, "-",        "The game's memory budgets for this run: the card's budget at boot and the streaming page pool.", "-")
+EV(memory_pool_steer,  "memory.pool_steer",  I, "-",        "The game's streaming page pool as vkx sizes it to the card's free video memory: at boot, then when it moves by 64 MiB or more (at most once a second).",
+                                                            "cause= boot, step (regular steering) or oom (an allocation failed); pool_mib= is the new size, boot_mib= and min_mib= the boot and lowest sizes; driver_usage_mib= and driver_budget_mib= are the driver's figures for this process (0 = not sampled), card_mib= what vkx tracks itself. A pool far under boot_mib means fewer sharp textures fit.")
 EV(memory_budget_bind_failed, "memory.budget_bind_failed", W, "-", "Could not bind mem_page_pool_used or all four memory.budgets* patches; live budget steering disabled (static fallback).", "Inspect host_located pattern for mem_page_pool_used and memory.budgets* patch bindings.")
 EV(memory_budgets_zero_pool, "memory.budgets_zero_pool", F, "stop", "The boot VRAM budget left zero bytes for the streaming page pool; stopped before installing an empty pool.", "Check --memory-budgets and the card's reported VRAM budget.")
 EV(config_file_bad,    "config.file_bad",    W, "-",        "<run>/config.json, the configuration the host resolved, could not be read (written by the recorder).",
                                                             "why= names the problem; the run's real settings are unknown, so outer_env in manifest.json is all there is.")
 EV(metrics_game_memory, "metrics.game_memory", I, "-",      "The game's streaming page pool: budget, bytes placed, peak (read from the game's own counters every 5 s).", "-")
-EV(metrics_gpu_memory, "metrics.gpu_memory", I, "-",      "Host memory every 5 s: HostHeap and ArenaHeap used/free/largest free span, our VRAM against the driver's usage and budget, the guest frame pool, the process commit charge and working set, and free system memory.", "-")
+EV(metrics_gpu_memory, "metrics.gpu_memory", I, "-",      "Host memory every 5 s: HostHeap and ArenaHeap used/free/largest free span, our VRAM against the driver's usage and budget, the new card mappings read in before their first copy (rebar_prefault_*), then this process's RAM, the title memory and the machine's free RAM and swap.",
+                                                            "rss_anon_mib= is the host's, the driver's and the game's CPU heaps; rss_shmem_mib= the guest frames this process touched; title_used_mib= of title_budget_mib= what the game holds. swap_used_mib= over a few hundred MiB with a low ram_available_mib= means the machine is short of RAM. arena_sysmem_mib= is streaming data that spilled from the card to system memory (gfx.vram_fallback). On amdgpu also amd_vram_used_mib=/amd_vram_total_mib= and gtt_used_mib=/gtt_total_mib= (the card, every process, sysfs), evicted_mib= (this process's VRAM the kernel holds elsewhere, DRM fdinfo; evicted_from= field or total_less_resident), gtt_short_mib= and amd_steer= (whether those steer the budget, GFX_AMDGPU_STEER=1). rebar_prefault_faults= and _ms= are the kernel faults taken off the copying threads and their cost; on NVIDIA every mapping counts as _skipped= (mapped at map time).")
 EV(game_page_pool_full, "game.page_pool_full", W, "-",      "The game's streaming page pool has stayed over 97% full for 5 s: placement waits for room.",
                                                             "Anything waiting on a streamed placement (a movie plane, a texture) stalls until eviction frees room.")
 EV(gfx_vram_squeezed,  "gfx.vram_squeezed",  W, "-",        "The card's budget fell over 1 GiB under what the page pool was sized for at boot: another process holds the card.",
                                                             "Expect eviction to host memory; budget_mib= and sized_mib= say by how much.")
+EV(memory_fit,         "memory.fit",         I, "-",        "Whether the session's video memory fit: what=short when 10 s of the pool pressed past its floor, driver paging or usage over the budget qualify an episode; a summary each minute and at the end.",
+                                                            "verdict= is for the next start (lower, keep or raise); the launcher's Setup Auto picks a lighter or heavier preset from it.")
+EV(gfx_adaptive_res,   "gfx.adaptive_res",   I, "-",        "Adaptive resolution: the render scale that would hold the GPU's time per frame under the budget (start, a change, a summary each minute and at the end).",
+                                                            "suggest= is the scale for the next run's start; applies=next_run: this run keeps the size it started with.")
 EV(gfx_vram_paged_out, "gfx.vram_paged_out", W, "-",        "Part of the host's VRAM allocation is not resident on the card (paged out by the driver).",
                                                             "paged_mib= and ledger= give the non-resident size and VRAM ledger breakdown.")
+EV(gfx_gtt_short,      "gfx.gtt_short",      W, "-",        "amdgpu with GFX_AMDGPU_STEER=1: the card's GTT (system memory it maps) is past what vkx keeps free (3 GiB, 4 GiB on GTT of 16 GiB or less, or past 12 GiB used); the budget steering trims as for a page-out.",
+                                                            "short_mib= is how far past; gtt_used_mib= of gtt_total_mib= is every process's, evicted_mib= this process's VRAM the kernel holds elsewhere. 0 ends the episode.")
 EV(gfx_vram_over_budget, "gfx.vram_over_budget", W, "-",    "Effective VRAM usage exceeded the card's reported budget.",
                                                             "over_mib= and ledger= give the overage and VRAM ledger breakdown.")
 EV(gfx_card_lock,      "gfx.card_lock",      W, "-",        "The Radeon device lock could not be opened (running unserialised) or waited past its threshold.",
@@ -233,7 +244,10 @@ EV(mem_frame_arena_suffix_gpu_write, "mem.frame_arena_suffix_gpu_write", E, "-",
    "va=, bytes=, op=, pso=, and stage= identify the violating GPU write; Range E suffix twin_map assumes strictly GPU-RO access (excluding the whole C+D+E raw UAV at 0x141e8684c).")
 EV(mem_frame_arena_ring_hazard, "mem.frame_arena_ring_hazard", E, "-",
    "Checking-mode ring-wrap verifier detected a FrameArena Range D/E ring or Sub390 MeshArena bank rotation/commit colliding with an in-flight GPU reader.",
-   "ring=, ring_id=, slot=, queue=, reader_serial=, completed=, va=, bytes=, and caller= name the colliding ring slot and lagging queue.")
+   "ring=, ring_id=, slot=, queue=, reader_serial=, completed=, va=, bytes=, and caller= name the colliding ring slot and lagging queue; rot_gen=/reader_gen=/reader_cur_slot= show the reader was queued while this slot was current (a reuse race: the frame the title waited for is still reading).")
+EV(mem_frame_arena_ring_cross_read, "mem.frame_arena_ring_cross_read", W, "-",
+   "Checking-mode ring verifier: the title rotated a FrameArena ring into a slot that the next frame still reads (a descriptor into the previous frame's slot). The title waits only for the frame that owned the slot, so this is its own cross-frame read; a slow GPU makes it overlap the slot's new writes.",
+   "Same fields as mem.frame_arena_ring_hazard; reader_cur_slot= is the slot that was current when the reader was queued (not slot=), and reader_gen= is one rotation before rot_gen=.")
 EV(mem_frame_arena_fixed_hazard, "mem.frame_arena_fixed_hazard", E, "-",
    "Checking-mode verifier detected a non-ring FrameArena Range E suffix commit overwriting a fixed span while a GPU reader was still in flight.",
    "slot=, span_va=, span_bytes=, queue=, reader_serial=, completed=, va=, bytes=, and caller= name the colliding reader span and lagging queue.")
@@ -420,6 +434,10 @@ EV(gpu_frame_fence_peer_inflight, "gpu.frame_fence_peer_inflight", W, "-",
    "Checking mode detected a peer lane with older queued, parked, or GPU-in-flight work when lane 0 published a PresentX frame fence (overlap telemetry).",
    "frame_fence=, retired_exec_frame=, peer_lane=, peer_queue=, state=parked|inflight, peer_exec_frame=, peer_serial=, completed=, and rec_id= identify the overlapping peer submission.")
 EV(metrics_frames, "metrics.frames", I, "-", "Presented real frames and mean CPU and GPU present intervals.", "-")
+EV(gfx_anti_lag, "gfx.anti_lag", I, "-", "vkx's own low-latency pacer for queue 0 (q0_pacer.h) was chosen: on, or off and why.",
+   "pacer=vkx state=off why=no_gpu_timeline: the GPU timeline cannot stamp on this device, so nothing is paced; gpu.device type=amd_anti_lag names the pacer chosen.")
+EV(metrics_anti_lag, "metrics.anti_lag", I, "-", "Queue 0's numbers for low-latency pacing every 5 s (on AMD cards and whenever vkx's pacer runs): busy time and smallest submit-to-start delay per frame, and the sleep at the simulation's start.",
+   "With pacer=vkx in a GPU-bound scene, q0_submit_to_start_ms= falls to a small part of a frame (the law keeps about 2.5x its 1 ms slack queued) with the frame time unchanged; with pacer=driver or none it shows how far q0 runs behind its submitter.")
 // GPU hardware counters (GFX_NVPERF, gfx/vk_nvperf.h): every failure leaves the run going without counters.
 EV(gpu_nvperf, "gpu.nvperf", I, "-", "Nsight Perf hardware counters: the session started (mode, metrics, interval), or its totals at the end.", "-")
 EV(gpu_nvperf_unavailable, "gpu.nvperf_unavailable", W, "-", "GFX_NVPERF asked for hardware counters but the Nsight Perf library is not there (or this build has no SDK).",
@@ -510,6 +528,9 @@ EV(shipped_pgo_warning, "shipped.pgo_warning", W, "-",
    "text= gives the capture read error.")
 EV(app_game_event_log, "app.game_event_log", I, "-",
    "Game-event observation line emitted when no host run-log sink is attached.", "-")
+EV(video_intro_skipped, "video.intro_skipped", I, "-",
+   "NATIV64_SKIP_INTRO is on: the first movie (the intro) was put on its last frame after its first frame was decoded",
+   "None: unset NATIV64_SKIP_INTRO to watch the intro movie.")
 EV(video_invalid_record, "video.invalid_record", W, "-",
    "Video event adapter ignored an invalid Bink frame-buffer record.",
    "why=, total_frames= and frame_num= describe the rejected record.")
@@ -523,6 +544,9 @@ EV(gpu_rt_registry_mismatch, "gpu.rt_registry_mismatch", E, "-",
    "kind= (untracked_rt_pool_image|untracked_placed_alias_image|alias_asymmetric|alias_live_overlap|lifetime_violation|unattributed_raw_va) and detail= name the first offender.")
 EV(gpu_rt_registry_info, "gpu.rt_registry_info", I, "-",
    "RT-pool registry notable observation (e.g. a raw-VA reference attributed to a pooled texture).", "-")
+EV(gpu_rt_pool_grow,  "gpu.rt_pool_grow",  W, "-",
+   "A render-target group needed more of the RT pool than the game reserved at boot; the reserved page count grew (refused= when it could not, and the game's int3 followed).",
+   "asked_mib= is the group; a refusal beyond_reserve means the 8 GiB reserve itself was too small, game_array that the RT pool expand rules were not placed.")
 EV(gpu_rt_pool_alias_hazard, "gpu.rt_pool_alias_hazard", F, "stop",
    "Checking-mode pooled-target verifier detected a read of a pooled target whose planned memory was overwritten by a peer.",
    "reader=, writer=, reader_interval=, writer_interval=, pass=, queue=, op=, declared_alias= name the conflicting targets and pass.")

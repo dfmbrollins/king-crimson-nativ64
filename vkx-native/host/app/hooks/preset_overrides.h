@@ -123,6 +123,8 @@ struct PresetOverrideConfig {
     uint32_t display_width = 0;    // non-zero: override resolutionFullscreen & set uiOverlay (interface_plane_wanted)
     uint32_t display_height = 0;
     bool interface_plane = false;  // set at hooks_finish only after both UI pool sizes were written
+    uint32_t plane_width = 3840u;  // the interface plane's size (interface_plane_size): 3840x2160, or the canvas for
+    uint32_t plane_height = 2160u; // the HUD at the screen edges
 
     // Individual PC graphics overrides applied on top of `preset` ("preset" / 0 = leave base preset untouched).
     std::string gi_quality = "preset";          // preset|low|medium|high|ultra
@@ -140,6 +142,8 @@ struct PresetOverrideConfig {
     std::string water_quality = "preset";       // preset|low|medium|high|ultra (sim + surface waves + tessellation)
     std::string particle_quality = "preset";    // preset|low|medium|high|ultra (particles + lighting)
     std::string population_density = "preset";  // preset|low|medium|high|ultra (ped + vehicle density)
+    std::string ped_density = "preset";         // preset|low|medium|high|ultra (pedestrians only; after population)
+    std::string vehicle_density = "preset";     // preset|low|medium|high|ultra (vehicles only; after population)
     std::string ai_quality = "preset";          // preset|low|medium|high|ultra (behavior/components/motion/timeslicing)
     std::string physics_quality = "preset";     // preset|low|medium|high|ultra
     std::string motion_blur = "preset";         // preset|off|on
@@ -159,14 +163,33 @@ inline constexpr uint32_t kInterfacePlaneWidth = 3840u;
 inline constexpr uint32_t kInterfacePlaneHeight = 2160u;
 bool interface_plane_wanted(uint32_t display_width, uint32_t display_height, bool generating = false) noexcept;
 
+// The HUD at the screen edges: the interface plane takes the display's shape at 4K height (3440x1440: 5160x2160,
+// 2560x1080: 5120x2160, 5120x1440: 7680x2160), so the title's own layout anchors the HUD to the canvas's edges and
+// the compositor's aspect fit fills the picture. The canvas is k times the display,
+// k = max(2160/h, 3840/w, 1) / hud scale (80..150 %, 0: 100), longest side at most 16384, at most 6450x2700 pixels
+// (the size up to which the render target heap needs no growth), both sides even; a smaller canvas draws the HUD
+// larger. Without edges, or on a display that is not wider than 16:9, it is 3840x2160.
+struct InterfacePlaneSize {
+    uint32_t width = kInterfacePlaneWidth;
+    uint32_t height = kInterfacePlaneHeight;
+};
+InterfacePlaneSize interface_plane_size(uint32_t display_width, uint32_t display_height, bool edges,
+                                        uint32_t hud_scale_pct = 100) noexcept;
+
 // The title's UI memory pool (0x14247ad45: 82 MiB with a Series S, 0x14247ad4a: 64 MiB otherwise) holds two interface
 // targets at the display size, and with the interface plane its two 3840x2160 buffers as well: RGBA8 in 64 KiB tiles
 // of 128x128 pixels, the whole rounded up to 2 MiB (the stock sizes are exactly that: two 4K targets in 64 MiB, two 4K
 // buffers and two 1920x1080 targets in 82 MiB). The size the pool takes with the interface plane at this display size.
 uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, bool plane = true) noexcept;
+// The same with a plane of this size (0x0: no plane).
+uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, uint32_t plane_width,
+                                       uint32_t plane_height) noexcept;
 
 // True if any field override needs to run after CSystemSettings_ApplyNamedPreset deserializes.
 bool preset_overrides_needed(const PresetOverrideConfig& cfg) noexcept;
+// One line with the preset's own values of the fields the overrides touch, before they are applied (base key, LOD
+// scale, densities, quality levels), so a family can be set to another preset's value.
+std::string preset_values_line(const uint8_t* fw_settings);
 
 // Configures the active runtime override config (call before guest code runs).
 void preset_overrides_configure(const PresetOverrideConfig& cfg);

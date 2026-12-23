@@ -143,6 +143,15 @@ pub(super) struct Host {
     steam: bool,
     axes: Option<[f32; 6]>,
     steam_since: Option<Instant>,
+    /// The selected PlayStation pad's touchpad click, pressed as View.
+    touch: Option<super::touchpad::Touchpad>,
+    /// The input `touch` was looked up for.
+    touch_for: Option<PathBuf>,
+    touch_down: bool,
+    /// The renderer's settings menu on the pad ([`super::padmenu`]).
+    menu: super::padmenu::Gate,
+    /// The mods' pad filter ([`super::set_pad_filter`]), looked up at each publish.
+    mods: fn() -> Option<super::PadFilter>,
 }
 
 impl Host {
@@ -172,6 +181,11 @@ impl Host {
             steam: false,
             axes: None,
             steam_since: None,
+            touch: None,
+            touch_for: None,
+            touch_down: false,
+            menu: Default::default(),
+            mods: super::pad_filter,
         }
     }
     fn refresh(&mut self, diagnostic: bool) -> Vec<String> {
@@ -507,7 +521,48 @@ impl Host {
         self.steam = steam;
         lines
     }
-    fn sample(&mut self, mut changed: impl FnMut(u64, PadState)) -> Drain {
+    /// Follows the selected pad's touchpad click. Whether it changed (a new selection lets go of
+    /// a held click).
+    fn poll_touch(&mut self) -> bool {
+        let selected = self.selected_input().map(std::path::Path::to_path_buf);
+        if selected != self.touch_for {
+            self.touch = selected.as_deref().and_then(|s| {
+                use super::touchpad::{Touchpad, Unavailable};
+                match Touchpad::open(s) {
+                    Ok(t) => {
+                        eprintln!(
+                            "nativ64: PlayStation touchpad click presses View (read from {}{})",
+                            t.node.display(),
+                            if t.from_hidraw() { ", the pad's reports" } else { "" }
+                        );
+                        Some(t)
+                    }
+                    Err(Unavailable::NotSony) => None,
+                    Err(Unavailable::Unreadable(why)) => {
+                        eprintln!(
+                            "nativ64: PlayStation touchpad click unavailable, Create stays View ({why}); \
+                             install the DualSense udev rule (docs/launcher.md, Controller)"
+                        );
+                        None
+                    }
+                }
+            });
+            self.touch_for = selected;
+            return std::mem::take(&mut self.touch_down);
+        }
+        let Some(t) = self.touch.as_mut() else { return false };
+        match t.read() {
+            Ok(changed) => {
+                self.touch_down = t.down();
+                changed
+            }
+            Err(_) => {
+                self.touch = None;
+                std::mem::take(&mut self.touch_down)
+            }
+        }
+    }
+    fn sample(&mut self, changed: impl FnMut(u64, PadState)) -> Drain {
         if self.instance.is_none()
             && self.kernel.is_none()
             && self.next.is_none_or(|t| Instant::now() >= t)
@@ -515,6 +570,14 @@ impl Host {
             self.refresh(false);
             self.next = Some(Instant::now() + DISCOVERY);
         }
+        // Every level handed on carries the click, so a pad event never reads as its release.
+        let touch_changed = self.poll_touch();
+        let touch = if self.touch_down { super::VIEW } else { 0 };
+        let mut outer = changed;
+        let mut changed = move |time: u64, mut pad: PadState| {
+            pad.buttons |= touch;
+            outer(time, pad)
+        };
         if let Some(time) = self.opened_at.take() {
             changed(time, self.sdl_state);
         }
@@ -566,7 +629,11 @@ impl Host {
         } else {
             None
         };
-        let s = state.unwrap_or_default();
+        let mut s = state.unwrap_or_default();
+        s.buttons |= touch;
+        if touch_changed {
+            changed(super::now_micros(), s);
+        }
         if self.steam && self.steam_since.is_some() {
             let axes = [
                 s.left_x,
@@ -593,14 +660,31 @@ impl Host {
         Drain { pad: s, more }
     }
     fn publish(&mut self, shared: &Mutex<Published>, pending: &mut Published) -> bool {
-        let drain = self.sample(|time, pad| {
+        let mut gate = std::mem::take(&mut self.menu);
+        let mut menu = super::padmenu::Global;
+        // The mods see what passed the menu's gate, and the title what they leave of it.
+        let mods = (self.mods)();
+        let observe = |pending: &mut Published, time: u64, pad: PadState| {
+            let pad = super::through_mods(mods, pad);
+            if super::menumouse::pad_activity(pending.pad, pad) {
+                super::grab::used(super::grab::Device::Pad);
+            }
             super::menumouse::observe_pad(pending.pad, pad);
             pending.observe(time, pad);
+        };
+        let drain = self.sample(|time, pad| {
+            let mut emit = |t, p| observe(pending, t, p);
+            let pad = gate.step(time, pad, Instant::now(), &mut menu, &mut emit);
+            observe(pending, time, pad);
         });
         // A backend level is authoritative but not itself a button event.
         // Reconciling it must not invent a fresh press timestamp.
-        super::menumouse::observe_pad(pending.pad, drain.pad);
-        pending.pad = drain.pad;
+        let mut emit = |t, p| observe(pending, t, p);
+        let level = gate.step(super::now_micros(), drain.pad, Instant::now(), &mut menu, &mut emit);
+        let level = super::through_mods(mods, level);
+        self.menu = gate;
+        super::menumouse::observe_pad(pending.pad, level);
+        pending.pad = level;
         if !drain.more {
             // Commit the level and the press latches atomically. Never let a
             // poll mistake the middle of a capped backend read for a level.
@@ -727,6 +811,8 @@ impl Host {
             self.sdl.as_ref().unwrap().wait();
             return;
         }
+        // The settings menu's gate looks again soon while a press waits or the menu is open.
+        let limit = self.menu.wake_within(Instant::now());
         // Connected: input, disconnect, output requests, or output maintenance.
         // Disconnected: hotplug or the next discovery (watch is optional).
         let timeout = if self.kernel.is_some() {
@@ -736,10 +822,12 @@ impl Host {
                 .map(|t| t.saturating_duration_since(Instant::now()))
                 .unwrap_or_default()
         };
+        let timeout = limit.map_or(timeout, |l| timeout.min(l));
         let mut fds = [
             wake_fd,
             watch,
             self.kernel.as_ref().map_or(-1, |k| k.reader.fd()),
+            self.touch.as_ref().map_or(-1, |t| t.fd()),
         ]
         .map(|fd| libc::pollfd {
             fd,
@@ -748,7 +836,7 @@ impl Host {
         });
         let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
         unsafe {
-            libc::poll(fds.as_mut_ptr(), 3, ms);
+            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms);
             if fds[0].revents != 0 {
                 libc::eventfd_read(wake_fd, &mut 0);
             }
@@ -840,7 +928,10 @@ pub(crate) fn stop_before_exit() {
 pub fn list_pads(picker: bool) -> String {
     let mut host = Host::new();
     host.picker = picker;
-    host.refresh(true).join("\n")
+    let mut lines = host.refresh(true);
+    // Picker rows start with PAD; the launcher skips these lines there.
+    lines.extend(super::playstation::access_report());
+    lines.join("\n")
 }
 #[cfg(test)]
 mod tests {
@@ -1115,6 +1206,40 @@ mod tests {
         assert_eq!((press.timestamp, press.pad.buttons), (20, A));
         assert_eq!(h.relative(press, true), Ok(Some(current)));
         assert_eq!(current.pad.buttons, 0);
+    }
+    #[test]
+    fn the_mods_see_the_pad_first_and_the_title_gets_what_they_leave() {
+        use super::super::{ModPad, A, B};
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        fn keep_a(pad: &mut ModPad) {
+            SEEN.fetch_or(pad.buttons, Relaxed);
+            pad.buttons &= !A;
+            pad.left_x = 0.0;
+        }
+        let fake = Fake::default();
+        fake.plugged.store(1, Relaxed);
+        let queue = fake.queue.clone();
+        let held = fake.buttons.clone();
+        held.store(A | B, Relaxed);
+        let mut host = Host::with_backend(Mode::Sdl, Selector::default(), Some(Box::new(fake)));
+        host.mods = || Some(keep_a);
+        host.select_inventory(false, &[]);
+        let shared = Arc::new(Mutex::new(Published::default()));
+        let mut pending = Published::default();
+        for b in [A, B] {
+            queue.lock().unwrap().push_back(sdl::Event { which: 1, time: 10, change: sdl::Change::Button(b, true) });
+        }
+        while host.publish(&shared, &mut pending) {}
+        assert_eq!(SEEN.load(Relaxed) & (A | B), A | B);
+        let published = shared.lock().unwrap().pad;
+        assert_eq!(published.buttons & (A | B), B);
+        assert_eq!(published.left_x, 0.0);
+        // Without a filter the title gets the pad as it is.
+        host.mods = || None;
+        held.store(A, Relaxed);
+        queue.lock().unwrap().push_back(sdl::Event { which: 1, time: 20, change: sdl::Change::Button(B, false) });
+        while host.publish(&shared, &mut pending) {}
+        assert_eq!(shared.lock().unwrap().pad.buttons & (A | B), A);
     }
     #[test]
     fn split_drain_cannot_publish_half_a_gated_tap() {

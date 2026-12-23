@@ -12,6 +12,7 @@
 
 #include "diag/frame_spec.h"
 #include "gfx/perf_hud_draw.h"
+#include "gfx/ui_draw.h"
 #include "gfx/translation_provider.h"
 #include "gfx/vk_device_types.h"
 #include "gfx/vk_recording.h"
@@ -100,6 +101,8 @@ struct PresentHudPicture {
 struct PresentHud {
     std::span<const PerfHudQuad> quads;
     const HudAtlas* atlas = nullptr;
+    const HostPicture* picture = nullptr; // drawn under the quads
+    const UiFrame* ui = nullptr;          // the host's interface, over the quads (vkx_ui_*)
 };
 
 // Tests: deterministic Flip Metering probe for headless MFG verification.
@@ -272,7 +275,16 @@ struct DeviceCaps {
     bool f2i_saturates = false;
     bool log2_edges_exact = false;
     bool minmax_orders_zero = false;
+    bool pack_half_rtz = false;         // PackHalf2x16 rounds toward zero (RADV)
+    uint32_t shift_add_carry_wrong = 0; // probe_words::shift_add_wrong: 0 when the scalar shift-add carry is right
     bool quad_divergent_implicit_lod = false;
+    // Translations are written for 32-lane subgroups (translator.md: a wave-64 program runs as two 32-lane halves). A
+    // driver whose default subgroup is wider (RADV: 64 for compute, pixel and geometry stages) runs them 32 wide in
+    // the stages it lets a pipeline ask for that: bit 0 compute, 1 pixel, 2 mesh. Zero where 32 is the default.
+    uint8_t subgroup_32_stages = 0;
+    // Mesa's nir_lower_io (26.3, and main as of 2026-12) turns a pixel input decorated both Flat and PerVertexKHR into
+    // load_per_vertex_input, which no fragment shader may use: RADV crashes compiling it. Every driver but NVIDIA's.
+    bool drops_flat_on_per_vertex = false;
     bool float16_szinp = false;
     bool logic_op = false;
     uint32_t denormal_probe[3] = {};
@@ -317,6 +329,7 @@ struct WindowState {
     float last_hdr_fall_nits = 400.0f;
     uint64_t last_mouse_activity_ns = 0; // main thread only: idle cursor auto-hide
     bool cursor_hidden_by_host = false;  // main thread only
+    bool menu_text_on = false;           // the window's text input, started for the menu (main thread only)
     bool was_relative_mouse = false;     // main thread only: relative->cursor transitions
     bool fullscreen_said = false;        // the fullscreen flag gfx.window_state last reported (pumping thread)
     uint32_t display_said = 0;           // the SDL_DisplayID gfx.window_state last reported (pumping thread)

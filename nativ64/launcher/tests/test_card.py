@@ -18,7 +18,7 @@ from unittest.mock import patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from helpers import close_window, fake_name, wait_for  # noqa: E402
-from test_larp import LarpHome  # noqa: E402
+from test_runner import RunnerHome  # noqa: E402
 from test_prepare import FAKE_PREPARE  # noqa: E402
 
 from nativ64_launcher import cards, cli, compose  # noqa: E402
@@ -26,7 +26,7 @@ from nativ64_launcher import paths as paths_mod  # noqa: E402
 from nativ64_launcher import prepare as prep  # noqa: E402
 from nativ64_launcher.core import Core  # noqa: E402
 from nativ64_launcher.prepare import Preparer  # noqa: E402
-from nativ64_launcher.settings import Table, load_table  # noqa: E402
+from nativ64_launcher.settings import Store, Table, load_table  # noqa: E402
 
 RUN = "/RUN-DIR"
 CARD = compose.CARD_ID
@@ -60,10 +60,15 @@ def table_without_card() -> Table:
     return Table(t.groups, [s for s in t.switches if s.id != CARD])
 
 
-class CardHome(LarpHome):
+class CardHome(RunnerHome):
+    AUTO = False  # True: Setup works as it does for players (test_autosetup)
+
     def setUp(self):
         super().setUp()
         self.fake_machine()
+        if not self.AUTO:
+            # These tests compare the card variables under the default settings: Custom, not Auto's.
+            self.enterContext(patch.object(Store, "_auto", staticmethod(lambda own: False)))
 
     def fake_machine(self, nodes=CARDS_HERE, icds=("radeon_icd.json", "nvidia_icd.json"), where: str = "sys",
                      ids=PCI_IDS, vram=None) -> None:
@@ -161,7 +166,7 @@ class Setting(CardHome):
         self.assertEqual(core.compose().card, "nvidia")
         core.store.apply_snapshot(auto)
         self.assertEqual(core.compose().card, "amd")
-        core.store.apply_snapshot(core.presets.get("NVIDIA diagnostics"))
+        core.store.apply_snapshot(core.presets.get("1080p native"))
         self.assertEqual(core.compose().card, "nvidia")
         core.store.defaults()
         self.assertEqual(core.compose().card, "amd")
@@ -193,7 +198,7 @@ class Setting(CardHome):
     def test_the_cli_with_a_card_and_print_env(self):
         core = Core(self.paths)
         out, err = io.StringIO(), io.StringIO()
-        self.larp_binary()
+        self.runner_binary()
         self.assertEqual(cli.main(["--card", "amd", "--print-env"], core=core, out=out, err=err), 0)
         self.assertEqual(err.getvalue().splitlines()[0], "card: AMD (Radeon RX 9070)")
         lines = out.getvalue().splitlines()
@@ -234,7 +239,7 @@ class NvidiaUnchanged(CardHome):
     def test_default_card_keeps_the_environment_unchanged(self):
         core = Core(self.paths)
         old = table_without_card()
-        for values, extra in (({}, ""), ({"LARP_DSP_GAIN": "1", "NATIV64_WINDOW": "windowed", "captures": "off",
+        for values, extra in (({}, ""), ({"NATIV64_VKX_DSP_GAIN": "1", "NATIV64_WINDOW": "windowed",
                                           "NVPRESENT_ENABLE_SMOOTH_MOTION": "1"}, "FOO=1 -u VICTORY_THIN"),
                               ({}, "NATIV64_RUN=/own -u __GL_SHADER_DISK_CACHE_PATH")):
             core.store.defaults()
@@ -273,6 +278,9 @@ class Amd(CardHome):
         nv, amd = self.compose("nvidia"), self.compose("amd")
         changed = {k: v for k, v in amd.set.items() if nv.set.get(k) != v}
         self.assertEqual(changed, {
+            "NATIV64_VKX_ANTI_LAG": "on",  # Radeon's own; NVIDIA's runs unset it
+            "NATIV64_VKX_AMDGPU_STEER": "off",  # Radeon's own too (card_policy radeon-checks)
+            "NATIV64_VKX_CARRY_GUARD": "on",
             "NATIV64_GPU": "Radeon RX 9070",
             "MESA_SHADER_CACHE_DIR": str(self.paths.state / "larp-cache" / "mesa-cache"),
             "MESA_SHADER_CACHE_MAX_SIZE": "16G",
@@ -281,29 +289,34 @@ class Amd(CardHome):
             "VK_LOADER_LAYERS_DISABLE": LAYERS,
             "DRI_PRIME": "pci-0000_05_00_0!",
         })
-        self.assertEqual([k for k in nv.set if k not in amd.set], list(NV_CACHE))
-        self.assertEqual(amd.unset, nv.unset)
-        # The card's variables take NVIDIA's places: run.env keeps its order.
-        keys = list(nv.set)
-        cache = keys.index(NV_CACHE[0])
-        self.assertEqual(list(amd.set), keys[:cache]
-                         + list(MESA) + list(DEVICE) + keys[cache + 3:])
+        # NVIDIA's own (DLSS, Reflex, custom shaders) are unset with AMD; see test_engines for the vkx switches.
+        self.assertEqual([k for k in nv.set if k not in amd.set and k not in amd.unset], list(NV_CACHE))
         self.assertEqual(amd.card, "amd")
         self.assertEqual([n for n in amd.notes if n.startswith("AMD card: ") and "unset" in n], [])
 
     def test_the_differences_name_the_card(self):
         core = Core(self.paths)
         core.store.set(CARD, "amd")
-        larp = self.paths.state / "larp-cache"  # the default engine's
+        drivers = self.paths.state / "larp-cache"  # the drivers' caches' folder keeps its name
         self.assertEqual(core.differences(), [
+            "NATIV64_VKX_AMDGPU_STEER=off    [default]",
+            "NATIV64_VKX_CARRY_GUARD=on    [default]",
+            "NATIV64_VKX_ANTI_LAG=on    [default]",
             "NATIV64_GPU=Radeon RX 9070    [card]",
-            f"MESA_SHADER_CACHE_DIR={larp / 'mesa-cache'}    [engine]",  # (the larp base names its folder)
+            f"MESA_SHADER_CACHE_DIR={drivers / 'mesa-cache'}    [engine]",
             "MESA_SHADER_CACHE_MAX_SIZE=16G    [card]",
             f"VK_DRIVER_FILES={self.icd}    [card]",
             f"VK_ICD_FILENAMES={self.icd}    [card]",
             f"VK_LOADER_LAYERS_DISABLE={LAYERS}    [card]",
             "DRI_PRIME=pci-0000_05_00_0!    [card]",
-            f"__GL_SHADER_DISK_CACHE_PATH not set (default __GL_SHADER_DISK_CACHE_PATH={larp / 'nvidia-glcache'})",
+            "-u NATIV64_VKX_REFLEX (default NATIV64_VKX_REFLEX=on)    [card]",
+            "-u NATIV64_VKX_DLSS_PRESET    [card]",
+            "-u NATIV64_VKX_DLSS_PATH    [card]",
+            "-u NATIV64_VKX_DLSS_NR_DLL    [card]",
+            "-u NVPRESENT_ENABLE_SMOOTH_MOTION    [card]",
+            "-u NATIV64_VKX_CUSTOM_SCOPE (default NATIV64_VKX_CUSTOM_SCOPE=all)    [card]",
+            "-u NATIV64_VKX_HEAP_WATCH (default NATIV64_VKX_HEAP_WATCH=off)    [card]",
+            f"__GL_SHADER_DISK_CACHE_PATH not set (default __GL_SHADER_DISK_CACHE_PATH={drivers / 'nvidia-glcache'})",
             "__GL_SHADER_DISK_CACHE_SIZE not set (default __GL_SHADER_DISK_CACHE_SIZE=17179869184)",
             "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP not set (default __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1)",
         ])
@@ -313,7 +326,6 @@ class Amd(CardHome):
         self.assertNotIn("NVPRESENT_ENABLE_SMOOTH_MOTION", c.set)
         self.assertIn("NVPRESENT_ENABLE_SMOOTH_MOTION", c.unset)
         self.assertEqual(c.source["NVPRESENT_ENABLE_SMOOTH_MOTION"], "card")
-        self.assertIn("AMD card: NVPRESENT_ENABLE_SMOOTH_MOTION=1 is for NVIDIA's driver; unset with this card", c.notes)
         self.assertIn("-u NVPRESENT_ENABLE_SMOOTH_MOTION", c.lines())
         c = self.compose("amd", "NVPRESENT_ENABLE_SMOOTH_MOTION=1 __GL_SYNC_TO_VBLANK=0")
         self.assertEqual((c.set["NVPRESENT_ENABLE_SMOOTH_MOTION"], c.set["__GL_SYNC_TO_VBLANK"]), ("1", "0"),
@@ -339,7 +351,7 @@ class Amd(CardHome):
 
     def test_a_default_engine_run_on_the_amd_card_has_no_card_warning(self):
         core = Core(self.paths)
-        self.larp_binary()
+        self.runner_binary()
         core.store.set(CARD, "amd")
         self.assertEqual([h for h in core.run_compose()(RUN).header if "AMD" in h], [])
         core.store.set(CARD, "nvidia")
@@ -393,6 +405,31 @@ class FindingTheCard(CardHome):
         self.assertEqual(self.paths.cards, {"nvidia": "GeForce", "amd": "Navi 48"})
         self.assertEqual(Core(self.paths).card(), "GeForce")
 
+    def test_two_nvidia_cards_auto_and_prepare_follow_the_named_one(self):
+        screens = ("renderD128", "0000:01:00.0", 0x10de, 0x1f08)
+        renders = ("renderD129", "0000:02:00.0", 0x10de, 0x2204)
+        self.fake_machine((screens, renders), where="two-nvidia",
+                          ids=PCI_IDS + "\t1f08  TU106 [GeForce RTX 2060 Rev. A]\n\t2204  GA102 [GeForce RTX 3090]\n")
+        core = Core(self.paths)
+        probed = []
+        core.vram_probe = lambda address: probed.append(address) or 0
+        # No name chosen: the first of two tied cards, as before.
+        self.assertEqual(core.chosen_device("nvidia").address, screens[1])
+        self.config('card_nvidia = "GeForce RTX 3090"\n')
+        core = Core(self.paths)
+        core.vram_probe = lambda address: probed.append(address) or 0
+        self.assertEqual(core.compose().set["NATIV64_GPU"], "GeForce RTX 3090")
+        facts = core.card_facts("nvidia")
+        self.assertEqual((facts.model, facts.vram_mib), ("GeForce RTX 3090", 24576))
+        self.assertEqual(probed[-1], renders[1])
+        core.store.set_many({CARD: "nvidia"})
+        self.assertEqual(core.card_pci_ids(), (0x10de, 0x2204))
+        # A shorter name matches too; the exact model wins over a longer one that contains it.
+        self.config('card_nvidia = "RTX 3090"\n')
+        self.assertEqual(Core(self.paths).chosen_device("nvidia").address, renders[1])
+        self.config('card_nvidia = "NVIDIA GeForce RTX 2060 Rev. A"\n')
+        self.assertEqual(Core(self.paths).chosen_device("nvidia").address, screens[1])
+
     def test_the_integrated_radeon_is_not_the_card(self):
         self.assertEqual(self.paths.detected.amd_addresses("Radeon RX 9070"), ["0000:05:00.0"])
         self.assertEqual(self.paths.detected.amd_addresses("Radeon"),
@@ -411,6 +448,25 @@ class FindingTheCard(CardHome):
         c = self.compose("amd")
         self.assertNotIn("DRI_PRIME", c.set)
         self.assertTrue([n for n in c.notes if n.startswith("AMD card: 2 AMD cards named 'Radeon RX 9070' found")])
+
+    def test_play_page_warns_when_resizable_bar_is_off(self):
+        from test_bus import write_function
+        root = self.root / "sys-bar" / "devices"
+        nv = "pci0000:00/0000:00:01.1/0000:01:00.0"
+        amd = "pci0000:00/0000:00:01.2/0000:05:00.0"
+        write_function(root / "pci0000:00/0000:00:01.1", (16, 16))
+        write_function(root / "pci0000:00/0000:00:01.2", (4, 4))
+        nodes = (("renderD128", amd, 0x1002, 0x7550), ("renderD129", nv, 0x10de, 0x2b85))
+        self.fake_machine(nodes=nodes, where="sys-bar")
+        write_function(root / nv, (16, 16), bar=256 << 20, resize="ff00")
+        write_function(root / amd, (4, 16), bar=16 << 30, vram=16 << 30)
+        core = Core(self.paths)
+        nvidia = core.card_status(self.compose("nvidia"))
+        self.assertIn("Resizable BAR looks off", nvidia)
+        self.assertNotIn("PCIe lanes", nvidia)
+        radeon = core.card_status(self.compose("amd"))
+        self.assertNotIn("Resizable BAR", radeon)
+        self.assertIn("4 PCIe lanes of the 16", radeon)
 
     def test_config_toml_may_name_the_cards_address(self):
         self.config('card_amd_pci = "0000:0a:00.0"\n')
@@ -440,29 +496,6 @@ class FindingTheCard(CardHome):
         self.assertEqual(cards.dri_prime("0000:05:00.0"), "pci-0000_05_00_0!")
 
 
-class Vkd3dChoices(CardHome):
-    """The two vkd3d-proton choices the AMD card's runs used: prefix-bigheap and no descriptor heap."""
-
-    def test_the_build_and_the_flag_are_choices_and_the_defaults_stay(self):
-        t = load_table()
-        prefix, config = t.by_id("VKD3D_PREFIX"), t.by_id("VKD3D_CONFIG")
-        self.assertEqual([c.value for c in prefix.choices], ["prefix-player", "prefix-diag2", "prefix-diag2s", "prefix-bigheap", "prefix-v32-diag2", "prefix-v32-bigheap"])
-        self.assertEqual([c.value for c in config.choices], ["fault", "fault,breadcrumbs", "fault,no_descriptor_heap", ""])
-        self.assertEqual((prefix.default, config.default), ("prefix-player", ""))
-        self.assertIn("older descriptor path", config.description)
-        self.assertIn("command-list breadcrumbs", config.description)
-
-    def test_they_reach_the_run(self):
-        c = self.compose("amd", values={"VKD3D_PREFIX": "prefix-bigheap", "VKD3D_CONFIG": "fault,no_descriptor_heap"})
-        lib = self.paths.vkd3d / "prefix-bigheap" / "lib"
-        self.assertEqual(c.set["LD_PRELOAD"], f"{lib}/libvkd3d-proton-d3d12core.so {lib}/libvkd3d-proton-d3d12.so")
-        self.assertEqual((c.set["VKD3D_CONFIG"], c.source["VKD3D_CONFIG"]), ("fault,no_descriptor_heap", "launcher"))
-        Core(self.paths).store.defaults()
-        c = self.compose("nvidia")
-        self.assertEqual(c.environ({})["VKD3D_CONFIG"], "no_descriptor_heap")
-        self.assertIn("/prefix-player/lib/", c.set["LD_PRELOAD"])
-
-
 class DriverCache(CardHome):
     def test_each_card_gets_its_drivers_cache(self):
         state = self.paths.state
@@ -485,14 +518,15 @@ class DriverCache(CardHome):
 
 class Prepare(CardHome):
     def started_env(self, core: Core) -> dict:
+        core.runner_answer()  # asked before Popen is a mock (subprocess.run uses it too)
         with patch("nativ64_launcher.prepare.subprocess.Popen") as popen:
             popen.return_value.pid = 1 << 30  # no such process
             core.prepare()
         return popen.call_args[1]["env"]
 
     def test_the_prepare_gets_the_runs_card(self):
-        core = self.larp_core()
-        self.larp_binary()
+        core = self.runner_core()
+        self.runner_binary()
         core.store.set_many({CARD: "amd", "NVPRESENT_ENABLE_SMOOTH_MOTION": "1"})
         env = self.started_env(core)
         run = core.run_compose()(RUN).environ(os.environ)
@@ -502,63 +536,43 @@ class Prepare(CardHome):
         self.assertNotIn("NVPRESENT_ENABLE_SMOOTH_MOTION", env)
         self.assertEqual([k for k in NV_CACHE if k in env and k not in os.environ], [])
         self.assertTrue((self.paths.state / "larp-cache" / "mesa-cache").is_dir())
-        self.assertEqual((core.preparer.current().card, core.preparer.current().base), ("Radeon RX 9070", "larp"))
+        self.assertEqual((core.preparer.current().card, core.preparer.current().base), ("Radeon RX 9070", "vkx"))
         os.unlink(core.preparer.current_file)
 
     def test_a_card_left_out_of_the_extra_line_is_run_native_shs_default(self):
-        core = self.larp_core()
-        self.larp_binary()
+        core = self.runner_core()
+        self.runner_binary()
         core.store.set_many({CARD: "amd"}, extra="-u NATIV64_GPU")
         self.assertEqual(self.started_env(core)["NATIV64_GPU"], "RTX 5090", "as run-native.sh gives the run")
         self.assertEqual(core.card(), "RTX 5090")
 
-    def stamp(self, base: str, binary, host: str | None) -> None:
+    def stamp(self, binary, host: str | None) -> None:
+        """A finished vkx prepare's stamp beside the test's pipeline store, with a store it names."""
         st = binary.stat()
-        folder = self.paths.state / f"{base}-cache"
+        folder = Path(os.environ["XDG_CACHE_HOME"]) / "nativ64/vkx-pipelines"
         folder.mkdir(parents=True, exist_ok=True)
+        (folder / "vk_pipeline_cache.bin").write_bytes(b"\0" * 64)
         (folder / "prepare-stamp.txt").write_text(
-            f"binary={binary}\nbinary_size={st.st_size}\nbinary_mtime={int(st.st_mtime)}\nkey=00\n"
+            f"base=vkx\nbinary={binary}\nbinary_size={st.st_size}\nbinary_mtime={int(st.st_mtime)}\nend=done\n"
             + (f"host={host}\n" if host is not None else "") + f"finished={int(time.time())}\n")
 
-    def record(self, base: str, card: str) -> None:
-        (self.paths.state / f"{base}-cache" / "prepare-card.txt").write_text(card + "\n")
-
-    def test_a_larp_stamp_of_the_other_card_shows_the_hint(self):
-        core = self.larp_core()
-        b = self.larp_binary()
-        self.stamp("larp", b, HOST_NVIDIA)
+    def test_a_stamp_of_the_other_card_shows_the_hint(self):
+        core = self.runner_core()
+        b = self.runner_binary()
+        self.stamp(b, HOST_NVIDIA)
         self.assertFalse(core.preparer.unprepared())
         self.assertFalse(core.preparer.other_card())
         core.store.set(CARD, "amd")
         self.assertTrue(core.preparer.unprepared())
         self.assertTrue(core.preparer.other_card())
-        self.stamp("larp", b, HOST_AMD)
-        self.assertTrue(core.preparer.unprepared(), "no record: the last prepare was NVIDIA's")
-        self.record("larp", "Radeon RX 9070")
+        self.stamp(b, HOST_AMD)
         self.assertFalse(core.preparer.unprepared())
         core.store.set(CARD, "nvidia")
         self.assertTrue(core.preparer.unprepared())
         core.store.set_many({}, extra="'NATIV64_GPU=Radeon RX 9070'")
         self.assertFalse(core.preparer.unprepared(), "the extra line's card is the run's")
-        self.stamp("larp", b, "card unknown waves=32 views=1000000")
+        self.stamp(b, "card unknown waves=32 views=1000000")
         self.assertTrue(core.preparer.unprepared(), "a prepare that found no card is not this card's")
-
-    def test_a_stamp_without_a_card_follows_the_launchers_record(self):
-        core = Core(self.paths)
-        b = self.larp_binary()
-        self.stamp("larp", b, None)
-        self.assertFalse(core.preparer.unprepared(), "no record: NVIDIA's, as every prepare before the setting")
-        core.store.set(CARD, "amd")
-        self.assertTrue(core.preparer.unprepared())
-        self.assertTrue(core.preparer.other_card())
-        self.record("larp", "Radeon RX 9070")
-        self.assertFalse(core.preparer.unprepared())
-        core.store.set(CARD, "nvidia")
-        self.assertTrue(core.preparer.unprepared())
-        self.assertTrue(core.preparer.other_card())
-        (self.paths.state / "larp-cache" / "prepare-stamp.txt").unlink()
-        self.assertTrue(core.preparer.unprepared())
-        self.assertFalse(core.preparer.other_card(), "no stamp: not prepared, for no card")
 
     def test_the_stamp_check(self):
         self.assertTrue(prep.other_card({"host": HOST_NVIDIA}, "Radeon RX 9070"))
@@ -568,40 +582,6 @@ class Prepare(CardHome):
         self.assertTrue(prep.other_card({"host": "AMD Radeon RX 9070 (RADV)"}, "Radeon RX 9070 XT"))
         self.assertFalse(prep.other_card({"binary": "/x"}, "Radeon RX 9070"))
         self.assertFalse(prep.other_card({"host": HOST_NVIDIA}, None))
-
-    def run_fake_prepare(self, mode: str = "done") -> Core:
-        """A prepare of the default engine through the CLI with the fake program, card AMD."""
-        self.fake_game()
-        pname = "fkp-" + fake_name()[6:]
-        script = self.root / pname
-        script.write_text(FAKE_PREPARE.format(python=sys.executable), encoding="utf-8")
-        script.chmod(0o755)
-        preparer = Preparer(self.paths, process_name=pname)
-        core = self.larp_core(preparer=preparer)
-        core.store.set_many({CARD: "amd"})  # (first: the stamp's folder follows the engine)
-        core.store.set_many({}, extra=f"NATIV64_RUN={script} FAKE_STAMP={preparer.stamp} FAKE_BINARY={script} "
-                                  f"FAKE_PREPARE={mode}")
-        try:
-            out = io.StringIO()
-            cli.main(["--prepare"], core=core, out=out, err=io.StringIO())
-        finally:
-            preparer.stop(kill=True)
-            wait_for(lambda: not preparer.running())
-            for p in preparer._children:
-                p.wait()
-        return core
-
-    def test_a_prepare_that_ends_well_records_its_card(self):
-        self.run_fake_prepare()
-        record = self.paths.state / "larp-cache" / "prepare-card.txt"
-        self.assertEqual(record.read_text(), "Radeon RX 9070\n")
-        self.assertFalse((self.paths.state / "victory-cache").exists())
-
-    def test_a_failed_prepare_records_nothing(self):
-        core = self.run_fake_prepare("fail")
-        self.assertFalse((self.paths.state / "larp-cache" / "prepare-card.txt").exists())
-        core.preparer.settle()
-        self.assertFalse((self.paths.state / "larp-cache" / "prepare-card.txt").exists())
 
 
 class Window(CardHome):
@@ -642,8 +622,8 @@ class Window(CardHome):
                          and "AMD is the card whose name holds “Radeon RX 9070”" in t])
 
     def test_a_prepare_of_the_other_card_is_named(self):
-        b = self.larp_binary()
-        Prepare.stamp(self, "larp", b, HOST_NVIDIA)
+        b = self.runner_binary()
+        Prepare.stamp(self, b, HOST_NVIDIA)
         self.w.settings.refresh()
         self.w.tick()
         self.assertNotIn(prep.HINT_CARD, self.w.run_page.hint.text())

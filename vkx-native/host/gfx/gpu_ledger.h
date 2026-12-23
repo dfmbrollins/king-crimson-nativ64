@@ -16,6 +16,8 @@
 //   nowork        the rest of the idle time: nothing had been submitted (gpu_idle_nowork_us)
 //   handoffs      per frame, as gpu_timeline.cpp measures them (h_gpu_done_to_fence_us, h_submit_to_gpu_start_us,
 //                 h_enqueue_to_post_us, h_queued_behind_us)
+//   min delay     per queue, the smallest wait from a submission's vkQueueSubmit2 to its first stamp among the
+//                 submissions that started in the interval: how far the queue ran behind its submitter (q0_pacer.h)
 // busy + semwait + unknown + nowork is the interval. Without a calibration (no CPU times on the GPU clock) the idle
 // split is not known: the row leaves those columns out (NA in perf/frames.tsv).
 
@@ -41,6 +43,7 @@ class GpuLedger {
         int64_t coverage_pct = 0;
         int64_t gpu_done_to_fence_ns = kNone, submit_to_gpu_start_ns = kNone, enqueue_to_post_ns = kNone;
         int64_t queued_behind_ns = kNone;
+        int64_t queue_min_delay_ns[kQueues] = {kNone, kNone, kNone, kNone, kNone}; // kNone: no submission started
     };
     using Sink = std::function<void(const Row&)>;
     explicit GpuLedger(Sink sink) : sink_(std::move(sink)) {}
@@ -49,6 +52,9 @@ class GpuLedger {
     void span(uint32_t queue, uint64_t t0, uint64_t t1);
     // A submission handed to the driver at `from` that started at `to`.
     void pending(uint64_t from, uint64_t to);
+    // A submission on `queue` that started at `start`, `delay` after it was handed to the driver (signed: the clock map
+    // can put a start a little before its submit).
+    void submit_delay(uint32_t queue, uint64_t start, int64_t delay);
     // A window in which the GPU may have run work no bracket covered.
     void unknown(uint64_t from, uint64_t to);
     // Calibration state: rows whose interval had none leave the idle split out.
@@ -75,6 +81,11 @@ class GpuLedger {
         uint64_t a, b;
         uint32_t q;
     };
+    struct QDelay {
+        uint64_t start;
+        int64_t delay;
+        uint32_t q;
+    };
     struct FrameHandoffs {
         uint64_t frame;
         int64_t v[size_t(Handoff::count_)];
@@ -87,6 +98,7 @@ class GpuLedger {
     mutable std::mutex mu_;
     std::vector<QIv> spans_;
     std::vector<Iv> pending_, unknown_;
+    std::vector<QDelay> delays_;
     std::vector<FrameHandoffs> handoffs_;
     bool have_prev_ = false, have_open_ = false;
     uint64_t prev_end_ = 0;

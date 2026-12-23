@@ -1014,6 +1014,15 @@ bool player_hooks_is_session_loading_postfx_context() noexcept {
     return player_hooks_is_session_loading_postfx_tls(tls_dl_cmd, session_mode);
 }
 
+bool player_hooks_session_loading_screen() noexcept {
+    const uint64_t base = g_rr_game_base.load(std::memory_order_acquire);
+    if (!base)
+        return false;
+    uint32_t session_mode = 0;
+    std::memcpy(&session_mode, reinterpret_cast<const uint8_t*>(base + kRvaSessionLoadingMode), sizeof(session_mode));
+    return session_mode == 5u;
+}
+
 bool player_hooks_on_session_loading_postfx_hudless_capture(void* gfx_ctx, uint32_t session_mode,
                                                             uint64_t tls_current_dl_cmd) noexcept {
     if (!gfx_ctx || !hudless_fg_active())
@@ -1131,6 +1140,11 @@ void player_hooks_on_frame_trace_mark(uint64_t game_frame_id, uint32_t phase) no
         if (phase == 3u) dev->anti_lag().render(game_frame_id);
     }
     const bool reflex_active = dev && dev->low_latency().active();
+    // vkx's own q0 pacer (gfx/q0_pacer.h), chosen only where Reflex is not active. Like the driver's INPUT above, the
+    // simulation start is the fallback when the title skipped its pace wait; input() runs once per frame id.
+    const bool q0_paced = !reflex_active && dev && dev->q0_pacer().active();
+    if (q0_paced && phase == 1u)
+        dev->q0_pacer().input(game_frame_id, /*fallback=*/true);
     if (phase == 0x0bu) { // gfxFrameTrace_PaceWait (0x1409ef0f0): simulation-origin pacing slot (+0x80..+0x88)
         host::gfx::xs_detail::diag_maybe_inject_stall(); // DIAGNOSTIC (perf-frametime)
         if (reflex_active) {
@@ -1148,8 +1162,15 @@ void player_hooks_on_frame_trace_mark(uint64_t game_frame_id, uint32_t phase) no
             } else if (reflex_paced && pacing) {
                 pacing->note_sim_origin_paced(game_frame_id);
             }
-        } else if (pacing) {
-            pacing->pace_sim_origin(game_frame_id);
+        } else {
+            // The q0 pacer's sleep holds only for GPU queue latency, as Reflex's does with min_interval_us=0 under
+            // frame generation: the frame-rate cap stays with the host pacing clock just after. Its deadline is
+            // absolute (cadence grid or display deadline), so the two sleeps end at the later of the two deadlines
+            // and never add up. With or without frame generation.
+            if (q0_paced)
+                dev->q0_pacer().input(game_frame_id);
+            if (pacing)
+                pacing->pace_sim_origin(game_frame_id);
         }
         return;
     }

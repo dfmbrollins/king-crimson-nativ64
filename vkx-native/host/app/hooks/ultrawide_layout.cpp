@@ -23,6 +23,9 @@ struct AtomicConfig {
     std::atomic<uint32_t> seq{0}; // even = stable, odd = update in progress
     std::atomic<uint8_t> active{0};
     std::atomic<bool> interface_plane{false};
+    std::atomic<bool> hud_edges{false};
+    std::atomic<uint32_t> plane_w{3840};
+    std::atomic<uint32_t> plane_h{2160};
     std::atomic<uint32_t> display_w{0};
     std::atomic<uint32_t> display_h{0};
     std::atomic<uint32_t> pillar_left{0};
@@ -112,7 +115,8 @@ static_assert(sizeof(ScaleformRenderViewport) == 0x40 && offsetof(ScaleformRende
 bool is_ultrawide_resolution(uint32_t width, uint32_t height) noexcept {
     if (width == 0u || height == 0u)
         return false;
-    // Strictly wider than 16:9 (1.7778) with margin for rounding; 16:9 and 16:10 stay 100% untouched.
+    // Strictly wider than 16:9 (1.7778) with margin for rounding. 16:9 stays untouched; 3:2 and 16:10 take the tall
+    // layout instead (is_native_tall).
     return (double(width) / double(height)) > 1.80;
 }
 
@@ -130,8 +134,23 @@ void compute_ultrawide_16_9_pillarbox(uint32_t width, uint32_t height, uint32_t&
     out_ndc_x_scale = static_cast<float>((16.0 / 9.0) / (double(width) / double(height)));
 }
 
-void ultrawide_layout_configure(uint32_t display_w, uint32_t display_h, bool interface_plane) noexcept {
-    const bool active = is_ultrawide_resolution(display_w, display_h) || is_three_two(display_w, display_h);
+void ultrawide_fit_movie_16_9(float x, float w, float h, float plane_w, float& out_x, float& out_w) noexcept {
+    out_x = x;
+    out_w = w;
+    // Only a movie that spans the whole target width and is wider than 16:9 (a full-screen video on an ultrawide
+    // canvas); a movie placed inside a panel keeps the rect its panel gave it.
+    if (!(h > 0.0f) || !(plane_w > 0.0f) || w < plane_w - 1.0f)
+        return;
+    const float fit = h * (16.0f / 9.0f);
+    if (!(w > fit + 1.0f))
+        return;
+    out_x = x + (w - fit) * 0.5f;
+    out_w = fit;
+}
+
+void ultrawide_layout_configure(uint32_t display_w, uint32_t display_h, bool interface_plane, bool hud_edges,
+                                uint32_t plane_w, uint32_t plane_h) noexcept {
+    const bool active = is_ultrawide_resolution(display_w, display_h) || is_native_tall(display_w, display_h);
     uint32_t left = 0u, right = display_w;
     float ndc_x_scale = 1.0f;
     compute_ultrawide_16_9_pillarbox(display_w, display_h, left, right, ndc_x_scale);
@@ -144,6 +163,9 @@ void ultrawide_layout_configure(uint32_t display_w, uint32_t display_h, bool int
     std::atomic_thread_fence(std::memory_order_release);
     g_cfg.active.store(active ? 1u : 0u, std::memory_order_relaxed);
     g_cfg.interface_plane.store(interface_plane, std::memory_order_relaxed);
+    g_cfg.hud_edges.store(interface_plane && hud_edges, std::memory_order_relaxed);
+    g_cfg.plane_w.store(plane_w, std::memory_order_relaxed);
+    g_cfg.plane_h.store(plane_h, std::memory_order_relaxed);
     g_cfg.display_w.store(display_w, std::memory_order_relaxed);
     g_cfg.display_h.store(display_h, std::memory_order_relaxed);
     g_cfg.pillar_left.store(left, std::memory_order_relaxed);
@@ -162,6 +184,9 @@ UltrawideLayoutConfig ultrawide_layout_config() noexcept {
         UltrawideLayoutConfig out{};
         out.active = g_cfg.active.load(std::memory_order_relaxed) != 0u;
         out.interface_plane = g_cfg.interface_plane.load(std::memory_order_relaxed);
+        out.hud_edges = g_cfg.hud_edges.load(std::memory_order_relaxed);
+        out.plane_w = g_cfg.plane_w.load(std::memory_order_relaxed);
+        out.plane_h = g_cfg.plane_h.load(std::memory_order_relaxed);
         out.display_w = g_cfg.display_w.load(std::memory_order_relaxed);
         out.display_h = g_cfg.display_h.load(std::memory_order_relaxed);
         out.pillar_left = g_cfg.pillar_left.load(std::memory_order_relaxed);
@@ -292,6 +317,7 @@ float __attribute__((ms_abi)) ultrawide_get_display_aspect() {
 
 // 2. Replaces fwuiDisplayInfo_GetDisplayRect (0x144f21e60, 147 B): queries self->vtable[5] (H) and self->vtable[4] (W),
 //    delegates to sub_144f21f20, and centers [*out_left, *out_right] to the 16:9 safezone ONLY on the main display.
+//    With the HUD at the screen edges the rect stays the title's own: the canvas is the display's shape.
 void __attribute__((ms_abi)) ultrawide_get_display_rect(void* self, int32_t* out_left, int32_t* out_top,
                                                         int32_t* out_right, int32_t* out_bottom) {
     using namespace host::app;
@@ -301,8 +327,8 @@ void __attribute__((ms_abi)) ultrawide_get_display_rect(void* self, int32_t* out
     const uint32_t w = reinterpret_cast<GetDimFn>(vtbl[4])(self);
     g_compute_display_rect_fn(self, w, h, out_left, out_top, out_right, out_bottom);
     const UltrawideLayoutConfig cfg = ultrawide_layout_config();
-    if (cfg.active && w == cfg.display_w && h == cfg.display_h) {
-        if (is_three_two(w, h)) {
+    if (cfg.active && !cfg.hud_edges && w == cfg.display_w && h == cfg.display_h) {
+        if (is_native_tall(w, h)) {
             if (out_top) *out_top = 0;
             if (out_bottom) *out_bottom = static_cast<int32_t>(h);
         }
@@ -325,8 +351,8 @@ void __attribute__((ms_abi)) ultrawide_safezone_layout_children(uint8_t* self, c
     const uint32_t h = reinterpret_cast<GetDimFn>(vtbl[5])(svc);
 
     const UltrawideLayoutConfig cfg = ultrawide_layout_config();
-    if (cfg.active && w == cfg.display_w && h == cfg.display_h)
-        w = cfg.safezone_w;
+    if (cfg.active && !cfg.hud_edges && w == cfg.display_w && h == cfg.display_h)
+        w = cfg.safezone_w; // with the HUD at the screen edges children lay out against the whole canvas
 
     const uint32_t count = *reinterpret_cast<const uint32_t*>(self + 0x16c);
     if (count == 0u)
@@ -415,11 +441,14 @@ void __attribute__((ms_abi)) ultrawide_scaleform_init_viewport(uint8_t* out_vp, 
     g_sf_get_display_rect_fn(svc, &left, &top, &right, &bottom);
 
     const bool valid_rect = (right > left && bottom > top);
-    const float view_w = valid_rect ? static_cast<float>(int64_t(right) - int64_t(left)) : 3840.0f;
-    const float view_h = valid_rect ? static_cast<float>(int64_t(bottom) - int64_t(top)) : 2160.0f;
-
     const UltrawideLayoutConfig cfg = ultrawide_layout_config();
-    bool pillarboxed = cfg.active && valid_rect;
+    // The stock fallback is 3840x2160 (.rdata 0x14615a3ec); with the HUD at the screen edges it is the canvas.
+    const float fallback_w = cfg.hud_edges ? static_cast<float>(cfg.plane_w) : 3840.0f;
+    const float fallback_h = cfg.hud_edges ? static_cast<float>(cfg.plane_h) : 2160.0f;
+    const float view_w = valid_rect ? static_cast<float>(int64_t(right) - int64_t(left)) : fallback_w;
+    const float view_h = valid_rect ? static_cast<float>(int64_t(bottom) - int64_t(top)) : fallback_h;
+
+    bool pillarboxed = cfg.active && !cfg.hud_edges && valid_rect;
     // In-picture UI keeps the original display-sized viewport. With the plane, only widen the main display.
     if (pillarboxed && cfg.interface_plane) {
         void** vtbl = *reinterpret_cast<void***>(svc);
@@ -493,7 +522,8 @@ void __attribute__((ms_abi)) ultrawide_scaleform_apply_viewport(uint8_t* self) {
     uint32_t scale_mode = 0u;
     std::memcpy(&scale_mode, self + 0xd8, sizeof(scale_mode));
     const UltrawideLayoutConfig cfg = ultrawide_layout_config();
-    if (cfg.active && scale_mode == 3u)
+    const bool no_border = scale_mode == 3u;
+    if (cfg.active && no_border)
         scale_mode = 1u;
 
     ScaleformRenderViewport vp{};
@@ -505,6 +535,18 @@ void __attribute__((ms_abi)) ultrawide_scaleform_apply_viewport(uint8_t* self) {
     vp.height = std::max<int32_t>(round_half_away_to_i32(height_f), 1);
     vp.scale = 1.0f;
     vp.aspect_ratio = 1.0f;
+    // With the HUD at the screen edges a full-canvas NoBorder movie (loading art, backgrounds) shown as ShowAll would
+    // show its off-stage art beside the 16:9 stage: clip it to the centred 16:9 rect (Viewport::View_UseScissorRect).
+    if (cfg.active && cfg.hud_edges && no_border) {
+        const int32_t w169 = static_cast<int32_t>(int64_t(vp.height) * 16 / 9);
+        if (w169 < vp.width) {
+            vp.scissor_left = vp.left + (vp.width - w169) / 2;
+            vp.scissor_top = vp.top;
+            vp.scissor_w = w169;
+            vp.scissor_h = vp.height;
+            vp.flags |= 4;
+        }
+    }
 
     void** vtbl = *reinterpret_cast<void***>(movie_view);
     reinterpret_cast<SetViewportFn>(vtbl[12])(movie_view, &vp);
@@ -562,10 +604,10 @@ void __attribute__((ms_abi)) ultrawide_bink_draw_movie(uint8_t* cmd) {
     const float ortho_bottom = rect.y + rect.h;
 
     const UltrawideLayoutConfig cfg = ultrawide_layout_config();
+    float vp_win_x = 0.0f, vp_win_w = 0.0f;
+    std::memcpy(&vp_win_x, vp + 0x718, sizeof(vp_win_x));
+    std::memcpy(&vp_win_w, vp + 0x720, sizeof(vp_win_w));
     if (cfg.active) {
-        float vp_win_x = 0.0f, vp_win_w = 0.0f;
-        std::memcpy(&vp_win_x, vp + 0x718, sizeof(vp_win_x));
-        std::memcpy(&vp_win_w, vp + 0x720, sizeof(vp_win_w));
         if (!(ortho_right > vp_win_w)) {
             ortho_left = vp_win_x;
             ortho_right = vp_win_x + vp_win_w;
@@ -577,12 +619,21 @@ void __attribute__((ms_abi)) ultrawide_bink_draw_movie(uint8_t* cmd) {
     // (gs:[0x58][0]+0x12b8).
     void* const prev_vp = g_grc_viewport_set_current_fn(vp, 1u);
 
+    // With the HUD at the screen edges the canvas is the display's shape and the display rect is no longer clamped
+    // to 16:9 (ultrawide_get_display_rect), so a full-screen movie's rect spans the whole ultrawide plane and the
+    // 16:9 video would stretch. Draw it at 16:9, centred: the plane is transparent beside it, as in the centred
+    // layout where the whole 16:9 plane sits between the pillars.
+    float qx = rect.x, qw = rect.w;
+    if (cfg.active && cfg.hud_edges)
+        ultrawide_fit_movie_16_9(rect.x, rect.w, rect.h, vp_win_w > 0.0f ? vp_win_w : static_cast<float>(cfg.plane_w),
+                                 qx, qw);
+
     // Re-read movie_id from cmd+0x34 after SetCurrent, matching stock 0x142349d29.
     std::memcpy(&movie_id, cmd + 0x34, sizeof(movie_id));
     if (void* const movie_obj = g_bink_get_movie_fn(movie_id)) {
-        const float x0 = rect.x;
+        const float x0 = qx;
         const float y0 = rect.y;
-        const float x1 = rect.x + rect.w;
+        const float x1 = qx + qw;
         const float y1 = rect.y + rect.h;
         const float tl[2] = {x0, y0};
         const float bl[2] = {x0, y1};

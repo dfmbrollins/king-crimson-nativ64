@@ -43,6 +43,7 @@
 #include <unordered_map>
 #include <string>
 #include "gfx/d3d12_xs.h"
+#include "gfx/program_write_header.h"
 
 // ---- Program write facts (gate 61): what a graphics program may write, from the SPIR-V vkx actually runs for it
 // (translated or pack): 2 no memory writes, 1 image writes only (no buffer stores, no atomics), 0 any buffer store or
@@ -106,6 +107,7 @@ struct WriteFacts {
     std::unordered_map<uint64_t, int8_t> level;
     std::unordered_set<uint64_t> queued, wanted;
     FILE* out = nullptr;
+    std::string identity; // the translator's (set_program_write_identity); empty: facts stay in memory only
     uint64_t translated = 0, failed = 0, from_builds = 0, jobs = 0, dropped = 0;
 };
 WriteFacts& wf() {
@@ -124,11 +126,14 @@ void write_facts_load_locked(WriteFacts& f) {
         return;
     f.loaded = true;
     const std::string path = write_facts_path();
-    if (path.empty())
+    if (path.empty() || f.identity.empty())
         return;
+    bool same = false;
     if (FILE* in = std::fopen(path.c_str(), "r")) {
+        char head[256];
+        same = std::fgets(head, sizeof head, in) && program_write_header_matches(head, f.identity);
         char line[64];
-        while (std::fgets(line, sizeof line, in)) {
+        while (same && std::fgets(line, sizeof line, in)) {
             char* end = nullptr;
             const uint64_t h = std::strtoull(line, &end, 16);
             if (end == line || !h)
@@ -142,8 +147,14 @@ void write_facts_load_locked(WriteFacts& f) {
         }
         std::fclose(in);
     }
-    f.out = std::fopen(path.c_str(), "a");
-    std::fprintf(stderr, "[gfx] program write facts: %zu programs from %s\n", f.level.size(), path.c_str());
+    // another translator's facts (or a file from before the header): start again
+    f.out = std::fopen(path.c_str(), same ? "a" : "w");
+    if (f.out && !same) {
+        std::fputs(program_write_header(f.identity).c_str(), f.out);
+        std::fflush(f.out);
+    }
+    std::fprintf(stderr, "[gfx] program write facts: %zu programs from %s%s\n", f.level.size(), path.c_str(),
+                 same ? "" : " (new translator: started again)");
 }
 void write_fact_note_locked(WriteFacts& f, uint64_t hash, int lvl) {
     auto [it, fresh] = f.level.emplace(hash, int8_t(lvl));
@@ -158,6 +169,13 @@ void write_fact_note_locked(WriteFacts& f, uint64_t hash, int lvl) {
     }
 }
 } // namespace
+
+void set_program_write_identity(const std::string& identity) {
+    WriteFacts& f = wf();
+    std::lock_guard<std::mutex> lk(f.mu);
+    if (!f.loaded) // read once, at the first fact asked for or noted
+        f.identity = identity;
+}
 
 int program_write_level(uint64_t hash) noexcept {
     WriteFacts& f = wf();
@@ -1203,8 +1221,11 @@ void Translator::zc_record_prologue(uint64_t pos) {
     // (every earlier command on this queue, in earlier lists too, before phase 1 reads its inputs; the pool header is
     // reset by the bookkeeping job the host flags at the first draw, so a prologue without draws never writes the pool)
     barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    ctx_.descriptor_heaps().bind(cmd_);
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+        reemit_compute_state();
+    else if (!heaps_bound_)
+        bind_descriptor_heaps();
     struct {
         uint64_t jobs_va;
         uint32_t num_jobs, pad;
@@ -1228,6 +1249,10 @@ void Translator::zc_record_prologue(uint64_t pos) {
     alignas(8) uint8_t push[kPushDataBytes];
     for (size_t i = 0; i < zc_.slots.size(); ++i) {
         const ZcSlot& s = zc_.slots[i];
+        if (__builtin_expect(ctx_.config().diag.compute_reemit, 0)) {
+            reemit_compute_state();
+            bound = VK_NULL_HANDLE;
+        }
         if (s.twin->phase1 != bound) {
             record_cmd(vkCmdBindPipeline, VK_PIPELINE_BIND_POINT_COMPUTE, s.twin->phase1);
             bound = s.twin->phase1;
@@ -1267,7 +1292,12 @@ void Translator::zc_record_prologue(uint64_t pos) {
     // the prologue's binds and pushes replaced vkx's: rebind and re-push next time
     bound_compute_ = VK_NULL_HANDLE;
     std::memset(dispatch_block_, 0, sizeof(dispatch_block_));
+    bind_flags_ |= kBindNoInitial;
     known_push_bytes_ = 0;
+    last_pushed_zero_span_addr_ = 0;
+    last_pushed_heap_words_valid_ = false;
+    last_pushed_quad_sample_mask_ = 0;
+    last_pushed_quad_sample_mask_valid_ = false;
     binder_->invalidate_pushed();
     zc_.pool_buf = pool_buf;
     (void)pool_off;
@@ -1666,7 +1696,7 @@ void Translator::zc_first_draw_prologue() {
     zc_fd_fire_ = false;
     if (rendering_ || zc_.active || compute_family_ || !rec_)
         return;
-    bind_arguments(false); // gate 45: the graphics block prepared (global words, heap bases) before the prologue reads it
+    prepare_graphics_push_block_cpu(); // gate 45: populate global words/heap bases on CPU before the prologue reads it
     zc_record_prologue(zc_fd_key_);
 }
 
@@ -1942,6 +1972,10 @@ void Translator::split_finish() {
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
         VkPipeline bound = VK_NULL_HANDLE;
         for (SplitGroup& g : split_groups_) {
+            if (__builtin_expect(ctx_.config().diag.compute_reemit, 0)) {
+                ctx_.descriptor_heaps().bind(pre);
+                bound = VK_NULL_HANDLE;
+            }
             if (g.twin->phase1 != bound) {
                 vkCmdBindPipeline(pre, VK_PIPELINE_BIND_POINT_COMPUTE, g.twin->phase1);
                 bound = g.twin->phase1;

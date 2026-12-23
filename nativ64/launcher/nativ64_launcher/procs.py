@@ -5,8 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-# The game program's process name: King Crimson's bin/King Crimson when the launcher runs from its folder.
-TITLE = os.path.basename(os.environ.get("KING_CRIMSON_BIN", "")) or "nativ64-run"
+TITLE = "nativ64-run"
 
 
 @dataclass
@@ -56,10 +55,27 @@ def cmdline(pid: int) -> list[str]:
 
 
 def args_of(cmd: list[str]) -> list[str]:
-    """The program's own words: a script run by its interpreter has the interpreter first."""
+    """The program's own words: a script run by its interpreter has the interpreter first, and a program the
+    AppImage starts through its bundled loader has the loader and its options first (`ld-linux-x86-64.so.2
+    --library-path DIR --argv0 NAME PROGRAM ARGS`)."""
     if len(cmd) > 1 and os.path.basename(cmd[0]).startswith("python"):
         return cmd[1:]
+    if len(cmd) > 1 and os.path.basename(cmd[0]).startswith("ld-linux"):
+        i = 1
+        while i < len(cmd) and cmd[i].startswith("--"):
+            # The loader's options that take a value; the others (--list, --verify, ...) stand alone.
+            i += 2 if cmd[i] in ("--library-path", "--argv0", "--preload", "--audit", "--inhibit-rpath",
+                                  "--glibc-hwcaps-prepend", "--glibc-hwcaps-mask") else 1
+        return cmd[i:]
     return cmd
+
+
+def _is_loaded(p: Proc, name: str) -> bool:
+    """A runner that still carries the loader's name (one from before it named itself): its program is `name`."""
+    if not p.comm.startswith("ld-linux"):
+        return False
+    prog = args_of(cmdline(p.pid))
+    return bool(prog) and os.path.basename(prog[0]) in (name, name + ".bin")
 
 
 def is_prepare(cmd: list[str]) -> bool:
@@ -74,7 +90,8 @@ def is_prepare_any(cmd: list[str]) -> bool:
 
 def named(name: str = TITLE) -> list[Proc]:
     """Live processes of that name (as `pgrep <name>` matches the 15-character name)."""
-    return [p for p in all_procs() if p.comm == name[:15] and p.state not in ("Z", "X")]
+    return [p for p in all_procs()
+            if (p.comm == name[:15] or _is_loaded(p, name)) and p.state not in ("Z", "X")]
 
 
 def alive(pid: int, start: int | None = None) -> bool:
@@ -94,7 +111,7 @@ def descendants_named(root_pid: int, root_start: int, name: str = TITLE) -> list
     by_pid = {p.pid: p for p in procs}
     out = []
     for p in procs:
-        if p.comm != name[:15] or p.state in ("Z", "X") or p.start < root_start:
+        if (p.comm != name[:15] and not _is_loaded(p, name)) or p.state in ("Z", "X") or p.start < root_start:
             continue
         if p.sid == root_pid:
             out.append(p)

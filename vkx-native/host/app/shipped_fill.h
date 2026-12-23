@@ -98,6 +98,7 @@ struct FillResult {
     bool store = false;                     // the device has the pipeline store (VK_KHR_pipeline_binary)
     uint32_t compiled = 0, restored = 0;    // store misses (driver compiles) and hits during the fill
     uint32_t transcoded = 0, unhandled = 0; // NVIDIA dictionary-compressed binaries transcoded / left verbatim
+    std::vector<std::string> timing;        // where the time went (gfx/prepare_stats.h), "prepare: timing" lines
 };
 
 // A stage whose driver compile exceeded XLAT_HEAVY_LIMIT_S (exit 86) inside a supervised worker.

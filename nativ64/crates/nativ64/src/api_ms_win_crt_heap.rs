@@ -121,7 +121,8 @@ mod tests {
             let c = _calloc_base(2, 2);
             assert!(!c.is_null());
             free(c);
-            assert!(realloc(malloc(8), 0).is_null());
+            // black_box: LLVM may drop an allocation whose result is only compared with NULL.
+            assert!(std::hint::black_box(realloc(malloc(8), 0)).is_null());
             free(std::ptr::null_mut());
         }
     }
@@ -130,17 +131,17 @@ mod tests {
     fn failures_set_enomem() {
         unsafe {
             set_errno(0);
-            assert!(malloc(usize::MAX).is_null());
+            assert!(std::hint::black_box(malloc(usize::MAX)).is_null());
             assert_eq!(errno(), ENOMEM);
             set_errno(0);
-            assert!(calloc(usize::MAX, 2).is_null());
+            assert!(std::hint::black_box(calloc(usize::MAX, 2)).is_null());
             assert_eq!(errno(), ENOMEM);
             set_errno(0);
-            assert!(_aligned_malloc(usize::MAX, 16).is_null());
+            assert!(std::hint::black_box(_aligned_malloc(usize::MAX, 16)).is_null());
             assert_eq!(errno(), ENOMEM);
             set_errno(0);
             let p = malloc(8);
-            assert!(realloc(p, usize::MAX).is_null());
+            assert!(std::hint::black_box(realloc(p, usize::MAX)).is_null());
             assert_eq!(errno(), ENOMEM);
             free(p);
         }

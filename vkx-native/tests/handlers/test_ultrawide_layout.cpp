@@ -65,14 +65,19 @@ void test_config_and_aspect() {
     const bool ok1920 = !c1920.active && c1920.pillar_left == 0u && c1920.pillar_right == 1920u &&
                         c1920.safezone_w == 1920u && approx(c1920.ndc_x_scale, 1.0f) && approx(a1920, 16.0f / 9.0f);
 
-    // Non-ultrawide aspect fallback matches stock 0x14073c790 (16:10 -> 16:9, 4:3 -> 4:3).
+    // A native 16:10 size takes the tall layout: the display's own aspect, the full width as the safezone.
     ultrawide_layout_configure(2560u, 1600u);
-    const bool ok16_10 = !ultrawide_layout_config().active && approx(ultrawide_get_display_aspect(), 16.0f / 9.0f);
+    const UltrawideLayoutConfig c16_10 = ultrawide_layout_config();
+    const bool ok16_10 = c16_10.active && c16_10.safezone_w == 2560u &&
+                         approx(ultrawide_get_display_aspect(), 1.6f);
+    // Non-ultrawide aspect fallback matches stock 0x14073c790 (16:10 outside the native sizes -> 16:9, 4:3 -> 4:3).
+    ultrawide_layout_configure(1200u, 750u);
+    const bool ok16_10_stock = !ultrawide_layout_config().active && approx(ultrawide_get_display_aspect(), 16.0f / 9.0f);
     ultrawide_layout_configure(1600u, 1200u);
     const bool ok4_3 = !ultrawide_layout_config().active && approx(ultrawide_get_display_aspect(), 4.0f / 3.0f);
 
     host::test::report("ultrawide_config_and_aspect_dynamic_resize",
-                       pred_ok && ok2560 && ok3440 && ok5120 && ok1920 && ok16_10 && ok4_3,
+                       pred_ok && ok2560 && ok3440 && ok5120 && ok1920 && ok16_10 && ok16_10_stock && ok4_3,
                        "16:9, 16:10, 4:3, 2560x1080, 3440x1440, 5120x1440 atomic resize & aspect");
 }
 
@@ -638,6 +643,58 @@ void test_bink_draw_movie() {
                        uw_ok && offscreen_ok && null_movie_ok && early_ok);
 }
 
+// 6b. HUD at the screen edges: the canvas is the display's shape, so a full-screen movie's rect spans the ultrawide
+//     plane. The quad is drawn 16:9, centred; 16:9 canvases, panel movies and the centred layout are unchanged.
+void test_bink_movie_edges_pillarbox() {
+    using namespace host::app;
+    UltrawideLayoutTestTargets t{};
+    t.bink_get_rect = reinterpret_cast<uint64_t>(&fake_bink_get_rect);
+    t.grc_viewport_construct = reinterpret_cast<uint64_t>(&fake_vp_construct);
+    t.grc_viewport_ortho = reinterpret_cast<uint64_t>(&fake_vp_ortho);
+    t.grc_viewport_set_current = reinterpret_cast<uint64_t>(&fake_vp_set_current);
+    t.bink_get_movie = reinterpret_cast<uint64_t>(&fake_bink_get_movie);
+    t.bink_draw_quad = reinterpret_cast<uint64_t>(&fake_bink_draw_quad);
+    ultrawide_layout_bind_for_test(t);
+    std::array<uint8_t, 0xa0> cmd{};
+    const float alpha = 1.0f;
+    const uint32_t movie = 9u;
+    std::memcpy(cmd.data() + 0x0c, &alpha, 4);
+    std::memcpy(cmd.data() + 0x34, &movie, 4);
+
+    // Draw a full-canvas movie on a plane_w x plane_h canvas; return the quad's x0, x1.
+    auto draw = [&](float x, float w, float h, float plane_w) {
+        g_bink = {};
+        g_bink.rect[0] = x;
+        g_bink.rect[2] = w;
+        g_bink.rect[3] = h;
+        g_bink.vp_win_w = plane_w;
+        ultrawide_bink_draw_movie(cmd.data());
+        return std::array<float, 3>{g_bink.tl[0], g_bink.tr[0], g_bink.br[1]};
+    };
+    bool ok = true;
+    // 21:9 (3440x1440 -> plane 5160x2160): 3840 wide, centred at 660.
+    ultrawide_layout_configure(3440u, 1440u, true, true, 5160u, 2160u);
+    auto q = draw(0.0f, 5160.0f, 2160.0f, 5160.0f);
+    ok &= approx(q[0], 660.0f) && approx(q[1], 4500.0f) && approx(q[2], 2160.0f);
+    ok &= approx(g_bink.ortho[0], 0.0f) && approx(g_bink.ortho[1], 5160.0f);
+    // 32:9 (5120x1440 -> plane 7680x2160): 3840 wide, centred at 1920.
+    ultrawide_layout_configure(5120u, 1440u, true, true, 7680u, 2160u);
+    q = draw(0.0f, 7680.0f, 2160.0f, 7680.0f);
+    ok &= approx(q[0], 1920.0f) && approx(q[1], 5760.0f);
+    // A movie inside a panel (narrower than the canvas) keeps its rect.
+    q = draw(1000.0f, 3000.0f, 600.0f, 7680.0f);
+    ok &= approx(q[0], 1000.0f) && approx(q[1], 4000.0f);
+    // Centred layout on the same display: the 16:9 plane already holds the movie, nothing changes.
+    ultrawide_layout_configure(3440u, 1440u, true, false);
+    q = draw(0.0f, 3840.0f, 2160.0f, 3840.0f);
+    ok &= approx(q[0], 0.0f) && approx(q[1], 3840.0f);
+    // 16:9 display: not ultrawide, untouched.
+    ultrawide_layout_configure(1920u, 1080u, true, true, 3840u, 2160u);
+    q = draw(0.0f, 3840.0f, 2160.0f, 3840.0f);
+    ok &= approx(q[0], 0.0f) && approx(q[1], 3840.0f);
+    host::test::report("ultrawide_bink_movie_edges_pillarbox_16_9", ok);
+}
+
 // ------------------------------------------------------------------ 7. Startup splash trampoline ABI test
 struct SplashStubOut {
     uint64_t rcx_out = 0;
@@ -783,13 +840,126 @@ void test_patches_bind_on_exe(const std::string& patches_dir, const std::string&
 
 } // namespace
 
+// ------------------------------------------------------------------ HUD at the screen edges
+// The canvas is the display's shape: none of the 16:9 clamps applies, even when the canvas equals the display (k = 1,
+// 3440x1440 at HUD 150 %); NoBorder movies are clipped to their centred 16:9 stage.
+void test_hud_edges() {
+    using namespace host::app;
+    FakeDisplayInfo di{g_di_vtable, 3440u, 1440u, 8, 10};
+    void* svc_slot = &di;
+    g_resolved_svc = &di;
+    UltrawideLayoutTestTargets t{};
+    t.compute_display_rect = reinterpret_cast<uint64_t>(&fake_compute_display_rect);
+    t.resolve_render_service = reinterpret_cast<uint64_t>(&fake_resolve_render_service);
+    t.render_service_ptr = reinterpret_cast<uint64_t>(&svc_slot);
+    t.query_render_service = reinterpret_cast<uint64_t>(&fake_sf_query);
+    t.get_display_rect = reinterpret_cast<uint64_t>(&fake_sf_get_display_rect);
+    t.sf_clear_dirty = reinterpret_cast<uint64_t>(&fake_clear_dirty);
+    ultrawide_layout_bind_for_test(t);
+
+    ultrawide_layout_configure(3440u, 1440u, true, true, 3440u, 1440u);
+    const auto cfg = ultrawide_layout_config();
+    const bool cfg_ok = cfg.active && cfg.interface_plane && cfg.hud_edges && cfg.plane_w == 3440u &&
+                        ultrawide_get_display_aspect() == cfg.display_aspect;
+    ultrawide_layout_configure(3440u, 1440u, false, true);
+    const bool needs_plane = !ultrawide_layout_config().hud_edges;
+    ultrawide_layout_configure(3440u, 1440u, true, true, 3440u, 1440u);
+
+    int32_t l = -1, top = -1, r = -1, b = -1;
+    ultrawide_get_display_rect(&di, &l, &top, &r, &b);
+    const bool rect_ok = l == 12 && r == 3428 && top == 8 && b == 1430;
+
+    std::array<std::array<uint8_t, 0x80>, 1> children{};
+    const float raw_w = 400.0f, raw_h = 200.0f;
+    const uint32_t right = 2u;
+    std::memcpy(children[0].data() + 0x48, &raw_w, 4);
+    std::memcpy(children[0].data() + 0x4c, &raw_h, 4);
+    std::memcpy(children[0].data() + 0x60, &right, 4);
+    std::memcpy(children[0].data() + 0x64, &right, 4);
+    void* child_ptrs[1] = {children[0].data()};
+    std::array<uint8_t, 0x200> panel{};
+    const uint32_t count = 1u;
+    void* items_ptr = child_ptrs;
+    const float safe = 1.0f;
+    std::memcpy(panel.data() + 0x16c, &count, 4);
+    std::memcpy(panel.data() + 0x170, &items_ptr, sizeof(items_ptr));
+    std::memcpy(panel.data() + 0x1f0, &safe, 4);
+    std::memcpy(panel.data() + 0x1f4, &safe, 4);
+    struct Delegate {
+        void* obj;
+        void* fn;
+    } free_cb{nullptr, reinterpret_cast<void*>(&fake_free_layout_cb)};
+    g_recorded_layouts.clear();
+    ultrawide_safezone_layout_children(panel.data(), &free_cb);
+    // scale = min(3440/3840, 1440/2160) = 2/3: a right-aligned child ends at the canvas's right edge, 3440.
+    const bool safezone_ok = g_recorded_layouts.size() == 1 &&
+                             approx(g_recorded_layouts[0].x + g_recorded_layouts[0].w, 3440.0f, 1e-2f);
+
+    g_sf_rect[0] = 0;
+    g_sf_rect[1] = 0;
+    g_sf_rect[2] = 3440;
+    g_sf_rect[3] = 1440;
+    std::array<uint8_t, 0x40> desc{};
+    ultrawide_scaleform_init_viewport(desc.data(), 1u);
+    float vp_left = -1.0f, buf_w = 0.0f;
+    std::memcpy(&vp_left, desc.data(), 4);
+    std::memcpy(&buf_w, desc.data() + 0x10, 4);
+    const bool init_ok = approx(vp_left, 0.0f) && approx(buf_w, 3440.0f);
+    ultrawide_layout_configure(3440u, 1440u, true, true, 5160u, 2160u);
+    g_sf_rect[2] = 0; // no rect: the canvas is the fallback
+    ultrawide_scaleform_init_viewport(desc.data(), 1u);
+    float view_w = 0.0f;
+    std::memcpy(&view_w, desc.data() + 0x18, 4);
+    const bool fallback_ok = approx(view_w, 5160.0f);
+
+    // Scaleform: a NoBorder movie on the 5160x2160 canvas is ShowAll with a scissor on its 3840x2160 stage.
+    auto apply = [](uint32_t sm, FakeMovieView& mv) {
+        std::array<uint8_t, 0x100> wrap{};
+        const float zero = 0.0f, bw = 5160.0f, bh = 2160.0f;
+        const uint32_t flags = 0x84u;
+        void* p = &mv;
+        std::memcpy(wrap.data() + 0x90, &zero, 4);
+        std::memcpy(wrap.data() + 0x94, &zero, 4);
+        std::memcpy(wrap.data() + 0xa0, &bw, 4);
+        std::memcpy(wrap.data() + 0xa4, &bh, 4);
+        std::memcpy(wrap.data() + 0xa8, &bw, 4);
+        std::memcpy(wrap.data() + 0xac, &bh, 4);
+        std::memcpy(wrap.data() + 0xc0, &p, sizeof(p));
+        std::memcpy(wrap.data() + 0xcc, &flags, 4);
+        std::memcpy(wrap.data() + 0xd8, &sm, 4);
+        ultrawide_scaleform_apply_viewport(wrap.data());
+    };
+    FakeMovieView nb{g_mv_vtable};
+    apply(3u, nb);
+    const bool scissor_ok = nb.cur_scale_mode == 1u && nb.vp[6] == 660 && nb.vp[7] == 0 && nb.vp[8] == 3840 &&
+                            nb.vp[9] == 2160 && (nb.vp[10] & 4) != 0;
+    FakeMovieView fit{g_mv_vtable};
+    apply(1u, fit);
+    const bool showall_ok = fit.vp[8] == 0 && fit.vp[10] == 0;
+    ultrawide_layout_configure(3440u, 1440u, true);
+    FakeMovieView centred{g_mv_vtable};
+    apply(3u, centred);
+    const bool centred_ok = centred.cur_scale_mode == 1u && centred.vp[8] == 0 && centred.vp[10] == 0;
+
+    // The same k = 1 inputs without edges keep the 16:9 pillarbox.
+    ultrawide_layout_configure(3440u, 1440u, true, false, 3440u, 1440u);
+    ultrawide_get_display_rect(&di, &l, &top, &r, &b);
+    const bool regression_ok = l == 440 && r == 3000;
+
+    host::test::report("ultrawide_hud_edges", cfg_ok && needs_plane && rect_ok && safezone_ok && init_ok &&
+                                                  fallback_ok && scissor_ok && showall_ok && centred_ok &&
+                                                  regression_ok);
+}
+
 int main(int argc, char** argv) {
     test_config_and_aspect();
     test_get_display_rect();
     test_safezone_layout_children();
     test_scaleform_init_viewport();
     test_scaleform_apply_viewport();
+    test_hud_edges();
     test_bink_draw_movie();
+    test_bink_movie_edges_pillarbox();
     test_startup_splash_stub();
     if (argc >= 2)
         test_patches_bind_on_exe(argv[1], argc >= 3 ? argv[2] : "");

@@ -124,6 +124,15 @@ bool bind_cached_samplers(uint64_t hash, const std::vector<xlat::LiteralSampler>
                           const gfx::TranslationContext& ctx, gfx::ProgramTranslation& out);
 bool translate_program(uint64_t hash, const void* bytes, uint64_t size, const gfx::TranslationContext& ctx,
                        gfx::ProgramTranslation& out, std::vector<xlat::LiteralSampler>& out_samplers);
+// translate_program for `ctx` and for `qctx` (ctx with quad_sample_mask set) from one front end when nothing
+// program-specific stands in the way (no override, not passed over, not batched); `paired` false: only `ctx` was
+// translated (translate_program), the caller translates `qctx` itself. Returns the plain result, `qok` the sibling's.
+bool translate_program_qsm_pair(uint64_t hash, const void* bytes, uint64_t size, const gfx::TranslationContext& ctx,
+                                const gfx::TranslationContext& qctx, gfx::ProgramTranslation& out,
+                                std::vector<xlat::LiteralSampler>& out_samplers, gfx::ProgramTranslation& qout,
+                                std::vector<xlat::LiteralSampler>& q_samplers, bool& qok, bool& paired);
+bool qsm_pair_hint() noexcept;
+void count_qsm_pair(int which) noexcept; // qsm_pair_stats index
 #endif
 
 } // namespace host::app::translation_detail

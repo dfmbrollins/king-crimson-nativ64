@@ -103,59 +103,23 @@ fn start_window_backend() -> ExitCode {
     }
 }
 
-/// King Crimson: the release profile of Milestone 5A, on unless the environment already says otherwise.
-/// Split geometry for the six pass-40 programs (zero-cut, record arena), queue-0 DLSS on the compute
-/// family with frame N+1's lists in its hole (Phase 3a), and the RT pool's backward windows. The two
-/// program lists split geometry needs ship beside the runner (lib/king-crimson).
-fn king_crimson_profile() {
-    fn put(k: &str, v: &str) {
-        if std::env::var_os(k).is_none() {
-            std::env::set_var(k, v);
-        }
-    }
-    put("GFX_SPLIT_GEOMETRY",
-        "9850742f2b707c25,e15e21a769835fc2,8b3f0a4d0ba6f64a,35d4ee0de9e180f4,cf96174e8c118da2,8d9ab5b4a5d093f7");
-    put("GFX_SPLIT_ZEROCUT", "1");
-    // Phase 3a only without DLSS frame generation: FG's depth / motion-vector copies are made inside the DLSS step,
-    // which Phase 3a moves to the compute queue, unordered with the generated frame's step on queue 0 (the next
-    // frame's DLSS could overwrite them first: generated frames from the wrong frame, a flicker in motion).
-    let fg = std::env::var("NATIV64_VKX_DLSS_FG").map(|v| v.trim().to_string()).unwrap_or_default();
-    if fg.is_empty() || fg == "off" {
-        put("GFX_MB_P3", "1");
-        put("GFX_P3_HOLE", "1");
-    }
-    put("GFX_RT_POOL_BACKWARD_WINDOWS", "1");
-    put("NATIV64_WINDOW_TITLE", "King Crimson");
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
-        // The mixed shader pack (colour geometry translated, the rest the pack, Fix 1): vkx 1.6 looks up no
-        // bundled set, so name King Crimson's own unless a folder (or "off") was chosen.
-        let shaders = dir.join("../lib/vkx-shaders");
-        let chosen = std::env::var("NATIV64_VKX_SHADERS").map(|v| v.trim().to_string()).unwrap_or_default();
-        if (chosen.is_empty() || chosen == "king-crimson") && shaders.is_dir() {
-            std::env::set_var("NATIV64_VKX_SHADERS", shaders.canonicalize().unwrap_or(shaders));
-        }
-        for base in [dir.join("../lib/king-crimson"), dir.join("lib/king-crimson")] {
-            let (sf, nb) = (base.join("storefree.txt"), base.join("nobufwrite.txt"));
-            if sf.is_file() && nb.is_file() {
-                put("GFX_SPLIT_STOREFREE", &sf.to_string_lossy());
-                put("GFX_SPLIT_NOBUFWRITE", &nb.to_string_lossy());
-                break;
-            }
-        }
-    }
-}
-
 fn main() -> ExitCode {
-    king_crimson_profile(); // first, before any thread starts
+    // The process's name, which the launcher finds the runner by (its Stop, the single-run check, the hang
+    // watcher). Under the AppImage the runner starts through the bundled loader, so the kernel names it
+    // `ld-linux-x86-64` unless the runner names itself.
+    set_process_name();
+    // Before any file is opened: the texture store, the driver and the game hold many files at once.
+    // Its line waits for a run: the one-line answers below stay one line.
+    let file_limit = raise_open_file_limit();
+    // Before any thread: a VISE folder's library must not start itself when the runner opens it.
+    nativ64_loader::mods::prepare();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The engines this runner can start (the launcher asks before offering vkx): one line.
     if args == ["--check", "--engines"] || args == ["--engines"] {
-        println!("engines: larp{}", if cfg!(feature = "vkx") { " vkx" } else { "" });
-        #[cfg(feature = "vkx")]
+        println!("engines: vkx");
         if nativ64_vkx::has_amd_fg() { println!("vkx amd-fg: available"); }
         // Where a vkx run would take DLSS 5's nvngx_dlssnr.dll from with no file set: the
         // launcher shows it (one search, the runner's).
-        #[cfg(feature = "vkx")]
         {
             let exe = nativ64::self_exe();
             let get = |k: &str| std::env::var(k).ok();
@@ -181,6 +145,45 @@ fn main() -> ExitCode {
                         .join(", ")
                 ),
             }
+        }
+        return ExitCode::SUCCESS;
+    }
+    // The shader translator this runner carries (one line, "xlat-<version>-<digest>", the digest
+    // followed by the code patch table's when there is one): the launcher
+    // compares it with the one the last Prepare recorded. No device, no title.
+    if args == ["--check", "--translator-fingerprint"] {
+        if let Some(fp) = nativ64_vkx::translator_fingerprint() {
+            println!("{fp}");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("nativ64-run: this runner has no vkx translator fingerprint");
+        return ExitCode::FAILURE;
+    }
+    // The hardware report for the card a run would use (NATIV64_GPU, else the first discrete GPU):
+    // the launcher's Hardware page. A temporary Vulkan device, no window, no title.
+    if args == ["--check", "--hardware"] {
+        let gpu = std::env::var("NATIV64_GPU").ok().filter(|v| !v.trim().is_empty());
+        return match nativ64_vkx::hardware_report(gpu.as_deref()) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("nativ64-run: {why}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // The save file's tag from the title's own signer: no title start (nativ64_loader::save_tag).
+    if args.len() >= 2 && args[0] == "--check" && (args[1] == "--save-tag" || args[1] == "--save-tag-self-test") {
+        // Nothing of vkx is started for it; the loader would refuse to map without its memory.
+        std::env::remove_var("NATIV64_D3D12");
+        return ExitCode::from(nativ64_loader::save_tag::cli(&args[1], &args[2..]));
+    }
+    // The card policy's rules for a GPU name (card_policy.txt): no device, no title.
+    if args.len() == 3 && args[0] == "--check" && args[1] == "--card-policy" {
+        for line in nativ64_vkx::card_policy::report(&args[2]) {
+            println!("{line}");
         }
         return ExitCode::SUCCESS;
     }
@@ -216,35 +219,57 @@ fn main() -> ExitCode {
         println!("{}", nativ64::gameinput::list_pads(args.iter().any(|a| a == "--picker")));
         return ExitCode::SUCCESS;
     }
-    // The experimental vkx backend (`NATIV64_D3D12=vkx`, only in a runner built with `vkx`).
-    #[cfg(feature = "vkx")]
-    let vkx = nativ64_loader::vkx::requested();
-    #[cfg(not(feature = "vkx"))]
-    let vkx = false;
-    // Environment for the renderer before any worker thread starts.
-    if !vkx && !supported_renderer(std::env::var_os("NATIV64_D3D12").as_deref()) {
-        eprintln!("nativ64-run: only NATIV64_D3D12=larp is supported; unset it or use larp");
-        return ExitCode::from(64);
+    // vkx is the only engine: NATIV64_D3D12 unset or `vkx`. Set from here on, so that everything
+    // that asks (the loader, nativ64's audio buffer) sees vkx.
+    match std::env::var_os("NATIV64_D3D12") {
+        None => std::env::set_var("NATIV64_D3D12", "vkx"),
+        Some(v) if v == "vkx" => {}
+        Some(v) if v == "larp" => {
+            eprintln!("nativ64-run: larp was removed, vkx is the only engine: unset NATIV64_D3D12");
+            return ExitCode::from(64);
+        }
+        Some(v) => {
+            eprintln!("nativ64-run: NATIV64_D3D12={v:?} is not an engine; vkx is the only one: unset it");
+            return ExitCode::from(64);
+        }
     }
-    if vkx {
-        // First, before anything maps memory: vkx's memory manager claims its windows.
-        #[cfg(feature = "vkx")]
-        if let Err(code) = vkx_preinit() {
-            return code;
+    for line in file_limit {
+        eprintln!("{line}");
+    }
+    // Profiles from before vkx was the only engine: their LARP_* variables are not read any more
+    // (the launcher converts them). Names only: a value can be a path.
+    let retired = nativ64_title::retired_larp_vars();
+    if !retired.is_empty() {
+        eprintln!(
+            "nativ64-run: ignoring {} (LARP_* variables are no longer read; the launcher converts saved profiles to NATIV64_VKX_*)",
+            retired.join(", ")
+        );
+    }
+    // vkx's performance profile (from King Crimson): its GFX_* variables, read by vkx at start,
+    // set before any thread starts; a variable the environment already has is kept.
+    {
+        let (vars, notes) = nativ64_vkx::settings::gfx_profile(&|k: &str| std::env::var(k).ok());
+        for (k, v) in vars {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
         }
-        // `--prepare` under vkx: the shared port's prebuild fills vkx's pipeline store from the
-        // game's shipped pipeline list (nativ64_vkx::prebuild), after the memory manager is up.
-        #[cfg(feature = "vkx")]
-        if args.first().map(String::as_str) == Some("--prepare") {
-            return ExitCode::from(nativ64_vkx::prebuild::run(&args[1..], vkx_settings()));
+        for n in notes {
+            eprintln!("nativ64: {n}");
         }
-    } else {
-        nativ64_larp::preinit();
-        // `--prepare` on the larp base: the title's shaders translated into its shader cache, no
-        // device. (The old base's prepare went with its Direct3D 12 engine.)
-        if let Some(code) = nativ64_larp::prepare::from_args(&args) {
-            return ExitCode::from(code);
-        }
+    }
+    // The card policy rules this run applies (fixed values, Auto defaults), one line each.
+    for line in &vkx_settings().card_policy {
+        eprintln!("nativ64: {line}");
+    }
+    // First, before anything maps memory: vkx's memory manager claims its windows.
+    if let Err(code) = vkx_preinit() {
+        return code;
+    }
+    // `--prepare`: the shared port's prebuild fills vkx's pipeline store from the game's shipped
+    // pipeline list (nativ64_vkx::prebuild), after the memory manager is up.
+    if args.first().map(String::as_str) == Some("--prepare") {
+        return ExitCode::from(nativ64_vkx::prebuild::run(&args[1..], vkx_settings()));
     }
     let check = args.iter().any(|a| a == "--check");
     let all = args.iter().any(|a| a == "--all");
@@ -287,21 +312,10 @@ fn main() -> ExitCode {
         eprintln!("nativ64-run: {e}");
         return ExitCode::from(64);
     }
-    // The console model it tells the title, and every place that follows it.
-    let renderer = Some("nativ64-larp");
-
-    let mode = nativ64::api_ms_win_core_registry::console_mode();
-    if vkx {
-        #[cfg(feature = "vkx")]
-        eprintln!(
-            "nativ64: renderer vkx ({}); XMem by vkx's memory manager",
-            nativ64_vkx::build_info()
-        );
-    } else {
-        for line in nativ64::console::start_lines(mode, renderer) {
-            eprintln!("{line}");
-        }
-    }
+    eprintln!(
+        "nativ64: renderer vkx ({}); XMem by vkx's memory manager",
+        nativ64_vkx::build_info()
+    );
     let data = match std::fs::read(path) {
         Ok(d) => d,
         Err(e) => {
@@ -325,6 +339,10 @@ fn main() -> ExitCode {
         })
         .unwrap_or_default();
     let _pad_session = (!check).then(nativ64::gameinput::init_host_pad);
+    // Mods built for the PengVIn interface (Villain Wear): loaded while the image loads.
+    if !check {
+        mod_host::prepare();
+    }
     let img = match Image::load(
         &data,
         &LoadOptions {
@@ -333,8 +351,8 @@ fn main() -> ExitCode {
             native_modules,
             // Hash the same source PE we map, before relocation or any provider writes. vkx
             // places its own observation rules.
-            patches: if vkx { vkx_patches(&data) } else { Some(nativ64_larp::provider(&data, check)) },
-            imports: if vkx { vkx_import_hook() } else { Some(nativ64_larp::import_hook()) },
+            patches: vkx_patches(&data),
+            imports: vkx_import_hook(),
             ..LoadOptions::default()
         },
     ) {
@@ -345,37 +363,8 @@ fn main() -> ExitCode {
         }
     };
     drop(data);
-    #[cfg(feature = "vkx")]
-    if vkx && !check {
-        return vkx_run(&img, path, timeout);
-    }
     if !check {
-        let code = start_window_backend();
-        if code != ExitCode::SUCCESS {
-            return code;
-        }
-        let full = std::fs::canonicalize(path)
-            .map_or_else(|_| path.clone(), |p| p.to_string_lossy().into_owned());
-        nativ64::process::set_main_module(img.base() as usize, &full);
-        nativ64_loader::fault::install(img.base(), img.size());
-        for d in img.dlls() {
-            nativ64_loader::fault::register_dll(d.name(), d.base(), d.size());
-        }
-        nativ64_loader::fault::set_timeout(timeout);
-        // After nativ64's fault handlers: the renderer's go on top and chain to them.
-        nativ64_larp::install();
-        // SAFETY: this is the image verified by the settings provider. It
-        // remains mapped until both run_main and the LOD fallback return.
-        let result = unsafe {
-            nativ64_larp::hle::settings::with_world_lod(img.base() as usize, || img.run_main())
-        };
-        return match result {
-            Ok(code) => ExitCode::from(code as u8),
-            Err(e) => {
-                eprintln!("nativ64-run: {path}: {e}");
-                ExitCode::from(1)
-            }
-        };
+        return vkx_run(&img, path, timeout);
     }
     let unresolved: Vec<_> = img.unresolved().collect();
     println!(
@@ -417,36 +406,31 @@ fn main() -> ExitCode {
             println!("  unresolved in {owner}: {m}: {n}");
         }
     }
-    #[cfg(feature = "vkx")]
-    if vkx {
-        vkx_check_report(&img);
-    }
+    vkx_check_report(&img);
     ExitCode::SUCCESS
 }
 
 /// The groups of vkx's observation rules placed so far (vkx phase 4: stream, then memory, then
 /// graphics).
-#[cfg(feature = "vkx")]
 const VKX_RULE_GROUPS: &str = "stream,memory,graphics,timing";
 
 /// Apply vkx's rules before the shared camera, menu, map, DualSense and prompt hooks.
-#[cfg(feature = "vkx")]
 fn vkx_patches(source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
     let vkx = nativ64_vkx::patches::provider(VKX_RULE_GROUPS, vkx_settings().switches());
-    let larp_sets = nativ64_larp::vkx_provider(source_pe);
+    let shared_sets = nativ64_title::vkx_provider(source_pe);
     let zoom = vkx_settings().minimap_zoom;
     let effects = vkx_settings().disabled_effects;
     Some(nativ64_loader::patch::Provider::new(move |patcher| {
         (vkx.0)(patcher);
-        if let Some(sets) = &larp_sets { (sets.0)(patcher); }
+        if let Some(sets) = &shared_sets { (sets.0)(patcher); }
         if zoom != 5 {
-            match nativ64_vkx::minimap::install(patcher, &nativ64_larp::hooks::REVIEWED_SHA256, zoom) {
+            match nativ64_vkx::minimap::install(patcher, &nativ64_title::hooks::REVIEWED_SHA256, zoom) {
                 Ok(()) => eprintln!("vkx minimap: level {zoom}"),
                 Err(why) => eprintln!("vkx minimap: unchanged: {why}"),
             }
         }
         if effects != Default::default() {
-            match effects.install(patcher, &nativ64_larp::hooks::REVIEWED_SHA256) {
+            match effects.install(patcher, &nativ64_title::hooks::REVIEWED_SHA256) {
                 Ok(()) => eprintln!("vkx effects: disabled vignette={} depth_of_field={} heat_haze={}",
                     effects.vignette, effects.depth_of_field, effects.heat_haze),
                 Err(why) => eprintln!("vkx effects: unchanged: {why}"),
@@ -457,7 +441,6 @@ fn vkx_patches(source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
 
 /// Frame or packet capture under vkx (`NATIV64_VKX_CAPTURE=on`): a new folder under nativ64's state
 /// folder, named in the log, and the display's centre as the watched pixel.
-#[cfg(feature = "vkx")]
 fn vkx_capture_frames() -> Option<(std::path::PathBuf, Option<String>)> {
     let s = vkx_settings();
     if !s.capture {
@@ -484,7 +467,6 @@ fn vkx_capture_frames() -> Option<(std::path::PathBuf, Option<String>)> {
 
 /// A vkx run's settings: the launcher's, from the environment it composed (nativ64-vkx
 /// `settings`); vkx's own `GFX_*` environment is not read.
-#[cfg(feature = "vkx")]
 fn vkx_settings() -> &'static nativ64_vkx::settings::Settings {
     static S: std::sync::OnceLock<nativ64_vkx::settings::Settings> = std::sync::OnceLock::new();
     S.get_or_init(|| {
@@ -493,23 +475,13 @@ fn vkx_settings() -> &'static nativ64_vkx::settings::Settings {
     })
 }
 
-#[cfg(not(feature = "vkx"))]
-fn vkx_patches(_source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
-    None
-}
-#[cfg(feature = "vkx")]
 fn vkx_import_hook() -> Option<nativ64::import_hook::Hook> {
     Some(nativ64_vkx::patches::import_hook(vkx_settings().switches()))
-}
-#[cfg(not(feature = "vkx"))]
-fn vkx_import_hook() -> Option<nativ64::import_hook::Hook> {
-    None
 }
 
 /// `NATIV64_D3D12=vkx`, first thing in `main`: vkx's memory manager starts (claiming its
 /// address windows) before the loader, nativ64-gpu or anything else maps memory. The title
 /// budget is `NATIV64_VKX_TITLE_BUDGET` ("auto", "stock" or MiB; default "auto").
-#[cfg(feature = "vkx")]
 fn vkx_preinit() -> Result<(), ExitCode> {
     let budget = std::env::var("NATIV64_VKX_TITLE_BUDGET").unwrap_or_else(|_| "auto".into());
     let config = nativ64_vkx::memory::Config {
@@ -522,9 +494,8 @@ fn vkx_preinit() -> Result<(), ExitCode> {
     })
 }
 
-/// A title run on vkx: its own SDL3 window and device instead of nativ64's window backend and
+/// A title run on vkx: its own SDL3 window and device instead of nativ64-gpu's window backend.
 /// larp. Refused when vkx's observation rules are not all placed (below).
-#[cfg(feature = "vkx")]
 fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     // A rule refused by its host function, or a pair placed half: the title must not run (their
     // host stops with exit code 2).
@@ -537,6 +508,7 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     #[cfg(feature = "owner-durables")]
     nativ64::xstore::init_durables();
     nativ64::process::set_main_module(img.base() as usize, &full);
+    nativ64::api_ms_win_core_sysinfo::log_cpu_topology();
     nativ64_loader::fault::install(img.base(), img.size());
     for d in img.dlls() {
         nativ64_loader::fault::register_dll(d.name(), d.base(), d.size());
@@ -564,16 +536,10 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
             eprintln!("vkx: XeSS disabled: {why}. Using FSR 3.1.");
         }
     }
-    // The sound larp's crate computes for nativ64's audio, as under larp: the XMA decoder (music
-    // and most effects) and the DSP's convolutions (TVs, phone calls, reverb). Neither touches
-    // larp's renderer.
-    #[cfg(feature = "larp")]
-    {
-        nativ64_larp::xma::install();
-        nativ64_larp::dsp::install();
-    }
-    #[cfg(not(feature = "larp"))]
-    eprintln!("nativ64-run: built without larp: no XMA decoder and no DSP convolutions under vkx");
+    // The sound for nativ64's audio: the XMA decoder (music and most effects) and the DSP's
+    // convolutions (TVs, phone calls, reverb).
+    nativ64_title::xma::install();
+    nativ64_title::dsp::install();
     // After nativ64's fault handlers: the renderer's go on top and chain to them.
     let set_event = nativ64::lookup("kernel32.dll", "SetEvent").map(|e| {
         // SAFETY: nativ64's kernel32 SetEvent is an `extern "win64" fn(handle) -> BOOL`.
@@ -606,17 +572,16 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     let device = nativ64_vkx::device::Config {
         window: nativ64_vkx::device::Window::Visible,
         pipeline_cache,
-        title: std::env::var("NATIV64_WINDOW_TITLE").unwrap_or_else(|_| "King Crimson".into()),
+        title: std::env::var("NATIV64_WINDOW_TITLE").unwrap_or_else(|_| "nativ64".into()),
         set_event,
-        // One owner: the launcher's settings (vkx_settings); vkx's GFX_* environment stays unread,
-        // unless NATIV64_VKX_READ_ENV=1 asks for it (experiments and measurements).
-        read_env: std::env::var_os("NATIV64_VKX_READ_ENV").is_some_and(|v| v == "1"),
+        // One owner: the launcher's settings (vkx_settings); vkx's GFX_* environment stays unread.
+        read_env: false,
         fullscreen: vkx_settings().fullscreen,
         width: vkx_settings().width,
         height: vkx_settings().height,
         dlss: vkx_settings().dlss.clone(),
         fsr: vkx_settings().fsr.clone(),
-        disable_anti_lag: vkx_settings().disable_anti_lag,
+        anti_lag: vkx_settings().anti_lag,
         motion_fg: vkx_settings().motion_fg,
         anr_worker,
         anr_generated: vkx_settings().anr_generated,
@@ -653,6 +618,11 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     // The title asks the runtime whether the screen can show HDR (XDisplayTryEnableHdrMode):
     // vkx's window answers.
     nativ64::xdisplay::set_hdr_source(Some(nativ64_vkx::device::display_hdr));
+    // Its photo mode asks the runtime for a screenshot (XAppCaptureTakeScreenshot): vkx writes
+    // the next shown frame under <data>/nativ64/<title>.photos.
+    nativ64::xappcapture::set_capture_source(Some(nativ64_vkx::device::take_photo));
+    // `nativ64-launcher --bench` asks for screenshots through files.
+    start_bench_control();
     // The DLSS features asked for, started and created once at the window's size before the
     // title runs (vkx.h 0.18): one line says which work on this card, and NGX's error if not.
     let d = &vkx_settings().dlss;
@@ -697,25 +667,50 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     {
         let h = vkx_settings().hud;
         eprintln!(
-            "nativ64-vkx: performance overlay {} at {}: F9 steps it (off, fps, frame, full); building-shaders line {}; background transparency {}%",
+            "nativ64-vkx: performance overlay {} at {}: F9 steps it ({}); building-shaders line {}; background transparency {}%",
             nativ64_vkx::device::HUD_LEVELS[h.level as usize],
             nativ64_vkx::device::HUD_CORNERS[h.corner as usize],
+            nativ64_vkx::device::HUD_CYCLE,
             if h.compile_notice { "on" } else { "off" }, h.transparency
         );
     }
     // vkx's window is the title's: its messages, pumped at every peek of the title's queue.
-    if nativ64_larp::hle::cheats::active() {
-        if !nativ64_larp::glue::start_vkx_menu(nativ64_vkx::window::menu_text)
-            || !nativ64_vkx::window::set_menu_key(nativ64_larp::glue::vkx_menu_key)
+    // The single-player cheats: the last page of vkx's F10 settings menu.
+    if nativ64_title::hle::cheats::active() {
+        if !nativ64_title::glue::start_vkx_menu(nativ64_vkx::window::menu_text)
+            || !nativ64_vkx::window::set_menu_key(nativ64_title::glue::vkx_menu_key)
+            || !nativ64_vkx::window::set_menu_page(
+                "Cheats",
+                nativ64_title::glue::vkx_cheats_open,
+                nativ64_title::glue::vkx_cheats_key,
+            )
         {
             eprintln!("vkx: single-player menu input already claimed");
             nativ64_vkx::device::stop();
             return ExitCode::from(2);
         }
-        eprintln!("vkx: F8 single-player cheats; arrows, Enter, Escape");
+        eprintln!("vkx: single-player cheats on the F10 settings menu's Cheats page");
+        // Typed text in the keyboard's layout (vkx 0.53), for the Lua console and the coordinates.
+        if nativ64_vkx::window::set_menu_text(nativ64_title::glue::vkx_cheats_text)
+            && nativ64_title::glue::set_vkx_text(nativ64_vkx::window::menu_text_input)
+        {
+            eprintln!("vkx: the Cheats page takes typed text from the window");
+        }
+    }
+    // A script's line over the game (`notice` in Lua).
+    nativ64_title::glue::set_notice(nativ64_vkx::window::notice_show);
+    // The gamepad's Start and View together open the same menu.
+    if nativ64_vkx::window::set_pad_menu() {
+        eprintln!("nativ64-vkx: the F10 settings menu opens with the pad's Start and View together");
     }
     nativ64::windowing::set_backend(nativ64_vkx::window::backend());
-    match img.run_main() {
+    mod_host::attach_window();
+    // Mods built on VISE (NATIV64_VISE_DIR): every patch of the image is placed, the title has not run.
+    nativ64_loader::mods::start();
+    let ended = img.run_main();
+    // The title's main returned: the same end-of-run work as its `exit`.
+    nativ64::before_exit::run();
+    match ended {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             eprintln!("nativ64-run: {path}: {e}");
@@ -724,9 +719,122 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
     }
 }
 
+/// The name a benchmark screenshot request may carry: letters, digits, `-` and `_`, 1-64 long.
+#[cfg(feature = "vkx")]
+fn bench_shot_name(stem: &str) -> bool {
+    (1..=64).contains(&stem.len()) && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The text of a request file: a regular file (not a link) of at most a script and its verb.
+#[cfg(feature = "vkx")]
+fn bench_request_text(req: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = nativ64_title::hle::cheats::remote::SCRIPT_LIMIT as u64 + 4096;
+    let meta = std::fs::symlink_metadata(req).ok()?;
+    if !meta.file_type().is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(req).ok()?.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= LIMIT).then_some(text)
+}
+
+/// How long the control thread waits for the title's answer to a command. The title answers at its
+/// next script tick, which runs every frame in play; this also covers a slow frame.
+#[cfg(feature = "vkx")]
+const BENCH_COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `nativ64-launcher --bench` (launcher `bench.py`): with NATIV64_BENCH_DIR set, a file `<name>.req`
+/// in its `ctl` folder asks for the next shown frame as `shots/<name>.png`; `ctl/<name>.done` then
+/// holds take_photo's code (0 written, 1 no frame in time, -2 not read back) and the milliseconds the
+/// photo took. A `.req` that holds text is a command (`hle::cheats::remote`): `.done` then
+/// holds `ok <text>` or `refused <reason>`. Polled every 100 ms; nothing runs without the variable.
+#[cfg(feature = "vkx")]
+fn start_bench_control() {
+    use std::path::PathBuf;
+    let Some(dir) = std::env::var_os("NATIV64_BENCH_DIR").filter(|d| !d.is_empty()).map(PathBuf::from) else {
+        return;
+    };
+    let (ctl, shots) = (dir.join("ctl"), dir.join("shots"));
+    if let Err(e) = std::fs::create_dir_all(&ctl).and_then(|_| std::fs::create_dir_all(&shots)) {
+        eprintln!("nativ64-bench: no screenshot requests: {}: {e}", dir.display());
+        return;
+    }
+    // A request can hold Lua: only this user may write the folder.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)) {
+            eprintln!("nativ64-bench: no screenshot requests: {}: {e}", ctl.display());
+            return;
+        }
+    }
+    eprintln!("nativ64-bench: screenshot requests from {}", ctl.display());
+    // A script's events go to `events.jsonl` in the benchmark folder, in the same loop.
+    let events = dir.join("events.jsonl");
+    if let Err(e) = std::fs::write(&events, "") {
+        eprintln!("nativ64-bench: no script events: {}: {e}", events.display());
+    } else {
+        nativ64_title::hle::cheats::events::enable();
+    }
+    let spawned = std::thread::Builder::new().name("nativ64-bench".into()).spawn(move || loop {
+        let mut asked: Vec<String> = std::fs::read_dir(&ctl)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let stem = name.strip_suffix(".req")?;
+                bench_shot_name(stem).then(|| stem.to_owned())
+            })
+            .collect();
+        asked.sort();
+        for stem in asked {
+            let req = ctl.join(format!("{stem}.req"));
+            let text = bench_request_text(&req);
+            let _ = std::fs::remove_file(&req);
+            let Some(text) = text else {
+                eprintln!("nativ64-bench: {stem}: not a regular file or too large, ignored");
+                continue;
+            };
+            let answer = if text.trim().is_empty() {
+                let started = std::time::Instant::now();
+                let code = nativ64_vkx::device::take_photo(&shots.join(format!("{stem}.png")), 5000);
+                // A script that asked for this picture waits for this record.
+                nativ64_title::hle::cheats::events::photo_done(&stem, code as i32);
+                format!("{code} {:.1}\n", started.elapsed().as_secs_f64() * 1000.0)
+            } else {
+                let answer = match nativ64_title::hle::cheats::remote::command(text.trim(), BENCH_COMMAND_WAIT) {
+                    Ok(said) => format!("ok {said}"),
+                    Err(why) => format!("refused {why}"),
+                };
+                // A script file is in the text: the log shows its first line only.
+                let asked = text.trim();
+                let first = asked.lines().next().unwrap_or("");
+                // The launcher asks `check` while the game loads: that answer is not logged.
+                if asked != "check" {
+                    eprintln!("nativ64-bench: {first}{}: {answer}", if first.len() < asked.len() { " (more lines)" } else { "" });
+                }
+                answer + "\n"
+            };
+            let tmp = ctl.join(format!("{stem}.tmp"));
+            let wrote = std::fs::write(&tmp, answer)
+                .and_then(|_| std::fs::rename(&tmp, ctl.join(format!("{stem}.done"))));
+            if let Err(e) = wrote {
+                eprintln!("nativ64-bench: {stem}: cannot answer: {e}");
+            }
+        }
+        if let Err(e) = nativ64_title::hle::cheats::events::append_to(&events) {
+            eprintln!("nativ64-bench: script events not written: {e}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    });
+    if let Err(e) = spawned {
+        eprintln!("nativ64-bench: no screenshot thread: {e}");
+    }
+}
+
 /// `--check` with vkx: every import of the graphics modules and where it is bound, the start-up
 /// order vkx recorded, and whether nativ64's own XMem stayed unused.
-#[cfg(feature = "vkx")]
 fn vkx_check_report(img: &Image) {
     let mut bound = 0;
     let mut unbound = 0;
@@ -800,13 +908,20 @@ fn vkx_check_report(img: &Image) {
     );
 }
 
-fn supported_renderer(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|v| v == "larp")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vkx")]
+    #[test]
+    fn bench_shot_names_stay_inside_the_shots_folder() {
+        assert!(bench_shot_name("shot-01_first"));
+        assert!(!bench_shot_name(""));
+        assert!(!bench_shot_name("../x"));
+        assert!(!bench_shot_name("a/b"));
+        assert!(!bench_shot_name("a.b"));
+        assert!(!bench_shot_name(&"x".repeat(65)));
+    }
 
     #[test]
     fn auto_candidates_depend_on_nonempty_display_names_not_socket_or_session_type() {
@@ -919,12 +1034,217 @@ mod tests {
             assert_eq!(failed, candidates);
         }
     }
+}
 
-    #[test]
-    fn unset_means_larp_and_other_renderers_are_rejected() {
-        assert!(supported_renderer(None));
-        assert!(supported_renderer(Some("larp".as_ref())));
-        assert!(!supported_renderer(Some("vulkan".as_ref())));
-        assert!(!supported_renderer(Some("".as_ref())));
+/// Raises the soft open-file limit to the hard one. A desktop session often starts programs with a
+/// soft limit of 1024, which a long run reaches (the driver holds hundreds of files); past it,
+/// opens fail with EMFILE and the driver reports device loss or out-of-memory instead.
+fn raise_open_file_limit() -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit and setrlimit read and write one rlimit we own.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        lines.push(format!("nativ64: open-file limit: unknown ({})", std::io::Error::last_os_error()));
+        return lines;
+    }
+    let before = rl.rlim_cur;
+    if before < rl.rlim_max {
+        rl.rlim_cur = rl.rlim_max;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) } != 0 {
+            let e = std::io::Error::last_os_error();
+            lines.push(format!("nativ64: open-file limit {before} (hard {}): not raised ({e})", rl.rlim_max));
+            return lines;
+        }
+        lines.push(format!("nativ64: open-file limit raised from {before} to {}", rl.rlim_max));
+    } else {
+        lines.push(format!("nativ64: open-file limit {before}"));
+    }
+    if rl.rlim_max < 8192 {
+        lines.push(format!(
+            "nativ64: open-file limit: the hard limit {} is low; a long run can fail to open files",
+            rl.rlim_max
+        ));
+    }
+    lines
+}
+
+/// Names this process `nativ64-run` (its main thread's name, the one `/proc/<pid>/stat` shows).
+fn set_process_name() {
+    const NAME: &[u8] = b"nativ64-run\0";
+    // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most 16 bytes.
+    unsafe { libc::prctl(libc::PR_SET_NAME, NAME.as_ptr() as libc::c_ulong, 0, 0, 0) };
+}
+
+/// The runner's side of the PengVIn mod host ([`nativ64_loader::pengvin`]): what the host gets
+/// from the title and vkx, and where its loader, script tick, input and picture plug in.
+mod mod_host {
+    use nativ64_loader::pengvin::{self, Input, Platform, Title};
+    use nativ64_loader::vise_overlay;
+    use nativ64_gpu::wsi::external::Event;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The output size vkx last asked a picture for (width << 32 | height).
+    static OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+    fn output_size() -> (u32, u32) {
+        let v = OUTPUT.load(Ordering::Relaxed);
+        ((v >> 32) as u32, v as u32)
+    }
+
+    fn tls_block() -> usize {
+        let array = nativ64_title::loader::title_tls_array();
+        if array == 0 {
+            return 0;
+        }
+        // SAFETY: the TLS array of a title thread; slot 0 holds the title's block.
+        unsafe { *(array as *const usize) }
+    }
+
+    fn patch(at: usize, old: &[u8], new: &[u8]) -> Result<(), String> {
+        // SAFETY: the mod's patch of title code, compared with `old` by the patcher.
+        unsafe { nativ64_title::loader::patch(at, old, new) }.map_err(|e| e.to_string())
+    }
+
+    fn notice(text: &str, ms: u32) {
+        nativ64_vkx::window::notice_show(text, ms);
+    }
+
+    /// Before the image loads: the platform, and the loader and script tick in the title's hook sets.
+    pub(super) fn prepare() {
+        // The scripts of VISE read the controller too.
+        if nativ64_loader::mods::requested().is_some() {
+            nativ64::gameinput::set_pad_filter(pad);
+            nativ64::audio_out::set_mix_hook(vise_overlay::mix_audio);
+        }
+        let Some((dir, names)) = pengvin::requested() else { return };
+        PENGVIN.store(true, std::sync::atomic::Ordering::Release);
+        pengvin::set_platform(Platform {
+            invoke: Some(nativ64_title::hooks::mods::call_native),
+            exists: Some(nativ64_title::hooks::mods::native_exists),
+            output_size: Some(output_size),
+            notice: Some(notice),
+            cursor: Some(nativ64_vkx::window::set_mod_cursor),
+            patch: Some(patch),
+            tls_block: Some(tls_block),
+        });
+        nativ64_title::hooks::mods::set_loader(load);
+        nativ64_title::hooks::mods::set_script_observer(pengvin::script_tick);
+        nativ64::gameinput::set_pad_filter(pad);
+        eprintln!("nativ64-mods: {} from {}", names.join(", "), dir.display());
+    }
+
+    /// PengVIn's mods run (prepare found them).
+    static PENGVIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Each state of the gamepad to the mods before the title reads it: VISE's scripts see it as the
+    /// player holds it, then PengVIn's mods may keep buttons from the title.
+    fn pad(p: &mut nativ64::gameinput::ModPad) {
+        vise_overlay::pad(p);
+        if !PENGVIN.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut m = pengvin::abi::Pad {
+            buttons: p.buttons,
+            left_trigger: p.left_trigger,
+            right_trigger: p.right_trigger,
+            left_x: p.left_x,
+            left_y: p.left_y,
+            right_x: p.right_x,
+            right_y: p.right_y,
+        };
+        pengvin::pad(&mut m);
+        *p = nativ64::gameinput::ModPad {
+            buttons: m.buttons,
+            left_trigger: m.left_trigger,
+            right_trigger: m.right_trigger,
+            left_x: m.left_x,
+            left_y: m.left_y,
+            right_x: m.right_x,
+            right_y: m.right_y,
+        };
+    }
+
+    /// The title's size and time stamp from the mapped headers at `base`.
+    fn title_at(base: usize) -> Title {
+        // SAFETY: the loader maps the image's headers in its first page.
+        let header = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+        let u32_at = |o: usize| header.get(o..o + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let pe = u32_at(0x3c) as usize;
+        Title { base, size: u32_at(pe + 0x50), timestamp: u32_at(pe + 8) }
+    }
+
+    fn load(base: usize) {
+        let Some((dir, names)) = pengvin::requested() else { return };
+        let title = title_at(base);
+        // A mod's guarded calls need the fault handler while it loads (the runner sets it again later).
+        nativ64_loader::fault::install(base as u64, title.size as usize);
+        pengvin::load(&dir, &names, title);
+    }
+
+    /// A window event to VISE's overlay first (it keeps everything while open), then to the PengVIn
+    /// mods.
+    fn input(e: &Event, window: (u32, u32)) -> bool {
+        let size = Input::Window { width: window.0, height: window.1 };
+        vise_overlay::input(&size);
+        let e = match *e {
+            Event::Key { usage, down, repeat } => Input::Key { usage, down, repeat },
+            Event::Button { button, down, .. } => Input::Button { button, down },
+            Event::Motion { at, rel } => Input::Motion { at, rel },
+            Event::Wheel { notches, .. } => Input::Wheel { notches },
+            Event::Focus(on) => Input::Focus(on),
+            Event::Viewport { rect, .. } => Input::Viewport { rect },
+            _ => return false,
+        };
+        if vise_overlay::input(&e) {
+            return true;
+        }
+        if pengvin::requested().is_none() {
+            return false;
+        }
+        pengvin::input(size);
+        pengvin::input(e)
+    }
+
+    /// The pointer for VISE's overlay; a PengVIn mod's window that wants it keeps it shown.
+    fn vise_cursor(shown: bool) {
+        let pengvin_wants = pengvin::blocked() & pengvin::abi::BLOCK_MOUSE != 0;
+        nativ64_vkx::window::set_mod_cursor(shown || pengvin_wants);
+    }
+
+    fn picture(width: u32, height: u32) -> Option<nativ64_vkx::window::HostPicture> {
+        OUTPUT.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
+        let p = pengvin::picture(width, height)?;
+        Some(nativ64_vkx::window::HostPicture {
+            width: p.width,
+            height: p.height,
+            generation: p.generation,
+            rgba: p.rgba,
+            rgba_len: p.len as u64,
+            placement: p.placement,
+        })
+    }
+
+    /// After vkx's window is the title's: the mods see its events first and draw over the game.
+    pub(super) fn attach_window() {
+        let vise = nativ64_loader::mods::requested().is_some();
+        if pengvin::requested().is_none() && !vise {
+            return;
+        }
+        nativ64_vkx::window::set_mod_input(input);
+        if vise {
+            let ui = vise_overlay::Ui {
+                bridge: nativ64_vkx::window::ui_bridge,
+                set_frame: nativ64_vkx::window::set_ui_frame,
+                event: nativ64_vkx::window::ui_event,
+                cursor: vise_cursor,
+                asset_root: nativ64_vkx::window::set_ui_asset_root,
+            };
+            if !vise_overlay::attach(ui) {
+                eprintln!("nativ64-mods: this vkx cannot draw VISE's overlay (vkx 0.55 or newer needed)");
+            }
+        }
+        if pengvin::requested().is_some() && !nativ64_vkx::window::set_host_picture(picture) {
+            eprintln!("nativ64-mods: this vkx cannot show a mod's picture over the game (vkx 0.54 or newer needed)");
+        }
     }
 }

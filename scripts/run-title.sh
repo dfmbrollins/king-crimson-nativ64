@@ -9,7 +9,7 @@
 #   NATIV64_GAME_DIR     the game folder (default: the current folder)
 #   NATIV64_TITLE_EXE    the executable, relative to the game folder (default: the first
 #                        <Executable Name="..."> of the folder's MicrosoftGame.config)
-#   NATIV64_RUN          the nativ64-run to start (default: the larp build beside this script)
+#   NATIV64_RUN          the nativ64-run to start (default: the one in nativ64/target/larp/release)
 #   NATIV64_MEMORY_MAX   the memory bound of a play run (default 48G; systemd-run --user)
 #   NATIV64_TIMEOUT      nativ64-run's timeout in seconds (default 0: none)
 #   NATIV64_SYSTEM_LIBS  1: never use the release's lib/deps; 0: always (default: when needed)

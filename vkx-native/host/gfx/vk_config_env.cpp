@@ -160,6 +160,7 @@ void delegated_device_and_display(VkBackendConfig& c) {
     if (const char* v = env("GFX_VK_DEVICE"))
         c.device.name = same_word(v, "auto") ? std::string() : std::string(v);
     flag("GFX_PRESENT_METERING", c.display.present_metering);
+    flag("GFX_REBAR_PREFAULT", c.memory_rebar_prefault);
     flag("GFX_FG_PACING", c.display.fg_pacing);
     flag("GFX_DLSS_HUDLESS", c.display.dlss_hudless);
     flag("GFX_DLSS_RR_PRETRANSP", c.display.dlss_rr_pretransp);
@@ -591,6 +592,34 @@ bool standalone_env_flag(const VkBackendConfig& cfg, const char* name, bool conf
     if (cfg.read_standalone_env)
         flag(name, v);
     return v;
+}
+
+void apply_anti_lag_pacer_env(VkBackendConfig& cfg) {
+    const char* v = env("GFX_ANTI_LAG_PACER");
+    if (!v)
+        return;
+    if (same_word(v, "off") || same_word(v, "0")) {
+        cfg.anti_lag = false;
+        return;
+    }
+    if (same_word(v, "auto"))
+        cfg.anti_lag_pacer = AntiLagPacer::Auto;
+    else if (same_word(v, "driver"))
+        cfg.anti_lag_pacer = AntiLagPacer::Driver;
+    else if (same_word(v, "vkx"))
+        cfg.anti_lag_pacer = AntiLagPacer::Vkx;
+    else
+        bad_value("GFX_ANTI_LAG_PACER", v, "auto, driver, vkx, or off");
+    cfg.anti_lag = true;
+}
+
+bool mesa_wsi_debug_set() noexcept {
+    const char* v = std::getenv("MESA_VK_WSI_DEBUG");
+    return v && *v;
+}
+
+void use_mesa_wsi_copy_path() noexcept {
+    setenv("MESA_VK_WSI_DEBUG", "buffer", 1);
 }
 
 } // namespace host::gfx

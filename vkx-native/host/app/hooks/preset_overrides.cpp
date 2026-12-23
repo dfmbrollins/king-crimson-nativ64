@@ -1,6 +1,12 @@
 #include "preset_overrides.h"
 
+#include "ultrawide_layout.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 extern "C" {
 void host_preset_overrides_stub();
@@ -59,12 +65,36 @@ bool interface_plane_wanted(uint32_t display_width, uint32_t display_height, boo
            (generating || display_width != kInterfacePlaneWidth || display_height != kInterfacePlaneHeight);
 }
 
-uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, bool plane) noexcept {
+InterfacePlaneSize interface_plane_size(uint32_t display_width, uint32_t display_height, bool edges,
+                                        uint32_t hud_scale_pct) noexcept {
+    if (!edges || !is_ultrawide_resolution(display_width, display_height))
+        return {};
+    const double w = display_width, h = display_height;
+    const double scale = std::clamp(hud_scale_pct ? hud_scale_pct / 100.0 : 1.0, 0.8, 1.5);
+    double k = std::max({2160.0 / h, 3840.0 / w, 1.0}) / scale;
+    k = std::min(k, 16384.0 / std::max(w, h));
+    constexpr double kMaxPixels = 6450.0 * 2700.0;
+    // Nearest even size; at the pixel cap round down so the canvas stays under it.
+    double round = 1.0;
+    if (w * k * h * k > kMaxPixels * (1.0 + 1e-9)) {
+        k = std::sqrt(kMaxPixels / (w * h));
+        round = 0.0;
+    }
+    auto even = [round](double v) { return std::max<uint32_t>(2u, static_cast<uint32_t>((v + round) / 2.0) * 2u); };
+    return {even(w * k), even(h * k)};
+}
+
+uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, uint32_t plane_width,
+                                       uint32_t plane_height) noexcept {
     auto tiled = [](uint64_t w, uint64_t h) { return ((w + 127u) / 128u) * ((h + 127u) / 128u) * 65536u; };
-    const uint64_t bytes = (plane ? 2u * tiled(kInterfacePlaneWidth, kInterfacePlaneHeight) : 0u) +
-                           2u * tiled(display_width, display_height);
+    const uint64_t bytes = 2u * tiled(plane_width, plane_height) + 2u * tiled(display_width, display_height);
     constexpr uint64_t kAlign = 2u << 20;
     return static_cast<uint32_t>((bytes + kAlign - 1u) / kAlign * kAlign);
+}
+
+uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height, bool plane) noexcept {
+    return interface_plane_ui_pool_bytes(display_width, display_height, plane ? kInterfacePlaneWidth : 0u,
+                                         plane ? kInterfacePlaneHeight : 0u);
 }
 
 bool preset_overrides_needed(const PresetOverrideConfig& cfg) noexcept {
@@ -75,7 +105,7 @@ bool preset_overrides_needed(const PresetOverrideConfig& cfg) noexcept {
            is_set(cfg.terrain_quality) || is_set(cfg.tree_quality) || is_set(cfg.grass_quality) ||
            is_set(cfg.water_quality) || is_set(cfg.particle_quality) || is_set(cfg.population_density) ||
            is_set(cfg.ai_quality) || is_set(cfg.physics_quality) || is_set(cfg.motion_blur) || is_set(cfg.sharpen) ||
-           cfg.lod_scale > 0;
+           is_set(cfg.ped_density) || is_set(cfg.vehicle_density) || cfg.lod_scale > 0;
 }
 
 void preset_overrides_configure(const PresetOverrideConfig& cfg) {
@@ -137,8 +167,8 @@ void preset_overrides_apply_to_struct(uint8_t* fw_settings, const PresetOverride
         const bool plane = cfg.interface_plane;
         write_field<uint8_t>(fw_settings, kUiOverlay, plane ? 1 : 0);
         if (plane) {
-            write_field<uint32_t>(fw_settings, kUiOverlayWidth, kInterfacePlaneWidth);
-            write_field<uint32_t>(fw_settings, kUiOverlayHeight, kInterfacePlaneHeight);
+            write_field<uint32_t>(fw_settings, kUiOverlayWidth, cfg.plane_width);
+            write_field<uint32_t>(fw_settings, kUiOverlayHeight, cfg.plane_height);
         }
     }
 
@@ -233,6 +263,10 @@ void preset_overrides_apply_to_struct(uint8_t* fw_settings, const PresetOverride
         write_field<int32_t>(fw_settings, kPedDensity, q);
         write_field<int32_t>(fw_settings, kVehicleDensity, q);
     }
+    if (parse_quality_level(cfg.ped_density, q))
+        write_field<int32_t>(fw_settings, kPedDensity, q);
+    if (parse_quality_level(cfg.vehicle_density, q))
+        write_field<int32_t>(fw_settings, kVehicleDensity, q);
     if (parse_quality_level(cfg.ai_quality, q)) {
         write_field<int32_t>(fw_settings, kAiBehavior, q);
         write_field<int32_t>(fw_settings, kAiComponents, q);
@@ -256,6 +290,38 @@ void preset_overrides_apply_to_struct(uint8_t* fw_settings, const PresetOverride
         write_field<float>(fw_settings, kLodScale, static_cast<float>(cfg.lod_scale) / 100.0f);
 }
 
+std::string preset_values_line(const uint8_t* f) {
+    using namespace fw_settings_offset;
+    const auto i = [f](size_t o) {
+        int32_t v = 0;
+        std::memcpy(&v, f + o, sizeof v);
+        return int(v);
+    };
+    const auto x = [f](size_t o) {
+        float v = 0;
+        std::memcpy(&v, f + o, sizeof v);
+        return double(v);
+    };
+    const auto b = [f](size_t o) { return int(f[o]); };
+    char line[768];
+    std::snprintf(line, sizeof line,
+                  "lod_scale=%.3f grass_lod=%.3f ped_density=%d vehicle_density=%d gi=%d ambient=%d dir_shadow=%d "
+                  "local_shadow=%d soft_shadow=%d terrain_shadow=%d rt_dir=%d rt_local=%d rt_lod_light=%d rt_dynamic=%d "
+                  "reflection=%d volumetrics=%d vol_lighting=%d vol_raymarch=%d vol_res_unclamped=%d bvh=%d tess=%d "
+                  "terrain=%d tree=%d imposter=%d water=%d particle=%d particle_lighting=%d hair=%d texture=%d "
+                  "streaming=%d vehicle_hd=%d sss=%d deep_surface=%d alpha_transmission=%d decal=%d ai=%d physics=%d",
+                  x(kLodScale), x(kGrassLod), i(kPedDensity), i(kVehicleDensity), i(kGlobalIlluminationQuality),
+                  i(kAmbientLightingQuality), i(kDirectionalShadowQuality), i(kLocalShadowQuality),
+                  i(kShadowSoftShadows), i(kTerrainShadowQuality), i(kRtDirectionalShadows), i(kRtLocalShadows),
+                  b(kRtLodLightShadows), b(kRtDynamicShadows), i(kReflectionQuality), i(kVolumetricsQuality),
+                  i(kVolumetricsLightingQuality), i(kVolumetricsRaymarchQuality), b(kVolumetricsRaymarchResUnclamped),
+                  i(kBvhQuality), i(kTessellation), i(kTerrainQuality), i(kTreeQuality), i(kImposterQuality),
+                  i(kWaterQuality), i(kParticleQuality), i(kParticleLightingQuality), i(kHairQuality),
+                  i(kTextureQuality), i(kTextureStreamingQuality), i(kVehicleHDCount), i(kSubsurfaceScatterQuality),
+                  i(kDeepSurfaceQuality), i(kAlphaTransmission), i(kDecalQuality), i(kAiBehavior), i(kPhysicsQuality));
+    return line;
+}
+
 void* preset_overrides_stub_address() noexcept {
     return reinterpret_cast<void*>(&host_preset_overrides_stub);
 }
@@ -273,5 +339,14 @@ bool preset_overrides_on_applied(const PatchSite& site, std::string& err) {
 } // namespace host::app
 
 extern "C" __attribute__((ms_abi)) void host_preset_overrides_on_applied(uint8_t* fw_settings) {
+    if (fw_settings) {
+        const std::string before = host::app::preset_values_line(fw_settings);
+        host::app::preset_overrides_apply_to_struct(fw_settings, host::app::g_cfg);
+        const std::string after = host::app::preset_values_line(fw_settings);
+        std::fprintf(stderr, "[gfx] preset values: preset=%s before: %s\n", host::app::g_cfg.preset.c_str(), before.c_str());
+        if (after != before)
+            std::fprintf(stderr, "[gfx] preset values: preset=%s after: %s\n", host::app::g_cfg.preset.c_str(), after.c_str());
+        return;
+    }
     host::app::preset_overrides_apply_to_struct(fw_settings, host::app::g_cfg);
 }

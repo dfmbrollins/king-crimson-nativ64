@@ -705,6 +705,7 @@ struct DumpJob {
     bool from_health_ring = false;
     VkFormat health_format = VK_FORMAT_UNDEFINED;
     std::string png_path; // non-empty: save RGBA PNG screenshot on dump_writer_thread_ (F12 / XAppCapture)
+    float pq_paper_white_nits = 0.0f; // > 0: an HDR10 picture, tone mapped to sRGB with this paper white
 };
 
 struct CpuRead {

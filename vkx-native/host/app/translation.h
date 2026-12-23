@@ -67,4 +67,23 @@ void flush_translation_refusals_summary();
 // shader_override_dir, every word, since the replacement may read a varying the program it replaced did not.
 gfx::InterfaceWords provided_input_words(const gfx::InterfaceWords& translated, bool overridden);
 
+// Prepare (shipped_fill): while one made with `pair` is alive on this thread, a pixel translation the provider makes
+// without the quad sample mask also makes its quad-sample-mask sibling from the same front end
+// (xlat::Translator::translate_qsm_pair: byte for byte what the sibling's own translation makes) and keeps it in the
+// provider's cache for the build that asks for it next. Only for a sibling the caller will build (not in the store).
+// VKX_QSM_PAIR=0 turns it off (each translation on its own).
+class QsmPairScope {
+  public:
+    explicit QsmPairScope(bool pair) noexcept;
+    ~QsmPairScope();
+    QsmPairScope(const QsmPairScope&) = delete;
+    QsmPairScope& operator=(const QsmPairScope&) = delete;
+
+  private:
+    bool prev_;
+};
+// [0] pairs made, [1] siblings kept, [2] verified identical, [3] verified different (VKX_QSM_PAIR_VERIFY=1: each pair
+// also translates both inputs on their own and compares every field).
+void qsm_pair_stats(uint64_t out[4]) noexcept;
+
 } // namespace host::app

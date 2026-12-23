@@ -15,6 +15,11 @@
 
 namespace host::gfx::memory {
 
+// The automatic worker count for `hw` hardware threads (0 = unknown): clamp(hw / 4, 1, 6), 4 when unknown.
+constexpr size_t memcpy_workers_for(unsigned hw) noexcept {
+    return hw == 0 ? 4 : size_t(hw / 4u < 1u ? 1u : hw / 4u > 6u ? 6u : hw / 4u);
+}
+
 class MemcpyWorkerPool {
   public:
     MemcpyWorkerPool();

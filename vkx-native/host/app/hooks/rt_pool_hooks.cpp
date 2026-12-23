@@ -4,7 +4,9 @@
 #include "gfx/d3d12_xs.h"
 #include "gfx/rt_registry.h"
 #include "guest_grc_layout.h"
+#include "dlss_seam.h"
 #include "guest_hook.h"
+#include "runlog.h"
 
 #include <atomic>
 #include <cstddef>
@@ -21,6 +23,7 @@ void rt_pool_set_alias_list_stub();
 void rt_pool_decommit_stub();
 void rt_pool_render_pass_id_stub();
 void rt_pool_placed_alias_scope_stub();
+void rt_pool_grow_stub();
 
 uint64_t rt_pool_commit_group_fn = 0;
 uint64_t rt_pool_commit_group_resume = 0;
@@ -37,6 +40,8 @@ uint64_t rt_pool_placed_alias_resume = 0;
 
 namespace host::app {
 
+uint64_t rt_pool_grow_decide(uint64_t asked_bytes) noexcept;
+
 namespace {
 
 using guest_grc::read_unaligned;
@@ -44,6 +49,11 @@ using guest_grc::safe_read_field;
 
 std::atomic<uint64_t> g_pool_bases_global{0};
 std::atomic<uint64_t> g_pool_sizes_global{0};
+// graphics.rt-pool-grow's bound addresses: the game's reserved-page count, the check's int3 and the instruction after.
+std::atomic<uint64_t> g_grow_held{0};
+std::atomic<uint64_t> g_grow_trap{0};
+std::atomic<uint64_t> g_grow_fits{0};
+std::atomic<uint32_t> g_grow_lines{0};
 
 // Walks grcTexture/grcBuffer extra_data (+0x30) tagged chain (low 3 bits = tag, upper bits = next pointer).
 // Extracts tag 0 (optional C-string name), tag 2 (RT-pool lifetime/pool/node info), and tag 5 (metadata key hash).
@@ -259,6 +269,13 @@ __attribute__((ms_abi)) void rt_pool_on_decommit_all() noexcept {
     host::gfx::rt_registry().on_decommit_all();
 }
 
+// graphics.rt-pool-grow: rcx = the group's peak bytes (the commit's rax). Returns where the stub resumes: the
+// instruction after the int3 when the group fits (after growing the count if it had to), else the int3 itself, so a
+// request beyond the reserve still stops at the game's site (game_rt_pool_assert).
+__attribute__((ms_abi)) uint64_t rt_pool_grow_resume(uint64_t asked_bytes) noexcept {
+    return host::app::rt_pool_grow_decide(asked_bytes);
+}
+
 __attribute__((ms_abi)) void rt_pool_on_set_render_pass_id(uint64_t gfx_ctx_addr, uint32_t pass_id) noexcept {
     host::gfx::rt_registry().on_set_render_pass_id(pass_id);
     if (__builtin_expect(pass_id == 0x3fu, 0)) {
@@ -296,6 +313,32 @@ __attribute__((ms_abi)) void rt_pool_on_placed_alias_scope_end() noexcept {
 
 } // extern "C"
 
+uint64_t rt_pool_grow_decide(uint64_t asked_bytes) noexcept {
+    const uint64_t held = g_grow_held.load(std::memory_order_acquire);
+    const uint64_t trap = g_grow_trap.load(std::memory_order_acquire);
+    const uint64_t fits = g_grow_fits.load(std::memory_order_acquire);
+    if (!held || !trap || !fits)
+        return trap;
+    const RtPoolGrowth g = dlss_rt_pool_grow(reinterpret_cast<uint64_t*>(held), asked_bytes);
+    if (g.fits && !g.grew)
+        return fits;
+    constexpr double kMiB = 1.0 / 16.0; // 64 KiB frames to MiB
+    if (g.grew) {
+        DIAG(gpu_rt_pool_grow, "asked_mib=%.1f held_mib_before=%.1f held_mib_after=%.1f reserve_mib=%.1f",
+             double(g.asked_frames) * kMiB, double(g.held_before) * kMiB, double(g.held_after) * kMiB,
+             double(g.reserve) * kMiB);
+        // The count only rises, by whole 64 MiB chunks, so a run grows a handful of times; still keep title.log short.
+        if (g_grow_lines.fetch_add(1, std::memory_order_relaxed) < 16)
+            runlog_line(true, "vkx: RT pool grown from %.0f to %.0f MiB for a %.1f MiB render-target group",
+                        double(g.held_before) * kMiB, double(g.held_after) * kMiB, double(g.asked_frames) * kMiB);
+        return fits;
+    }
+    DIAG_ALWAYS(gpu_rt_pool_grow, "asked_mib=%.1f held_mib=%.1f reserve_mib=%.1f refused=%s",
+                double(g.asked_frames) * kMiB, double(g.held_before) * kMiB, double(g.reserve) * kMiB,
+                g.reserve ? "beyond_reserve" : "game_array");
+    return trap;
+}
+
 void* rt_pool_register_texture_entry() noexcept {
     return reinterpret_cast<void*>(&rt_pool_register_texture_stub);
 }
@@ -319,6 +362,9 @@ void* rt_pool_render_pass_id_entry() noexcept {
 }
 void* rt_pool_placed_alias_scope_entry() noexcept {
     return reinterpret_cast<void*>(&rt_pool_placed_alias_scope_stub);
+}
+void* rt_pool_grow_entry() noexcept {
+    return reinterpret_cast<void*>(&rt_pool_grow_stub);
 }
 
 bool rt_pool_on_register_texture_applied(const PatchSite&, std::string&) {
@@ -399,6 +445,17 @@ bool rt_pool_on_placed_alias_scope_applied(const PatchSite& p, std::string& err)
     return true;
 }
 
+bool rt_pool_on_grow_applied(const PatchSite& p, std::string& err) {
+    uint64_t held = 0, trap = 0, fits = 0;
+    if (!p.target("held", held, err) || !p.target("trap", trap, err) || !p.target("fits", fits, err))
+        return false;
+    guest_hook_configure();
+    g_grow_held.store(held, std::memory_order_release);
+    g_grow_trap.store(trap, std::memory_order_release);
+    g_grow_fits.store(fits, std::memory_order_release);
+    return true;
+}
+
 void rt_pool_set_pass3f_observer(RtPoolPass3fObserverFn fn) noexcept {
     g_pass3f_observer.store(fn, std::memory_order_release);
 }
@@ -418,7 +475,14 @@ void rt_pool_hooks_bind_for_test(const RtPoolHooksTestBindings& b) noexcept {
     rt_pool_render_pass_resume = b.render_pass_resume;
     rt_pool_placed_alias_fn = b.placed_alias_fn;
     rt_pool_placed_alias_resume = b.placed_alias_resume;
+    g_grow_held.store(b.grow_held, std::memory_order_release);
+    g_grow_trap.store(b.grow_trap, std::memory_order_release);
+    g_grow_fits.store(b.grow_fits, std::memory_order_release);
     host::gfx::set_guest_context_pass_id_reader(&rt_pool_read_owner_pass_id);
+}
+
+uint64_t rt_pool_grow_resume_for_test(uint64_t asked_bytes) noexcept {
+    return rt_pool_grow_decide(asked_bytes);
 }
 
 uint32_t rt_pool_read_owner_pass_id_for_test(const void* guest_ctx, uint32_t list_type) noexcept {

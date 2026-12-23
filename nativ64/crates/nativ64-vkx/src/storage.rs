@@ -125,6 +125,58 @@ unsafe extern "C" {
     fn vkx_storage_stats(out: *mut Stats) -> i32;
     fn vkx_storage_stage_texels(data: *const c_void, bytes: u64, tag: *const StreamTag) -> i32;
     fn vkx_texture_stats(out: *mut TextureStats) -> i32;
+    fn vkx_hud_storage(input: *const HudStorage) -> i32;
+}
+
+/// `VkxHudStorage` (`vkx.h` 0.50): the file reads for the HUD's STORAGE rows, running counts.
+/// The inflate store's hits count as cache hits and file bytes (`xcrdapi::ReadCounts`); fields of
+/// its own would need a new vkx ABI minor.
+#[repr(C)]
+#[derive(Default)]
+struct HudStorage {
+    struct_size: u32,
+    file_bytes: u64,
+    cache_limit: u64,
+    cache_used: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    cache_hit_bytes: u64,
+}
+
+const _: () = assert!(size_of::<HudStorage>() == 56, "VkxHudStorage is 56 bytes");
+
+/// The vkx ABI minor that has `vkx_hud_storage`.
+const HUD_STORAGE_ABI: u32 = 50;
+
+/// Pushes the storage's read counts to the HUD at most every 250 ms, from a completing read: an
+/// idle storage pushes nothing, and the HUD's rate falls to zero by itself.
+fn push_hud_storage() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+    static ABI: OnceLock<bool> = OnceLock::new();
+    if !*ABI.get_or_init(|| crate::abi_version().1 >= HUD_STORAGE_ABI) {
+        return;
+    }
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let next = NEXT_MS.load(Ordering::Relaxed);
+    if now < next || NEXT_MS.compare_exchange(next, now + 250, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let c = nativ64_gpu::xcrdapi::read_counts();
+    let s = HudStorage {
+        struct_size: size_of::<HudStorage>() as u32,
+        file_bytes: c.file_bytes,
+        cache_limit: c.cache_limit,
+        cache_used: c.cache_used,
+        cache_hits: c.cache_hits,
+        cache_misses: c.cache_misses,
+        cache_hit_bytes: c.cache_hit_bytes,
+    };
+    // SAFETY: `s` is a `VkxHudStorage` with its size set; vkx copies it.
+    unsafe { vkx_hud_storage(&s) };
 }
 
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
@@ -320,6 +372,7 @@ fn completed(c: &Completed) {
         note_first_staged();
     }
     note_every_ten_seconds();
+    push_hud_storage();
 }
 
 /// The streamed texture reads' line every 10 s while reads complete: how the tagged reads went
@@ -340,6 +393,12 @@ fn note_every_ten_seconds() {
         return; // the first completion starts the clock
     }
     eprintln!("{}", summary(&stats(), texture_stats().as_ref(), nativ64_gpu::xcrdapi::tagged_reads()));
+    if let Some(line) = nativ64_gpu::xcrdapi::inflate_cache_summary() {
+        eprintln!("nativ64-vkx: {line}");
+    }
+    if let Some(line) = nativ64_gpu::xcrdapi::inflate_store_summary() {
+        eprintln!("nativ64-vkx: {line}");
+    }
 }
 
 /// [`note_every_ten_seconds`]'s line.
@@ -439,11 +498,11 @@ pub(crate) fn kernel_write(at: usize, len: usize, done: bool) {
     }
 }
 
-/// DirectStorage's BCPack decoder: `larp_formats::bcpack` with its built-in tables, as larp
+/// DirectStorage's BCPack decoder: [`crate::bcpack`] (from larp) with its built-in tables, as larp
 /// registers it. A vkx run does not start larp, so without this every BCPack read was refused
 /// ("no decoder") and the title's packed textures stayed empty.
 fn unpack_bc(bc: u8, source: &[u8], out: &mut [u8]) -> bool {
-    use larp_formats::bcpack::{Tables, decode};
+    use crate::bcpack::{Tables, decode};
     static TABLES: std::sync::OnceLock<Option<Tables>> = std::sync::OnceLock::new();
     let tables = TABLES.get_or_init(|| match Tables::builtin() {
         Ok(t) => Some(t),

@@ -111,6 +111,18 @@ enum class PipelineSchedulerPhase : uint8_t {
     Play = 1, // 2..4 low-priority threads pinned to frequency cores (non-V-Cache CCD)
 };
 
+// The automatic worker counts for `hw` hardware threads (0 = unknown). Pure, so tests can check the table.
+constexpr size_t boot_workers_for(unsigned hw) noexcept {
+    return hw == 0 ? 4 : size_t(hw / 2u < 4u ? 4u : hw / 2u > 14u ? 14u : hw / 2u);
+}
+constexpr size_t play_workers_for(unsigned hw) noexcept {
+    return hw == 0 ? 2 : size_t(hw / 8u < 2u ? 2u : hw / 8u > 4u ? 4u : hw / 8u);
+}
+// With a background CCD (its `cpus` processors), play workers come from it instead.
+constexpr size_t play_workers_for_ccd(int cpus) noexcept {
+    return size_t(cpus / 4 < 2 ? 2 : cpus / 4 > 4 ? 4 : cpus / 4);
+}
+
 struct PipelineSchedulerConfig {
     size_t boot_workers = 0;     // 0 = auto (clamped 4..14 from hardware concurrency)
     size_t play_workers = 0;     // 0 = auto (clamped 2..4 from frequency CCD / hardware concurrency)
@@ -135,6 +147,8 @@ struct PipelineSchedulerStats {
     size_t play_budget = 0;
     size_t active_budget = 0;
     PipelineSchedulerPhase phase = PipelineSchedulerPhase::Boot;
+    bool boot_auto = true; // boot_budget came from boot_workers_for, not a config or test budget
+    bool play_auto = true;
 };
 
 struct PipelineOutstandingJob {
@@ -251,6 +265,8 @@ class PipelineScheduler {
     PipelineSchedulerConfig cfg_;
     size_t boot_budget_ = 4;
     size_t play_budget_ = 2;
+    bool boot_auto_ = true;
+    bool play_auto_ = true;
     host::os::CpuSet boot_affinity_{};
     bool has_boot_affinity_ = false;
 

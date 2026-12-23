@@ -34,8 +34,12 @@ TranslationContext make_translation_context(XsDevice* dev, std::vector<RecordedL
     tc.device_contracts_const_mul = dev->ctx->contracts_const_mul();
     tc.device_f2i_saturates = dev->ctx->f2i_saturates();
     tc.device_log2_edges_exact = dev->ctx->log2_edges_exact();
+    tc.device_pack_half_rtz = dev->ctx->pack_half_rtz();
+    tc.device_shift_add_carry_wrong = dev->ctx->shift_add_carry_wrong() != 0;
     tc.minmax_orders_zero = dev->ctx->minmax_orders_zero();
     tc.device_quad_divergent_implicit_lod = dev->ctx->quad_divergent_implicit_lod();
+    tc.device_subgroup_32_stages = dev->ctx->subgroup_32_stages();
+    tc.device_drops_flat_on_per_vertex = dev->ctx->drops_flat_on_per_vertex();
     tc.device_storage_8_16bit = dev->ctx->enables("shaderInt8") && dev->ctx->enables("shaderInt16") &&
                                 dev->ctx->enables("storageBuffer8BitAccess") &&
                                 dev->ctx->enables("storageBuffer16BitAccess");

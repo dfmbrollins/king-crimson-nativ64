@@ -1,6 +1,10 @@
-// Standalone CPU test. Link only arena_heap.cpp, not vkx or Vulkan: the driver and card below are doubles.
+// Standalone CPU test. Link only arena_heap.cpp and rebar_prefault.cpp, not vkx or Vulkan: the driver and card
+// below are doubles.
 #include "diag/diag.h"
 #include "gfx/memory/arena_heap.h"
+#include "gfx/memory/rebar_prefault.h"
+
+#include <sys/mman.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +15,7 @@ constexpr uint64_t MiB = 1ull << 20, base = 1ull << 32;
 CardMemory::PressureState pressure;
 uint64_t allocation_limit = UINT64_MAX;
 uint64_t optional_bytes = 0;
+bool real_mappings = false; // vkMapMemory maps the allocation's size read-only (the prefault checks)
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -30,8 +35,16 @@ void vkGetBufferMemoryRequirements(VkDevice, VkBuffer buf, VkMemoryRequirements*
     *req = {reinterpret_cast<uintptr_t>(buf) + 256, 256, 3};
 }
 VkResult vkBindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
-VkResult vkMapMemory(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** out) {
+VkResult vkMapMemory(VkDevice, VkDeviceMemory mem, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** out) {
     *out = &optional_bytes;
+    if (real_mappings) {
+        // Read-only: a write through the mapping kills the test. Left mapped (address space only).
+        void* p = mmap(nullptr, reinterpret_cast<uintptr_t>(mem), PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                       -1, 0);
+        check(p != MAP_FAILED, "map a stand-in block");
+        (void)madvise(p, reinterpret_cast<uintptr_t>(mem), MADV_NOHUGEPAGE); // a page per fault, like TTM's first
+        *out = p;
+    }
     return VK_SUCCESS;
 }
 void vkDestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {}
@@ -58,7 +71,7 @@ CardMemory::PressureState CardMemory::pressure_state() const { return pressure; 
 VkResult CardMemory::allocate(MemClass cls, const VkMemoryAllocateInfo& ai, VkDeviceMemory* out) {
     if (cls == MemClass::Pages && ai.allocationSize > allocation_limit)
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    *out = reinterpret_cast<VkDeviceMemory>(1);
+    *out = reinterpret_cast<VkDeviceMemory>(ai.allocationSize); // its size, for vkMapMemory
     return VK_SUCCESS;
 }
 VkResult CardMemory::allocate_optional(MemClass cls, const VkMemoryAllocateInfo& ai, VkDeviceMemory* out, uint64_t) {
@@ -67,6 +80,7 @@ VkResult CardMemory::allocate_optional(MemClass cls, const VkMemoryAllocateInfo&
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     return allocate(cls, ai, out);
 }
+bool CardMemory::crosses_driver_reserve(uint32_t, uint64_t) const { return false; }
 void CardMemory::free(VkDeviceMemory) {}
 void CardMemory::free_async(VkDeviceMemory, VkBuffer, std::function<void()>) {}
 void AddressDirectory::register_arena_object(const StorageObject&) { std::abort(); }
@@ -146,6 +160,34 @@ int main() {
         place(4 * i * MiB, 4 * MiB);
     heap.wait_pregrow_idle_for_test();
     check(optional_bytes == 32 * MiB + 256 && heap.stats().blocks == 1, "denied pre-grow cannot drain or spill");
+
+    // Prefault: a block a placement grows has its first span read in on the placing thread and the rest on the grow
+    // worker; with prefault off, nothing is read.
+    real_mappings = true;
+    reset(0);
+    PrefaultTotals before = prefault_totals();
+    place(0, 4 * MiB);
+    heap.wait_pregrow_idle_for_test();
+    PrefaultTotals after = prefault_totals();
+    check(after.maps == before.maps, "prefault off: nothing read");
+    cfg.prefault = true;
+    reset(0);
+    before = prefault_totals();
+    place(0, 4 * MiB); // class 1: a 32 MiB slab, 4 MiB of it for this span
+    heap.wait_pregrow_idle_for_test();
+    after = prefault_totals();
+    std::printf("prefault: maps=%lu bytes=%lu MiB faults=%lu\n", after.maps - before.maps,
+                (after.bytes - before.bytes) / MiB, after.faults - before.faults);
+    check(heap.stats().block_bytes == 32 * MiB, "one 32 MiB slab");
+    check(after.maps - before.maps == 2 && after.bytes - before.bytes == 32 * MiB,
+          "span on the placing thread, the rest on the worker, the whole slab once");
+    // Anonymous stand-in memory maps a page per fault, so the walk read every page.
+    check(after.faults - before.faults >= 32 * MiB / 4096, "every page faulted in");
+    place(4 * MiB, 4 * MiB); // fits the slab: no new block, nothing read
+    heap.wait_pregrow_idle_for_test();
+    check(prefault_totals().maps == after.maps, "no read for a span in an existing block");
+    cfg.prefault = false;
+    real_mappings = false;
     heap.shutdown();
     std::puts("arena_slab_test: ok");
 }

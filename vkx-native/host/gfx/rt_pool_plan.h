@@ -95,6 +95,22 @@ inline constexpr bool rt_plan_ranges_conflict(uint64_t off_a, uint64_t size_a, b
     return a0 < b1 && b0 < a1;
 }
 
+// Ray tracing pool overlap (GFX_RT_POOL_BACKWARD_WINDOWS): "1" on, "0" off, "auto" decides by the card's
+// device-local heap. It costs about 300 MB at 3440x1440, and 12 GB cards are already short of video memory, so Auto
+// is on from 15 GiB: a 16 GB card's heap reports a little under 16 GiB (some is reserved), a 12 GB card's at most
+// 12 GiB. Unset or anything else keeps the old meaning (off); the runner passes "auto" by default.
+inline constexpr uint64_t kRtPoolOverlapAutoMinHeapBytes = 15ull << 30;
+
+inline constexpr bool rt_pool_overlap_auto(const char* v) noexcept {
+    return v && v[0] == 'a' && v[1] == 'u' && v[2] == 't' && v[3] == 'o' && v[4] == '\0';
+}
+
+inline constexpr bool rt_pool_overlap_enabled(const char* v, uint64_t device_heap_bytes) noexcept {
+    if (rt_pool_overlap_auto(v))
+        return device_heap_bytes >= kRtPoolOverlapAutoMinHeapBytes;
+    return v && v[0] == '1';
+}
+
 inline constexpr uint64_t kRtPlanRangeTableAlign =
     4096u; // Design 5.13: pooled buffers publish to RangeTable (4 KiB congruence)
 
@@ -224,23 +240,83 @@ inline constexpr RtPlanAnchor kTitleViTileAnchors[] = {
 };
 inline constexpr RtPlanKeepApart kTitleViKeepApart{166, 207, kTitleViTileAnchors};
 
-// Whether `inputs` holds the run's anchors; if so its items lose their lifetimes (share nothing). Returns the
-// number of items taken, or 0 with `why` set when an anchor does not match.
-inline size_t rt_plan_keep_apart(std::span<RtPlanInput> inputs, const RtPlanKeepApart& run,
-                                 const char** why = nullptr) noexcept {
-    for (const RtPlanAnchor& a : run.anchors) {
-        if (a.index >= inputs.size() || inputs[a.index].is_buffer || !inputs[a.index].has_lifetime ||
-            inputs[a.index].first_phase != a.first_phase || inputs[a.index].last_phase != a.last_phase) {
-            if (why)
-                *why = a.index >= inputs.size() ? "fewer items" : "an anchor's phases differ";
-            return 0;
+// Whether `inputs` holds the run's anchors, at their own indices or all moved by the same shift (up to
+// kRtPlanKeepApartMaxShift either way: targets registered before the run, added or dropped by other changes, move every
+// index; the declared phases do not). If so the run's items, moved by that shift, lose their lifetimes (share nothing).
+// Returns the number of items taken and sets `shift`, or 0 with `why` set when no single shift matches every anchor.
+inline constexpr int kRtPlanKeepApartMaxShift = 64;
+
+inline bool rt_plan_anchor_at(std::span<const RtPlanInput> inputs, const RtPlanAnchor& a, long index) noexcept {
+    return index >= 0 && size_t(index) < inputs.size() && !inputs[size_t(index)].is_buffer &&
+           inputs[size_t(index)].has_lifetime && inputs[size_t(index)].first_phase == a.first_phase &&
+           inputs[size_t(index)].last_phase == a.last_phase;
+}
+
+// The nearest index holding an image with the anchor's phases (searching kRtPlanKeepApartMaxShift either way), or -1:
+// for the log when no shift fits.
+inline long rt_plan_find_anchor(std::span<const RtPlanInput> inputs, const RtPlanAnchor& a) noexcept {
+    for (int d = 0; d <= kRtPlanKeepApartMaxShift; ++d) {
+        if (rt_plan_anchor_at(inputs, a, long(a.index) + d))
+            return long(a.index) + d;
+        if (d && rt_plan_anchor_at(inputs, a, long(a.index) - d))
+            return long(a.index) - d;
+    }
+    return -1;
+}
+
+inline size_t rt_plan_keep_apart(std::span<RtPlanInput> inputs, const RtPlanKeepApart& run, const char** why = nullptr,
+                                 int* shift = nullptr) noexcept {
+    const std::span<const RtPlanInput> view(inputs.data(), inputs.size());
+    for (int d = 0; d <= kRtPlanKeepApartMaxShift; ++d) {
+        for (const int s : {d, -d}) {
+            if (d == 0 && s != 0)
+                continue;
+            bool all = true;
+            for (const RtPlanAnchor& a : run.anchors)
+                all = all && rt_plan_anchor_at(view, a, long(a.index) + s);
+            if (!all)
+                continue;
+            if (long(run.lo) + s < 0)
+                continue;
+            size_t n = 0;
+            for (long i = long(run.lo) + s; i <= long(run.hi) + s && size_t(i) < inputs.size(); ++i) {
+                inputs[size_t(i)].has_lifetime = false;
+                ++n;
+            }
+            if (shift)
+                *shift = s;
+            return n;
         }
     }
+    if (why)
+        *why = run.anchors.empty() || run.anchors.back().index >= inputs.size() + kRtPlanKeepApartMaxShift
+                   ? "fewer items"
+                   : "no shift matches every anchor";
+    return 0;
+}
+
+// Pool 0's PostFX images whose lifetime starts at phase 0x94 (17 images, about 18.8 MiB at 720p, among them bloom
+// and exposure targets alive [0x94..0xA4] and [0x94..0x95]) keep state from one frame to the next, outside the
+// single-frame interval the plan sees. Sharing their memory with other targets lost that state: 8x8 black tiles on an
+// RTX 3080 (from a player's RTX 3080 patch). Matched by first phase, not registration index, so it holds at every
+// resolution.
+inline constexpr uint32_t kTitleViCrossFramePostFxFirstPhase = 0x94u;
+
+// Marks every image whose declared lifetime starts at `first_phase` no_share (dedicated memory, its lifetime kept for
+// the rest of the plan). Returns how many were marked; `bytes` (optional) gets their total size.
+inline size_t rt_plan_no_share_first_phase(std::span<RtPlanInput> inputs, uint32_t first_phase,
+                                           uint64_t* bytes = nullptr) noexcept {
     size_t n = 0;
-    for (size_t i = run.lo; i <= run.hi && i < inputs.size(); ++i) {
-        inputs[i].has_lifetime = false;
-        ++n;
+    uint64_t total = 0;
+    for (RtPlanInput& in : inputs) {
+        if (!in.is_buffer && in.has_lifetime && in.first_phase == first_phase) {
+            in.no_share = true;
+            total += in.size;
+            ++n;
+        }
     }
+    if (bytes)
+        *bytes = total;
     return n;
 }
 
@@ -263,5 +339,18 @@ bool verify_rt_pool_plan(std::span<const RtPlanInput> inputs, const RtPlanResult
                          uint64_t buffer_image_granularity, const char** out_reason = nullptr,
                          std::span<const RtPlanSubSchedule> sub_schedules = {},
                          std::span<const RtPlanAsyncOverlapWindow> async_windows = {}) noexcept;
+
+// The base plan with some sharing taken away and nothing else changed: every pair that shares bytes in `base` but
+// may not under `sub_schedules` and `extra_windows` loses its smaller member (on a tie, the later input) to a
+// dedicated placement. Every other input keeps its group and offset, so the result's sharing is a subset of
+// base's (rt_plan_sharing_subset). `out_moved`: how many inputs left sharing.
+RtPlanResult rt_plan_remove_sharing(std::span<const RtPlanInput> inputs, const RtPlanResult& base,
+                                    std::span<const RtPlanSubSchedule> sub_schedules,
+                                    std::span<const RtPlanAsyncOverlapWindow> extra_windows,
+                                    size_t* out_moved = nullptr);
+
+// Whether every pair sharing bytes in `plan` also shares in `base`, and every input `plan` keeps in a group sits at
+// base's group and offset.
+bool rt_plan_sharing_subset(const RtPlanResult& base, const RtPlanResult& plan) noexcept;
 
 } // namespace host::gfx

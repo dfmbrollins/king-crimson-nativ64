@@ -136,6 +136,10 @@ struct Options {
     // One HostStagingSlabPool (non-DEVICE_LOCAL HOST_CACHED 8 MiB slabs) backs detile snapshots, direct
     // streamed-texture staging, copy-back, and video snapshots. 0: clamp(host RAM / 32, 256 MiB, 1 GiB).
     uint64_t staging_pool_cap_bytes = 0;
+    // Read new mappings of DEVICE_LOCAL|HOST_VISIBLE memory in before their first copy (rebar_prefault.h): ArenaHeap
+    // blocks and the FrameArena. amdgpu maps such memory a page per fault, upward only; the host's
+    // GFX_REBAR_PREFAULT=0 turns it off.
+    bool rebar_prefault = true;
 
     // Diagnostics (all off by default).
     bool write_census = false;  // per-class census of CPU writes the trackers see (stop report)
@@ -154,6 +158,10 @@ struct Options {
     std::string staging_trace_out;
     uint64_t staging_trace_min_us = 2000;
     bool stop_on_alloc_refused = false; // diagnostics: a refused host allocation (gfx.alloc_refused) stops the run
+    // amdgpu: the kernel's count of this process's evicted VRAM (DRM fdinfo) and the card's GTT use steer the live
+    // budget like a page-out (CardMemory::Ledger::steer_short). Off: they are only reported (metrics.gpu_memory, the
+    // HUD's paged-out figure). The host maps GFX_AMDGPU_STEER=1.
+    bool amdgpu_steer = false;
     // Targeted memory watchpoint ranges (GFX_MEM_WATCH, up to kMaxMemWatchRanges; empty = zero overhead).
     std::vector<MemWatchRange> mem_watch_ranges;
 };
@@ -421,6 +429,7 @@ struct Stats {
     uint64_t mem_watch_suppressed = 0;
     uint64_t frame_suffix_ring_wrap_checks = 0;
     uint64_t frame_suffix_ring_wrap_hazards = 0;
+    uint64_t frame_suffix_ring_cross_reads = 0; // of those: the next frame reading the slot (ring_hazard_kind.h)
     uint64_t frame_sub390_sweep_checks = 0;
     uint64_t frame_sub390_sweep_mismatches = 0;
     uint64_t frame_suffix_fixed_hazard_checks = 0;

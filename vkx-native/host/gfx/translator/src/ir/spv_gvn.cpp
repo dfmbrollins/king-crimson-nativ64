@@ -1668,7 +1668,8 @@ void gvn_spirv_module(spv::Module& m, const SpvOptConfig& cfg) {
     gvn_color_function_slots(m, info);
 
     // 7a2. State-refined SSA live-range kill fences (pre-7b).
-    gvn_insert_state_kill_fences(m, info);
+    if (cfg.state_kill_fences)
+        gvn_insert_state_kill_fences(m, info);
 
     // 7b. Post-mem2reg OpPhi simplification and complementary OpUndef-Phi coalescing.
     gvn_simplify_phis(m, info);

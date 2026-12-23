@@ -505,6 +505,24 @@ class Translator final : public NativeRootViewResolver {
     static bool layout_has_unbounded_uav(const RootLayout& rl) noexcept;
     __attribute__((noinline)) void refresh_gfx_uav_layout(const void* pso, const RootLayout* prog_layout,
                                                           const RootLayout* bound_layout) noexcept;
+    __attribute__((always_inline)) void prepare_graphics_binder() {
+        ensure_binder();
+        if (__builtin_expect((bind_flags_ & kBindHeapsChanged) != 0, 0)) {
+            set_heaps();
+            bind_flags_ &= ~kBindHeapsChanged;
+        }
+    }
+    __attribute__((always_inline)) void prepare_compute_binder() {
+        ensure_binder();
+        if (__builtin_expect((bind_flags_ & kBindHeapsChanged) != 0, 0)) {
+            set_heaps();
+            bind_flags_ &= ~kBindHeapsChanged;
+        }
+        const bool want_table = (compute_info_.launch == LaunchLayout::RootTableAddress);
+        if (__builtin_expect(binder_->table_form() != want_table, 0))
+            binder_->set_launch_form(want_table);
+        sync_native_views(true);
+    }
     __attribute__((always_inline)) void record_graphics_uav_writes() {
         if (__builtin_expect(!gfx_uav_dirty_, 1))
             return;
@@ -744,7 +762,7 @@ class Translator final : public NativeRootViewResolver {
     void trigger_intralist_pool_handoff_slow(Image* img, uint8_t immediate_flush_domains);
     void queue_alias_handoff_image(Image* img);
     void queue_alias_handoff_image(Image* img, uint32_t base_mip, uint32_t mip_count, uint32_t base_layer,
-                                   uint32_t layer_count, uint8_t aspect_mask);
+                                   uint32_t layer_count, uint8_t aspect_mask, bool zero_fill = false);
     void note_discarded_attachment(const Image* img, uint16_t base_mip, uint16_t mip_count, uint16_t base_layer,
                                    uint16_t layer_count, uint8_t aspects) noexcept;
     bool consume_discarded_attachment(const ImageView* view, uint8_t aspect_bit) noexcept {
@@ -1106,9 +1124,10 @@ class Translator final : public NativeRootViewResolver {
                                                    bool allow_spec_in = true);
     template <bool Tracing>
     void launch_dispatch_impl(const CmdDraw* c, const DispatchShape& shape, bool allow_spec_in,
-                              VkPipeline trace_pipeline);
+                              VkPipeline trace_pipeline, uint64_t trace_addr = 0);
     void launch_packet_dispatch(const CmdDraw* c, const DispatchShape& shape, bool allow_spec_in, uint32_t capture_op);
-    VkPipeline bind_packet_trace(uint32_t capture_op);
+    VkPipeline bind_packet_trace(uint32_t capture_op, uint64_t* out_trace_addr);
+    void push_packet_trace(uint64_t trace_addr);
     // Online compute-run instancing holdback.
     struct HeldCsDispatch {
         batched_cs::InstanceRecord inst{};
@@ -1566,8 +1585,13 @@ class Translator final : public NativeRootViewResolver {
     RootBinder* binder_ = nullptr;
     __attribute__((noinline)) DrawTopology check_topology(const CmdDraw* c);
     void bind_arguments(bool compute);
+    void prepare_graphics_push_block_cpu();
     void reemit_compute_state();
+    uint32_t acquire_native_heap_words();
     void push_native_heap_words();
+    void push_native_full(const void* block, uint32_t block_bytes);
+    // A full native-v1 push goes out as one contiguous push (push_native_full): Safe Vulkan Paths (RTX 30/40) only.
+    bool merge_native_push() const noexcept { return ctx_.config().diag.proven_paths; }
     void
     sync_native_views(bool compute); // the binder's root-view form from the bound pipeline (first in bind_arguments)
     // info_ for the bound graphics pipeline, re-read when the PSO changed. Every draw calls it before

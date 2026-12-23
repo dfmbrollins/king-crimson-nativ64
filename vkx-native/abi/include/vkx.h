@@ -11,7 +11,7 @@ extern "C" {
 
 /* The ABI version this library implements; nativ64 refuses a library whose major differs. */
 #define VKX_ABI_MAJOR 0
-#define VKX_ABI_MINOR 43
+#define VKX_ABI_MINOR 59 /* 0.59: the interface draws a plugin's own triangles (draw_lists) */
 
 /* (major << 16) | minor. */
 uint32_t vkx_abi_version(void);
@@ -197,11 +197,12 @@ typedef struct VkxStartConfig {
     uint32_t dlss_sr, dlss_fg, dlss_rr, dlss_nr, dlss_preset;
     const char* dlss_nr_dll;
     /* 0.19. The performance HUD on the presented picture (never in a frame the game reads): hud_level VKX_HUD_* to
-     * start at, hud_corner VKX_HUD_TOP_LEFT..BOTTOM_RIGHT. F9 on vkx's window steps the level: off, fps, frame, full,
-     * off. A 0.18 caller starts with it off; F9 still works. compile_notice: a line "Building shaders: N in progress,
-     * M done" in the HUD's corner while the driver compiles pipelines (until 2 s after the last), at any level (the
-     * full level names them in its panel instead): 0 the default (shown), 1 shown, 2 hidden. It is drawn on presents
-     * only: while the title presents nothing, nothing shows it. */
+     * start at, hud_corner VKX_HUD_TOP_LEFT..BOTTOM_RIGHT. F9 on vkx's window steps the level: off, bar (0.51), fps,
+     * frame, full, off. A 0.18 caller starts with it off; F9 still works. A library older than 0.51 takes
+     * VKX_HUD_BAR as off. compile_notice: a line "Building shaders: N in progress, M done" in the HUD's corner (under
+     * the bar when that is the level) while the driver compiles pipelines (until 2 s after the last), at any level
+     * (the full level names them in its panel instead): 0 the default (shown), 1 shown, 2 hidden. It is drawn on
+     * presents only: while the title presents nothing, nothing shows it. */
     uint32_t hud_level, hud_corner;
     uint32_t compile_notice;
     /* 0.21. prebuild non-zero: the device of a prebuild (vkx_prebuild_shipped): the pipelines earlier runs used are not
@@ -249,7 +250,10 @@ typedef struct VkxStartConfig {
     const char* fsr_library; /* absolute FSR 4 sidecar and model paths, nullable */
     const char* fsr_assets;
     uint32_t motion_fg; /* 1 motion, 2 GPUOpen, 3 XeFG (0.35, also with DLSS SR) */
-    uint32_t disable_anti_lag; /* opt out of AMD Anti-Lag 2 on supported devices */
+    /* Low-latency pacing on a card without Reflex, VKX_ANTI_LAG_*: AUTO (0) on, vkx picks the pacer; OFF (1) none.
+     * 0.57: DRIVER (2) the driver's VK_AMD_anti_lag (never with frame generation); VKX (3) vkx's own pacer of the
+     * graphics queue, also with frame generation. AUTO is VKX on RADV, DRIVER on other AMD drivers. */
+    uint32_t disable_anti_lag;
     /* 0.36. Explicit installation, motion_fg=4 for Radeon DLSS-G 2x. */
     const char* radeon_fg_dir;
     /* 0.37. Panel only: 0 keeps the original alpha, 1..101 encode 0..100% transparency. */
@@ -276,6 +280,11 @@ typedef struct VkxStartConfig {
 #define VKX_HDR_AUTO 0
 #define VKX_HDR_ON 1
 #define VKX_HDR_OFF 2
+
+#define VKX_ANTI_LAG_AUTO 0
+#define VKX_ANTI_LAG_OFF 1
+#define VKX_ANTI_LAG_DRIVER 2
+#define VKX_ANTI_LAG_VKX 3
 
 #define VKX_VSYNC_AUTO 0
 #define VKX_VSYNC_ON 1
@@ -314,6 +323,10 @@ int32_t vkx_window_pump(int32_t wait_ms);
 /* Asks for the relative mouse mode on or off (the pointer captured and hidden, motion as relative counts). From any
  * thread; applied at the next pump, which reports VKX_EVENT_RELATIVE. -1 before vkx_start. */
 int32_t vkx_window_set_relative_mouse(int32_t on);
+/* 0.56. Shows the desktop cursor over the window while on is 1 (a host's menu over the game wants the pointer), whatever
+ * the cursor rule of VkxConfig.cursor; 0 gives the window back to that rule. The relative mouse mode still hides it. From
+ * any thread; applied at the next pump. -1 before vkx_start. */
+int32_t vkx_window_show_cursor(int32_t on);
 
 /* Registers the translation provider (the translator, with the overrides of shader_override_dir if any) and creates
  * the Vulkan device, the GPU memory side (host::mem's observer) and the window or offscreen target. Needs
@@ -366,11 +379,15 @@ typedef struct VkxDlssStatus {
 } VkxDlssStatus;
 int32_t vkx_dlss_probe(uint32_t width, uint32_t height, VkxDlssStatus* out);
 
-/* 0.19: the performance HUD. Levels: off, the frame rate, frame timing, everything. */
+/* 0.19: the performance HUD. Levels: off, the frame rate, frame timing, everything: each a panel in hud_corner.
+ * 0.51: the bar, one strip across the top of the picture whatever the corner (frame rate, frame time, 1% low, a small
+ * frame-time graph, card memory, the upscaler; as many figures as the picture's width holds). The numbers are not the
+ * order F9 steps in: off, bar, fps, frame, full. */
 #define VKX_HUD_OFF 0
 #define VKX_HUD_FPS 1
 #define VKX_HUD_FRAME 2
 #define VKX_HUD_FULL 3
+#define VKX_HUD_BAR 4
 #define VKX_HUD_TOP_LEFT 0
 #define VKX_HUD_TOP_RIGHT 1
 #define VKX_HUD_BOTTOM_LEFT 2
@@ -383,12 +400,26 @@ typedef struct VkxHudState {
     uint32_t compile_notice;  /* 1 shown while compiles run, 0 hidden */
     uint32_t compiling;       /* compiles under way at the last present */
 } VkxHudState;
-/* set_level VKX_HUD_* sets the level (as F9 would; -1 leaves it); out (may be null) gets the state. 0, or -1 for a
- * short struct_size. Any thread. */
+/* set_level VKX_HUD_* sets the level (as F9 would; -1, or a level this library does not have, leaves it); out (may be
+ * null) gets the state. 0, or -1 for a short struct_size. Any thread. */
 int32_t vkx_hud(int32_t set_level, VkxHudState* out);
 /* Copy the host's UTF-8 menu snapshot. Newline separates rows; '>' marks a selected row.
  * Pass zero bytes to hide. No callbacks into the host from the display thread. */
 void vkx_set_menu_text(const char* text, uint32_t bytes);
+/* 0.50. The host's file reads for the full HUD's STORAGE rows, as running counts since the start. The host pushes them
+ * (at most a few times a second, from any thread); the HUD turns them into rates. Before the first push the rows stay
+ * hidden. cache_limit 0: the host has no read cache, and its row stays hidden. */
+typedef struct VkxHudStorage {
+    uint32_t struct_size;     /* sizeof(VkxHudStorage), set by the caller */
+    uint64_t file_bytes;      /* bytes read from the game's files */
+    uint64_t cache_limit;     /* the read cache's bound in bytes, 0 for no cache */
+    uint64_t cache_used;      /* what it holds now */
+    uint64_t cache_hits;      /* reads it served */
+    uint64_t cache_misses;    /* reads it did not hold */
+    uint64_t cache_hit_bytes; /* bytes it served */
+} VkxHudStorage;
+/* 0, or -1 for a short struct_size. */
+int32_t vkx_hud_storage(const VkxHudStorage* in);
 
 
 /* ---------------------------------------------------------------- 0.21: the prebuild
@@ -589,6 +620,13 @@ typedef struct VkxHookSwitches {
     /* 0.28. Request a separate 4K interface plane and its UI pool at other sizes or during frame generation
      * (default and absent: 1). Zero keeps the interface in the display buffer. */
     int32_t interface_plane;
+    /* 0.44. The HUD at the screen edges on an ultrawide display (with ultrawide and the interface plane): the plane
+     * takes the display's shape at 4K height (3440x1440: 5160x2160) instead of 3840x2160, so the title anchors the
+     * HUD to the picture's edges (default and absent: 0, the HUD in a centred 16:9 area). */
+    int32_t hud_edges;
+    /* 0.44. The HUD's size with hud_edges, in percent of the 4K layout, 80..150 (0: 100). A smaller canvas draws it
+     * larger. Read only with a struct_size covering it (an 0.43 struct's tail padding is where hud_edges lies). */
+    uint32_t hud_scale_pct;
 } VkxHookSwitches;
 void vkx_hooks_default_switches(VkxHookSwitches* out);
 
@@ -638,6 +676,165 @@ typedef struct VkxDisplayHdr {
     float min_nits, max_nits, max_full_frame_nits, paper_white_nits;
 } VkxDisplayHdr;
 int32_t vkx_display_hdr(VkxDisplayHdr* out);
+
+/* 0.45: the title's photo mode (XAppCaptureTakeScreenshot). Writes the next presented frame (with the game's interface,
+ * without vkx's own overlays) as a PNG at png_path, an absolute path whose folder exists, and waits up to timeout_ms
+ * for it. An HDR10 picture is tone mapped to 8-bit sRGB with the display's paper white. 0 written (the file exists),
+ * 1 no frame came in time (nothing is written later), -2 the frame could not be read back or written, -1 before
+ * vkx_start or without a path. Blocks the calling thread; never call it from the window or present threads. */
+int32_t vkx_screenshot_take(const char* png_path, uint32_t timeout_ms);
+
+/* 0.46: the shader translator this build carries, "xlat-<version>-<digest of its sources>": the base of the
+ * translation provider's identity, without the tags its settings add. The pipeline store's aliases change with it,
+ * so a prebuild made by a build with another fingerprint leaves this build cold. Static; works before vkx_init. */
+const char* vkx_translator_fingerprint(void);
+
+/* 0.47: a page of the F10 settings menu that the host draws and drives (the single-player cheats). The menu calls
+ * open(1) when the page is shown and open(0) when it is left or the menu closes; while it is shown, key(usage, down)
+ * gets every key (HID usages) but the menu's own (F10, F9, Tab, Page Up/Down) and F11, and returns 0 once the host's
+ * page has closed itself (the menu then closes too). The page's text is vkx_set_menu_text's. Once per run; 0, -1 for
+ * a missing argument, -2 when a page is set already. Callbacks come on the window thread. */
+typedef void (*VkxMenuPageOpen)(int32_t open);
+typedef int32_t (*VkxMenuPageKey)(uint32_t usage, int32_t down);
+int32_t vkx_menu_host_page(const char* title, VkxMenuPageOpen open, VkxMenuPageKey key);
+
+/* 0.48: the F10 settings menu from a gamepad. vkx_menu_pad_key queues a key (HID usage, as the window's: F10 opens or
+ * closes the menu, the arrows, Enter, Escape, Page Up/Down) for the window thread, which gives it to the menu as if
+ * typed; it never reaches the game, whether the menu takes it or not. Any thread; 0 queued, -1 before the window's
+ * events are up. vkx_menu_is_open: 1 while the menu is open (by the keyboard or a gamepad), else 0. Any thread. */
+int32_t vkx_menu_pad_key(uint32_t usage, int32_t down, int32_t repeat);
+int32_t vkx_menu_is_open(void);
+
+/* 0.49: the hardware report: what the card offers and what vkx would choose on it (memory types and heaps, the frame
+ * arena's layout, queue families and the queues vkx uses, the features it checks, its own card decisions), as
+ * `key=value` lines. device_name: a part of the card's name (NATIV64_GPU), NULL or empty for the first discrete GPU;
+ * the GFX_* queue settings in the environment apply as at vkx_start. Makes a temporary Vulkan instance and device,
+ * no window. Writes at most out_len - 1 bytes and a NUL; returns the full length, or -1 when there is no Vulkan or no
+ * such card (out then holds why). Static; works before vkx_init. */
+int32_t vkx_hardware_report(const char* device_name, char* out, uint64_t out_len);
+
+/* 0.52: lines of the host over the game (a script's message; newline between lines), on a small panel in the corner
+ * across from the performance overlay's (top and bottom, left and right swapped), at every overlay level, clear of the
+ * compile notice. They replace earlier lines and end after duration_ms; NULL, an empty text or 0 ms takes them away.
+ * The text is UTF-8, copied during the call and cut after 12 lines or 2048 bytes; a panel larger than the picture is
+ * not drawn. Any thread. */
+void vkx_notice_show(const char* text, uint32_t duration_ms);
+
+/* 0.53: typed text for the host's page of the F10 menu (vkx_menu_host_page). vkx_menu_host_text sets the callback
+ * that gets the text of the window's text input: UTF-8 in the keyboard layout, also from an input method, at most
+ * 256 bytes per call, on the window thread. The window's text input runs while the host asked for text with
+ * vkx_menu_text_input(1) and the menu shows the host's page; vkx_menu_text_input(0) ends it. The page's key
+ * callback still gets every key, the letters too. vkx_menu_host_text: once per run; 0, -1 without a callback, -2
+ * when one is set already. vkx_menu_text_input: any thread. */
+typedef void (*VkxMenuPageText)(const char* text, uint32_t bytes);
+int32_t vkx_menu_host_text(VkxMenuPageText text);
+void vkx_menu_text_input(int32_t on);
+
+/* 0.54: a picture of the host over the game (a mod's window), under the performance overlay and the F10 menu. At each
+ * present, on the presenting thread, vkx calls the provider with the output's size; it fills `out` and returns 1, or
+ * returns 0 for no picture. The picture: width x height RGBA8 pixels, sRGB, straight alpha, rows top first,
+ * width * 4 bytes each (rgba_len at least that), left where its alpha is 0. `placement` is its left, top, width and
+ * height as fractions of the output (0, 0, 1, 1: all of it), scaled to whole pixels without filtering. A generation
+ * the last call gave keeps the pixels uploaded then (the provider need not copy); a new one uploads them. The pixels
+ * stay valid until the next call. NULL removes the provider. Any thread; returns 0. */
+typedef struct VkxHostPicture {
+    uint32_t width, height;
+    uint64_t generation;
+    const uint8_t* rgba;
+    uint64_t rgba_len;
+    float placement[4];
+} VkxHostPicture;
+typedef int32_t (*VkxHostPictureFn)(uint32_t output_width, uint32_t output_height, VkxHostPicture* out);
+int32_t vkx_set_host_picture(VkxHostPictureFn provider);
+
+/* 0.55: an interface of the host's over the game, drawn by vkx with Dear ImGui 1.91.6 on the card, over the host's
+ * picture and under the performance overlay. At each present, on the presenting thread, vkx starts an ImGui frame for
+ * the output's size and calls the frame callback, which draws through the table vkx_ui_bridge gives; the table's
+ * functions work only inside that call (elsewhere they do nothing and return 0). NULL removes the callback; any
+ * thread; returns 0.
+ *
+ * vkx_ui_bridge fills `out` up to `size` bytes (the table's layout is VISE's vise_luau_ui_bridge_v1, field for
+ * field) and returns the bytes written. Colours are sRGB, straight alpha; positions are the output's pixels.
+ * load_font takes a TrueType file, usable from the next frame.
+ *
+ * 0.58: vkx_ui_set_asset_root names the folder (absolute) pictures and fonts are found in, as VISE's scripts folder
+ * (any thread; NULL or "" forgets it; returns 0, or -1 for a path that is not absolute). draw_image takes a PNG,
+ * JPEG, BMP or GIF file (its first frame) by a path relative to that folder and inside it, at most 4096 pixels a
+ * side, read once and kept (up to 32 pictures, 32 million pixels in all); it returns 1 when drawn. load_font takes
+ * a path relative to that folder too, or an absolute one.
+ *
+ * 0.59: draw_lists (the table's last field, past vise_luau_ui_bridge_v1) draws triangles a caller laid out itself,
+ * as a Dear ImGui of its own makes them: `vertices` (ImDrawVert's layout), 16-bit `indices`, and `cmds`, each
+ * `index_count` indices from `first_index`, added to `vertex_offset`, with a canvas as its texture (create_canvas)
+ * and a clip rectangle in the output's pixels. They are drawn over everything else the frame drew, in call order.
+ * Returns 1, or 0 (nothing kept) outside a frame, for a canvas that does not exist, an index past the vertices or a
+ * frame over 4 million vertices or indices in all.
+ *
+ * vkx_ui_event gives the interface the user's input (any thread; queued for the next frame): kind 1 the pointer at
+ * (x, y) in the output's pixels, 2 a button (code 0 left, 1 right, 2 middle; down), 3 the wheel (x, y in notches),
+ * 4 a key (code: its USB HID usage; down), 5 a typed character (code: a Unicode code point), 6 the window's focus
+ * (down). vkx_ui_capture: what the last frame wanted, bit 0 the mouse, bit 1 the keyboard (ImGui's WantCapture*). */
+typedef struct VkxUiVertex { /* ImDrawVert's layout */
+    float x, y, u, v;
+    uint32_t rgba; /* R, G, B, A bytes */
+} VkxUiVertex;
+typedef struct VkxUiDrawCmd {
+    float clip[4]; /* left, top, right, bottom in the output's pixels */
+    uint32_t canvas_id;
+    uint32_t first_index, index_count;
+    uint32_t vertex_offset;
+} VkxUiDrawCmd;
+typedef struct VkxUiBridge {
+    uint32_t size;
+    void* ctx;
+    int (*begin_window)(void* ctx, const char* title, float x, float y, float w, float h, uint32_t flags);
+    void (*end_window)(void* ctx);
+    void (*text)(void* ctx, const char* text);
+    int (*button)(void* ctx, const char* label);
+    int (*checkbox)(void* ctx, const char* label, int* in_out_checked);
+    int (*slider_float)(void* ctx, const char* label, float* in_out_val, float min_v, float max_v);
+    int (*slider_int)(void* ctx, const char* label, int* in_out_val, int min_v, int max_v);
+    void (*separator)(void* ctx);
+    void (*same_line)(void* ctx);
+    void (*push_color)(void* ctx, uint32_t target, float r, float g, float b, float a);
+    void (*pop_color)(void* ctx, int count);
+    void (*draw_rect)(void* ctx, float x, float y, float w, float h, float r, float g, float b, float a, float rounding);
+    void (*draw_text)(void* ctx, float x, float y, const char* text, float r, float g, float b, float a);
+    void (*draw_line)(void* ctx, float x1, float y1, float x2, float y2, float r, float g, float b, float a,
+                      float thickness);
+    int (*draw_image)(void* ctx, const char* path, float x, float y, float w, float h, float r, float g, float b,
+                      float a);
+    uint32_t (*load_font)(void* ctx, const char* path, float size_px);
+    int (*push_font)(void* ctx, uint32_t font_id);
+    void (*pop_font)(void* ctx);
+    void (*measure_text)(void* ctx, const char* text, uint32_t font_id, float* out_w, float* out_h);
+    void (*draw_text_ex)(void* ctx, float x, float y, const char* text, float r, float g, float b, float a,
+                         uint32_t font_id);
+    uint32_t (*create_canvas)(void* ctx, uint32_t width, uint32_t height);
+    int (*update_canvas)(void* ctx, uint32_t canvas_id, const uint8_t* rgba, size_t byte_len, uint32_t stride_bytes);
+    int (*draw_canvas)(void* ctx, uint32_t canvas_id, float x, float y, float w, float h, float r, float g, float b,
+                       float a);
+    void (*destroy_canvas)(void* ctx, uint32_t canvas_id);
+    void (*get_viewport_size)(void* ctx, float* out_w, float* out_h);
+    void (*push_clip_rect)(void* ctx, float x, float y, float w, float h);
+    void (*pop_clip_rect)(void* ctx);
+    void (*draw_rect_outline)(void* ctx, float x, float y, float w, float h, float r, float g, float b, float a,
+                              float rounding, float thickness);
+    int (*draw_lists)(void* ctx, const VkxUiVertex* vertices, uint32_t vertex_count, const uint16_t* indices,
+                      uint32_t index_count, const VkxUiDrawCmd* cmds, uint32_t cmd_count);
+} VkxUiBridge;
+typedef struct VkxUiEvent {
+    uint32_t kind;
+    int32_t code;
+    int32_t down;
+    float x, y;
+} VkxUiEvent;
+typedef void (*VkxUiFrameFn)(void* user, uint32_t width, uint32_t height);
+int32_t vkx_ui_set_frame(VkxUiFrameFn frame, void* user);
+uint32_t vkx_ui_bridge(VkxUiBridge* out, uint32_t size);
+int32_t vkx_ui_event(const VkxUiEvent* event);
+int32_t vkx_ui_capture(void);
+int32_t vkx_ui_set_asset_root(const char* dir);
 
 #ifdef __cplusplus
 }

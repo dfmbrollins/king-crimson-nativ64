@@ -2,7 +2,6 @@
 #include "gfx/rt_manager_internal.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -39,20 +38,18 @@ bool RtManager::alloc_buf(VkDeviceSize bytes, VkBufferUsageFlags usage, bool hos
                      : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
         host_visible ? hv : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
     };
-    // The memory type for each preference, in order (a preference no type satisfies, or one that names the same type
-    // as the one before it, is skipped).
-    uint32_t types[2] = {UINT32_MAX, UINT32_MAX};
-    uint32_t type_n = 0;
+    uint32_t mt = UINT32_MAX;
     for (VkMemoryPropertyFlags want : prefs) {
         for (uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
             if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & want) == want) {
-                if (type_n == 0 || types[type_n - 1] != i)
-                    types[type_n++] = i;
+                mt = i;
                 break;
             }
         }
+        if (mt != UINT32_MAX)
+            break;
     }
-    if (type_n == 0) {
+    if (mt == UINT32_MAX) {
         vkDestroyBuffer(device_, out.buffer, nullptr);
         out = {};
         return false;
@@ -63,28 +60,26 @@ bool RtManager::alloc_buf(VkDeviceSize bytes, VkBufferUsageFlags usage, bool hos
     if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
         mai.pNext = &afi;
     mai.allocationSize = req.size;
-    // A full card fails the preferred (device-local) type: the next preference (system memory the card reads over
-    // PCIe) holds the same bytes, so the operation goes on rather than stopping the game.
-    bool bound = false;
-    for (uint32_t t = 0; t < type_n && !bound; ++t) {
-        mai.memoryTypeIndex = types[t];
+    mai.memoryTypeIndex = mt;
+    // A host-visible buffer that would take video memory into the share kept free for the driver goes straight to
+    // system RAM (issue 31), as it would after the driver refused it.
+    const uint32_t sys = host_visible ? rt_detail::rt_sysmem_fallback_type(mem, req.memoryTypeBits, mt) : UINT32_MAX;
+    const bool keep_reserve = sys != UINT32_MAX && card_->crosses_driver_reserve(mt, req.size);
+    VkResult alloc_r =
+        keep_reserve ? VK_ERROR_OUT_OF_DEVICE_MEMORY : card_->allocate(memory::MemClass::Internal, mai, &out.memory);
+    if (alloc_r != VK_SUCCESS && sys != UINT32_MAX) {
+        // Out of video memory: a host-visible buffer still works from system RAM, as ArenaHeap spills do.
         out.memory = VK_NULL_HANDLE;
-        if (card_->allocate(memory::MemClass::Internal, mai, &out.memory) == VK_SUCCESS &&
-            vkBindBufferMemory(device_, out.buffer, out.memory, 0) == VK_SUCCESS) {
-            bound = true;
-            if (t > 0) {
-                static std::atomic<uint32_t> fallbacks{0};
-                const uint32_t n = fallbacks.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (n <= 8 || (n & (n - 1)) == 0)
-                    DIAG(gpu_vk_error, "operation=vkAllocateMemory type=%s bytes=%llu code=fallback_system_memory n=%u",
-                         label, static_cast<unsigned long long>(req.size), n);
-            }
-        } else if (out.memory) {
-            card_->free(out.memory);
-            out.memory = VK_NULL_HANDLE;
-        }
+        mai.memoryTypeIndex = sys;
+        const VkResult first_r = keep_reserve ? VK_SUCCESS : alloc_r;
+        alloc_r = card_->allocate(memory::MemClass::SysMem, mai, &out.memory);
+        DIAG(gfx_vram_fallback, "va=0x0 bytes=%llu reason=%s label=%s type=%u vk_result=%d ok=%d",
+             static_cast<unsigned long long>(req.size), keep_reserve ? "rt_buf_driver_reserve" : "rt_buf_sysmem",
+             label, sys, int(first_r), int(alloc_r == VK_SUCCESS));
     }
-    if (!bound) {
+    if (alloc_r != VK_SUCCESS || vkBindBufferMemory(device_, out.buffer, out.memory, 0) != VK_SUCCESS) {
+        if (out.memory)
+            card_->free(out.memory);
         vkDestroyBuffer(device_, out.buffer, nullptr);
         out = {};
         return false;

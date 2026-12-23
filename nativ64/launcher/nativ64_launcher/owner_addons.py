@@ -5,7 +5,7 @@ import subprocess
 from dataclasses import replace
 
 SWITCH = "owner-durables"
-ENV = "LARP_OWNED_DURABLES"
+ENV = "NATIV64_VKX_OWNED_DURABLES"
 
 
 def capable(binary):
@@ -18,7 +18,7 @@ def capable(binary):
 
 def visible_table(table, paths):
     # The editor must also be available before the first product is added.
-    if capable(paths.larp_binary):
+    if capable(paths.runner_binary):
         return table
     return replace(table, switches=[s for s in table.switches if s.id != SWITCH])
 
@@ -33,7 +33,7 @@ def apply(c, paths, table, values):
         return
     if not (paths.config / "owned-addons.txt").exists():
         return
-    if c.set.get("NATIV64_RUN") != str(paths.larp_binary):
+    if c.set.get("NATIV64_RUN") != str(paths.runner_binary):
         c.warnings.append("Owned add-ons requires the checkout's installed runner; base game only.")
         return
     path = paths.config / "owned-addons.txt"
@@ -108,7 +108,7 @@ def products_page(core, settings):
             self.save_btn.clicked.connect(self.save)
             buttons.addWidget(self.save_btn)
             layout.addLayout(buttons)
-            layout.addWidget(theme.label("The list stays on this computer and applies to both engines. "
+            layout.addWidget(theme.label("The list stays on this computer. "
                                          "Turn off offline add-ons to play the base game without removing IDs.",
                                          "subtitle", wrap=True))
             self.reload()

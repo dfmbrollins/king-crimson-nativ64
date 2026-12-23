@@ -17,7 +17,7 @@
 //! `DpadUp`, `LT`, `RT`, `MoveUp` ...), plus `sensitivity`, `invert_y` and `wheel_invert`.
 //! Key names ([`parse_key`]) are larp's; a letter or digit names the key at that place on a US
 //! keyboard (the window gives evdev codes, which are places, not printed letters), and `0x..`
-//! is a Windows virtual key. The host's keys (F1, F3, F9, F10) are not bound.
+//! is a Windows virtual key. The host's keys (F1, F3, F9, F10, F11) are not bound.
 
 use super::{
     KeyAxes, A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_THUMB, MENU, RIGHT, RIGHT_SHOULDER,
@@ -33,8 +33,8 @@ pub const BTN_MIDDLE: u32 = 0x112;
 pub const BTN_SIDE: u32 = 0x113;
 pub const BTN_EXTRA: u32 = 0x114;
 
-/// Keys the host keeps for itself (F1 menu, F3 panel, F9 capture, F10 mouse release).
-pub const HOST_KEYS: [u32; 4] = [59, 61, 67, 68];
+/// Keys the host keeps for itself (F1 menu, F3 panel, F9 overlay, F10 settings menu, F11 mouse release).
+pub const HOST_KEYS: [u32; 5] = [59, 61, 67, 68, 87];
 
 pub(super) fn host_key(code: u32) -> bool { HOST_KEYS.contains(&code) }
 
@@ -227,7 +227,7 @@ impl PcControls {
                 for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
                     match parse_key(part) {
                         Some(c) if c.iter().copied().any(host_key) => notes.push(format!(
-                            "{name} = {part}: the host keeps F1, F3, F9 and F10, left out"
+                            "{name} = {part}: the host keeps F1, F3, F9, F10 and F11, left out"
                         )),
                         Some(c) => codes.extend(c),
                         None => notes.push(format!("{name} = {part}: not a key name, left out")),

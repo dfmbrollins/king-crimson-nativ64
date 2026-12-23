@@ -25,6 +25,22 @@ class Saves(TempHome):
         (root / "title.gamesave").mkdir()
         (root / "title.gamesave" / "a.sav").write_bytes(b"save-1")
 
+    def test_photos_are_not_saves(self):
+        photos = self.paths.saves / "title.photos"
+        photos.mkdir()
+        (photos / "photo-20261215-163811.png").write_bytes(b"png")
+        self.assertNotIn(photos, saves.top_items(self.paths.saves))
+        self.assertFalse(any(e.path.startswith("title.photos") for e in saves.listing(self.paths.saves)))
+        snapshot = saves.backup(self.paths.saves, self.paths.backups)
+        self.assertFalse((snapshot / "title.photos").exists())
+        self.assertTrue((snapshot / "title.gamesave" / "a.sav").exists())
+        app, _ = self.core()
+        (self.paths.game / "MicrosoftGame.config").write_text(
+            '<Game><TitleId>0000ABCD</TitleId><ExecutableList><Executable Name="title.exe"/>'
+            '</ExecutableList></Game>')
+        with patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(app.photo_dir(), photos)
+
     def test_backup_syncs_contents_before_publication_and_parent_last(self):
         order = []
         sync = os.fsync

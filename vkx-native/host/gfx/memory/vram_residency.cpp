@@ -2,8 +2,12 @@
 
 #include "diag/diag.h"
 #include "gfx/memory/game_budgets.h"
+#include "gfx/memory/host_memory_line.h"
+#include "gfx/memory/memory_fit.h"
 #include "gfx/memory/gpu_memory_internal.h"
 #include "gfx/memory/unmap_ranges.h"
+#include "mem/xmem.h"
+#include "os/self.h"
 #include "os/thread.h"
 
 namespace host::gfx::memory {
@@ -27,7 +31,8 @@ bool GpuMemory::Impl::vram_budget_thresholds(uint64_t& trigger_bytes, uint64_t& 
         return true;
     }
     const uint64_t effective_usage = std::max(s.usage, card.card_bytes());
-    const uint64_t arena_bytes = arena_heap.stats().block_bytes;
+    // The arena's blocks on the card: its system-memory fallback blocks are not in the driver's usage.
+    const uint64_t arena_bytes = ArenaHeap::card_block_bytes(arena_heap.stats());
     const uint64_t other_bytes = effective_usage > arena_bytes ? effective_usage - arena_bytes : 0;
     const uint64_t trig_headroom = std::min<uint64_t>(kHeadroomTrigger, s.budget / 8);
     const uint64_t targ_headroom = std::min<uint64_t>(kHeadroomTarget, s.budget / 4);
@@ -78,7 +83,8 @@ void GpuMemory::Impl::watch_card_locked(StateLock& lk, const CardMemory::Ledger*
         uint64_t trig_headroom = std::min<uint64_t>(kHeadroomTrigger, h.budget / 8);
         uint64_t targ_headroom = std::min<uint64_t>(kHeadroomTarget, h.budget / 4);
         uint64_t effective_usage = std::max(h.usage, l.card_bytes);
-        uint64_t paged = l.not_resident();
+        // Paged out, or with GpuMemory Options::amdgpu_steer the kernel's eviction count and GTT short (steer_short).
+        uint64_t paged = l.steer_short();
         if (!card_budget_pressure) {
             if (effective_usage + trig_headroom > h.budget || paged > 0) {
                 card_budget_pressure = true;
@@ -147,7 +153,7 @@ void GpuMemory::Impl::watch_card_locked(StateLock& lk, const CardMemory::Ledger*
                 trig_headroom = std::min<uint64_t>(kHeadroomTrigger, h.budget / 8);
                 targ_headroom = std::min<uint64_t>(kHeadroomTarget, h.budget / 4);
                 effective_usage = std::max(h.usage, l.card_bytes);
-                paged = l.not_resident();
+                paged = l.steer_short();
                 vram_budget_thresholds(trigger_now, target_now, &h);
             }
             if (effective_usage + targ_headroom <= h.budget && paged == 0) {
@@ -188,6 +194,13 @@ void GpuMemory::Impl::watch_card_locked(StateLock& lk, const CardMemory::Ledger*
                     game_budgets_update_live(*next);
             }
             publish_live_budget_stats_locked();
+            log_pool_steer_locked("step", h.usage, h.raw_budget());
+        }
+        if (const uint64_t gtt_short = l.gtt_deficit();
+            gtt_short >= reported_gtt_short + kHeadroomTrigger || (gtt_short == 0 && reported_gtt_short)) {
+            DIAG(gfx_gtt_short, "short_mib=%llu gtt_used_mib=%llu gtt_total_mib=%llu evicted_mib=%llu", mib(gtt_short),
+                 mib(l.amd.gtt_used), mib(l.amd.gtt_total), mib(l.amd.evicted));
+            reported_gtt_short = gtt_short;
         }
         if (paged >= reported_paged + kHeadroomTrigger || (paged == 0 && reported_paged)) {
             char ql[512];
@@ -199,6 +212,23 @@ void GpuMemory::Impl::watch_card_locked(StateLock& lk, const CardMemory::Ledger*
             const DynamicBudgetStats lbs = live_budget_controller.stats();
             const bool squeezed_past_floor =
                 lbs.floor_squeezed_bytes > 0 && (effective_usage + trig_headroom > h.budget || paged > 0);
+            MemoryFitSample fit;
+            fit.now_ns = now;
+            fit.valid = true;
+            fit.squeezed_past_floor = squeezed_past_floor;
+            fit.paged_bytes = paged;
+            fit.usage_bytes = effective_usage;
+            fit.budget_bytes = h.budget;
+            fit.loading = memory_fit_loading();
+            const MemoryFitTracker::Event fe = memory_fit.observe(fit);
+            if (fe.qualified)
+                DIAG_ALWAYS(memory_fit,
+                            "what=short reason=%s usage_mib=%llu budget_mib=%llu raw_budget_mib=%llu pool_mib=%llu "
+                            "paged_mib=%llu",
+                            fe.reason, mib(effective_usage), mib(h.budget), mib(h.raw_budget()),
+                            mib(lbs.current_pool_bytes), mib(paged));
+            if (fe.summary)
+                log_memory_fit_summary_locked("minute");
             if (squeezed_past_floor && now - reported_squeezed_ns > 5'000'000'000ull) {
                 DIAG(gfx_vram_squeezed, "budget_mib=%llu under_mib=%llu sized_mib=%llu", mib(h.budget),
                      mib(lbs.floor_squeezed_bytes), mib(lbs.current_pool_bytes));
@@ -220,6 +250,18 @@ void GpuMemory::Impl::watch_card_locked(StateLock& lk, const CardMemory::Ledger*
         }
         break;
     }
+}
+
+void GpuMemory::Impl::log_memory_fit_summary_locked(const char* when) {
+    const MemoryFitTracker& f = memory_fit;
+    if (!f.warmed())
+        return;
+    DIAG_ALWAYS(memory_fit,
+                "what=summary when=%s seconds=%llu short_episodes=%llu short_s=%llu min_headroom_mib=%llu "
+                "budget_mib=%llu verdict=%s",
+                when, static_cast<unsigned long long>(f.seconds()), static_cast<unsigned long long>(f.short_episodes()),
+                static_cast<unsigned long long>(f.short_seconds()), static_cast<unsigned long long>(f.min_headroom_mib()),
+                static_cast<unsigned long long>(f.budget_mib()), f.verdict());
 }
 
 void GpuMemory::Impl::emit_vram_oom_diag_locked(const char* what, const char* outcome, uint64_t req_bytes,
@@ -301,6 +343,7 @@ void GpuMemory::Impl::tighten_live_budget_for_oom_locked(uint64_t deficit_bytes)
     if (const auto next = live_budget_controller.on_oom(deficit_bytes, now_ns()))
         game_budgets_update_live(*next);
     publish_live_budget_stats_locked();
+    log_pool_steer_locked("oom", 0, 0);
 }
 
 bool GpuMemory::Impl::make_room_locked(StateLock* lk, uint64_t need_bytes, bool for_tier1_page,
@@ -864,8 +907,43 @@ void GpuMemory::drain_submit_notifications() {
     }
 }
 
+namespace {
+// metrics.gpu_memory every 5 s: the heaps and the card (memory_metrics()), then this process's RAM, the title memory,
+// the machine's free RAM and swap, and the arena blocks spilled to system memory. Off every lock but the heaps' own.
+void log_memory_metrics(const GpuMemory& g, GpuMemory::Impl& m) {
+    const uint64_t now = m.card.clock_now_ns();
+    uint64_t last = m.host_memory_logged_ns.load(std::memory_order_relaxed);
+    if (!host_memory_due(last, now) ||
+        !m.host_memory_logged_ns.compare_exchange_strong(last, now, std::memory_order_relaxed))
+        return;
+    const std::string heaps = g.memory_metrics();
+    if (heaps.empty())
+        return;
+    HostMemorySample s;
+    s.rss_bytes = host::os::resident_bytes();
+    s.rss_peak_bytes = host::os::peak_resident_bytes();
+    s.rss_anon_bytes = host::os::resident_anon_bytes();
+    s.rss_shmem_bytes = host::os::resident_shmem_bytes();
+    const host::mem::Stats xs = host::mem::stats();
+    s.title_used_bytes = xs.title_used_bytes;
+    s.title_budget_bytes = xs.title_budget_bytes;
+    host::os::MemoryStatus ram;
+    if (host::os::memory_status(ram)) {
+        s.ram_total_bytes = ram.total_phys;
+        s.ram_available_bytes = ram.avail_phys;
+        s.swap_total_bytes = ram.total_pagefile > ram.total_phys ? ram.total_pagefile - ram.total_phys : 0;
+        s.swap_free_bytes = ram.avail_pagefile > ram.avail_phys ? ram.avail_pagefile - ram.avail_phys : 0;
+    }
+    s.arena_sysmem_bytes = m.arena_heap.stats().sysmem_block_bytes;
+    char host[512];
+    format_host_memory(host, sizeof host, s);
+    DIAG_ALWAYS(metrics_gpu_memory, "%s%s", heaps.c_str(), host);
+}
+} // namespace
+
 void GpuMemory::maintain_residency() {
     Impl& m = *impl_;
+    log_memory_metrics(*this, m);
     m.drain_pending_unpins_unlocked();
     m.drain_pending_offlock_reclaim_unlocked();
 
@@ -882,7 +960,7 @@ void GpuMemory::maintain_residency() {
         if (h.valid) {
             const uint64_t trig_headroom = std::min<uint64_t>(Impl::kHeadroomTrigger, h.budget / 8);
             const uint64_t effective_usage = std::max(h.usage, initial_ledger->card_bytes);
-            const uint64_t paged = initial_ledger->not_resident();
+            const uint64_t paged = initial_ledger->steer_short();
             const bool likely_pressure = m.card_budget_pressure_hint.load(std::memory_order_acquire) ||
                                          effective_usage + trig_headroom > h.budget || paged > 0;
             if (likely_pressure) {

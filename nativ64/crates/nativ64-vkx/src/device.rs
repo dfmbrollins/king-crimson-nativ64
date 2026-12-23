@@ -64,7 +64,8 @@ pub struct Config {
     pub profile_lazy: bool,
     pub no_batch_shader: u64,
     pub fsr: Fsr,
-    pub disable_anti_lag: bool,
+    /// VKX_ANTI_LAG_* (settings.rs anti_lag); 2 and 3 need ABI 0.57 (anti_lag_for).
+    pub anti_lag: u32,
     pub motion_fg: bool,
     pub anr_worker: Option<AnrWorker>,
     pub anr_generated: u32,
@@ -116,10 +117,11 @@ pub struct Config {
 }
 
 /// The performance overlay on vkx's presented picture (`vkx.h` 0.19). F9 on the window steps the
-/// level: off, fps, frame, full, off.
+/// level: off, bar, fps, frame, full, off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hud {
-    /// 0 off, 1 the frame rate, 2 frame timing, 3 everything (`VKX_HUD_*`).
+    /// 0 off, 1 the frame rate, 2 frame timing, 3 everything, 4 the bar across the top of the
+    /// picture (`VKX_HUD_*`; the bar is `vkx.h` 0.51, see [`hud_level_for`]).
     pub level: u32,
     /// 0 top left, 1 top right, 2 bottom left, 3 bottom right.
     pub corner: u32,
@@ -136,8 +138,20 @@ impl Default for Hud {
     }
 }
 
-/// The overlay's names: its levels and corners as the launcher writes them.
-pub const HUD_LEVELS: [&str; 4] = ["off", "fps", "frame", "full"];
+/// The overlay's names: its levels and corners as the launcher writes them, in `VKX_HUD_*` order
+/// (the bar came last and has the highest number; [`HUD_CYCLE`] is the order F9 steps in).
+pub const HUD_LEVELS: [&str; 5] = ["off", "fps", "frame", "full", "bar"];
+/// The order F9 steps the levels in, as the run's lines say it.
+pub const HUD_CYCLE: &str = "off, bar, fps, frame, full";
+/// `VKX_HUD_BAR`, and the vkx ABI minor that has it.
+pub const HUD_BAR: u32 = 4;
+const HUD_BAR_ABI_MINOR: u32 = 51;
+
+/// The level to start a library of ABI minor `abi_minor` at: the bar needs 0.51, and an older
+/// library would take it as off, so it gets the frame rate's panel (level 1) instead.
+pub fn hud_level_for(level: u32, abi_minor: u32) -> u32 {
+    if level == HUD_BAR && abi_minor < HUD_BAR_ABI_MINOR { 1 } else { level }
+}
 pub const HUD_CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 /// `NATIV64_VKX_HDR`'s values, in vkx.h's `VKX_HDR_*` order.
 pub const HDR_MODES: [&str; 3] = ["auto", "on", "off"];
@@ -216,17 +230,17 @@ pub struct Dlss {
 }
 
 /// The folder holding NGX's DLSS feature libraries (`libnvidia-ngx-dlss*.so`), found as larp
-/// finds it so one set of files serves both: `LARP_DLSS_PATH` when set and not blank, else the
+/// finds it so one set of files serves both: `NATIV64_VKX_DLSS_PATH` when set and not blank, else the
 /// first folder of larp's default list (`/usr/lib/open4k`, `/usr/share/nvidia/ngx`, `/usr/lib`)
 /// that holds one. vkx's NGX takes one folder; larp's takes the list.
 pub fn dlss_model_dir() -> Option<std::path::PathBuf> {
-    dlss_model_dir_in(std::env::var("LARP_DLSS_PATH").ok().as_deref())
+    dlss_model_dir_in(std::env::var("NATIV64_VKX_DLSS_PATH").ok().as_deref())
 }
 
-/// The folders [`dlss_model_dir`] looks in when `LARP_DLSS_PATH` is unset.
+/// The folders [`dlss_model_dir`] looks in when `NATIV64_VKX_DLSS_PATH` is unset.
 pub const DLSS_MODEL_DIRS: &str = "/usr/lib/open4k:/usr/share/nvidia/ngx:/usr/lib";
 
-/// [`dlss_model_dir`] for a `LARP_DLSS_PATH` value (`None` or blank: [`DLSS_MODEL_DIRS`]).
+/// [`dlss_model_dir`] for a `NATIV64_VKX_DLSS_PATH` value (`None` or blank: [`DLSS_MODEL_DIRS`]).
 pub fn dlss_model_dir_in(path: Option<&str>) -> Option<std::path::PathBuf> {
     let list = path.filter(|v| !v.trim().is_empty()).unwrap_or(DLSS_MODEL_DIRS);
     let has_dlss = |d: &std::path::Path| {
@@ -281,7 +295,7 @@ impl Default for Config {
             profile_lazy: false,
             no_batch_shader: 0,
             fsr: Fsr::default(),
-            disable_anti_lag: false,
+            anti_lag: 0,
             motion_fg: false,
             anr_worker: None,
             anr_generated: 0,
@@ -494,6 +508,18 @@ pub fn claim_pipeline_cache(dir: &std::path::Path) -> Result<(std::path::PathBuf
     Ok((dir.join("vk_pipeline_cache.bin"), held))
 }
 
+const ANTI_LAG_PACER_ABI_MINOR: u32 = 57;
+
+/// The StartConfig::disable_anti_lag to send a library of ABI minor `abi_minor`: before 0.57 it reads 2 (the driver's)
+/// and 3 (vkx's pacer) as off, so those go out as 0, on, where vkx picks.
+pub fn anti_lag_for(mode: u32, abi_minor: u32) -> u32 {
+    match mode {
+        0 | 1 => mode,
+        2 | 3 if abi_minor >= ANTI_LAG_PACER_ABI_MINOR => mode,
+        _ => 0,
+    }
+}
+
 fn check_anr(config: &Config, minor: u32) -> Result<(), String> {
     if config.anr_worker.is_some() || config.anr_generated != 0 {
         if minor < 40 || config.anr_worker.is_none() || !(1..=5).contains(&config.anr_generated)
@@ -525,6 +551,10 @@ pub fn start(config: &Config) -> Result<(), String> {
     }
     if config.hud.transparency > 100 || (config.hud.transparency != 10 && crate::abi_version().1 < 37) {
         return Err("overlay transparency requires 0..100 and vkx ABI 0.37 or newer".into());
+    }
+    if hud_level_for(config.hud.level, crate::abi_version().1) != config.hud.level {
+        // Not worth refusing the run over: the nearest level this library has.
+        eprintln!("nativ64-vkx: the top bar overlay needs vkx ABI 0.51 or newer; starting with FPS instead");
     }
     if config.diagnostics.recording_flags & 0x3e00000 != 0 && crate::abi_version().1 < 38 {
         return Err("RTX 30/40 push probes require vkx ABI 0.38 or newer".into());
@@ -642,7 +672,7 @@ pub fn start(config: &Config) -> Result<(), String> {
         dlss_nr: config.dlss.nr as u32,
         dlss_preset: config.dlss.preset,
         dlss_nr_dll: nr_dll.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        hud_level: config.hud.level,
+        hud_level: hud_level_for(config.hud.level, crate::abi_version().1),
         hud_corner: config.hud.corner,
         hud_transparency_plus_one: config.hud.transparency + 1,
         vsync: config.vsync,
@@ -675,7 +705,7 @@ pub fn start(config: &Config) -> Result<(), String> {
             else if config.intel_fg { 3 }
             else if config.amd_fg { 2 }
             else { u32::from(config.motion_fg) },
-        disable_anti_lag: u32::from(config.disable_anti_lag),
+        disable_anti_lag: anti_lag_for(config.anti_lag, crate::abi_version().1),
         fsr: config.fsr.version,
         fsr_scale: config.fsr.scale,
         fsr_library: fsr_library.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
@@ -732,6 +762,22 @@ struct RawDlssStatus {
 unsafe extern "C" {
     fn vkx_dlss_probe(width: u32, height: u32, out: *mut RawDlssStatus) -> i32;
     fn vkx_display_hdr(out: *mut RawDisplayHdr) -> i32;
+    fn vkx_screenshot_take(png_path: *const c_char, timeout_ms: u32) -> i32;
+}
+
+/// The title's photo mode (`XAppCaptureTakeScreenshot`, vkx.h 0.45): the next shown frame as a
+/// PNG at `path`, waiting up to `timeout_ms`. 0 written, 1 no frame in time, -2 not read back or
+/// written, -1 before [`start`], an older library, or a path with a NUL.
+pub fn take_photo(path: &std::path::Path, timeout_ms: u32) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    if crate::abi_version().1 < 45 {
+        return -1;
+    }
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return -1;
+    };
+    // SAFETY: a NUL-terminated path; the call only reads it.
+    unsafe { vkx_screenshot_take(c.as_ptr(), timeout_ms) }
 }
 
 /// `VkxDisplayHdr` of `vkx.h` (0.24).
@@ -988,6 +1034,19 @@ pub fn info() -> Option<Info> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn anti_lag_pacer_choice_needs_abi_057() {
+        for minor in [56, 57] {
+            assert_eq!(anti_lag_for(0, minor), 0);
+            assert_eq!(anti_lag_for(1, minor), 1);
+        }
+        assert_eq!(anti_lag_for(2, 56), 0, "an older library reads 2 as off: send on");
+        assert_eq!(anti_lag_for(3, 56), 0);
+        assert_eq!(anti_lag_for(2, 57), 2);
+        assert_eq!(anti_lag_for(3, 57), 3);
+        assert_eq!(anti_lag_for(9, 57), 0);
+    }
 
     #[test]
     fn anr_requires_new_abi_valid_multiplier_worker_and_exclusivity() {

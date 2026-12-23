@@ -1,6 +1,7 @@
 #include "diag/diag.h"
 #include <SDL3/SDL.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "gfx/gfx_auditor.h"
+#include "gfx/screenshot_tonemap.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_internal.h"
@@ -200,15 +202,29 @@ void write_ppm_rgb_from_pixels(const std::string& path, uint32_t tw, uint32_t th
     }
 }
 
-void write_png_rgba_from_pixels(const std::string& path, uint32_t tw, uint32_t th, const uint8_t* px, bool bgra,
-                                VkFormat fmt) {
+bool write_png_rgba_from_pixels(const std::string& path, uint32_t tw, uint32_t th, const uint8_t* px, bool bgra,
+                                VkFormat fmt, float pq_paper_white_nits) {
     if (!px || !tw || !th || path.empty())
-        return;
+        return false;
     std::vector<uint8_t> rgba(size_t(tw) * th * 4);
     const size_t n = size_t(tw) * th;
+    // An HDR10 picture (PQ, Rec.2020) is tone mapped to sRGB (screenshot_tonemap.h); its 10-bit codes truncated to
+    // 8 bits would look washed out.
+    const bool pq = pq_paper_white_nits > 0.0f &&
+                    (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
     for (size_t p = 0; p < n; ++p) {
         uint8_t r = 0, g = 0, b = 0, a = 255;
-        unpack_4bpp_pixel_rgba8(px + p * 4, fmt, bgra, r, g, b, a);
+        if (pq) {
+            uint32_t w = 0;
+            std::memcpy(&w, px + p * 4, 4);
+            const uint32_t c0 = w & 0x3FFu, c1 = (w >> 10) & 0x3FFu, c2 = (w >> 20) & 0x3FFu;
+            if (fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32)
+                screenshot_tonemap::pq10_to_srgb8(c2, c1, c0, pq_paper_white_nits, r, g, b);
+            else
+                screenshot_tonemap::pq10_to_srgb8(c0, c1, c2, pq_paper_white_nits, r, g, b);
+        } else {
+            unpack_4bpp_pixel_rgba8(px + p * 4, fmt, bgra, r, g, b, a);
+        }
         rgba[p * 4 + 0] = r;
         rgba[p * 4 + 1] = g;
         rgba[p * 4 + 2] = b;
@@ -218,15 +234,15 @@ void write_png_rgba_from_pixels(const std::string& path, uint32_t tw, uint32_t t
     if (SDL_Surface* surf = SDL_CreateSurfaceFrom(int(tw), int(th), SDL_PIXELFORMAT_RGBA32, rgba.data(), int(tw * 4))) {
         const bool ok = SDL_SavePNG(surf, tmp.c_str());
         SDL_DestroySurface(surf);
-        if (ok) {
-            std::rename(tmp.c_str(), path.c_str());
+        if (ok && std::rename(tmp.c_str(), path.c_str()) == 0) {
             char quoted[512];
-            DIAG(gpu_present_info, "what=screenshot path=%s width=%u height=%u",
-                 diag::quote(quoted, sizeof quoted, path.c_str()), tw, th);
-        } else {
-            std::remove(tmp.c_str());
+            DIAG(gpu_present_info, "what=screenshot path=%s width=%u height=%u hdr10=%d",
+                 diag::quote(quoted, sizeof quoted, path.c_str()), tw, th, pq ? 1 : 0);
+            return true;
         }
+        std::remove(tmp.c_str());
     }
+    return false;
 }
 
 } // namespace vk_present_detail
@@ -236,6 +252,40 @@ void VkDeviceContext::request_screenshot(std::string png_path) {
         return;
     std::lock_guard<std::mutex> lk(frame_dump_->screenshot_mutex);
     frame_dump_->pending_screenshot_path = std::move(png_path);
+}
+
+int32_t VkDeviceContext::take_screenshot(std::string png_path, uint32_t timeout_ms) {
+    if (png_path.empty())
+        return -1;
+    FrameDumpState& fd = *frame_dump_;
+    std::unique_lock<std::mutex> lk(fd.screenshot_mutex);
+    fd.screenshot_results.erase(png_path);
+    fd.screenshot_waiting.insert(png_path);
+    fd.pending_screenshot_path = png_path;
+    const bool ended = fd.screenshot_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                                 [&] { return fd.screenshot_results.count(png_path) != 0; });
+    fd.screenshot_waiting.erase(png_path);
+    if (!ended) {
+        // No frame took it in time (paused or minimised window): a later frame must not write it after the answer.
+        if (fd.pending_screenshot_path == png_path)
+            fd.pending_screenshot_path.clear();
+        return 1;
+    }
+    const int32_t r = fd.screenshot_results[png_path];
+    fd.screenshot_results.erase(png_path);
+    return r;
+}
+
+void VkDeviceContext::finish_screenshot(const std::string& png_path, bool written) {
+    if (png_path.empty())
+        return;
+    {
+        std::lock_guard<std::mutex> lk(frame_dump_->screenshot_mutex);
+        if (!frame_dump_->screenshot_waiting.count(png_path))
+            return; // F12, or a waiter that gave up
+        frame_dump_->screenshot_results[png_path] = written ? 0 : -2;
+    }
+    frame_dump_->screenshot_cv.notify_all();
 }
 
 void VkDeviceContext::enqueue_async_dump(DumpJob&& job) {
@@ -279,8 +329,10 @@ void VkDeviceContext::dump_writer_loop() {
                 GfxAuditor::instance().check_frame_health(job.frame + 1, hfmt, job.width, job.height, px,
                                                           size_t(job.width) * job.height * bpp);
         }
-        if (px && !job.from_health_ring && !job.png_path.empty()) {
-            write_png_rgba_from_pixels(job.png_path, job.width, job.height, px, job.bgra, job.health_format);
+        if (!job.from_health_ring && !job.png_path.empty()) {
+            finish_screenshot(job.png_path, px && write_png_rgba_from_pixels(job.png_path, job.width, job.height, px,
+                                                                             job.bgra, job.health_format,
+                                                                             job.pq_paper_white_nits));
         }
         if (px && !job.from_health_ring && !job.dir.empty()) {
             if (job.dump_numbered) {

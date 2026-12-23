@@ -46,7 +46,6 @@ bool prebuild_fs_to_store(XsDevice* dev, const GraphicsPipelineDesc& desc, const
         tc.stage = ProgramStage::Pixel;
         tc.dual_src_blend = fsk.dual_src_blend;
         tc.full_precision_rt_mask = fsk.full_precision_rt_mask;
-        tc.ignore_overrides = fsk.ignore_overrides;
         ProgramTranslation tps;
         const bool ok_tr = find_translation(desc.ps.hash_fnv1a, desc.ps.guest_ptr, desc.ps.size_bytes, tc, tps);
         if (!ok_tr) {
@@ -111,7 +110,8 @@ bool prebuild_fs_to_store(XsDevice* dev, const GraphicsPipelineDesc& desc, const
         fsd.samples = fsk.samples;
         fsd.sample_shading = fsk.sample_shading;
         fsd.min_sample_shading = desc.vk_multisample_state.minSampleShading;
-        fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0};
+        fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                     graphics_required_subgroup(ProgramStage::Pixel, tps)};
         fsd.stage.native_v1 = tps.native_abi;
         std::string why;
         std::vector<PipelineBinaryBlob> captured;
@@ -176,7 +176,6 @@ bool prebuild_pr_to_store(XsDevice* dev, const GraphicsPipelineDesc& desc, const
         }
         std::vector<RecordedLiteralSampler> recorded_samplers;
         TranslationContext tc = make_translation_context(dev, &recorded_samplers);
-        tc.ignore_overrides = prk.ignore_overrides;
         struct Named {
             const char* name;
             const ShaderProgramRef* ref;
@@ -233,7 +232,7 @@ bool prebuild_pr_to_store(XsDevice* dev, const GraphicsPipelineDesc& desc, const
                     return;
                 }
             const bool full_sg = n.stage == ProgramStage::Mesh && t[i].full_subgroups;
-            const uint32_t req_sg = n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0;
+            const uint32_t req_sg = graphics_required_subgroup(n.stage, t[i]);
             prd.stages[prd.stage_count++] = {n.vk, &t[i].spirv, &t[i].specialisation, full_sg, req_sg, t[i].native_abi};
             sc_out.stages.push_back({n.vk, full_sg, req_sg, t[i].program_id, n.ref->hash_fnv1a, t[i].specialisation});
             sc_out.stages.back().native_v1 = t[i].native_abi;
@@ -542,6 +541,19 @@ PrebuildResult prebuild_graphics_pipeline(void* com_device, const GraphicsPipeli
     }
     return r;
 }
+bool quad_sample_mask_fs_stored(void* com_device, const GraphicsPipelineDesc& desc) {
+    auto* dev = static_cast<XsDevice*>(com_device);
+    if (!dev || !dev->ctx)
+        return false;
+    PipelineBinaryStore* store = dev->ctx->binary_store();
+    if (!store)
+        return false;
+    GplCache::FsKey fsk = make_fs_key(desc);
+    fsk.quad_sample_mask = true;
+    const PipelineAliases keys = fs_aliases(fsk, dev->ctx->vrs());
+    return store->contains_alias(keys.active) || store->contains_alias(keys.reusable);
+}
+
 PrebuildResult prebuild_quad_sample_mask_fs(void* com_device, const GraphicsPipelineDesc& desc, std::string_view name) {
     PrebuildResult r{};
     auto* dev = static_cast<XsDevice*>(com_device);

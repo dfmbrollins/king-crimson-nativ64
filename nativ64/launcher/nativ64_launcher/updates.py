@@ -1,4 +1,5 @@
-"""Opt-in public release checks. The launcher's project URL is the only trust anchor.
+"""Public release checks: one at each launcher start (StartupCheck) and the Help page's button. The launcher's
+project URL is the only trust anchor.
 
 Release metadata is not a signed manifest. Never use it to download or install files.
 """
@@ -7,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import threading
 from http import client
 
@@ -73,6 +75,48 @@ def latest_release(project: str, include_prereleases: bool) -> str | None:
         if not more:
             return candidates[max(candidates)] if candidates else None
     raise ValueError("Too many pages of releases")
+
+
+def newer_release(tag: str | None) -> str:
+    """`tag` when it is a newer release than this launcher; empty otherwise (no tag, or one it cannot compare)."""
+    installed, latest = version_key(__version__), version_key(tag) if tag else None
+    return tag if tag and installed and latest and latest > installed else ""
+
+
+def release_url(project: str, tag: str) -> str:
+    return f"{project}/releases/tag/{tag}"
+
+
+class StartupCheck(QtCore.QObject):
+    """The release check at launcher start, once, on a thread of its own. `found` carries a newer release's tag; a
+    failed check, or no newer release, emits nothing. A prerelease build also looks at prereleases."""
+    found = QtCore.Signal(str)
+
+    def __init__(self, project: str, parent: QtCore.QObject | None = None):
+        super().__init__(parent)
+        self.project = project
+        self.started = False
+
+    def start(self) -> bool:
+        if self.started:
+            return False
+        self.started = True
+        include = "-" in __version__
+
+        def worker():
+            try:
+                tag = newer_release(latest_release(self.project, include))
+            except (OSError, client.HTTPException, ValueError, RecursionError, ImportError) as e:
+                print(f"nativ64-launcher: release check failed: {type(e).__name__}", file=sys.stderr)
+                return
+            if tag:
+                try:
+                    self.found.emit(tag)
+                except RuntimeError:
+                    pass  # The window closed during the request.
+
+        threading.Thread(target=worker, name="release-check", daemon=True).start()
+        return True
 
 
 class UpdateCard(theme.Card):
@@ -148,5 +192,5 @@ class UpdateCard(theme.Card):
             self.status.setText(f"No newer release found. Latest: {tag}. Installed: {__version__}.")
 
     def open_release(self):
-        if self.tag and not QtGui.QDesktopServices.openUrl(QtCore.QUrl(f"{self.project}/releases/tag/{self.tag}")):
+        if self.tag and not QtGui.QDesktopServices.openUrl(QtCore.QUrl(release_url(self.project, self.tag))):
             self.status.setText("Could not open the browser. Visit the project page for downloads.")

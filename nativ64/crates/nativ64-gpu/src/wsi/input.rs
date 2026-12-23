@@ -10,8 +10,8 @@ pub(super) const KEY_R: u32 = 19;
 pub(super) const KEY_F: u32 = 33;
 pub(super) const KEY_C: u32 = 46;
 pub(super) const KEY_LEFTSHIFT: u32 = 42;
-/// Ends the mouse capture.
-pub(super) const KEY_F10: u32 = 68;
+/// Ends the mouse capture (F10 is the settings menus' key).
+pub(super) const KEY_F11: u32 = 87;
 pub(super) const BTN_LEFT: u32 = 0x110;
 pub(super) const BTN_RIGHT: u32 = 0x111;
 pub(super) const BTN_MIDDLE: u32 = 0x112;
@@ -96,7 +96,7 @@ pub(super) struct Input {
     pub(super) pc: Option<&'static gameinput::bindings::PcControls>,
     /// The window has the keyboard.
     pub(super) focused: bool,
-    /// Darner's mode: the player has not let the mouse go with F10 since the last capture.
+    /// Darner's mode: the player has not let the mouse go with F11 since the last capture.
     pub(super) resume: bool,
 }
 
@@ -145,17 +145,17 @@ impl Input {
     }
 
     /// Wheel notches (positive away from the player): taken only while captured, with the PC
-    /// map.
+    /// map or while a script grabs the input (`gameinput::grab`).
     pub(super) fn wheel(&self, notches: i32) -> bool {
-        self.captured && self.pc.is_some() && notches != 0
+        self.captured && (self.pc.is_some() || gameinput::grab::grabbed()) && notches != 0
     }
 
     pub(super) fn key(&mut self, code: u32, down: bool) -> Want {
-        if self.kbm && code == KEY_F10 {
+        if self.kbm && code == KEY_F11 {
             // also drops a lock asked for and not active yet
             return if down {
                 self.resume = false;
-                Want::Release("F10")
+                Want::Release("F11")
             } else {
                 Want::Nothing
             };

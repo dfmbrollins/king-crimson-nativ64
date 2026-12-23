@@ -909,8 +909,14 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         const auto* px = static_cast<const uint8_t*>(frame_dump_->staging_map) + item.staging_offset;
         const bool bgra = item.format == VK_FORMAT_B8G8R8A8_UNORM || item.format == VK_FORMAT_B8G8R8A8_SRGB;
         PresentedImageReadback rb = unpack_readback(px, item.width, item.height, item.format);
-        if (!item.screenshot_path.empty())
-            write_png_rgba_from_pixels(item.screenshot_path, item.width, item.height, px, bgra, item.format);
+        if (!item.screenshot_path.empty()) {
+            const float pq_white = item.ring_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT
+                                       ? std::max(display_hdr_state().paper_white_nits, 1.0f)
+                                       : 0.0f;
+            finish_screenshot(item.screenshot_path,
+                              write_png_rgba_from_pixels(item.screenshot_path, item.width, item.height, px, bgra,
+                                                         item.format, pq_white));
+        }
         if ((item.dump_numbered || item.dump_latest) && !item.dump_dir.empty()) {
             if (item.dump_numbered) {
                 char name[64];

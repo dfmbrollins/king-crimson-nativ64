@@ -67,6 +67,10 @@ class ArenaHeap {
         // directly from the CPU over live VRAM.
         bool stage_overwrites = false;
         bool stop_on_refusal = false; // a refused span stops the host with a full report (diagnostic option)
+        // Read new card-memory blocks in before their first copy (rebar_prefault.h): pre-grown blocks on the grow
+        // worker before they are installed; a block a placement grows synchronously, the span about to be copied
+        // on the placing thread and the rest on the grow worker. Only for a DEVICE_LOCAL|HOST_VISIBLE mem_type.
+        bool prefault = false;
     };
 
     struct Stats {
@@ -82,12 +86,19 @@ class ArenaHeap {
         uint64_t commit_gpu_staged_writes = 0;
         uint64_t commit_gpu_staged_bytes = 0;
         uint64_t device_free_bytes = 0; // reusable free-list space inside !is_sysmem blocks (excludes pending_free)
+        uint64_t sysmem_block_bytes = 0; // the part of block_bytes in system-memory fallback blocks (not on the card)
         uint64_t bvh_store_skipped_chunks = 0;
         uint64_t bvh_store_skipped_bytes = 0;
         uint64_t vk_allocs = 0;
         uint64_t vk_frees = 0;
         uint64_t pregrow_bg_allocs = 0;
     };
+
+    // The arena's blocks on the card: block_bytes less its system-memory fallback blocks, which the driver's
+    // device-local usage never counts.
+    static constexpr uint64_t card_block_bytes(const Stats& s) noexcept {
+        return s.block_bytes > s.sysmem_block_bytes ? s.block_bytes - s.sysmem_block_bytes : 0;
+    }
 
     struct Block {
         uint64_t id = 0;
@@ -536,6 +547,9 @@ class ArenaHeap {
     // Emits gfx.alloc_refused for a span alloc_span_locked cannot back (and stops if asked); returns false.
     bool refuse_locked(const char* why, uint64_t bytes) HOST_REQUIRES(mu_);
     uint64_t largest_free_locked() const HOST_REQUIRES(mu_);
+    // The primary result of a video-memory block vkx did not ask the driver for, because it would have taken usage into
+    // the share CardMemory keeps free for the driver (issue 31). The spill that follows logs arena_heap_driver_reserve.
+    static constexpr VkResult kKeptDriverReserve = VK_NOT_READY;
     std::shared_ptr<Block> create_block_unlocked(uint8_t sc, uint64_t capacity, bool dedicated, AllocPolicy policy,
                                                  VkResult* out_primary_result = nullptr,
                                                  VkResult sysmem_reason_result = VK_ERROR_OUT_OF_DEVICE_MEMORY)
@@ -548,6 +562,10 @@ class ArenaHeap {
     void install_block_locked(const std::shared_ptr<Block>& blk) HOST_REQUIRES(mu_);
     void maybe_request_pregrow_locked(uint8_t sc) HOST_REQUIRES(mu_) HOST_EXCLUDES(pregrow_mu_);
     void request_pregrow_async(uint8_t sc, uint64_t gen) HOST_EXCLUDES(pregrow_mu_);
+    void start_pregrow_worker_locked() HOST_REQUIRES(pregrow_mu_);
+    // Prefaults [offset, offset + bytes) of a block the grow worker did not make, on the grow worker.
+    void request_prefault_async(const std::shared_ptr<Block>& blk, uint64_t offset, uint64_t bytes)
+        HOST_EXCLUDES(pregrow_mu_);
     void stop_pregrow_worker() HOST_EXCLUDES(mu_, pregrow_mu_);
     void pregrow_worker_loop() HOST_EXCLUDES(mu_, pregrow_mu_);
     void return_span_locked(Block* b, uint64_t offset, uint64_t bytes) HOST_REQUIRES(mu_);
@@ -585,6 +603,13 @@ class ArenaHeap {
     std::array<uint64_t, kSizeClasses> pregrow_gen_ HOST_GUARDED_BY(pregrow_mu_){};
     std::thread pregrow_thread_ HOST_GUARDED_BY(pregrow_mu_);
     uint32_t pregrow_pid_ HOST_GUARDED_BY(pregrow_mu_) = 0;
+    struct PrefaultJob {
+        std::weak_ptr<Block> block; // a block dropped before its turn is not read
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+    };
+    std::vector<PrefaultJob> prefault_jobs_ HOST_GUARDED_BY(pregrow_mu_);
+    bool prefault_inflight_ HOST_GUARDED_BY(pregrow_mu_) = false;
 
     std::vector<AliasRange> aliases_ HOST_GUARDED_BY(mu_);
     static constexpr size_t kMaxFastAliases = 8;
@@ -627,6 +652,7 @@ class ArenaHeap {
 
     std::atomic<uint64_t> stat_blocks_{0};
     std::atomic<uint64_t> stat_block_bytes_{0};
+    std::atomic<uint64_t> stat_sysmem_block_bytes_{0};
     std::atomic<uint64_t> stat_live_chunks_{0};
     std::atomic<uint64_t> stat_live_bytes_{0};
     std::atomic<uint64_t> stat_peak_live_bytes_{0};

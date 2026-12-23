@@ -426,6 +426,11 @@ struct alignas(8) TranslationFacts {
     // Measured at start-up (VkDeviceContext::log2_edges_exact): GLSL Log2 returns -inf on +/-0/+/-denorm, NaN on
     // negative/NaN, and +inf on +inf.
     bool device_log2_edges_exact = false;
+    // Measured at start-up (VkDeviceContext::pack_half_rtz): GLSL PackHalf2x16 rounds toward zero (RADV).
+    bool device_pack_half_rtz = false;
+    // Measured at start-up (VkDeviceContext::shift_add_carry_wrong): a scalar add's carry is wrong when an operand is a
+    // shift by 1 to 4 (ACO's s_lshlN_add_u32 fold).
+    bool device_shift_add_carry_wrong = false;
     // Measured at start-up (VkDeviceContext::minmax_orders_zero): GLSL NMin/NMax orders -0/-denorm below +0/+denorm.
     bool minmax_orders_zero = false;
     // The device was created with VK_KHR_shader_fma's shaderFmaFloat32: a fused multiply-add rounds once there.
@@ -438,6 +443,12 @@ struct alignas(8) TranslationFacts {
     // VkPhysicalDeviceDescriptorIndexingProperties::quadDivergentImplicitLod: true keeps native implicit LOD on
     // intra-quad divergent pixel descriptors (RTX 5080); false computes explicit quad gradients (RADV, llvmpipe).
     bool device_quad_divergent_implicit_lod = false;
+    // VkDeviceContext::subgroup_32_stages: the stages (bit 0 compute, 1 pixel, 2 mesh) whose translations ask for a
+    // 32-lane subgroup because the driver's default is wider (RADV); zero on NVIDIA.
+    uint8_t device_subgroup_32_stages = 0;
+    // VkDeviceContext::drops_flat_on_per_vertex: a custom pixel shader's PerVertexKHR inputs lose their Flat
+    // decoration (meaningless on a per-vertex input; Mesa's nir_lower_io mislowers the pair).
+    bool device_drops_flat_on_per_vertex = false;
     // The device was created with shaderInt8, shaderInt16, storageBuffer8BitAccess, and storageBuffer16BitAccess:
     // 8- and 16-bit PhysicalStorageBuffer stores emit native Aligned 1/2 OpStore instead of 32-bit CAS loops.
     bool device_storage_8_16bit = false;

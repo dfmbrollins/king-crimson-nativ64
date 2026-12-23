@@ -131,10 +131,31 @@ struct RageMeshletIbInfo {
     // BLAS whose geometry still names an index buffer it has already cleared (issue 23: putting on a diving suit
     // while carrying a bag). The BLAS batch then builds that geometry with no triangles instead of stopping.
     bool zero_header = false;
+    // Set when the header sits on a streaming-arena page that is not bound. Public issue 17: a character refit
+    // named an index buffer whose page had been unbound some 112,000 frames earlier. A refit keeps the topology of
+    // its source build, so the BLAS batch builds that geometry empty on refits; a fresh build still stops.
+    bool unbound_alias = false;
+    // Set when the header is readable but the payload it declares runs into a streaming-arena page that is not
+    // bound. Public issue 23 on 1.7.0: the same character refit read a stale header (clusters=65537,
+    // triangles=536805376, 3.2 GB of payload) whose range crossed a page the game had unbound. Like an unbound
+    // header, this builds empty on refits and still stops a fresh build.
+    bool unbound_payload = false;
+    // Set when the header is readable but cannot describe this geometry: non-zero words that leave a count at zero,
+    // fewer triangles than the descriptor asks for, or a payload past the end of its range. Public issue 17 on
+    // 1.7.5: the same character refit read a header of garbage (triangles=4294954812) on a bound page. Like the
+    // unbound forms, this builds empty on refits and still stops a fresh build.
+    bool implausible_header = false;
 };
 // True when a readable RAGE meshlet IB header is entirely zero: cleared memory, not a corrupt header.
 constexpr bool rage_meshlet_header_is_zero(uint32_t w0, uint32_t triangles, uint32_t vertex_refs) noexcept {
     return w0 == 0u && triangles == 0u && vertex_refs == 0u;
+}
+// Whether a meshlet geometry whose probe failed may be built with no triangles instead of stopping: an all-zero
+// header on any build, or on a refit (D3D12 PERFORM_UPDATE) an unbound streaming page under the header or its
+// payload, or a header that cannot describe the geometry.
+constexpr bool rage_meshlet_ib_build_empty(const RageMeshletIbInfo& failed, bool want_update) noexcept {
+    return failed.zero_header ||
+           ((failed.unbound_alias || failed.unbound_payload || failed.implausible_header) && want_update);
 }
 bool probe_rage_meshlet_ib(memory::GpuMemory& gm, uint64_t ib_va, uint32_t requested_prims, RageMeshletIbInfo& out,
                            std::string& why);

@@ -92,6 +92,14 @@ void GpuLedger::pending(uint64_t from, uint64_t to) {
         pending_.push_back({from, to});
 }
 
+void GpuLedger::submit_delay(uint32_t queue, uint64_t start, int64_t delay) {
+    std::lock_guard lk(mu_);
+    if (have_prev_ && start < written_end_)
+        return; // its interval is written
+    if (delays_.size() < kMaxHeld)
+        delays_.push_back({start, delay, std::min(queue, kQueues - 1)});
+}
+
 void GpuLedger::unknown(uint64_t from, uint64_t to) {
     if (to <= from)
         return;
@@ -179,6 +187,11 @@ void GpuLedger::finish_locked(uint64_t frame, uint64_t a, uint64_t b) {
         row.idle_nowork_ns = idle > known ? idle - known : 0;
     }
     row.coverage_pct = row.interval_ns ? int64_t((row.interval_ns - row.unknown_ns) * 100 / row.interval_ns) : 0;
+    for (const QDelay& d : delays_)
+        if (d.start >= a && d.start < b) {
+            int64_t& m = row.queue_min_delay_ns[d.q];
+            m = m == kNone ? d.delay : std::min(m, d.delay);
+        }
     for (auto it = handoffs_.begin(); it != handoffs_.end();) {
         if (it->frame == frame) {
             row.gpu_done_to_fence_ns = it->v[size_t(Handoff::GpuDoneToFence)];
@@ -200,6 +213,7 @@ void GpuLedger::drop_before_locked(uint64_t b) {
     std::erase_if(spans_, [b](const QIv& x) { return x.b <= b; });
     std::erase_if(pending_, [b](const Iv& x) { return x.b <= b; });
     std::erase_if(unknown_, [b](const Iv& x) { return x.b <= b; });
+    std::erase_if(delays_, [b](const QDelay& x) { return x.start < b; });
 }
 
 GpuLedger::Stats GpuLedger::stats() const {

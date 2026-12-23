@@ -5,13 +5,27 @@
 //   w[12..21] -> w[22..35]: OpConvertFToU / OpConvertFToS edge-case saturation probe (NaN->0, out-of-range saturate).
 //   w[4,7,12,14,18..21] -> w[36..42]: GLSL Log2 edge-case probe (+0/-0/+denorm/-denorm->-inf, <0/NaN->NaN, +inf->+inf).
 //   w[4,19..21] -> w[43]:   GLSL NMin/NMax signed-zero & subnormal ordering probe.
+//   w[44] -> w[45]:          PackHalf2x16 rounding (nearest or toward zero).
+//   push sa, sb -> w[46..57]: scalar shift-add carry (ACO's s_lshl1..4_add_u32 fold).
+// The word layout is denormal_probe_words.h.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 spirv_instruction(set = "GLSL.std.450", id = 79) float nMin(float a, float b);
 spirv_instruction(set = "GLSL.std.450", id = 80) float nMax(float a, float b);
 layout(local_size_x = 1) in;
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[44]; };
-layout(push_constant) uniform Push { Words io; } p;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[58]; };
+// sa, sb: the shift-add operands, push constants so that they are uniform (scalar registers on AMD) and unknown to
+// the compiler.
+layout(push_constant) uniform Push { Words io; uint sa; uint sb; } p;
+
+// An add whose carry is used, as the translator writes one (spv_int.cpp, Op::IAddCarry: sum = a + b, carry = sum < a)
+// and as a 64-bit address add uses it: the low word, then the high word plus the carry.
+void shift_add(uint a, uint at) {
+    uint sum = a + p.sb;
+    p.io.w[at] = sum;
+    p.io.w[at + 1] = p.sb + (sum < a ? 1u : 0u);
+}
 
 // Classify after a signed flush. A device may preserve a tiny result or flush it to zero.
 bool ordered(float neg, float pos) {
@@ -73,4 +87,22 @@ void main() {
 
     // NMin/NMax signed-zero & subnormal ordering
     p.io.w[43] = uint(ordered(nz, pz) && ordered(nden, pz) && ordered(nz, d) && ordered(nden, d));
+
+    // PackHalf2x16 of +/-(1 + 0.75 * 2^-10): 0xbc013c01 rounded to nearest, 0xbc003c00 toward zero (RADV).
+    float ph = uintBitsToFloat(p.io.w[44]);
+    p.io.w[45] = packHalf2x16(vec2(ph, -ph));
+
+    // The scalar shift-add carry: sa = 0xf0000000, sb = 0, so every carry is 0. ACO folds s_lshl_b32 by 1..4 into
+    // s_add_u32 as s_lshlN_add_u32 even when the add's carry is used, and that instruction's carry also counts the bits
+    // the shift dropped: the high words read 1 (Mesa 26.3.2 on the RX 9070 XT).
+    shift_add(p.sa << 1, 46);
+    shift_add(p.sa << 2, 48);
+    shift_add(p.sa << 3, 50);
+    shift_add(p.sa << 4, 52);
+    uint carry;
+    p.io.w[54] = uaddCarry(p.sa << 4, p.sb, carry);
+    p.io.w[55] = carry;
+    uvec2 wide = unpackUint2x32(uint64_t(p.sa << 4) + packUint2x32(uvec2(p.sb, p.sb)));
+    p.io.w[56] = wide.x;
+    p.io.w[57] = wide.y;
 }

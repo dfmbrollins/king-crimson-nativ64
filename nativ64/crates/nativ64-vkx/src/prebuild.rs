@@ -9,7 +9,7 @@
 //! nativ64-run --prepare [--threads N] [--limit N] [GAME_FOLDER]
 //! ```
 //!
-//! The game folder: `GAME_FOLDER`, else `LARP_GAME_DIR`, else the current folder (the launcher
+//! The game folder: `GAME_FOLDER`, else `NATIV64_VKX_GAME_DIR`, else the current folder (the launcher
 //! starts the prepare in the game folder). The store is the run's
 //! ([`crate::settings::Settings::pipeline_cache`]), claimed with the run's lock, so a prepare and
 //! a run never share it. Each run keeps the graphics descriptions it builds in
@@ -173,6 +173,11 @@ pub fn stamp_text(binary: &Path, host: &str, end: &str, s: &PrebuildStatus) -> S
     t += &format!("binary={}\n", binary.display());
     t += &format!("binary_size={}\n", meta.map_or(0, |m| m.len()));
     t += &format!("binary_mtime={mtime}\n");
+    // What the launcher compares with the runner's own (`--check --translator-fingerprint`): a
+    // rebuild with the same translator keeps this prebuild's store warm, another one empties it.
+    if let Some(fp) = crate::translator_fingerprint() {
+        t += &format!("translator={fp}\n");
+    }
     t += &format!("host={host}\n");
     t += &format!("end={end}\n");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -204,13 +209,13 @@ pub fn run(args: &[String], settings: &crate::settings::Settings) -> u8 {
     let threads = if o.threads > 0 {
         o.threads
     } else {
-        std::thread::available_parallelism().map_or(4, |n| n.get() as u32).saturating_sub(2).max(1)
+        default_threads(std::thread::available_parallelism().map_or(4, |n| n.get() as u32))
     };
     say(&format!("prepare: begin base=vkx threads={threads}"));
     let game = o
         .game
         .clone()
-        .or_else(|| std::env::var_os("LARP_GAME_DIR").map(PathBuf::from))
+        .or_else(|| std::env::var_os("NATIV64_VKX_GAME_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
     let rpf = game.join("shaders.rpf");
     if !rpf.is_file() {
@@ -329,6 +334,12 @@ pub fn run(args: &[String], settings: &crate::settings::Settings) -> u8 {
     code
 }
 
+/// Prepare's workers for `cpus` logical processors: all but one up to 16 (each worker is a larger share of a small
+/// machine, and the launcher is all that runs beside it), all but two above. At least one.
+fn default_threads(cpus: u32) -> u32 {
+    cpus.saturating_sub(if cpus <= 16 { 1 } else { 2 }).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,6 +387,14 @@ mod tests {
     }
 
     #[test]
+    fn the_stamp_names_the_translator() {
+        let exe = std::env::current_exe().unwrap();
+        let t = stamp_text(&exe, "NVIDIA GeForce RTX 5090", "done", &status());
+        let fp = crate::translator_fingerprint().expect("ABI 0.46");
+        assert!(t.lines().any(|l| l == format!("translator={fp}")), "translator= in\n{t}");
+    }
+
+    #[test]
     fn the_stamp_names_the_runner_and_the_card() {
         let exe = std::env::current_exe().unwrap();
         let t = stamp_text(&exe, "NVIDIA GeForce RTX 5090", "done", &status());
@@ -415,5 +434,15 @@ mod tests {
         std::fs::write(&exe, b"not a PE").unwrap();
         assert_eq!(capture_tag(&exe), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_leaves_one_thread_free_up_to_16_and_two_above() {
+        assert_eq!(super::default_threads(1), 1);
+        assert_eq!(super::default_threads(2), 1);
+        assert_eq!(super::default_threads(8), 7);
+        assert_eq!(super::default_threads(16), 15);
+        assert_eq!(super::default_threads(24), 22);
+        assert_eq!(super::default_threads(32), 30);
     }
 }

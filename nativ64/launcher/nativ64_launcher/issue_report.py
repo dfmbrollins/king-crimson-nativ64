@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import WINDOW_TITLE, theme, ziplogs
+from . import WINDOW_TITLE, bus, hardware, theme, ziplogs
 from .paths import Paths, mask_user
 from .updates import PROJECT
 
@@ -30,21 +30,31 @@ def mask_report(text: str, home: Path) -> str:
     return re.sub(r"\S+", hide, text)
 
 
-def diagnostics(paths: Paths, engine: str) -> str:
+def diagnostics(paths: Paths) -> str:
     """Describe the optional attachment without reading its contents or making a zip."""
     system = os.uname()
     lines = [WINDOW_TITLE, f"System: {QtCore.QSysInfo.prettyProductName()}, {system.release}, {system.machine}",
-             f"Qt: {QtCore.qVersion()} ({QtGui.QGuiApplication.platformName()})", f"Selected engine: {engine}"]
+             f"Qt: {QtCore.qVersion()} ({QtGui.QGuiApplication.platformName()})", "Engine: vkx"]
     for device in paths.detected.devices:
         memory = f", {device.vram // (1 << 20)} MiB" if device.vram else ""
         lines.append(f"GPU: {device.vendor} {device.model or device.pci_name} ({device.address}{memory})")
+        found = bus.read(device.sysfs) if device.sysfs else None
+        if found:
+            lines.append(f"  {found.describe()}")
     if not paths.detected.devices:
         lines.append("No supported GPU detected.")
+    report = hardware.load(paths.state).strip()
+    if report:
+        lines.append("\nHardware report (Maintenance > Hardware, last asked):")
+        lines.extend(report.splitlines())
     try:
-        run = ziplogs.pick_run(paths.state)
+        run = ziplogs.pick_run(paths.runs)
         files = ziplogs.members(run, paths)
         lines.append(f"\nLatest run: {run}\nFiles available for a separate log archive:")
         lines.extend(f"- {name}" for name, _ in files)
+        lines.append(f"- {ziplogs.KERNEL_NAME} (the graphics driver's kernel messages around the run)")
+        if (vise := ziplogs.run_vise(run)) is not None:
+            lines.append(f"- {ziplogs.MODS_LIST} and {ziplogs.MODS_LOG} (this run loaded mods: VISE from {vise})")
     except ziplogs.ZipError:
         lines.append("\nNo run logs yet.")
     except (OSError, RuntimeError):
@@ -53,13 +63,13 @@ def diagnostics(paths: Paths, engine: str) -> str:
 
 
 class ReportDialog(QtWidgets.QDialog):
-    def __init__(self, project: str, paths: Paths, engine: str, parent: QtWidgets.QWidget):
+    def __init__(self, project: str, paths: Paths, parent: QtWidgets.QWidget):
         super().__init__(parent)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("Preview issue report")
         self.resize(700, 610)
         self.home = paths.home
-        self.details = diagnostics(paths, engine)
+        self.details = diagnostics(paths)
         self.form = f"{project}/issues/new" if PROJECT.fullmatch(project) else ""
         layout = QtWidgets.QVBoxLayout(self)
         layout.addWidget(theme.label("What went wrong?", "heading"))

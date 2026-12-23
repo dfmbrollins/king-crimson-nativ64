@@ -5,7 +5,6 @@ mod devices;
 mod keyboard;
 mod pointer;
 use super::{input::Input, key_event, layout::aspect_fit, policy::*, KeyEvent};
-use dxgi::DxgiXcbWindow;
 use nativ64::gameinput::{self, menumouse as ui};
 use nativ64::windowing::{ContentOutput, Msg, WindowBackend, WM_CLOSE, WM_SIZE};
 use std::{
@@ -864,3 +863,34 @@ impl Drop for X11Backend {
 
 #[cfg(test)]
 mod tests;
+
+/// The content window as a window handle names it: a borrowed libxcb connection and drawable,
+/// laid out as dxgi-wayland's `DxgiXcbWindow` (tag "DXCB", its size, then the fields) so that a
+/// renderer reading that layout finds them. Keep it, the connection and the window alive while
+/// anything holds the handle.
+#[repr(C)]
+struct DxgiXcbWindow {
+    magic: u32,
+    size: u32,
+    connection: *mut std::ffi::c_void,
+    window: u32,
+    /// Updated when the drawable changes.
+    width: std::sync::atomic::AtomicU32,
+    height: std::sync::atomic::AtomicU32,
+}
+
+impl DxgiXcbWindow {
+    fn external(connection: *mut std::ffi::c_void, window: u32, width: u32, height: u32) -> Option<Box<Self>> {
+        if connection.is_null() || window == 0 {
+            return None;
+        }
+        Some(Box::new(Self {
+            magic: u32::from_le_bytes(*b"DXCB"),
+            size: std::mem::size_of::<Self>() as u32,
+            connection,
+            window,
+            width: std::sync::atomic::AtomicU32::new(width),
+            height: std::sync::atomic::AtomicU32::new(height),
+        }))
+    }
+}

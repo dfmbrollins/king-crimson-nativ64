@@ -82,6 +82,11 @@ pub struct Switches {
     pub preset_fields: *const c_char,
     /// vkx.h 0.28: request a separate 4K interface plane at other native display sizes.
     pub interface_plane: i32,
+    /// vkx.h 0.44: the HUD at the screen edges (with ultrawide and the interface plane): the
+    /// plane takes the display's shape at 4K height. An older library ignores it.
+    pub hud_edges: i32,
+    /// vkx.h 0.44: the HUD's size with `hud_edges`, percent 80..150 (0: 100).
+    pub hud_scale_pct: u32,
 }
 
 // SAFETY: `graphics_preset` points at a 'static string or is null; the rest are plain values.
@@ -114,6 +119,8 @@ impl Default for Switches {
             fov_scale_pct: 100,
             preset_fields: std::ptr::null(),
             interface_plane: 0,
+            hud_edges: 0,
+            hud_scale_pct: 100,
         };
         // SAFETY: `s` is a `VkxHookSwitches` with its size set.
         unsafe { vkx_hooks_default_switches(&mut s) };

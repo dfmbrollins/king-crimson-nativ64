@@ -1,10 +1,12 @@
 // GpuMemory configuration setters, view/root announcements, VA diagnostics, video spans, and stats.
 
 #include "gfx/memory/gpu_memory_internal.h"
+#include "gfx/memory/rebar_prefault.h"
 #include "os/clock.h"
 
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace host::gfx::memory {
@@ -150,6 +152,9 @@ void GpuMemory::configure_live_budgets(uint64_t boot_pool_bytes, bool enable) {
         impl_->live_budget_controller.configure(boot_pool_bytes, enable);
         impl_->reported_squeezed_ns = 0;
         impl_->publish_live_budget_stats_locked();
+        impl_->logged_pool = 0;
+        if (boot_pool_bytes > 0)
+            impl_->log_pool_steer_locked("boot", 0, 0);
         if (enable && boot_pool_bytes > 0 && !impl_->unified_memory && impl_->device_local_heap != UINT32_MAX) {
             for (uint32_t t = 0; t < impl_->mem_props.memoryTypeCount; ++t) {
                 if (impl_->mem_props.memoryTypes[t].heapIndex == impl_->device_local_heap &&
@@ -1014,7 +1019,7 @@ std::string GpuMemory::memory_metrics() const {
     const uint64_t hh_used = m.host_heap.live_bytes(), hh_held = m.host_heap.block_bytes();
     const ArenaHeap::Stats ah = m.arena_heap.stats();
     const CardMemory::Ledger l = m.card.ledger();
-    char line[512];
+    char line[896];
     std::snprintf(line, sizeof line,
                   "host_heap_used_mib=%.1f host_heap_free_mib=%.1f host_heap_largest_kib=%" PRIu64
                   " host_heap_blocks=%" PRIu64 " arena_used_mib=%.1f arena_free_mib=%.1f arena_largest_kib=%" PRIu64
@@ -1025,7 +1030,26 @@ std::string GpuMemory::memory_metrics() const {
                   mib(ah.block_bytes > ah.live_bytes ? ah.block_bytes - ah.live_bytes : 0),
                   m.arena_heap.largest_free() >> 10, ah.blocks, mib(l.card_bytes), mib(l.heap.usage),
                   mib(l.heap.budget), mib(l.not_resident()), mib(l.pending_free_bytes));
-    return line;
+    if (l.amd.valid) {
+        // amdgpu: the card's VRAM and GTT use (every process, sysfs) and this process's VRAM the kernel holds
+        // elsewhere (DRM fdinfo), with where that figure came from and whether it steers.
+        const size_t n = std::strlen(line);
+        std::snprintf(line + n, sizeof line - n,
+                      " amd_vram_used_mib=%.1f amd_vram_total_mib=%.1f gtt_used_mib=%.1f gtt_total_mib=%.1f"
+                      " evicted_mib=%.1f evicted_from=%s drm_clients=%u gtt_short_mib=%.1f amd_steer=%d",
+                      mib(l.amd.vram_used), mib(l.amd.vram_total), mib(l.amd.gtt_used), mib(l.amd.gtt_total),
+                      mib(l.amd.evicted), amdgpu::evicted_from_name(l.amd.evicted_from), l.amd.clients,
+                      mib(amdgpu::gtt_deficit(l.amd)), l.amd_steer ? 1 : 0);
+    }
+    std::string out(line);
+    // New card mappings read in before their first copy (rebar_prefault.h); skipped: mapped already when read.
+    const PrefaultTotals pf = prefault_totals();
+    std::snprintf(line, sizeof line,
+                  " rebar_prefault_maps=%" PRIu64 " rebar_prefault_skipped=%" PRIu64 " rebar_prefault_mib=%.1f"
+                  " rebar_prefault_faults=%" PRIu64 " rebar_prefault_ms=%.1f",
+                  pf.maps, pf.skipped, mib(pf.bytes), pf.faults, double(pf.ns) / 1e6);
+    out += line;
+    return out;
 }
 
 Stats GpuMemory::stats() const {
@@ -1077,6 +1101,7 @@ Stats GpuMemory::stats() const {
         }
         s.frame_suffix_ring_wrap_checks = impl_->frame_suffix_ring_wrap_checks.load(std::memory_order_relaxed);
         s.frame_suffix_ring_wrap_hazards = impl_->frame_suffix_ring_wrap_hazards.load(std::memory_order_relaxed);
+        s.frame_suffix_ring_cross_reads = impl_->frame_suffix_ring_cross_reads.load(std::memory_order_relaxed);
         s.frame_sub390_sweep_checks = impl_->frame_sub390_sweep_checks.load(std::memory_order_relaxed);
         s.frame_sub390_sweep_mismatches = impl_->frame_sub390_sweep_mismatches.load(std::memory_order_relaxed);
         s.frame_suffix_fixed_hazard_checks = impl_->frame_suffix_fixed_hazard_checks.load(std::memory_order_relaxed);

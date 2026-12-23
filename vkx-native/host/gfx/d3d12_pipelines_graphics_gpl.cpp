@@ -43,10 +43,6 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
     //    once and publishes its input_words before dead-export pruning computes PrKey (avoiding translating the PS
     //    a second time in link_live_outputs).
     const GplCache::FsKey fsk = make_fs_key(desc);
-    if (__builtin_expect(ignores_overrides(desc), 0))
-        std::fprintf(stderr,
-                     "[shader-override] %s: the pack has only some of its stages; all of them run translated\n",
-                     entry->identity.c_str());
     auto fs_slot = gpl.fs.get_or_add(fsk);
     bool fs_compiled = false;
     bool fs_compiled_now = false;
@@ -184,7 +180,6 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
             tc.stage = ProgramStage::Pixel;
             tc.dual_src_blend = fsk.dual_src_blend;
             tc.full_precision_rt_mask = fsk.full_precision_rt_mask;
-            tc.ignore_overrides = fsk.ignore_overrides;
             const auto t_x0 = std::chrono::steady_clock::now();
             const bool found = find_translation(desc.ps.hash_fnv1a, desc.ps.guest_ptr, desc.ps.size_bytes, tc, tps);
             timing.xlat += std::chrono::steady_clock::now() - t_x0;
@@ -216,7 +211,8 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
             }
             guard_sw_bvh_fallback_under_elision(dev->ctx, tps.sw_bvh_fallback, desc.ps.hash_fnv1a, tps.program_id,
                                                 "PS");
-            fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false, 0};
+            fsd.stage = {VK_SHADER_STAGE_FRAGMENT_BIT, &tps.spirv, &tps.specialisation, false,
+                         graphics_required_subgroup(ProgramStage::Pixel, tps)};
             fsd.stage.native_v1 = tps.native_abi;
             fs_slot->code_hash = fnv1a(tps.spirv.data(), tps.spirv.size() * 4);
             fs_slot->spec_hash =
@@ -496,7 +492,6 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
         }
         std::vector<RecordedLiteralSampler> recorded_samplers;
         TranslationContext tc = make_translation_context(dev, store ? &recorded_samplers : nullptr);
-        tc.ignore_overrides = prk.ignore_overrides;
         struct Named {
             const char* name;
             const ShaderProgramRef* ref;
@@ -555,7 +550,7 @@ void build_graphics_gpl(XsDevice* dev, const std::shared_ptr<PipelineEntry>& ent
                     return;
                 }
             const bool full_sg = n.stage == ProgramStage::Mesh && t[i].full_subgroups;
-            const uint32_t req_sg = n.stage == ProgramStage::Mesh ? t[i].required_subgroup_size : 0;
+            const uint32_t req_sg = graphics_required_subgroup(n.stage, t[i]);
             prd.stages[prd.stage_count++] = {n.vk, &t[i].spirv, &t[i].specialisation, full_sg, req_sg, t[i].native_abi};
             sc_out.stages.push_back({n.vk, full_sg, req_sg, t[i].program_id, n.ref->hash_fnv1a, t[i].specialisation});
             sc_out.stages.back().native_v1 = t[i].native_abi;

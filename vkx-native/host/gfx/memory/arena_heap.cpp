@@ -2,6 +2,7 @@
 
 #include "diag/diag.h"
 #include "gfx/memory/gpu_memory.h"
+#include "gfx/memory/rebar_prefault.h"
 #include "loader/import_registry.h"
 #include "os/self.h"
 #include "os/thread.h"
@@ -132,6 +133,7 @@ void ArenaHeap::initialize(const Config& cfg) {
 
     stat_blocks_.store(0, std::memory_order_relaxed);
     stat_block_bytes_.store(0, std::memory_order_relaxed);
+    stat_sysmem_block_bytes_.store(0, std::memory_order_relaxed);
     stat_live_chunks_.store(0, std::memory_order_relaxed);
     stat_live_bytes_.store(0, std::memory_order_relaxed);
     stat_peak_live_bytes_.store(0, std::memory_order_relaxed);
@@ -197,6 +199,7 @@ void ArenaHeap::shutdown() {
         block_by_id_.clear();
         stat_blocks_.store(0, std::memory_order_relaxed);
         stat_block_bytes_.store(0, std::memory_order_relaxed);
+        stat_sysmem_block_bytes_.store(0, std::memory_order_relaxed);
         stat_live_chunks_.store(0, std::memory_order_relaxed);
         stat_live_bytes_.store(0, std::memory_order_relaxed);
         stat_pending_free_chunks_.store(0, std::memory_order_relaxed);
@@ -517,21 +520,35 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::create_block_unlocked(uint8_t sc, u
     VkDeviceMemory mem = VK_NULL_HANDLE;
     bool block_coherent = sysmem_only ? cfg_.fallback_host_coherent : cfg_.host_coherent;
     bool block_sysmem = sysmem_only;
+    // A video-memory block that would take usage into the share kept free for the driver is not asked for (issue
+    // 31): VramThenSysmem spills below, the pooled policies return kKeptDriverReserve so the caller spills.
+    // OptionalVram already keeps its headroom under the same budget.
+    const bool can_spill = cfg_.fallback_mem_type != UINT32_MAX && (req.memoryTypeBits & (1u << cfg_.fallback_mem_type));
+    const bool keep_reserve = !sysmem_only && policy != AllocPolicy::OptionalVram && can_spill &&
+                              cfg_.card->crosses_driver_reserve(initial_mem_type, ai.allocationSize);
+    if (keep_reserve && policy != AllocPolicy::VramThenSysmem) {
+        if (out_primary_result)
+            *out_primary_result = kKeptDriverReserve;
+        vkDestroyBuffer(cfg_.device, buf, nullptr);
+        return nullptr;
+    }
     // A pressure snapshot alone doesn't account for image refills racing us or driver padding in req.size.
-    VkResult alloc_r = !sysmem_only && policy == AllocPolicy::OptionalVram
+    VkResult alloc_r = keep_reserve ? kKeptDriverReserve
+                       : !sysmem_only && policy == AllocPolicy::OptionalVram
                            ? cfg_.card->allocate_optional(MemClass::Pages, ai, &mem)
                            : cfg_.card->allocate(sysmem_only ? MemClass::SysMem : MemClass::Pages, ai, &mem);
     if (sysmem_only) {
         if (alloc_r == VK_SUCCESS) {
             if (!cfg_.host_only)
-                DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=arena_heap_rebar_oom vk_result=%d", capacity,
-                     int(sysmem_reason_result));
+                DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=%s vk_result=%d", capacity,
+                     sysmem_reason_result == kKeptDriverReserve ? "arena_heap_driver_reserve" : "arena_heap_rebar_oom",
+                     sysmem_reason_result == kKeptDriverReserve ? 0 : int(sysmem_reason_result));
         } else {
             vkDestroyBuffer(cfg_.device, buf, nullptr);
             return nullptr;
         }
     } else if (alloc_r != VK_SUCCESS) {
-        if (policy == AllocPolicy::PooledVram || policy == AllocPolicy::VramThenSysmem) {
+        if (!keep_reserve && (policy == AllocPolicy::PooledVram || policy == AllocPolicy::VramThenSysmem)) {
             // Reclaim any warm empty slabs synchronously before retrying device-local ReBAR on OOM.
             std::vector<std::shared_ptr<Block>> oom_dropped;
             {
@@ -554,8 +571,9 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::create_block_unlocked(uint8_t sc, u
             if (alloc_r == VK_SUCCESS) {
                 block_coherent = cfg_.fallback_host_coherent;
                 block_sysmem = true;
-                DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=arena_heap_rebar_oom vk_result=%d", capacity,
-                     int(primary_r));
+                DIAG(gfx_vram_fallback, "va=0x0 bytes=%" PRIu64 " reason=%s vk_result=%d", capacity,
+                     keep_reserve ? "arena_heap_driver_reserve" : "arena_heap_rebar_oom",
+                     keep_reserve ? 0 : int(primary_r));
             }
         }
         if (alloc_r != VK_SUCCESS) {
@@ -618,6 +636,8 @@ void ArenaHeap::install_block_locked(const std::shared_ptr<Block>& blk) {
 
     stat_blocks_.fetch_add(1, std::memory_order_relaxed);
     stat_block_bytes_.fetch_add(blk->capacity, std::memory_order_relaxed);
+    if (blk->is_sysmem)
+        stat_sysmem_block_bytes_.fetch_add(blk->capacity, std::memory_order_relaxed);
     stat_vk_allocs_.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -662,6 +682,14 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::allocate_block_unlocked(uint8_t sc,
             alloc_cv_.notify_all();
         throw;
     }
+    // A block grown for a placement: its first span, [0, minimum), is copied into on this thread as soon as we
+    // return, so read that much in here, still off mu_ (the rest goes to the grow worker once installed). Even on the
+    // placing thread this is the cheaper order: 64 MiB copied downward into fresh RX 9070 XT memory takes 16,384
+    // faults and 37 ms, read in first 1,024 faults and 2.8 ms plus a 5 ms copy; an upward copy loses about 1 ms
+    // (rebar_prefault.cpp).
+    const bool prefault = blk && cfg_.prefault && !blk->is_sysmem && blk->mapped;
+    if (prefault)
+        (void)prefault_mapping(blk->mapped, std::min(minimum, blk->capacity));
     mu_.lock();
     if (!blk) {
         if (--active_offlock_allocs_ == 0)
@@ -682,6 +710,9 @@ std::shared_ptr<ArenaHeap::Block> ArenaHeap::allocate_block_unlocked(uint8_t sc,
     install_block_locked(blk);
     if (--active_offlock_allocs_ == 0)
         alloc_cv_.notify_all();
+    // minimum is whole 64 KiB pages, so the walk above ended on a window boundary and the rest starts unmapped.
+    if (prefault && blk->capacity > minimum && initialized_)
+        request_prefault_async(blk, minimum, blk->capacity - minimum);
     return blk;
 }
 
@@ -713,6 +744,13 @@ void ArenaHeap::request_pregrow_async(uint8_t sc, uint64_t gen) {
         return;
     if ((pregrow_queued_mask_ & bit) || ((pregrow_inflight_mask_ & bit) && pregrow_gen_[sc] == gen))
         return;
+    start_pregrow_worker_locked();
+    pregrow_queued_mask_ |= bit;
+    pregrow_gen_[sc] = gen;
+    pregrow_cv_.notify_one();
+}
+
+void ArenaHeap::start_pregrow_worker_locked() {
     const uint32_t me = os::process_id();
     if (!pregrow_thread_.joinable() || pregrow_pid_ != me) {
         if (pregrow_thread_.joinable())
@@ -721,8 +759,14 @@ void ArenaHeap::request_pregrow_async(uint8_t sc, uint64_t gen) {
         pregrow_pid_ = me;
         pregrow_thread_ = std::thread([this] { pregrow_worker_loop(); });
     }
-    pregrow_queued_mask_ |= bit;
-    pregrow_gen_[sc] = gen;
+}
+
+void ArenaHeap::request_prefault_async(const std::shared_ptr<Block>& blk, uint64_t offset, uint64_t bytes) {
+    host::os::CheckedLockGuard plk(pregrow_mu_);
+    if (pregrow_stop_.load(std::memory_order_acquire))
+        return;
+    start_pregrow_worker_locked();
+    prefault_jobs_.push_back({blk, offset, bytes});
     pregrow_cv_.notify_one();
 }
 
@@ -732,6 +776,7 @@ void ArenaHeap::stop_pregrow_worker() {
         host::os::CheckedLockGuard plk(pregrow_mu_);
         pregrow_stop_.store(true, std::memory_order_release);
         pregrow_queued_mask_ = 0;
+        prefault_jobs_.clear();
         if (pregrow_thread_.joinable()) {
             if (pregrow_pid_ == os::process_id())
                 t = std::move(pregrow_thread_);
@@ -752,7 +797,8 @@ void ArenaHeap::wait_pregrow_idle_for_test() {
         return;
     plk.wait(pregrow_idle_cv_, [&]() HOST_REQUIRES(pregrow_mu_) {
         return pregrow_stop_.load(std::memory_order_acquire) ||
-               (pregrow_queued_mask_ == 0 && pregrow_inflight_mask_ == 0);
+               (pregrow_queued_mask_ == 0 && pregrow_inflight_mask_ == 0 && prefault_jobs_.empty() &&
+                !prefault_inflight_);
     });
 }
 
@@ -764,14 +810,18 @@ void ArenaHeap::pregrow_worker_loop() {
     for (;;) {
         uint8_t sc = kSizeClasses;
         uint64_t gen = 0;
+        std::vector<PrefaultJob> jobs;
         {
             host::os::CheckedUniqueLock plk(pregrow_mu_);
             plk.wait(pregrow_cv_, [&]() HOST_REQUIRES(pregrow_mu_) {
-                return pregrow_stop_.load(std::memory_order_acquire) || pregrow_queued_mask_ != 0;
+                return pregrow_stop_.load(std::memory_order_acquire) || pregrow_queued_mask_ != 0 ||
+                       !prefault_jobs_.empty();
             });
             if (pregrow_stop_.load(std::memory_order_acquire))
                 return;
-            for (uint8_t i = 0; i < kSizeClasses; ++i) {
+            jobs.swap(prefault_jobs_);
+            prefault_inflight_ = !jobs.empty();
+            for (uint8_t i = 0; jobs.empty() && i < kSizeClasses; ++i) {
                 const uint8_t bit = static_cast<uint8_t>(1u << i);
                 if (pregrow_queued_mask_ & bit) {
                     pregrow_queued_mask_ &= static_cast<uint8_t>(~bit);
@@ -781,6 +831,21 @@ void ArenaHeap::pregrow_worker_loop() {
                     break;
                 }
             }
+        }
+        if (!jobs.empty()) {
+            // The rest of blocks grown on a placing thread, which may be copying into them meanwhile: reading
+            // ahead of it still turns its faults into ours, 16 pages at a time. A block dropped since is skipped.
+            for (const PrefaultJob& j : jobs) {
+                if (pregrow_stop_.load(std::memory_order_acquire))
+                    break;
+                if (const std::shared_ptr<Block> b = j.block.lock(); b && b->mapped)
+                    (void)prefault_mapping(b->mapped + j.offset, j.bytes);
+            }
+            jobs.clear();
+            host::os::CheckedLockGuard plk(pregrow_mu_);
+            prefault_inflight_ = false;
+            pregrow_idle_cv_.notify_all();
+            continue;
         }
         if (sc < kSizeClasses) {
             bool proceed = false;
@@ -815,6 +880,10 @@ void ArenaHeap::pregrow_worker_loop() {
                         blk = create_block_unlocked(sc, cap, /*dedicated=*/false, AllocPolicy::OptionalVram);
                     }
                 }
+                // Read the new block in here, before it is installed and off mu_: its first copies then take no
+                // fault on the threads that make them.
+                if (blk && cfg_.prefault && !blk->is_sysmem && blk->mapped)
+                    (void)prefault_mapping(blk->mapped, blk->capacity);
                 bool kept = false;
                 {
                     host::os::CheckedLockGuard lk(mu_);
@@ -907,6 +976,8 @@ void ArenaHeap::drain_retired_locked(bool release_all_empty, std::vector<std::sh
             block_by_id_.erase(b->id);
             stat_blocks_.fetch_sub(1, std::memory_order_relaxed);
             stat_block_bytes_.fetch_sub(b->capacity, std::memory_order_relaxed);
+            if (b->is_sysmem)
+                stat_sysmem_block_bytes_.fetch_sub(b->capacity, std::memory_order_relaxed);
             stat_vk_frees_.fetch_add(1, std::memory_order_relaxed);
             if (out_dropped)
                 out_dropped->push_back(std::move(*it));
@@ -933,6 +1004,8 @@ void ArenaHeap::drain_retired_locked(bool release_all_empty, std::vector<std::sh
                 block_by_id_.erase(b->id);
                 stat_blocks_.fetch_sub(1, std::memory_order_relaxed);
                 stat_block_bytes_.fetch_sub(b->capacity, std::memory_order_relaxed);
+                if (b->is_sysmem)
+                    stat_sysmem_block_bytes_.fetch_sub(b->capacity, std::memory_order_relaxed);
                 stat_vk_frees_.fetch_add(1, std::memory_order_relaxed);
                 if (out_dropped)
                     out_dropped->push_back(std::move(*it));
@@ -2282,6 +2355,7 @@ ArenaHeap::Stats ArenaHeap::stats() const noexcept {
     s.commit_gpu_staged_writes = stat_commit_gpu_staged_writes_.load(std::memory_order_relaxed);
     s.commit_gpu_staged_bytes = stat_commit_gpu_staged_bytes_.load(std::memory_order_relaxed);
     s.device_free_bytes = stat_device_free_bytes_.load(std::memory_order_relaxed);
+    s.sysmem_block_bytes = stat_sysmem_block_bytes_.load(std::memory_order_relaxed);
     s.bvh_store_skipped_chunks = stat_bvh_skipped_chunks_.load(std::memory_order_relaxed);
     s.bvh_store_skipped_bytes = stat_bvh_skipped_bytes_.load(std::memory_order_relaxed);
     s.vk_allocs = stat_vk_allocs_.load(std::memory_order_relaxed);

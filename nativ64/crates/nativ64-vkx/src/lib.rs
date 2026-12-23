@@ -7,12 +7,14 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Mutex;
 
+pub mod bcpack;
 pub mod device;
 pub mod effects;
 pub mod memory;
 pub mod minimap;
 pub mod patches;
 pub mod prebuild;
+pub mod card_policy;
 pub mod settings;
 pub mod trust;
 pub mod storage;
@@ -91,6 +93,8 @@ pub struct HostCallbacks {
 unsafe extern "C" {
     fn vkx_abi_version() -> u32;
     fn vkx_build_info() -> *const c_char;
+    fn vkx_translator_fingerprint() -> *const c_char;
+    fn vkx_hardware_report(device_name: *const c_char, out: *mut c_char, out_len: u64) -> i32;
     fn vkx_init(host: *const HostCallbacks) -> i32;
     fn vkx_shutdown();
 }
@@ -112,6 +116,48 @@ pub fn build_info() -> String {
     unsafe { CStr::from_ptr(vkx_build_info()) }
         .to_string_lossy()
         .into_owned()
+}
+
+/// The shader translator the library carries, "xlat-<version>-<digest of its sources>" (ABI 0.46),
+/// the digest followed by its code patch table's (16 hex digits) when it has one.
+/// A prebuild made under another fingerprint asks for a Prepare: one with other sources leaves the
+/// store's aliases cold, one with only another code patch table retranslates just the programs the
+/// table changed. Needs no `init`.
+pub fn translator_fingerprint() -> Option<String> {
+    if abi_version().1 < 46 {
+        return None;
+    }
+    // SAFETY: the library returns a static NUL-terminated string, or null.
+    let p = unsafe { vkx_translator_fingerprint() };
+    // SAFETY: checked for null; static for the process.
+    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
+/// The vkx ABI minor that has `vkx_hardware_report`.
+pub const HARDWARE_REPORT_ABI: u32 = 49;
+
+/// The hardware report (ABI 0.49): what the card offers and what vkx would choose on it, as
+/// `key=value` lines (vkx.h). `device`: a part of the card's name (NATIV64_GPU), None for the
+/// first discrete GPU. Makes a temporary Vulkan device; no window, no `init`.
+pub fn hardware_report(device: Option<&str>) -> Result<String, String> {
+    let (_, minor) = abi_version();
+    if minor < HARDWARE_REPORT_ABI {
+        return Err(format!("the hardware report needs vkx ABI 0.{HARDWARE_REPORT_ABI} or newer; this runner has 0.{minor}"));
+    }
+    let name = std::ffi::CString::new(device.unwrap_or("").trim()).map_err(|_| "the card name has a NUL byte".to_string())?;
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        // SAFETY: `name` is NUL-terminated; `buf` is writable for its length; vkx writes at most len - 1 bytes and a NUL.
+        let n = unsafe { vkx_hardware_report(name.as_ptr(), buf.as_mut_ptr().cast(), buf.len() as u64) };
+        let text = CStr::from_bytes_until_nul(&buf).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        if n < 0 {
+            return Err(if text.is_empty() { "no Vulkan card found".into() } else { text });
+        }
+        if (n as usize) < buf.len() {
+            return Ok(text);
+        }
+        buf.resize(n as usize + 1, 0);
+    }
 }
 
 /// Gives the library its callbacks. Fails if the library's major differs or it refuses them.
@@ -165,6 +211,24 @@ pub(crate) fn is_child(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fingerprint is the archive's: build_stamp.h's digest after "xlat-<version>-", before
+    /// `init`, then 16 more hex digits when the translator has code patch records (their table is
+    /// outside the sources' digest, so a table edit moves only those).
+    #[test]
+    fn translator_fingerprint_is_the_archive_digest() {
+        let fp = translator_fingerprint().expect("ABI 0.46");
+        let stamp = std::fs::read_to_string(env!("VKX_BUILD_STAMP_H")).expect("build_stamp.h beside libvkx.a");
+        let digest = stamp
+            .lines()
+            .find_map(|l| l.strip_prefix("#define HOST_TRANSLATOR_DIGEST_STR "))
+            .map(|v| v.trim().trim_matches('"'))
+            .expect("HOST_TRANSLATOR_DIGEST_STR");
+        let (head, tail) = fp.rsplit_once('-').unwrap();
+        assert!(head.starts_with("xlat-") && head[5..].parse::<u32>().is_ok(), "{fp}");
+        let patches = tail.strip_prefix(digest).unwrap_or_else(|| panic!("{fp}: not {digest}"));
+        assert!(patches.is_empty() || (patches.len() == 16 && patches.bytes().all(|c| c.is_ascii_hexdigit())), "{fp}");
+    }
 
     const ORDER: &str = "tests::child_selection_order";
     const TAKEN: &str = "tests::child_window_in_use";
@@ -276,11 +340,25 @@ mod tests {
         let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(abi_version().0, ABI_MAJOR);
         assert!(abi_version().1 >= 29);
-        assert_eq!(size_of::<patches::Switches>(), 104);
+        assert_eq!(size_of::<patches::Switches>(), 112);
         assert_eq!(std::mem::offset_of!(patches::Switches, interface_plane), 96);
+        assert_eq!(std::mem::offset_of!(patches::Switches, hud_edges), 100);
+        assert_eq!(std::mem::offset_of!(patches::Switches, hud_scale_pct), 104);
         assert_eq!(patches::Switches::default().interface_plane, 1);
+        if abi_version().1 >= 44 {
+            let sw = patches::Switches::default();
+            assert_eq!((sw.hud_edges, sw.hud_scale_pct), (0, 100));
+        }
         assert!(build_info().starts_with("vkx-native "), "{}", build_info());
         init(&HOST).unwrap();
         shutdown();
+    }
+
+    #[test]
+    fn a_notice_before_the_start_is_kept_without_a_renderer() {
+        assert!(abi_version().1 >= 52, "the notice is vkx 0.52");
+        // No device yet: the line is only kept, and a NUL ends it.
+        crate::window::notice_show("Point 3 saved\0 hidden", 1000);
+        crate::window::notice_show("", 0);
     }
 }

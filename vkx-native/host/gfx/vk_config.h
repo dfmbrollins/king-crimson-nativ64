@@ -40,6 +40,12 @@ bool prefer_wayland_for_hdr(HdrMode mode) noexcept;
 // NVIDIA Reflex low-latency mode (VK_NV_low_latency2): off/on/boost (DisplayConfig::low_latency defaults to On).
 enum class LowLatencyMode : uint8_t { Off = 0, On = 1, Boost = 2 };
 
+// Which pacer holds the simulation for latency on a card without Reflex, when VkBackendConfig::anti_lag is on.
+// Auto: vkx's own on RADV (q0_pacer.h: Mesa's Anti-Lag times only the queue that presents, and vkx presents from
+// another queue than q0), the driver's VK_AMD_anti_lag on other AMD drivers. Driver: VK_AMD_anti_lag where offered
+// (never with frame generation). Vkx: vkx's own, also with frame generation. GFX_ANTI_LAG_PACER.
+enum class AntiLagPacer : uint8_t { Auto = 0, Driver = 1, Vkx = 2 };
+
 // Auto: the checking build's choice (RuntimeInvariants::configure_for_device).
 enum class InvariantsMode : uint8_t { Auto, Off, Warn, Stop };
 
@@ -66,7 +72,7 @@ struct DisplayConfig {
     HdrMode hdr_mode = HdrMode::Auto;
     float hdr_max_nits = 0.0f;         // 0: auto from display/Wayland color management (fallback 1000 nits)
     float hdr_paper_white_nits = 0.0f; // 0: auto from display SDR white level (fallback 203 nits)
-    bool fullscreen = false;           // Start directly in borderless fullscreen (F11 / Alt+Enter still toggles)
+    bool fullscreen = false;           // Start directly in borderless fullscreen (Alt+Enter still toggles)
     // NVIDIA Reflex (VK_NV_low_latency2): default ON (inactive when headless or when VK_NV_low_latency2 is absent).
     LowLatencyMode low_latency = LowLatencyMode::On;
     // Blackwell hardware Flip Metering (VK_NV_present_metering) for DLSS 4 Multi-Frame Generation bursts; opt-in until
@@ -174,9 +180,6 @@ struct DiagConfig {
     // A zero digest marks a named file that could not be loaded. Wildcard overrides have no reusable aliases.
     using OverrideDigest = std::pair<uint64_t, uint64_t>;
     std::vector<OverrideDigest> shader_override_digests;
-    // Sorted program hashes whose override is `abi native-v1`: a graphics pipeline is native-v1 as a whole or not at
-    // all, so a pipeline with such a stage next to one without translates every stage (mixes_native_overrides).
-    std::vector<uint64_t> shader_native_overrides;
     // Sorted (program_hash, batched_digest) for stages that also provide a valid `<16-hex>.batched.spv`.
     std::vector<OverrideDigest> shader_batched_override_digests;
     // Bitmask flags for BatchedFamilyEntry::flags and ShaderOverride::batched_flags.
@@ -220,19 +223,6 @@ struct DiagConfig {
             return false;
         const auto it = find_shader_batched_override(hash);
         return it != shader_batched_override_digests.end() && it->first == hash && it->second != 0;
-    }
-    bool shader_is_native_override(uint64_t hash) const noexcept {
-        return shader_override && shader_override_scoped &&
-               std::binary_search(shader_native_overrides.begin(), shader_native_overrides.end(), hash);
-    }
-    // Whether a graphics pipeline of these programs (0 = no such stage) has both a native-v1 override and a stage
-    // without one. Such a pipeline cannot link: it ignores its overrides and runs translated as a whole.
-    template <typename Hashes> bool mixes_native_overrides(const Hashes& hashes) const noexcept {
-        bool native = false, other = false;
-        for (const uint64_t h : hashes)
-            if (h)
-                (shader_is_native_override(h) ? native : other) = true;
-        return native && other;
     }
     uint64_t shader_override_digest(uint64_t hash) const noexcept {
         const auto it = find_shader_override(hash);

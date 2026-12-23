@@ -5,6 +5,7 @@
 
 #include "translation.h"
 #include "translation_internal.h"
+#include "translation_kill_fences.h"
 
 #include "build_stamp.h"
 #include "rt_local_shadows_resolve.h"
@@ -25,6 +26,7 @@
 
 #include "gfx/d3d12_xs.h"
 #include "gfx/shader_overrides.h"
+#include "gfx/subgroup_32.h"
 #include "gfx/translation_provider.h"
 #ifdef HOST_WITH_TRANSLATOR
 #include "xlat/translator.h"
@@ -187,6 +189,8 @@ void build_xlat_input(uint64_t hash, const void* bytes, uint64_t size, const gfx
     in.device_contracts_const_mul = ctx.device_contracts_const_mul;
     in.device_f2i_saturates = ctx.device_f2i_saturates;
     in.device_log2_edges_exact = ctx.device_log2_edges_exact;
+    in.device_pack_half_rtz = ctx.device_pack_half_rtz;
+    in.device_shift_add_carry_wrong = ctx.device_shift_add_carry_wrong;
     in.device_quad_divergent_implicit_lod = ctx.device_quad_divergent_implicit_lod;
     in.device_storage_8_16bit = ctx.device_storage_8_16bit;
     in.mesh_preferred_workgroup = ctx.mesh_preferred_workgroup;
@@ -200,6 +204,8 @@ void build_xlat_input(uint64_t hash, const void* bytes, uint64_t size, const gfx
     // Keep the legacy BDA layout for stock translations. Native heap bindings come from the override ABI.
     in.native_buffer_caps.max_push_data_size = ctx.native_buffer_caps.max_push_data_size;
     in.caps.no_flat_break_scopes = ctx.no_flat_break_scopes;
+    // Safe Vulkan Paths (RTX 30/40): the ped skinning programs without the GVN kill fences (translation_kill_fences.h).
+    in.caps.no_state_kill_fences = ctx.no_flat_break_scopes && kill_fences_exempt(hash);
     in.quad_sample_mask = ctx.quad_sample_mask;
     in.prune_outputs = ctx.prune_outputs;
     in.live_outputs.bits[0] = ctx.live_outputs.bits[0];
@@ -346,7 +352,13 @@ bool finish_program_translation(uint64_t hash, const gfx::TranslationContext& ct
     }
     out.full_subgroups = d.full_subgroups;
     out.split_record_words = d.split_record_words;
-    out.required_subgroup_size = d.required_subgroup_size;
+    // A stage the driver would run wider than 32 lanes asks for 32 (gfx/subgroup_32.h); RADV runs pixel and
+    // independent compute 64 wide by default, and ACO's mask-to-exec miscompile (Mesa 26.3.2) is wave64 only.
+    const uint8_t sg_bit = d.stage == xlat::Stage::compute ? gfx::kSubgroup32Compute
+                           : d.stage == xlat::Stage::pixel ? gfx::kSubgroup32Pixel
+                           : d.stage == xlat::Stage::mesh  ? gfx::kSubgroup32Mesh
+                                                           : uint8_t(0);
+    out.required_subgroup_size = gfx::subgroup_32_for(d.required_subgroup_size, sg_bit, ctx.device_subgroup_32_stages);
     out.needs_uniform_control_flow = (d.extensions & xlat::ext_subgroup_uniform_control_flow) != 0;
     out.needs_image_int64_atomics = (d.extensions & xlat::ext_image_int64_atomics) != 0;
     out.shared_bytes = d.shared_bytes;
@@ -421,8 +433,57 @@ bool refuse_lacking(uint64_t hash, const xlat::Description& d, const gfx::Transl
     return true;
 }
 
+// Drops `OpDecorate <id> Flat` from every input also decorated PerVertexKHR. A per-vertex input is read raw per
+// vertex, so Flat says nothing; Mesa's nir_lower_io lowers the pair to load_per_vertex_input, invalid in a fragment
+// shader, and RADV crashes compiling it. Returns how many decorations it dropped.
+size_t drop_flat_on_per_vertex(std::vector<uint32_t>& spirv) {
+    constexpr uint32_t kOpDecorate = 71, kOpFunction = 54, kFlat = 14, kPerVertexKHR = 5285;
+    if (spirv.size() < 5)
+        return 0;
+    std::set<uint32_t> per_vertex;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t op = spirv[i] & 0xffffu, n = spirv[i] >> 16;
+        if (n == 0 || i + n > spirv.size() || op == kOpFunction)
+            break;
+        if (op == kOpDecorate && n >= 3 && spirv[i + 2] == kPerVertexKHR)
+            per_vertex.insert(spirv[i + 1]);
+        i += n;
+    }
+    if (per_vertex.empty())
+        return 0;
+    std::vector<uint32_t> kept(spirv.begin(), spirv.begin() + 5);
+    kept.reserve(spirv.size());
+    size_t dropped = 0;
+    size_t i = 5;
+    for (; i < spirv.size();) {
+        const uint32_t op = spirv[i] & 0xffffu, n = spirv[i] >> 16;
+        if (n == 0 || i + n > spirv.size() || op == kOpFunction)
+            break;
+        if (op == kOpDecorate && n == 3 && spirv[i + 2] == kFlat && per_vertex.count(spirv[i + 1])) {
+            ++dropped;
+        } else {
+            kept.insert(kept.end(), spirv.begin() + i, spirv.begin() + i + n);
+        }
+        i += n;
+    }
+    if (!dropped)
+        return 0;
+    kept.insert(kept.end(), spirv.begin() + i, spirv.end());
+    spirv = std::move(kept);
+    return dropped;
+}
+
 bool prepare_override_spirv(uint64_t hash, const gfx::TranslationContext& ctx, xlat::Stage stage,
                             const std::string& path, std::vector<uint32_t>& spirv, gfx::ProgramTranslation& out) {
+    if (ctx.device_drops_flat_on_per_vertex && stage == xlat::Stage::pixel) {
+        if (const size_t n = drop_flat_on_per_vertex(spirv)) {
+            static std::mutex mu;
+            static std::set<uint64_t> logged;
+            if (first_time(mu, logged, hash))
+                runlog_line(false, "[shader-override] hash=0x%016llx: %zu Flat decorations dropped from per-vertex inputs",
+                            static_cast<unsigned long long>(hash), n);
+        }
+    }
     if (ctx.quad_sample_mask && stage == xlat::Stage::pixel) {
         std::string err;
         if (!xlat::inject_quad_sample_mask_prologue(spirv, err))
@@ -654,6 +715,69 @@ bool bind_cached_samplers(uint64_t hash, const std::vector<xlat::LiteralSampler>
 }
 
 // One translator per thread (the library's rule: no shared state, no lock); several threads create pipelines at once.
+xlat::Translator& thread_translator() {
+    thread_local xlat::Translator tr;
+    return tr;
+}
+
+namespace {
+bool same_xlat_output(bool ok_a, const xlat::Output& a, bool ok_b, const xlat::Output& b) {
+    return ok_a == ok_b && a.spirv == b.spirv && a.key[0] == b.key[0] && a.key[1] == b.key[1] &&
+           a.instructions == b.instructions && a.refusal.reason == b.refusal.reason &&
+           a.refusal.offset == b.refusal.offset && a.refusal.text == b.refusal.text &&
+           a.refusal.detail == b.refusal.detail && a.desc == b.desc;
+}
+bool qsm_pair_verify() {
+    static const bool on = [] {
+        const char* e = std::getenv("VKX_QSM_PAIR_VERIFY");
+        return e && *e == '1';
+    }();
+    return on;
+}
+} // namespace
+
+bool translate_program_qsm_pair(uint64_t hash, const void* bytes, uint64_t size, const gfx::TranslationContext& ctx,
+                                const gfx::TranslationContext& qctx, gfx::ProgramTranslation& out,
+                                std::vector<xlat::LiteralSampler>& out_samplers, gfx::ProgramTranslation& qout,
+                                std::vector<xlat::LiteralSampler>& q_samplers, bool& qok, bool& paired) {
+    paired = false;
+    qok = false;
+    // translate_program's own paths decide these programs (pass-over, batched, overrides): one at a time.
+    if (g_pass_over.count(hash) || ctx.batched_compute_dispatch || override_for(hash, ctx) || override_for(hash, qctx))
+        return translate_program(hash, bytes, size, ctx, out, out_samplers);
+    // Without an override, translate_program's allow_fallback_override is !ignore_overrides.
+    const bool allow_fallback_override = !ctx.ignore_overrides;
+    xlat::Translator& tr = thread_translator();
+    XlatInputStorage storage, qstorage;
+    build_xlat_input(hash, bytes, size, ctx, storage);
+    build_xlat_input(hash, bytes, size, qctx, qstorage);
+    xlat::Output o, qo;
+    bool q_translated = false;
+    const bool translated = tr.translate_qsm_pair(storage.in, o, qo, q_translated);
+    if (!translated && storage.in.payload != 0 && o.refusal.reason == xlat::Reason::bad_container &&
+        o.refusal.detail.rfind("no FSSM payload ", 0) == 0)
+        return translate_program(hash, bytes, size, ctx, out, out_samplers); // the payload fallback: one at a time
+    paired = true;
+    count_qsm_pair(0);
+    if (qsm_pair_verify()) {
+        xlat::Output vo, vq;
+        const bool v_ok = tr.translate(storage.in, vo);
+        const bool vq_ok = tr.translate(qstorage.in, vq);
+        const bool same = same_xlat_output(translated, o, v_ok, vo) && same_xlat_output(q_translated, qo, vq_ok, vq);
+        count_qsm_pair(same ? 2 : 3);
+        if (!same)
+            runlog_line(true, "[translator] quad-sample-mask pair differs from its own translations: hash=0x%016llx",
+                        static_cast<unsigned long long>(hash));
+    }
+    qok = q_translated ? populate_program_translation(hash, qctx, qstorage.in.program_id, qo, qout, q_samplers,
+                                                      allow_fallback_override)
+                       : refuse_from_xlat_output(hash, qstorage.in, qo, qout);
+    if (!translated)
+        return refuse_from_xlat_output(hash, storage.in, o, out);
+    return populate_program_translation(hash, ctx, storage.in.program_id, o, out, out_samplers,
+                                        allow_fallback_override);
+}
+
 bool translate_program(uint64_t hash, const void* bytes, uint64_t size, const gfx::TranslationContext& ctx,
                        gfx::ProgramTranslation& out, std::vector<xlat::LiteralSampler>& out_samplers) {
     if (g_pass_over.count(hash))
@@ -689,7 +813,7 @@ bool translate_program(uint64_t hash, const void* bytes, uint64_t size, const gf
             translate_lifted_override(hash, bytes, size, ctx, out, out_samplers, ok, allow_fallback_override))
             return ok;
     }
-    thread_local xlat::Translator tr;
+    xlat::Translator& tr = thread_translator();
     XlatInputStorage storage;
     build_xlat_input(hash, bytes, size, ctx, storage);
     xlat::Output o;

@@ -218,6 +218,8 @@ std::string describe_pipeline_entry(const void* entry);
 // perf-frametime gate 61: what a graphics program may write (d3d12_pipelines_graphics.cpp): 2 nothing, 1 image writes
 // only, 0 buffer stores / atomics, -1 not known yet (asked for first); stats: programs known, jobs queued, translated,
 // failed, learned from builds, dropped (queue bound).
+// The translator identity program_writes.txt is kept for (set once at start, before any fact; empty: not kept).
+void set_program_write_identity(const std::string& identity);
 int program_write_level(uint64_t hash) noexcept;
 void program_write_note(uint64_t hash, const std::vector<uint32_t>& spirv);
 void program_write_stats(uint64_t out[7]) noexcept;

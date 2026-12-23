@@ -3,6 +3,8 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -65,7 +67,38 @@ SwapchainMaintOps make_vulkan_maint_ops(VkDevice device) noexcept {
     return ops;
 }
 
+// The event type of a gamepad's settings-menu key (push_menu_pad_key): registered once, 0 until then.
+std::atomic<uint32_t> g_menu_pad_event{0};
+
+uint32_t menu_pad_event_type() {
+    uint32_t t = g_menu_pad_event.load(std::memory_order_acquire);
+    if (t)
+        return t;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    t = g_menu_pad_event.load(std::memory_order_acquire);
+    if (!t) {
+        t = SDL_RegisterEvents(1);
+        if (t)
+            g_menu_pad_event.store(t, std::memory_order_release);
+    }
+    return t;
+}
+
 } // namespace
+
+bool push_menu_pad_key(uint32_t scancode, bool down, bool repeat) {
+    if ((SDL_WasInit(SDL_INIT_EVENTS) & SDL_INIT_EVENTS) == 0)
+        return false;
+    const uint32_t type = menu_pad_event_type();
+    if (!type)
+        return false;
+    SDL_Event ev{};
+    ev.user.type = type;
+    ev.user.code = int32_t(scancode);
+    ev.user.data1 = reinterpret_cast<void*>(uintptr_t((down ? 1u : 0u) | (repeat ? 2u : 0u)));
+    return SDL_PushEvent(&ev);
+}
 
 // ---------------------------------------------------------------- swapchain_maintenance1
 
@@ -883,7 +916,12 @@ bool VkDeviceContext::create_swapchain(uint32_t w, uint32_t h) {
     if (created == VK_ERROR_DEVICE_LOST)
         stop_device_lost("vkCreateSwapchainKHR");
     if (created != VK_SUCCESS) {
-        DIAG(gpu_vk_error, "operation=vkCreateSwapchainKHR code=%d", int(created));
+        DIAG(gpu_vk_error,
+             "operation=vkCreateSwapchainKHR code=%d format=%d colour_space=%d present_mode=%d images=%u extent=%ux%u "
+             "usage=0x%x flags=0x%x present_modes=%u low_latency=%d old=%d",
+             int(created), int(sci.imageFormat), int(sci.imageColorSpace), int(sci.presentMode), sci.minImageCount,
+             sci.imageExtent.width, sci.imageExtent.height, unsigned(sci.imageUsage), unsigned(sci.flags),
+             pmci.presentModeCount, int(low_latency_.enabled()), int(sci.oldSwapchain != VK_NULL_HANDLE));
         return false;
     }
     VkSwapchainKHR old_sc = present_->swapchain;
@@ -1035,14 +1073,10 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                 config_.on_window_close();
             return;
         }
-        // King Crimson: the settings menu (F10) takes the keyboard and mouse while it is open.
-        if (config_.on_menu_input && (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_HIDDEN) == 0) {
-            int menu = 0;
-            if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP)
-                menu = config_.on_menu_input(0, uint32_t(ev.key.scancode), ev.type == SDL_EVENT_KEY_DOWN, ev.key.repeat);
-            else if (ev.type == SDL_EVENT_MOUSE_MOTION || ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
-                     ev.type == SDL_EVENT_MOUSE_BUTTON_UP || ev.type == SDL_EVENT_MOUSE_WHEEL)
-                menu = config_.on_menu_input(1, 0, false, false);
+        // the settings menu (F10) takes the keyboard and mouse while it is open.
+        const bool visible = (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_HIDDEN) == 0;
+        auto to_menu = [&](int kind, uint32_t scancode, bool down, bool repeat) {
+            const int menu = config_.on_menu_input(kind, scancode, down, repeat);
             if (menu == 2 && config_.on_window_event) {
                 // the game lets go of every key it holds, so nothing stays pressed behind the menu
                 int n = 0;
@@ -1059,19 +1093,38 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                     config_.on_window_event(&up);
                 }
             }
+            return menu;
+        };
+        // A gamepad's key for the menu (push_menu_pad_key): the menu's or nobody's, never the game's.
+        if (const uint32_t pad = g_menu_pad_event.load(std::memory_order_acquire); pad && ev.type == pad) {
+            if (config_.on_menu_input && visible) {
+                const auto flags = uint32_t(reinterpret_cast<uintptr_t>(ev.user.data1));
+                to_menu(0, uint32_t(ev.user.code), (flags & 1) != 0, (flags & 2) != 0);
+            }
+            return;
+        }
+        if (ev.type == SDL_EVENT_TEXT_INPUT && config_.on_menu_text && visible && config_.on_menu_text(ev.text.text))
+            return;
+        if (config_.on_menu_input && visible) {
+            int menu = 0;
+            if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP)
+                menu = to_menu(0, uint32_t(ev.key.scancode), ev.type == SDL_EVENT_KEY_DOWN, ev.key.repeat);
+            else if (ev.type == SDL_EVENT_MOUSE_MOTION || ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                     ev.type == SDL_EVENT_MOUSE_BUTTON_UP || ev.type == SDL_EVENT_MOUSE_WHEEL)
+                menu = to_menu(1, 0, false, false);
             if (menu != 0)
                 return;
         }
         // Host hotkeys on a visible window (never leaked to guest input):
-        //   - F11 / Alt+Enter: borderless fullscreen toggle (direct scanout + VRR)
+        //   - Alt+Enter: borderless fullscreen toggle (direct scanout + VRR); F11 goes on to the host, whose
+        //     input releases the mouse with it
         //   - F12: native PNG screenshot capture
-        //   - F9 (when not typing in text entry): step the performance HUD (off, fps, frame, full) when the host
+        //   - F9 (when not typing in text entry): step the performance HUD (off, bar, fps, frame, full) when the host
         //     gave on_hud_toggle_hotkey; otherwise, with diag_hotkeys, the capture burst
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
             (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_HIDDEN) == 0) {
-            if (ev.key.scancode == SDL_SCANCODE_F11 ||
-                ((ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) &&
-                 (ev.key.mod & SDL_KMOD_ALT) != 0)) {
+            if ((ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_KP_ENTER) &&
+                (ev.key.mod & SDL_KMOD_ALT) != 0) {
                 const bool is_fs = (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_FULLSCREEN) != 0;
                 if (SDL_SetWindowFullscreen(window_state_.window, !is_fs)) {
                     refresh_window_pixels();
@@ -1193,6 +1246,18 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                 SDL_DisableScreenSaver();
         }
     };
+    // The menu's typed text: the window's text input runs while the menu asks for it, and only then.
+    auto follow_menu_text = [&]() {
+        const bool want = config_.menu_text_wanted && config_.menu_text_wanted();
+        if (want == window_state_.menu_text_on)
+            return;
+        window_state_.menu_text_on = want;
+        if (want)
+            SDL_StartTextInput(window_state_.window);
+        else
+            SDL_StopTextInput(window_state_.window);
+    };
+    follow_menu_text();
     // SDL's event queue is one per process, and the host may read its gamepads from the same SDL on its own thread:
     // the window takes every event but the joystick and gamepad ones (0x600..0x6ff), which stay for the host.
     if (wait_timeout_ms > 0)
@@ -1203,6 +1268,7 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
                                 std::pair<Uint32, Uint32>{SDL_EVENT_FINGER_DOWN, SDL_EVENT_LAST}})
         while (SDL_PeepEvents(&ev, 1, SDL_GETEVENT, lo, hi) == 1)
             handle_event(ev);
+    follow_menu_text();
     if (config_.after_window_events)
         config_.after_window_events(window_state_.window);
     const uint64_t now_ns = SDL_GetTicksNS();
@@ -1211,7 +1277,7 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
         // The host's rule instead of the idle one (the relative mouse mode hides the cursor by itself).
         window_state_.was_relative_mouse = rel_now;
         window_state_.cursor_hidden_by_host = false;
-        const bool shown = config_.cursor_policy == 2;
+        const bool shown = config_.cursor_policy == 2 || (config_.host_cursor_shown && config_.host_cursor_shown());
         if (!rel_now && SDL_CursorVisible() != shown)
             shown ? SDL_ShowCursor() : SDL_HideCursor();
         return;

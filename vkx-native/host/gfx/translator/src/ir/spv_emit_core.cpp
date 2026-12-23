@@ -13,6 +13,7 @@
 #include "mem_base.h"
 #include "pass.h"
 #include "shell_mesh.h"
+#include "spv_carry_guard.h"
 #include "spv_emit_internal.h"
 #include "spv_image.h"
 #include "spv_image_bounds.h"
@@ -443,7 +444,9 @@ bool emit_once(const IrModule& ir, const IrModule& program, const Cfg& g, const 
     image::publish_image_meta_slot_recipes(ctx);
 
     if (!ctx.opts.spirv_as_written) {
-        gvn_spirv_module(ctx.m);
+        SpvOptConfig gvn_cfg;
+        gvn_cfg.state_kill_fences = !ctx.opts.caps.no_state_kill_fences;
+        gvn_spirv_module(ctx.m, gvn_cfg);
         if (ir.stage == Stage::compute && !ir.compute_shell && !ir.builder && ir.rpo.size() >= 4 &&
             ctx.wave_mode == WaveMode::Independent)
             fuse_image_bounds_guards(ctx.m);
@@ -451,6 +454,8 @@ bool emit_once(const IrModule& ir, const IrModule& program, const Cfg& g, const 
     guard_subgroup_reconvergence(ctx, body_fn);
     ensure_post_gvn_subgroup_exit_convergence(ctx, body_fn);
     out.spirv = ctx.m.finish();
+    if (ctx.opts.device_shift_add_carry_wrong)
+        guard_shift_add_carry(out.spirv);
     return true;
 }
 

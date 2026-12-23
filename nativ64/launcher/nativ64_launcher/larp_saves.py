@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 from . import saves, save_fs as tx
-from .core import larp_binary
+from .core import find_runner
 
 
 PROTOCOL = 'larp-import-4'
@@ -370,7 +370,7 @@ class Importer:
         composed = core.compose()
         self.root = core.save_root(composed)
         self.composed = composed
-        self.binary, _ = larp_binary(core.paths, composed)
+        self.binary, _ = find_runner(core.paths, composed)
         self.destination = self.root / (self.title.stem + '.gamesave')
 
     def _invoke(self, args, cancelled, fds=()):

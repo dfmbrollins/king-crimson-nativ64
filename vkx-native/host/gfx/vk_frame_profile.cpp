@@ -13,11 +13,14 @@
 #include <cstring>
 #include <fstream>
 
+#include "gfx/adaptive_res.h"
 #include "gfx/runtime_invariants.h"
 #include "gfx/translate.h"
 #include "gfx/vk_backend.h"
+#include "gfx/vk_present_state.h"
 
 #include "gfx/vk_submit_internal.h"
+#include "os/clock.h"
 #include "os/thread.h"
 
 namespace host::gfx {
@@ -77,6 +80,21 @@ void VkDeviceContext::init_frame_profiler() {
     gpu_timeline_.init(gs);
     if (!config_.profile.gpu_brackets)
         gpu_timeline_.set_enabled(false); // A/B measurements of their cost only
+    // Adaptive resolution's GPU time per rendered frame (adaptive_res.h): the ledger's busy time; and q0's busy time
+    // and submit-to-start delay for the low-latency pacer (q0_pacer.h). Both on the completion thread.
+    const bool adaptive = adaptive_res_settings().on;
+    q0_pacer_.start(gpu_timeline_.on() && config_.profile.gpu_brackets);
+    if (adaptive || q0_pacer_.measuring())
+        gpu_timeline_.set_row_observer([this, adaptive](const GpuLedger::Row& r) {
+            q0_pacer_.observe(r);
+            if (!adaptive)
+                return;
+            AdaptiveResFrame f;
+            f.busy_ns = r.busy_ns;
+            f.refresh_ns = present_->display_refresh_ns.load(std::memory_order_relaxed);
+            f.presented = dlss_fg_active_ ? 1 + dlss_fg_multi_frame_count_ : 1;
+            adaptive_res_observe(f, os::mono_ns());
+        });
     memory::GpuMemory::SubmissionListener ml;
     ml.posted = [this](const char* kind, uint64_t value, uint64_t) {
         if (kind[0] == 'B') // BIND: sparse binds run on mem_queue (or q0) with no stamp around them
@@ -99,10 +117,12 @@ void VkDeviceContext::init_frame_profiler() {
 }
 
 void VkDeviceContext::finish_frame_profiler() {
+    adaptive_res_finish();
     RuntimeInvariants::instance().dump_summary();
     gpu_memory_.set_flush_stutter_listener({}, 2'000'000ull);
     gpu_memory_.set_submission_listener({});
     stop_gpu_op();
+    q0_pacer_.finish();
     gpu_timeline_.shutdown();
     log_pgo_stats(nullptr);
     log_compute_instancing_stats();

@@ -4,6 +4,7 @@
 #include "gfx/pipeline_capture.h"
 
 #include "gfx/root_args.h"
+#include "gfx/texture_lod_bias.h"
 #include "gfx/textures/texture_commit_tracker.h"
 #include "gfx/topology.h"
 #include <cinttypes>
@@ -1765,6 +1766,7 @@ GFX_MS_ABI void device_create_sampler_61(XsDevice* self, const D3D12XboxSamplerD
     const uint64_t rip = CALLER;
     DecodedSamplerState st;
     decode_xbox_sampler_61(*desc, st, rip);
+    note_title_sampler_bias(st); // the title's own bias, counted (texture_lod_bias.h)
     const HwSamplerDescriptor unindexed = encode_xbox_sampler_61(*desc, 0, nullptr, rip);
     const uint32_t index = install_sampler(self, unindexed, st, rip);
     write_hw_sampler(self, dest, encode_xbox_sampler_61(*desc, index, nullptr, rip));

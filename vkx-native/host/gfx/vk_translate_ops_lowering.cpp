@@ -1461,7 +1461,6 @@ bool Translator::try_lower_im_depth_downsample(const CmdDraw* c, const DispatchS
             uint32_t image_index;
             uint32_t sampler_index;
         } pc{cbv_dev_va, src_heap_idx, sampler_idx};
-        push_data(0, &pc, sizeof pc);
 
         for (uint32_t i = 0; i < out_count; ++i) {
             const OutputPass& o = outs[i];
@@ -1485,6 +1484,7 @@ bool Translator::try_lower_im_depth_downsample(const CmdDraw* c, const DispatchS
             const VkViewport vp{0.0f, 0.0f, float(o.render_w), float(o.render_h), 0.0f, 1.0f};
             record_cmd(vkCmdSetViewport, 0, 1, &vp);
             record_cmd(vkCmdSetScissor, 0, 1, &info.renderArea);
+            push_data(0, &pc, sizeof pc);
             record_cmd(vkCmdDraw, 3, 1, 0, 0);
             record_cmd(vkCmdEndRendering);
         }

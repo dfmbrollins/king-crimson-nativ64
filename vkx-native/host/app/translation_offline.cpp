@@ -3,6 +3,8 @@
 // device context.
 #include "app/translation_offline.h"
 
+#include <chrono>
+
 #include <algorithm>
 #include <cstdio>
 #include <set>
@@ -116,6 +118,8 @@ xlat::Input input_for(std::span<const uint8_t> container, uint64_t hash, uint32_
     in.device_contracts_const_mul = d.contracts_const_mul;
     in.device_f2i_saturates = d.f2i_saturates;
     in.device_log2_edges_exact = d.log2_edges_exact;
+    in.device_pack_half_rtz = d.pack_half_rtz;
+    in.device_shift_add_carry_wrong = d.shift_add_carry_wrong != 0;
     in.caps.minmax_orders_zero = d.minmax_orders_zero;
     in.caps.raw_access_chains = d.raw_access_chains;
     in.device_fma = d.fma;
@@ -164,6 +168,16 @@ uint32_t payload_count(std::span<const uint8_t> container) {
     xlat::Container c;
     std::string why;
     return xlat::parse_container(container, c, why) ? uint32_t(c.fssm.size()) : 0;
+}
+
+void code_patch_counts(std::span<const uint8_t> container, uint32_t& candidates, uint32_t& applied) {
+    xlat::Container c;
+    std::string why;
+    candidates = applied = 0;
+    if (xlat::parse_container(container, c, why)) {
+        candidates = c.patch_candidates;
+        applied = c.patches_applied;
+    }
 }
 
 const char* stage_name(int stage) {
@@ -255,7 +269,93 @@ Result translate(std::span<const uint8_t> container, uint64_t hash, uint32_t pay
     }
     r.translated = true;
     r.spirv = std::move(o.spirv);
+    r.key[0] = o.key[0];
+    r.key[1] = o.key[1];
     r.desc = format_desc(o.desc);
+    return r;
+}
+
+namespace {
+std::string output_diff(const xlat::Output& a, const xlat::Output& b) {
+    if (a.spirv != b.spirv)
+        return "spirv";
+    if (a.key[0] != b.key[0] || a.key[1] != b.key[1])
+        return "key";
+    if (a.instructions != b.instructions)
+        return "instructions";
+    if (a.refusal.reason != b.refusal.reason || a.refusal.offset != b.refusal.offset ||
+        a.refusal.text != b.refusal.text || a.refusal.detail != b.refusal.detail)
+        return "refusal";
+    if (!(a.desc == b.desc))
+        return "desc";
+    return {};
+}
+} // namespace
+
+QsmPairCheck qsm_pair_check(std::span<const uint8_t> container, uint64_t hash, uint32_t payload,
+                            const DeviceProfile& device, int mode, bool dual, unsigned order) {
+    QsmPairCheck r;
+    xlat::Input base = input_for(container, hash, payload, device);
+    {
+        xlat::Output probe;
+        bool ok = translator().translate(base, probe);
+        if (!ok && base.payload != 0 && probe.refusal.reason == xlat::Reason::bad_container) {
+            base.payload = 0;
+            probe = {};
+            ok = translator().translate(base, probe);
+        }
+        (void)ok; // a refusal made once the stage is known (desc.stage set) is compared too
+        if (probe.desc.stage != xlat::Stage::pixel)
+            return r;
+    }
+    r.pixel = true;
+    using clock = std::chrono::steady_clock;
+    for (int v = 0; v < (dual ? 2 : 1); ++v) {
+        xlat::Input in = base;
+        in.dual_src_blend = v == 1;
+        xlat::Input q = in;
+        q.quad_sample_mask = true;
+        xlat::Output s_plain, s_qsm, p_plain, p_qsm;
+        bool s_ok = false, s_qok = false, p_ok = false, p_qok = false;
+        auto separate = [&] {
+            const auto a = clock::now();
+            s_ok = translator().translate(in, s_plain);
+            s_qok = translator().translate(q, s_qsm);
+            r.separate_us += std::chrono::duration<double, std::micro>(clock::now() - a).count();
+        };
+        auto pair = [&] {
+            const auto a = clock::now();
+            bool qok = false;
+            p_ok = translator().translate_qsm_pair(in, p_plain, p_qsm, qok);
+            p_qok = qok;
+            r.pair_us += std::chrono::duration<double, std::micro>(clock::now() - a).count();
+        };
+        if (mode == 1) {
+            separate();
+            continue;
+        }
+        if (mode == 2) {
+            pair();
+            continue;
+        }
+        if ((order + unsigned(v)) & 1) {
+            pair();
+            separate();
+        } else {
+            separate();
+            pair();
+        }
+        ++r.compared;
+        std::string d = s_ok != p_ok ? "result" : output_diff(s_plain, p_plain);
+        if (d.empty())
+            d = s_qok != p_qok ? "qsm result" : output_diff(s_qsm, p_qsm);
+        else
+            d = "plain " + d;
+        if (d.empty())
+            ++r.identical;
+        else if (r.first_diff.empty())
+            r.first_diff = (v ? "dual " : "") + d;
+    }
     return r;
 }
 

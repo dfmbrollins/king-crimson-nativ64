@@ -1,5 +1,6 @@
 #include "gfx/vk_translate_internal.h"
 #include "gfx/ab_toggle.h"
+#include "gfx/indirect_guard_caps.h"
 
 namespace host::gfx::xlat_detail {
 
@@ -856,7 +857,7 @@ void Translator::prepare_graphics_draw_pipeline() {
     // Heap and argument refreshes are independent. Rebinding may also split an
     // indirect draw run, so a change in output alone doesn't prove stale state.
     if (const uint32_t mask = ctx_.config().diag.draw_reemit; __builtin_expect(mask != 0, 0)) {
-        if (mask & 0x001u)
+        if ((mask & 0x001u) && !rendering_)
             heaps_bound_ = false;
         if (mask & 0x002u)
             bound_graphics_ = VK_NULL_HANDLE;
@@ -892,9 +893,15 @@ void Translator::prepare_graphics_draw_pipeline() {
             st_.dirty |= kDirtyShadingRate;
         }
         // Preserve the original report's timing as a separate positive control.
+        // Callers now invoke bind_arguments(false) immediately after prepare_graphics_draw_pipeline(),
+        // so resetting here refreshes the current draw after descriptor heaps and pipeline are bound.
         if (ctx_.config().diag.late_draw_reset) {
             bind_flags_ |= kBindNoInitial;
             known_push_bytes_ = 0;
+            last_pushed_zero_span_addr_ = 0;
+            last_pushed_heap_words_valid_ = false;
+            last_pushed_quad_sample_mask_ = 0;
+            last_pushed_quad_sample_mask_valid_ = false;
         }
     }
     if (__builtin_expect(!heaps_bound_, 0))
@@ -940,8 +947,12 @@ uint32_t Translator::begin_graphics_packet(const DrawTopology& topology, Graphic
         g.scissors.push_back(vk_scissor(st_.scissors[i]));
     if (needs_quad_sample_mask())
         packet->missing_reasons.push_back("graphics:dynamic_quad_sample_mask");
-    else if (const VkPipeline trace = bind_packet_trace(index))
+    else if (uint64_t trace_addr = 0; const VkPipeline trace = bind_packet_trace(index, &trace_addr)) {
         bind_guest_pipeline(false, trace);
+        bind_flags_ |= kBindNoInitial;
+        bind_arguments(false);
+        push_packet_trace(trace_addr);
+    }
     if (packet->trace.probe) {
         graphics_packet_ = index;
         return index;
@@ -1034,7 +1045,6 @@ void Translator::end_graphics_packet(uint32_t index) {
 
 void Translator::draw(const CmdDraw* c, bool indexed) {
     refresh_graphics_draw_info(); // before binding: a native-v1 pipeline's root views take another form
-    bind_arguments(false);
     if (__builtin_expect(st_.topology != topology_checked_, 0)) {
         topology_ = check_topology(c);
         topology_checked_ = st_.topology;
@@ -1042,13 +1052,15 @@ void Translator::draw(const CmdDraw* c, bool indexed) {
     const DrawTopology& t = topology_;
     if (__builtin_expect(!info_.pipeline || !info_.topology_type, 0))
         needs_program(c, indexed ? "DrawIndexedInstanced" : "DrawInstanced");
+    prepare_graphics_binder();
     if (const uint64_t keys = uint64_t(info_.root_key) << 32 | binder_->bound_key(false);
         __builtin_expect(keys != key_checked_, 0)) {
         require_root_key(info_.root_key, binder_->bound_key(false), c->slot);
         key_checked_ = keys;
     }
-    prepare_graphics_draw_pipeline();
     record_graphics_uav_writes();
+    prepare_graphics_draw_pipeline();
+    bind_arguments(false);
     record_pool_desc_scan(false, indexed ? "DrawIndexed" : "Draw");
     VkQueryPool prof_qp = VK_NULL_HANDLE;
     uint32_t prof_q = 0;
@@ -1062,8 +1074,13 @@ void Translator::draw(const CmdDraw* c, bool indexed) {
                                                                        : GraphicsPacketCapture::Launch::Draw,
                                                                {c->a, c->b, c->c, c->d, c->e})
                                        : UINT32_MAX;
-    if (!rendering_ || st_.targets_changed)
+    if (!rendering_ || st_.targets_changed) {
         begin_rendering(c);
+        if (__builtin_expect(bound_graphics_ == VK_NULL_HANDLE, 0)) {
+            prepare_graphics_draw_pipeline();
+            bind_arguments(false);
+        }
+    }
     if (const uint32_t todo = (alias_targets_ & info_.alias_rw_mask) & ~alias_seen_; __builtin_expect(todo != 0, 0))
         alias_draw(todo);
     if (st_.dirty || (info_.vertex_bindings & ~valid_vbs_))
@@ -1217,6 +1234,8 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
         note_work(false);
         return;
     }
+    flush_ms_run_if_active();
+    prepare_graphics_binder();
     if (__builtin_expect(zc_fd_fire_, 0)) // gate 42: an armed first-draw position's prologue, after prepare_work_op
         zc_first_draw_prologue();
     // perf-frametime: split geometry (GFX_SPLIT_GEOMETRY): cut the segment before the stretch's first draw binds.
@@ -1228,30 +1247,11 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
         if (split_cut_only_mode()) // GFX_SPLIT_CUT_ONLY: the cut alone, the draw stays whole
             split_draw = false;
     }
-    flush_ms_run_if_active();
-    // gate 67 (5B stage 1): a split draw whose twin has a native pixel pairing draws through it; its arguments are pushed
-    // in native-v1 form (the next draw's bind_arguments switches the binder back), with the heap-words index (byte 176)
-    // the native pixel shader reads. No heap-words SSBO: the translated copy-mesh pair, as before.
-    bool natpix = split_draw && !sentinel_on_ && info_.split->native_copy &&
-                  (info_.split->native_rest || !natpix_rest()) &&
-                  natpix_on(rec_->closed_frame);
-    if (natpix) {
-        ensure_binder();
-        push_native_heap_words();
-        natpix = native_heap_words_idx_ != 0u && native_heap_words_idx_ != UINT32_MAX;
-    }
-    const bool natpix_v1 = natpix && !info_.native_abi && !natpix_v1lean(); // v1lean: no native root form
-    if (natpix_v1)
-        info_.native_abi = true;
-    bind_arguments(false);
-    if (natpix_v1)
-        info_.native_abi = false;
-    if (natpix)
-        natpix_draws().fetch_add(1, std::memory_order_relaxed);
     if (const uint64_t keys = uint64_t(info_.root_key) << 32 | binder_->bound_key(false); keys != key_checked_) {
         require_root_key(info_.root_key, binder_->bound_key(false), 61);
         key_checked_ = keys;
     }
+    record_graphics_uav_writes();
     if (__builtin_expect(capturing_, 0) && !ctx_.frame_capture().config().cull_draws.empty()) {
         const auto pi = pipeline_profile_info(st_.pso);
         if (ctx_.frame_capture().captures_mesh_args(pi)) {
@@ -1271,22 +1271,52 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
         if (!heaps_bound_)
             bind_descriptor_heaps();
         const IndirectArgsPrep p = prep_indirect_args(IndirectSentinel::Kind::Mesh, c, stride, args, nullptr, 1u);
-        bind_flags_ |= kBindNoInitial;
-        bind_arguments(false);
         ind_buf = p.buffer;
         ind_off = p.offset;
         ind_bda = p.device_address;
         ind_stride = p.stride;
     }
 
+    // gate 67 (5B stage 1): a split draw whose twin has a native pixel pairing draws through it; its arguments are pushed
+    // in native-v1 form (the next draw's bind_arguments switches the binder back), with the heap-words index (byte 176)
+    // the native pixel shader reads. No heap-words SSBO: the translated copy-mesh pair, as before.
+    bool natpix = split_draw && !sentinel_on_ && info_.split->native_copy &&
+                  (info_.split->native_rest || !natpix_rest()) &&
+                  natpix_on(rec_->closed_frame);
     if (split_draw) {
+        if (__builtin_expect((ctx_.config().diag.draw_reemit & 0x001u) && !rendering_, 0))
+            heaps_bound_ = false;
+        if (__builtin_expect(ctx_.config().diag.draw_reemit & 0x002u, 0))
+            bound_graphics_ = VK_NULL_HANDLE;
+        if (__builtin_expect(ctx_.config().diag.late_draw_reset, 0)) {
+            bind_flags_ |= kBindNoInitial;
+            known_push_bytes_ = 0;
+            last_pushed_zero_span_addr_ = 0;
+            last_pushed_heap_words_valid_ = false;
+            last_pushed_quad_sample_mask_ = 0;
+            last_pushed_quad_sample_mask_valid_ = false;
+        }
         if (__builtin_expect(!heaps_bound_, 0))
             bind_descriptor_heaps();
+        if (natpix) {
+            acquire_native_heap_words();
+            natpix = native_heap_words_idx_ != 0u && native_heap_words_idx_ != UINT32_MAX;
+        }
         bind_guest_pipeline(false, natpix ? info_.split->native_copy : info_.split->copy);
     } else {
         prepare_graphics_draw_pipeline();
     }
-    record_graphics_uav_writes();
+    const bool natpix_v1 = natpix && !info_.native_abi && !natpix_v1lean(); // v1lean: no native root form
+    if (natpix_v1)
+        info_.native_abi = true;
+    bind_arguments(false);
+    if (natpix_v1)
+        info_.native_abi = false;
+    if (natpix) {
+        if (!natpix_v1 && !info_.native_abi)
+            push_native_heap_words();
+        natpix_draws().fetch_add(1, std::memory_order_relaxed);
+    }
     record_pool_desc_scan(false, "ExecuteIndirect(Mesh)");
     VkQueryPool prof_qp = VK_NULL_HANDLE;
     uint32_t prof_q = 0;
@@ -1299,8 +1329,22 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
     const uint32_t packet =
         capturing_ ? begin_graphics_packet(topology_, GraphicsPacketCapture::Launch::MeshIndirect, {}, &packet_args)
                    : UINT32_MAX;
-    if (!rendering_ || st_.targets_changed)
+    if (!rendering_ || st_.targets_changed) {
         begin_rendering(&at);
+        if (__builtin_expect(bound_graphics_ == VK_NULL_HANDLE, 0)) {
+            if (split_draw)
+                bind_guest_pipeline(false, natpix ? info_.split->native_copy : info_.split->copy);
+            else
+                prepare_graphics_draw_pipeline();
+            if (natpix_v1)
+                info_.native_abi = true;
+            bind_arguments(false);
+            if (natpix_v1)
+                info_.native_abi = false;
+            if (natpix && !natpix_v1 && !info_.native_abi)
+                push_native_heap_words();
+        }
+    }
     if (const uint32_t todo = (alias_targets_ & info_.alias_rw_mask) & ~alias_seen_; __builtin_expect(todo != 0, 0))
         alias_draw(todo);
     // The fixed-function state a vertex draw sets too; the input assembler's (topology, vertex and index buffers)
@@ -1318,7 +1362,8 @@ void Translator::draw_mesh_indirect(const CmdExecuteIndirect* c, uint32_t stride
             zc_add_draw(*info_.split, ind_bda, words);
         else
             split_add_draw(*info_.split, ind_bda, words);
-        push_data(natpix && !natpix_v1lean() ? 152u : 64u, words, 8); // gate 67 (5B): the native copy-mesh reads 152
+        const uint32_t word_off = (natpix && !natpix_v1lean()) ? 152u : 64u;
+        push_data(word_off, words, 8); // gate 67 (5B): the native copy-mesh reads 152
         if (__builtin_expect(info_.split->native_copy != VK_NULL_HANDLE, 0)) { // gate 69: the first draws' push state
             static std::atomic<uint32_t> dumped[2];
             if (dumped[natpix].fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -1515,10 +1560,11 @@ Translator::IndirectArgsPrep Translator::prep_indirect_args(IndirectSentinel::Ki
     }
 
     if (kind == IndirectSentinel::Kind::Dispatch && ctx_.config().diag.indirect_guard) {
-        // Match the folded path's 16-bit axes, even when the device allows more. Preserve the sentinel's
-        // additional product limit and writer attribution if both switches are requested.
-        for (auto& cap : push.cap)
-            cap = std::min(cap, 65535u);
+        // The device's limits (indirect_guard_caps.h); the folded path checks its own 16-bit axes. Preserve the
+        // sentinel's additional product limit and writer attribution if both switches are requested.
+        const uint32_t device[3] = {ctx_.max_compute_work_group_count(0), ctx_.max_compute_work_group_count(1),
+                                    ctx_.max_compute_work_group_count(2)};
+        clamp_indirect_guard_dispatch_caps(push.cap, device);
         push.work_words = 3;
     }
 
@@ -1536,6 +1582,12 @@ Translator::IndirectArgsPrep Translator::prep_indirect_args(IndirectSentinel::Ki
 
     record_cmd(vkCmdBindPipeline, VK_PIPELINE_BIND_POINT_COMPUTE, ctx_.indirect_args_prep_pipeline());
     bound_compute_ = VK_NULL_HANDLE;
+    known_push_bytes_ = 0;
+    bind_flags_ |= kBindNoInitial;
+    last_pushed_zero_span_addr_ = 0;
+    last_pushed_heap_words_valid_ = false;
+    last_pushed_quad_sample_mask_ = 0;
+    last_pushed_quad_sample_mask_valid_ = false;
     VkPushDataInfoEXT pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
     pdi.offset = 0u;
     pdi.data = {&push, sizeof(push)};
@@ -1572,7 +1624,7 @@ void Translator::dispatch_indirect(const CmdExecuteIndirect* c, uint32_t stride,
     if (!pipe)
         needs_program(&at, "ExecuteIndirect of compute dispatches");
     require_thread_counts_read(false, compute_info_.reads_thread_counts, 61);
-    bind_arguments(true);
+    prepare_compute_binder();
     if (const uint64_t keys = uint64_t(compute_info_.root_key) << 32 | binder_->bound_key(true);
         __builtin_expect(keys != compute_key_checked_, 0)) {
         require_root_key(compute_info_.root_key, binder_->bound_key(true), 61);
@@ -1613,8 +1665,6 @@ void Translator::dispatch_indirect(const CmdExecuteIndirect* c, uint32_t stride,
     if (__builtin_expect(compute_info_.wave_groups > 1u || sentinel_on_ || ctx_.config().diag.indirect_guard, 0)) {
         const IndirectArgsPrep p = prep_indirect_args(IndirectSentinel::Kind::Dispatch, c, stride, args, nullptr,
                                                       std::max(1u, compute_info_.wave_groups));
-        bind_flags_ |= kBindNoInitial;
-        bind_arguments(true);
         ind_buf = p.buffer;
         ind_off = p.offset;
         ind_stride = p.stride;
@@ -1622,9 +1672,14 @@ void Translator::dispatch_indirect(const CmdExecuteIndirect* c, uint32_t stride,
     const bool allow_pgo = pending_twin_count_ == 0 && compute_info_.wave_groups <= 1u;
     const VkPipeline eff_pipe = select_effective_pipeline(true, pipe, allow_pgo);
     record_pool_desc_scan(true, "ExecuteIndirect(Dispatch)");
+    if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+        reemit_compute_state();
+    if (!heaps_bound_)
+        bind_descriptor_heaps();
     bind_guest_pipeline(true, eff_pipe);
     if (__builtin_expect(census::enabled(), 0))
         census_dispatch(); // perf-frametime gate 67
+    bind_arguments(true);
     std::vector<std::pair<uint32_t, ImageView*>> cap_uavs, cap_srvs;
     uint32_t cap_pre_idx = UINT32_MAX;
     PipelineProfileInfo cap_pi{};
@@ -1641,13 +1696,25 @@ void Translator::dispatch_indirect(const CmdExecuteIndirect* c, uint32_t stride,
             binder_, &compute_info_.uav_slots, diag_op_idx_ - 1, &dispatch_args,
             pipeline_own_root_layout(st_.pso, true), pipeline_used_table_slots(st_.pso), &em);
         if (cap_pre_idx != UINT32_MAX && ctx_.frame_capture().captures_refs_at(diag_op_idx_ - 1)) {
-            record_cmd(vkCmdBindPipeline, VK_PIPELINE_BIND_POINT_COMPUTE, eff_pipe);
+            if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+                reemit_compute_state();
+            if (!heaps_bound_)
+                bind_descriptor_heaps();
+            bound_compute_ = VK_NULL_HANDLE;
             bind_flags_ |= kBindNoInitial;
+            bind_guest_pipeline(true, eff_pipe);
             bind_arguments(true);
         }
-        if (const VkPipeline trace_pipeline = bind_packet_trace(cap_pre_idx)) {
+        uint64_t trace_addr = 0;
+        if (const VkPipeline trace_pipeline = bind_packet_trace(cap_pre_idx, &trace_addr)) {
             last_pipe_mode_ = CapturePipeMode::Trace;
+            if (__builtin_expect(ctx_.config().diag.compute_reemit, 0))
+                reemit_compute_state();
+            if (!heaps_bound_)
+                bind_descriptor_heaps();
             bind_guest_pipeline(true, trace_pipeline);
+            bind_arguments(true);
+            push_packet_trace(trace_addr);
         }
     }
     // Argument readback adds a transfer and a copy-to-compute dependency before each profiled indirect call.
@@ -1683,7 +1750,6 @@ void Translator::draw_indirect(const CmdExecuteIndirect* c, uint32_t stride, boo
                            : "a signature of indirect draws with a %llu-byte stride (needs at least %llu)",
                    stride, elem_bytes);
     refresh_graphics_draw_info(); // before binding: a native-v1 pipeline's root views take another form
-    bind_arguments(false);
     if (__builtin_expect(st_.topology != topology_checked_, 0)) {
         topology_ = check_topology(&at);
         topology_checked_ = st_.topology;
@@ -1691,6 +1757,7 @@ void Translator::draw_indirect(const CmdExecuteIndirect* c, uint32_t stride, boo
     const DrawTopology& t = topology_;
     if (__builtin_expect(!info_.pipeline || !info_.topology_type, 0))
         needs_program(&at, indexed ? "ExecuteIndirect of DrawIndexed" : "ExecuteIndirect of Draw");
+    prepare_graphics_binder();
     if (const uint64_t keys = uint64_t(info_.root_key) << 32 | binder_->bound_key(false);
         __builtin_expect(keys != key_checked_, 0)) {
         require_root_key(info_.root_key, binder_->bound_key(false), 61);
@@ -1698,9 +1765,7 @@ void Translator::draw_indirect(const CmdExecuteIndirect* c, uint32_t stride, boo
     }
     if (!c->max_count)
         return;
-    prepare_graphics_draw_pipeline();
     record_graphics_uav_writes();
-    record_pool_desc_scan(false, indexed ? "ExecuteIndirect(DrawIndexed)" : "ExecuteIndirect(Draw)");
     const uint64_t span = uint64_t(stride) * (c->max_count - 1) + elem_bytes;
     const char* ind_kind = indexed ? "ExecuteIndirect(DrawIndexed)" : "ExecuteIndirect(Draw)";
     const memory::GpuSpan args = resolve_indirect_checked(ind_span_, c->arg_address, span, false, ind_kind,
@@ -1717,11 +1782,11 @@ void Translator::draw_indirect(const CmdExecuteIndirect* c, uint32_t stride, boo
     uint32_t ind_stride = stride;
     if (__builtin_expect(sentinel_on_, 0)) {
         end_rendering();
+        if (!heaps_bound_)
+            bind_descriptor_heaps();
         const IndirectArgsPrep p =
             prep_indirect_args(indexed ? IndirectSentinel::Kind::DrawIndexed : IndirectSentinel::Kind::Draw, c, stride,
                                args, c->count_address ? &count_span : nullptr, 1u);
-        bind_flags_ |= kBindNoInitial;
-        bind_arguments(false);
         ind_buf = p.buffer;
         ind_off = p.offset;
         ind_stride = p.stride;
@@ -1730,6 +1795,9 @@ void Translator::draw_indirect(const CmdExecuteIndirect* c, uint32_t stride, boo
             cnt_off = p.count_offset;
         }
     }
+    prepare_graphics_draw_pipeline();
+    bind_arguments(false);
+    record_pool_desc_scan(false, indexed ? "ExecuteIndirect(DrawIndexed)" : "ExecuteIndirect(Draw)");
     const uint32_t span_q = profile_span_alloc();
     const FrameCaptureIndirectArgs packet_args{args.buffer,         args.offset,  c->arg_address,
                                                args.device_address, c->max_count, stride};
@@ -1741,8 +1809,13 @@ void Translator::draw_indirect(const CmdExecuteIndirect* c, uint32_t stride, boo
                                                                 : GraphicsPacketCapture::Launch::DrawIndirect,
                                                         {}, &packet_args, c->count_address ? &packet_count : nullptr)
                                 : UINT32_MAX;
-    if (!rendering_ || st_.targets_changed)
+    if (!rendering_ || st_.targets_changed) {
         begin_rendering(&at);
+        if (__builtin_expect(bound_graphics_ == VK_NULL_HANDLE, 0)) {
+            prepare_graphics_draw_pipeline();
+            bind_arguments(false);
+        }
+    }
     if (const uint32_t todo = (alias_targets_ & info_.alias_rw_mask) & ~alias_seen_; __builtin_expect(todo != 0, 0))
         alias_draw(todo);
     if (st_.dirty || (info_.vertex_bindings & ~valid_vbs_))
@@ -1892,18 +1965,24 @@ void Translator::draw_mesh_direct(const CmdDraw* c) {
         return;
     }
     flush_ms_run_if_active();
-    bind_arguments(false);
+    prepare_graphics_binder();
     if (const uint64_t keys = uint64_t(info_.root_key) << 32 | binder_->bound_key(false); keys != key_checked_) {
         require_root_key(info_.root_key, binder_->bound_key(false), 129);
         key_checked_ = keys;
     }
-    prepare_graphics_draw_pipeline();
     record_graphics_uav_writes();
+    prepare_graphics_draw_pipeline();
+    bind_arguments(false);
     record_pool_desc_scan(false, "DispatchMesh");
     const uint32_t packet =
         capturing_ ? begin_graphics_packet(topology_, GraphicsPacketCapture::Launch::Mesh, {gx, gy, gz}) : UINT32_MAX;
-    if (!rendering_ || st_.targets_changed)
+    if (!rendering_ || st_.targets_changed) {
         begin_rendering(c);
+        if (__builtin_expect(bound_graphics_ == VK_NULL_HANDLE, 0)) {
+            prepare_graphics_draw_pipeline();
+            bind_arguments(false);
+        }
+    }
     if (const uint32_t todo = (alias_targets_ & info_.alias_rw_mask) & ~alias_seen_; __builtin_expect(todo != 0, 0))
         alias_draw(todo);
     // The fixed-function state a vertex draw sets too; the input assembler's (topology, vertex and index buffers)

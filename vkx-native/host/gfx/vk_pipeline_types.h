@@ -148,11 +148,15 @@ struct VkBackendConfig {
     // Video memory the GPU memory component may hold before it evicts and returns free blocks. 0: steered by the
     // live VK_EXT_memory_budget headroom (memory::kLiveVramBudget).
     uint64_t memory_vram_budget = 0;
+    // false: never read new card mappings in before their first copy (memory::Options::rebar_prefault turns off too;
+    // GFX_REBAR_PREFAULT=0).
+    bool memory_rebar_prefault = true;
 
     // ------------------------------------------------ device features
     // Opt-in native Vulkan NVIDIA NGX DLSS Super Resolution & Frame Generation. 100% OFF by default (zero NGX init or
     // extra extensions).
     bool anti_lag = false, motion_fg = false, amd_fg = false, intel_fg = false;
+    AntiLagPacer anti_lag_pacer = AntiLagPacer::Auto; // with anti_lag (vk_config.h)
     uint32_t fsr = 0;
     float fsr_scale = 0;
     int (*anr_worker)(void (*)(void*, const uintptr_t*), void*, void* (*)(const char*)) = nullptr;
@@ -208,6 +212,9 @@ struct VkBackendConfig {
     // SDL_PollEvent returns, on the main thread, before the device's own handling. Null: none.
     void (*on_window_event)(const SDL_Event*) = nullptr;
     bool (*keep_cursor_visible)() = nullptr;
+    // vkx: true while the host wants the desktop cursor shown over the window (vkx_window_show_cursor), over
+    // cursor_policy. Null: never.
+    bool (*host_cursor_shown)() = nullptr;
     // Optional clean-exit hook invoked on the main thread when the user closes the window (SDL_EVENT_QUIT or
     // SDL_EVENT_WINDOW_CLOSE_REQUESTED). Null: ignore close requests.
     void (*on_window_close)() = nullptr;
@@ -227,10 +234,14 @@ struct VkBackendConfig {
     // Optional main-thread hotkey callbacks (F12 screenshot, F9 performance HUD step). Null: pass keys through.
     void (*on_screenshot_hotkey)() = nullptr;
     void (*on_hud_toggle_hotkey)() = nullptr;
-    // King Crimson: the in-game settings menu (F10). Called first with every keyboard / mouse event of a visible
+    // the in-game settings menu (F10). Called first with every keyboard / mouse event of a visible
     // window: kind 0 a key (SDL scancode), 1 a mouse event. 0: not the menu's, 1: consumed (the game never sees it),
     // 2: consumed and the menu just opened (the window lets go of the keys the game holds).
     int (*on_menu_input)(int kind, uint32_t scancode, bool down, bool repeat) = nullptr;
+    // Whether the menu wants typed text now: the window's text input runs only then. Null: never.
+    bool (*menu_text_wanted)() = nullptr;
+    // Typed text (UTF-8) of a visible window, before the game sees it. True: the menu took it. Null: none.
+    bool (*on_menu_text)(const char* text) = nullptr;
     // Optional hook invoked when PresentX changes the game content size or normalized [0, 1] letterbox/pillarbox
     // viewport rectangle inside the swapchain/window. Null: none.
     void (*on_present_viewport)(uint32_t src_w, uint32_t src_h, float vp_x0, float vp_y0, float vp_w,
@@ -242,6 +253,18 @@ struct VkBackendConfig {
 // reads the environment (vk_config_env.cpp). Applies nothing when cfg.read_standalone_env is false.
 // Clears read_standalone_env once applied.
 void apply_standalone_env(VkBackendConfig& cfg);
+// The settings menu's key from a gamepad (any thread): queued for the window thread, which hands it to on_menu_input
+// as a key (HID usage) and never to the game, whether the menu takes it or not. False before the window's events
+// are up.
+bool push_menu_pad_key(uint32_t scancode, bool down, bool repeat);
+// GFX_ANTI_LAG_PACER (read whatever read_standalone_env says, an A/B switch over the host's setting): auto, driver or
+// vkx sets anti_lag_pacer and turns anti_lag on; off turns anti_lag off (vk_config.h AntiLagPacer).
+void apply_anti_lag_pacer_env(VkBackendConfig& cfg);
+// Mesa's own MESA_VK_WSI_DEBUG (read whatever read_standalone_env says): set by the player, vkx never changes it.
+bool mesa_wsi_debug_set() noexcept;
+// MESA_VK_WSI_DEBUG=buffer for every Vulkan instance created from here on (Mesa reads it when an instance enumerates
+// its devices): the driver's copy path for a swapchain its direct path refuses (wsi_probe.h).
+void use_mesa_wsi_copy_path() noexcept;
 // Of those, only the variables a host that builds its own config delegates to this layer: the device's choice and
 // window (GFX_VK_DEVICE, GFX_VK_VALIDATION, GFX_VK_SYNCVAL, GFX_HEADLESS, GFX_WINDOW_HIDDEN), checks (GFX_CHECK_*,
 // GFX_MAP_SYNC, GFX_FAULT_*, GFX_STOP_ON_MIP_UNDERFILL, GFX_DEVICE_LOSS_GRACE_S), logs (GFX_LOG_*, GFX_DEBUG_LABELS),

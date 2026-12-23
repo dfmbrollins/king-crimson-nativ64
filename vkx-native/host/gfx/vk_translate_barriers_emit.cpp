@@ -378,8 +378,8 @@ void Translator::flush_barrier(const ConsumerInfo& ci) {
     const bool keep_ind = ci.keep_indirect_clear || scoped_indirect;
     // Fast path 1: pure Legacy UAV or resolved EnhancedBuffer/EnhancedTexture barrier before a direct compute dispatch
     // (or before an ExecuteIndirect whose argument buffer is proven disjoint from the barrier's named resources). Stays
-    // on the 0.32 us Blackwell QMD fast path (zero ALL_COMMANDS, zero DRAW_INDIRECT FE WFI, zero MEMORY_READ TIC/TSC
-    // invalidation).
+    // on the 0.32 us Blackwell QMD fast path (zero ALL_COMMANDS, zero DRAW_INDIRECT FE WFI, zero MEMORY_READ; emit_dep
+    // adds the descriptor heap reads, see with_heap_reads).
     if (!need_seg_entry && !need_indirect_war && (pb.has_uav || pb.has_enhanced_buffer || pb.has_enhanced_texture) &&
         !pb.has_legacy_transition && !pb.has_generic && ci.compute_only_dispatch) {
         const uint8_t uav_src = unbarriered_prods_ | owed_prods_[kDomIdxCompute];
@@ -420,7 +420,7 @@ void Translator::flush_barrier(const ConsumerInfo& ci) {
     }
 
     // Paths 2 & 3: Narrow to the union of active producer->consumer domains and any explicit legacy
-    // D3D12_RESOURCE_STATES transition masks (zero ALL_COMMANDS, zero MEMORY_READ TIC/TSC flush).
+    // D3D12_RESOURCE_STATES transition masks (zero ALL_COMMANDS, zero MEMORY_READ; heap reads as in emit_dep).
     VkPipelineStageFlags2 ss = 0, ds = 0;
     VkAccessFlags2 sa = 0, da = 0;
     producers_to_src(src_prods, compute_family_, ss, sa);
@@ -599,6 +599,7 @@ void Translator::emit_dep(VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelin
         bq = profile_alloc_pair().second;
         profile_stamp(bq);
     }
+    da = with_heap_reads(ds, da);
     const bool had_handoff = include_handoffs && !pending_handoff_images_.empty();
     if (__builtin_expect(!had_handoff, 1)) {
         record_cmd(dependency, ss, sa, ds, da);

@@ -7,6 +7,7 @@ use std::ffi::c_void;
 const CR_NO_SUCH_DEVNODE: u32 = 0x0d;
 const CR_INVALID_POINTER: u32 = 3;
 const CR_BUFFER_SMALL: u32 = 0x1a;
+const CR_FAILURE: u32 = 0x13;
 
 pub(super) fn lookup(module: &str, name: &str) -> Option<u64> {
     let address = match (module, name) {
@@ -41,22 +42,26 @@ unsafe extern "win64" fn locate(node: *mut u32, _: *const u16, _: u32) -> u32 {
     *node = 0;
     CR_NO_SUCH_DEVNODE
 }
+// There is no PnP configuration manager here, so a device list cannot be made: the calls fail. A successful empty
+// list is worse: XeSS (libxess.dll 2023-11-14, libxess.dll+0x1f66a0) asks for the display adapter class's device IDs
+// when Vulkan shows an Intel GPU (looking for the Intel driver's own XeSS in its driver store), handles a failure or a
+// size of 0, and otherwise walks its parsed list as if it held a node: an empty one read 0x3a0 and stopped the game
+// at XeSS's first dispatch on a machine with an Intel iGPU beside the card (bench RTX 3060 with a Core Ultra 9 285K).
 unsafe extern "win64" fn list_size(n: *mut u32, _: *const u16, _: u32) -> u32 {
     if n.is_null() {
         return CR_INVALID_POINTER;
     }
-    *n = 2; // empty MULTI_SZ
-    0
+    *n = 0;
+    CR_FAILURE
 }
 unsafe extern "win64" fn list(_: *const u16, buf: *mut u16, n: u32, _: u32) -> u32 {
     if buf.is_null() {
         return CR_INVALID_POINTER;
     }
-    if n < 2 {
-        return CR_BUFFER_SMALL;
+    if n >= 2 {
+        std::ptr::write_bytes(buf, 0, 2); // whoever reads it anyway finds an empty MULTI_SZ
     }
-    std::ptr::write_bytes(buf, 0, 2);
-    0
+    CR_FAILURE
 }
 extern "win64" fn property(
     _: u32,
@@ -216,10 +221,12 @@ mod tests {
         let mut out = [44u16; 3];
         let mut factory = 1usize as *mut c_void;
         unsafe {
-            assert_eq!(list_size(&mut size, null(), 0), 0);
-            assert_eq!(list(null(), out.as_mut_ptr(), size - 1, 0), CR_BUFFER_SMALL);
-            assert_eq!(list(null(), out.as_mut_ptr(), size, 0), 0);
+            // No PnP manager: the device ID list fails (libxess walks a successful empty list as if it held a node).
+            assert_eq!(list_size(&mut size, null(), 0), CR_FAILURE);
+            assert_eq!(size, 0);
+            assert_eq!(list(null(), out.as_mut_ptr(), 3, 0), CR_FAILURE);
             assert_eq!(out, [0, 0, 44]);
+            assert_eq!(list(null(), out.as_mut_ptr(), 0, 0), CR_FAILURE);
             assert!(no_dxgi(null(), &mut factory) < 0);
             assert!(factory.is_null());
             assert_eq!(

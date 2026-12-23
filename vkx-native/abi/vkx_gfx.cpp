@@ -2,6 +2,7 @@
 // and the ahead-of-time compute build; 0.21 the prebuild's fill of the pipeline store (host/app/shipped_fill.cpp).
 #include <cstdio>
 #include <cstdlib>
+#include "held_at_focus.h"
 #include "vkx.h"
 #include "vkx_host.h"
 #include "vkx_hud.h"
@@ -21,6 +22,8 @@
 #include "gfx/vk_nvperf.h"
 #include "mem/xmem.h"
 #include "gfx/pipeline_capture.h"
+#include "gfx/translate.h"
+#include "gfx/code_patches/code_patch_table.h"
 #include "runlog.h"
 #include "shipped.h"
 #include "shipped_fill.h"
@@ -78,6 +81,8 @@ std::atomic<std::thread::id> g_window_thread{};
 // device thread never reads them): the first other thread that pumps takes the window's events, once.
 std::atomic<bool> g_window_thread_moved{false};
 std::atomic<int32_t> g_relative_request{-1}; // -1 none, else the mode asked for
+std::atomic<bool> g_host_cursor{false};      // vkx_window_show_cursor
+bool host_cursor_shown() { return g_host_cursor.load(std::memory_order_relaxed); }
 
 void window_size(SDL_Window* w, VkxWindowEvent& e) {
     int pw = 0, ph = 0;
@@ -86,6 +91,9 @@ void window_size(SDL_Window* w, VkxWindowEvent& e) {
         e.window_height = uint32_t(ph);
     }
 }
+
+// Keys held when the window got the keyboard; only the window thread reads SDL's events.
+vkx::HeldAtFocus g_held_at_focus;
 
 // SDL's events as vkx's (pointer positions from window coordinates to pixels).
 void window_event(const SDL_Event* ev) {
@@ -98,6 +106,8 @@ void window_event(const SDL_Event* ev) {
     switch (ev->type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
+        if (!g_held_at_focus.pass(uint32_t(ev->key.scancode), ev->type == SDL_EVENT_KEY_DOWN))
+            return;
         e.kind = VKX_EVENT_KEY;
         e.down = ev->type == SDL_EVENT_KEY_DOWN;
         e.code = uint32_t(ev->key.scancode);
@@ -129,10 +139,14 @@ void window_event(const SDL_Event* ev) {
         break;
     }
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
-    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_FOCUS_LOST: {
         e.kind = VKX_EVENT_FOCUS;
         e.down = ev->type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+        int n = 0;
+        const bool* keys = e.down ? SDL_GetKeyboardState(&n) : nullptr;
+        g_held_at_focus.focus(e.down, keys, n);
         break;
+    }
     case SDL_EVENT_WINDOW_MOUSE_ENTER:
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         e.kind = VKX_EVENT_POINTER;
@@ -205,6 +219,13 @@ extern "C" int32_t vkx_window_set_relative_mouse(int32_t on) {
     return 0;
 }
 
+extern "C" int32_t vkx_window_show_cursor(int32_t on) {
+    if (!host::gfx::started())
+        return -1;
+    g_host_cursor.store(on != 0, std::memory_order_relaxed);
+    return 0;
+}
+
 extern "C" int32_t vkx_display_hdr(VkxDisplayHdr* out) {
     if (!out || out->struct_size < sizeof(VkxDisplayHdr))
         return -1;
@@ -218,6 +239,18 @@ extern "C" int32_t vkx_display_hdr(VkxDisplayHdr* out) {
     out->max_full_frame_nits = st.max_full_frame_nits;
     out->paper_white_nits = st.paper_white_nits;
     return 0;
+}
+
+extern "C" int32_t vkx_screenshot_take(const char* png_path, uint32_t timeout_ms) {
+    if (!png_path || !png_path[0])
+        return -1;
+    auto* d = host::gfx::started() ? host::gfx::active_device() : nullptr;
+    if (!d)
+        return -1;
+    const int32_t r = d->take_screenshot(png_path, timeout_ms);
+    host::app::runlog_line(r != 0, "vkx: photo %s", r == 0 ? "written" : r == 1 ? "not taken: no frame in time"
+                                                                           : "not taken: the frame could not be read");
+    return r;
 }
 
 extern "C" int32_t vkx_start(const VkxStartConfig* config) {
@@ -241,6 +274,16 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
     host::app::TranslatorConfig tc;
     if (!vkx::apply_start_diagnostics(*config, cfg.vk, tc))
         return -1;
+    // DIAGNOSTIC (perf-frametime): GFX_VK_QUEUES=1..3 sets the Vulkan queue count for A/B measurements (the runner
+    // starts vkx without its standalone variables, where GFX_VK_QUEUES is read).
+    if (const char* q = std::getenv("GFX_VK_QUEUES"); q && q[0] >= '1' && q[0] <= '3' && !q[1]) {
+        cfg.vk.device.vk_queue_count = uint32_t(q[0] - '0');
+        cfg.vk.device.vk_queue_count_explicit = true;
+    }
+    // GFX_REBAR_PREFAULT=0 turns off reading new card mappings in before their first copy
+    // (gfx/memory/rebar_prefault.h), for A/B runs.
+    if (const char* p = std::getenv("GFX_REBAR_PREFAULT"); p && p[0] == '0' && !p[1])
+        cfg.vk.memory_rebar_prefault = false;
     if (config->struct_size >= offsetof(VkxStartConfig, profile_lazy) + sizeof(config->profile_lazy) &&
         config->nvperf && config->nvperf[0] && !config->prebuild) {
 #if HOST_GFX_HAVE_NVPERF
@@ -251,6 +294,16 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
     }
     tc.shader_override_dir = overrides && overrides[0] ? overrides : "";
     g_translator_line = host::app::register_translation_provider(tc);
+    // learned write facts follow every translation input, the code patch table included (code_patch_table.h)
+    {
+        std::string id = host::app::translation_provider_identity();
+        if (const uint64_t t = vkx_code_patches::table_digest()) {
+            char hex[24];
+            std::snprintf(hex, sizeof hex, "-p%016llx", static_cast<unsigned long long>(t));
+            id += hex;
+        }
+        host::gfx::set_program_write_identity(id);
+    }
     host::app::runlog_line(false, "%s", g_translator_line.c_str());
     cfg.vk.window_mode = static_cast<host::gfx::WindowMode>(config->window_mode);
     cfg.vk.width = config->width ? config->width : 1280;
@@ -307,6 +360,7 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
         }
         cfg.vk.on_window_close = g_on_close ? &window_close : nullptr;
         cfg.vk.after_window_events = &after_window_events;
+        cfg.vk.host_cursor_shown = &host_cursor_shown;
     }
     if (config->struct_size >= offsetof(VkxStartConfig, cursor) + sizeof(config->cursor))
         cfg.vk.cursor_policy = config->cursor <= 2 ? int(config->cursor) : 0;
@@ -323,8 +377,14 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
             cfg.vk.dlss_nr_dll_path = config->dlss_nr_dll;
     }
     // The performance HUD: F9 on the window steps it whatever it starts at (a 0.18 caller: off).
-    if (config->struct_size >= offsetof(VkxStartConfig, disable_anti_lag) + sizeof(config->disable_anti_lag))
-        cfg.vk.anti_lag = !config->disable_anti_lag;
+    if (config->struct_size >= offsetof(VkxStartConfig, disable_anti_lag) + sizeof(config->disable_anti_lag)) {
+        // 0.57: 2 and 3 choose the pacer (an older library reads them as off).
+        const uint32_t al = config->disable_anti_lag;
+        cfg.vk.anti_lag = al != VKX_ANTI_LAG_OFF;
+        cfg.vk.anti_lag_pacer = al == VKX_ANTI_LAG_DRIVER ? host::gfx::AntiLagPacer::Driver
+                                : al == VKX_ANTI_LAG_VKX  ? host::gfx::AntiLagPacer::Vkx
+                                                          : host::gfx::AntiLagPacer::Auto;
+    }
     if (config->struct_size >= offsetof(VkxStartConfig, radeon_fg_dir) && config->motion_fg) {
         if (config->motion_fg == 4) {
             if (config->struct_size < offsetof(VkxStartConfig, radeon_fg_dir) + sizeof(config->radeon_fg_dir) ||
@@ -371,8 +431,10 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
                            transparency ? transparency - 1 : 10);
     else
         vkx::hud_configure(VKX_HUD_OFF, VKX_HUD_TOP_LEFT, true);
-    cfg.vk.on_hud_toggle_hotkey = &vkx::kc_overlay_toggle; // King Crimson: F9 overlay
-    cfg.vk.on_menu_input = &vkx::kc_menu_input;            // King Crimson: F10 settings menu
+    cfg.vk.on_hud_toggle_hotkey = &vkx::hud_next_level; // F9 overlay
+    cfg.vk.on_menu_input = &vkx::settings_menu_input;   // F10 settings menu
+    cfg.vk.menu_text_wanted = &vkx::settings_menu_text_wanted;
+    cfg.vk.on_menu_text = &vkx::settings_menu_text;
     if (config->struct_size >= offsetof(VkxStartConfig, pipeline_capture_tag) + sizeof(config->pipeline_capture_tag)) {
         // A prebuild's device only builds into the store: the used pipelines are not restored (the shared port's
         // main sets prewarm_used_pipelines = !is_prebuild).
@@ -672,8 +734,32 @@ extern "C" int32_t vkx_prebuild_shipped(const VkxPrebuildRequest* req, VkxPrebui
             report();
         }
     };
-    host::app::fill_shipped(dev, rpf, L, which, o);
+    const host::app::FillResult fill = host::app::fill_shipped(dev, rpf, L, which, o);
     report();
+    for (const std::string& line : fill.timing)
+        std::fprintf(stderr, "prepare: timing %s\n", line.c_str());
+    {
+        uint64_t q[4];
+        host::app::qsm_pair_stats(q);
+        std::fprintf(stderr, "prepare: qsm_pair made=%llu kept=%llu verified_same=%llu verified_differ=%llu\n",
+                     (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2],
+                     (unsigned long long)q[3]);
+    }
+    // VKX_ALIAS_SHADOW=1 (developer check on a copy of a store): every alias this fill put, against the one held aside
+    if (host::gfx::VkDeviceContext* ctx = host::gfx::active_device())
+        if (host::gfx::PipelineBinaryStore* store = ctx->binary_store()) {
+            const host::gfx::PipelineBinaryStore::ShadowStats sh = store->shadow_stats();
+            if (sh.on) {
+                std::fprintf(stderr,
+                             "prepare: shadow held=%llu checked=%llu same=%llu differ=%llu fresh=%llu unchecked=%llu\n",
+                             (unsigned long long)sh.held, (unsigned long long)sh.checked, (unsigned long long)sh.same,
+                             (unsigned long long)sh.differ, (unsigned long long)sh.fresh,
+                             (unsigned long long)sh.unchecked);
+                for (const host::gfx::StoreKey& k : sh.first_differ)
+                    std::fprintf(stderr, "prepare: shadow differ alias=%016llx%016llx\n", (unsigned long long)k.hi,
+                                 (unsigned long long)k.lo);
+            }
+        }
     uint32_t failed = 0;
     for (uint32_t f : out->failed)
         failed += f;
@@ -747,7 +833,14 @@ extern "C" int32_t vkx_window_test_push(uint32_t kind, int32_t down, uint32_t co
     return SDL_PushEvent(&ev) ? 1 : 0;
 }
 
-// Tests: whether SDL's cursor is visible now.
+// Tests: whether the cursor shows over the window now: SDL's cursor visible and the window not in the relative mouse
+// mode (which hides it whatever SDL's flag says).
 extern "C" int32_t vkx_window_test_cursor_visible(void) {
-    return SDL_CursorVisible() ? 1 : 0;
+    int count = 0;
+    SDL_Window** wins = host::gfx::started() ? SDL_GetWindows(&count) : nullptr;
+    bool relative = false;
+    for (int i = 0; i < count; ++i)
+        relative = relative || SDL_GetWindowRelativeMouseMode(wins[i]);
+    SDL_free(wins);
+    return SDL_CursorVisible() && !relative ? 1 : 0;
 }

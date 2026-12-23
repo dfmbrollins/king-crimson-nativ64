@@ -5,12 +5,17 @@
 // The same dispatch measures whether the device's compiler fuses a multiply by a power-of-two constant with an add in
 // spite of NoContraction (RADV does): FLT_MAX * 4.0 + -inf is NaN rounded twice and -inf fused
 // (xlat::Input::device_contracts_const_mul).
+// It also measures how PackHalf2x16 rounds (RADV's packs toward zero: xlat::Input::device_pack_half_rtz), and whether
+// a scalar add whose carry is used gets the carry right when one operand is a shift by 1 to 4 (ACO's s_lshlN_add_u32
+// fold counts the bits the shift dropped: xlat::Input::device_shift_add_carry_wrong).
 
 #include "diag/diag.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
+#include "gfx/denormal_probe_words.h"
 #include "gfx/vk_backend.h"
 
 namespace host::gfx {
@@ -21,15 +26,9 @@ constexpr uint32_t kSpirv[] = {
 #include "denormal_probe_comp.inc"
 };
 
-// IEEE single bit patterns. Inputs: 2^-63 * 2^-64; 1.5*2^-126 + -(2^-126); 2^-127 (denormal) * 2^100; FLT_MAX, -inf.
-// Exact results: 2^-127, 2^-127 (both denormal: 0x00400000), 2^-27.
-constexpr uint32_t kInputs[8] = {0x20000000, 0x1f800000, 0x00c00000, 0x80800000,
-                                 0x00400000, 0x71800000, 0x7f7fffff, 0xff800000};
-// Extra inputs w[12..21]: +qNaN, -qNaN, -1.5, +2^31, +2^32, -2^32, +inf, -denorm (-(2^-127)), +0.0, -0.0.
-constexpr uint32_t kExtraInputs[10] = {0x7fc00000u, 0xffc00000u, 0xbfc00000u, 0x4f000000u, 0x4f800000u,
-                                       0xcf800000u, 0x7f800000u, 0x80400000u, 0x00000000u, 0x80000000u};
+// Exact results of the first three: 2^-127, 2^-127 (both denormal: 0x00400000), 2^-27.
 constexpr uint32_t kExact[3] = {0x00400000, 0x00400000, 0x32000000};
-constexpr uint32_t kProbeWords = 44;
+constexpr uint32_t kProbeWords = probe_words::kCount;
 
 inline bool is_f32_nan(uint32_t bits) noexcept {
     return (bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u;
@@ -75,21 +74,16 @@ bool VkDeviceContext::probe_denormals() {
                  VK_SUCCESS;
     }
     if (ok) {
-        // The result words start as sentinels, which no answer accepts: a dispatch that wrote nothing cannot pass.
-        uint32_t words[kProbeWords] = {};
-        std::memcpy(words, kInputs, sizeof kInputs);
-        words[8] = words[9] = words[10] = 0xffffffffu;
-        words[11] = 0u;
-        std::memcpy(words + 12, kExtraInputs, sizeof kExtraInputs);
-        for (uint32_t i = 22; i < kProbeWords; ++i)
-            words[i] = 0xdeadbeefu;
+        uint32_t words[kProbeWords];
+        probe_words::fill(words);
         std::memcpy(map, words, sizeof words);
         VkBufferDeviceAddressInfo bai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         bai.buffer = buf;
-        const VkDeviceAddress addr = vkGetBufferDeviceAddress(device_, &bai);
+        const probe_words::Push push{vkGetBufferDeviceAddress(device_, &bai), probe_words::kShiftAddA,
+                                     probe_words::kShiftAddB};
         ok = run_now([&](VkCommandBuffer cmd) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-            vkCmdPushConstants(cmd, program_layout_, VK_SHADER_STAGE_ALL, 0, sizeof addr, &addr);
+            vkCmdPushConstants(cmd, program_layout_, VK_SHADER_STAGE_ALL, 0, sizeof push, &push);
             vkCmdDispatch(cmd, 1, 1, 1);
         });
     }
@@ -147,6 +141,30 @@ bool VkDeviceContext::probe_denormals() {
     caps_.log2_edges_exact = got[36] == 0xff800000u && got[37] == 0xff800000u && is_f32_nan(got[38]) &&
                              is_f32_nan(got[39]) && got[40] == 0x7f800000u && got[41] == 0xff800000u &&
                              got[42] == 0xff800000u;
+    // PackHalf2x16 toward zero: the translator never takes it for round to nearest, and needs no step toward zero
+    // after it. Neither answer: the translator keeps the forms that hold for any rounding within one unit.
+    const probe_words::PackHalf pack = probe_words::pack_half_rounding(got[probe_words::kPackHalfOut]);
+    caps_.pack_half_rtz = pack == probe_words::PackHalf::toward_zero;
+    if (pack == probe_words::PackHalf::other) {
+        char q[128];
+        DIAG(gpu_degraded, "type=denormal_probe why=unexpected_pack_half gpu=%s bits=%#x",
+             diag::quote(q, sizeof q, gpu_name_.c_str()), got[probe_words::kPackHalfOut]);
+    }
+    // A wrong carry moves a 64-bit address by 4 GiB: the translator guards the pattern where this is nonzero
+    // (xlat::Input::device_shift_add_carry_wrong).
+    caps_.shift_add_carry_wrong = probe_words::shift_add_wrong(got);
+    if (caps_.shift_add_carry_wrong) {
+        char q[128];
+        DIAG(gpu_degraded, "type=denormal_probe why=shift_add_carry gpu=%s wrong=%#x",
+             diag::quote(q, sizeof q, gpu_name_.c_str()), caps_.shift_add_carry_wrong);
+        // GFX_CARRY_GUARD=0 leaves the pattern unguarded, to measure what the guard costs in frame time; the line
+        // above still names the measured mask, and translations are keyed as on a device whose carry is right.
+        if (const char* e = std::getenv("GFX_CARRY_GUARD"); e && e[0] == '0' && e[1] == '\0') {
+            DIAG(gpu_degraded, "type=denormal_probe why=carry_guard_off gpu=%s wrong=%#x",
+                 diag::quote(q, sizeof q, gpu_name_.c_str()), caps_.shift_add_carry_wrong);
+            caps_.shift_add_carry_wrong = 0;
+        }
+    }
     return true;
 }
 
@@ -168,6 +186,16 @@ bool VkDeviceContext::f2i_saturates() const {
 bool VkDeviceContext::log2_edges_exact() const {
     ensure_denormal_probe();
     return caps_.log2_edges_exact;
+}
+
+bool VkDeviceContext::pack_half_rtz() const {
+    ensure_denormal_probe();
+    return caps_.pack_half_rtz;
+}
+
+uint32_t VkDeviceContext::shift_add_carry_wrong() const {
+    ensure_denormal_probe();
+    return caps_.shift_add_carry_wrong;
 }
 
 bool VkDeviceContext::minmax_orders_zero() const {

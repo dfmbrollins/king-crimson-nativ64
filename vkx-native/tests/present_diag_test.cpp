@@ -42,17 +42,59 @@ int main() {
     check(std::string_view(frame_gen_hud_label(false, false, false, true, true)) == "AMD FSR FG", "AMD FSR named");
     check(std::string_view(frame_gen_hud_label(false, false, false, false, true)) == "Motion", "Motion named");
     check(std::string_view(frame_gen_hud_label(false, false, false, false, false)) == "DLSS-G", "native DLSS-G");
+    {
+        char v[24];
+        perf_hud_version("1.7.1+a7b3c9f", v);
+        check(std::string_view(v) == "1.7.1+a7b3c9f", "version kept");
+        perf_hud_version("1.7.1 $(x)\n/home", v);
+        check(std::string_view(v) == "1.7.1xhome", "version only takes letters, digits, . + -");
+        perf_hud_version(nullptr, v);
+        check(v[0] == 0, "no version");
+        perf_hud_version("0123456789012345678901234567", v);
+        check(std::string_view(v).size() == 23, "version capped");
+        PerfHud vh;
+        PerfHudStats st;
+        std::snprintf(st.adapter, sizeof st.adapter, "RTX 3090");
+        std::snprintf(st.driver, sizeof st.driver, "620.73.04");
+        perf_hud_version("1.7.1", st.version);
+        vh.frame(1, st);
+        vh.frame(400'000'000, st);
+        vh.build(PerfHudLevel::Frame, 1920, 1080);
+        check(vh.footer().rfind("V1.7.1 \xc2\xb7 RTX 3090", 0) == 0, "footer starts with the version");
+        check(vh.card_row().empty(), "no GPU row below the Full level");
+        check(!vh.build(PerfHudLevel::Full, 1920, 1080).empty(), "Full fits 1080p with the GPU row");
+        check(vh.footer() == "V1.7.1", "Full footer: the version (the card has its own row)");
+        check(vh.card_row() == "RTX 3090 \xc2\xb7 Driver 620.73.04", "GPU row names the card and the NVIDIA driver");
+        check(!vh.build(PerfHudLevel::Full, 1280, 720).empty(), "Full fits 720p with the GPU row");
+        // Mesa's driver text names itself (a name too long for one row puts the driver on its own).
+        std::snprintf(st.adapter, sizeof st.adapter, "RX 9070 XT (RADV GFX1201)");
+        std::snprintf(st.driver, sizeof st.driver, "Mesa 26.2.0-arch1.1");
+        vh.frame(800'000'000, st);
+        vh.build(PerfHudLevel::Full, 1920, 1080);
+        check(vh.card_row() == "RX 9070 XT (RADV GFX1201) \xc2\xb7 Mesa 26.2.0-arch1.1", "GPU row with Mesa");
+        st.driver[0] = 0;
+        vh.frame(1'200'000'000, st);
+        vh.build(PerfHudLevel::Full, 1920, 1080);
+        check(vh.card_row() == "RX 9070 XT (RADV GFX1201)", "GPU row without a driver");
+        vh.build(PerfHudLevel::Fps, 1920, 1080);
+        check(vh.footer().empty(), "no footer at the FPS level");
+    }
     PerfHud hud;
     hud.frame(1, {});
-    for (auto level : {PerfHudLevel::Fps, PerfHudLevel::Frame, PerfHudLevel::Full}) {
+    // The background's quads come first: the glass, then its edge (PerfHud::background; perf_hud_test.cpp has the
+    // layouts' own checks).
+    for (auto level : {PerfHudLevel::Fps, PerfHudLevel::Bar, PerfHudLevel::Frame, PerfHudLevel::Full}) {
         auto panel = hud.build(level, 1920, 1080);
-        check(panel.size() > 5 && panel[0].a == 230 && panel[1].a == 26, "default overlay unchanged");
-        if (panel.size() <= 5) continue;
-        const auto text_alpha = panel[5].a;
+        const auto bg = hud.background();
+        const size_t content = bg.fill + bg.outline + bg.line;
+        check(bg.fill >= 1 && panel.size() > content && panel[0].a == 230, "default overlay unchanged");
+        if (panel.size() <= content) continue;
+        if (bg.outline) check(panel[bg.fill].a == 30, "default overlay edge");
+        const auto text_alpha = panel[content].a;
         for (auto [percent, alpha] : {std::pair{0, 255}, {50, 128}, {100, 0}, {10, 230}}) {
             auto q = hud.build(level, 1920, 1080, PerfHudCorner::TopLeft, percent);
-            check(q[0].a == alpha && q[5].a == text_alpha, "only the panel changes on cached layouts");
-            if (percent == 100) check(q[1].a == 0 && q[4].a == 0, "transparent border");
+            check(q[0].a == alpha && q[content].a == text_alpha, "only the panel changes on cached layouts");
+            if (percent == 100) check(q[bg.fill].a == 0 && q[content - 1].a == 0, "transparent border");
         }
     }
     for (auto height : {720u, 1080u, 2160u}) {

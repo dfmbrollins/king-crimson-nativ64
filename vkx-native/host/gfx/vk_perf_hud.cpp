@@ -1,6 +1,7 @@
 // What the performance HUD shows of the device (VkDeviceContext::perf_hud_stats; perf_hud.h).
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "gfx/vk_backend.h"
@@ -79,7 +80,7 @@ void VkDeviceContext::perf_hud_stats(PerfHudStats& out, bool detail) {
         d.vram_targets = of(memory::MemClass::Target);
         d.vram_buffers = of(memory::MemClass::Pages) + of(memory::MemClass::Shared);
         d.vram_host = of(memory::MemClass::Internal);
-        d.vram_paged_out = ledger.not_resident();
+        d.vram_paged_out = ledger.paged_out(); // on amdgpu the kernel's eviction count, steering or not
         d.vram_over_budget = ledger.over_budget();
         if (!d.adapter[0]) {
             std::snprintf(d.adapter, sizeof d.adapter, "%s", short_adapter(gpu_name_.c_str()));
@@ -87,6 +88,7 @@ void VkDeviceContext::perf_hud_stats(PerfHudStats& out, bool detail) {
             VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
             vkGetPhysicalDeviceProperties2(phys_, &props);
             std::snprintf(d.driver, sizeof d.driver, "%s", driver.driverInfo);
+            perf_hud_version(std::getenv("NATIV64_VERSION"), d.version);
         }
     }
     const PerfHudStats& d = c.detail;
@@ -100,6 +102,7 @@ void VkDeviceContext::perf_hud_stats(PerfHudStats& out, bool detail) {
     out.vram_paged_out = d.vram_paged_out, out.vram_over_budget = d.vram_over_budget;
     std::memcpy(out.adapter, d.adapter, sizeof out.adapter);
     std::memcpy(out.driver, d.driver, sizeof out.driver);
+    std::memcpy(out.version, d.version, sizeof out.version);
     out.draws = draws, out.dispatches = dispatches, out.lists = lists;
     out.presented = 1 + generated;
 }

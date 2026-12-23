@@ -1,10 +1,12 @@
 #include "gfx/radeon_fg.h"
 #include "gfx/rtx_compat.h"
+#include "gfx/subgroup_32.h"
 #include "gfx/wayland_game.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,9 +25,12 @@
 #include "gfx/memory/unmap_ranges.h"
 #include "gfx/root_binding.h"
 #include "gfx/runtime_invariants.h"
+#include "gfx/driver_advice.h"
+#include "gfx/queue_plan.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_fsr.h"
 #include "gfx/vk_present_state.h"
+#include "gfx/wsi_probe.h"
 #include "gfx/xg_layout.h"
 #include "mem/xmem.h"
 #include "os/file.h"
@@ -101,6 +106,30 @@ bool has_cstr_ext(const std::vector<const char*>& exts, const char* name) {
 
 } // namespace
 
+bool VkDeviceContext::wsi_needs_copy_path() {
+    if (!phys_)
+        return false;
+    VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    p2.pNext = &drv;
+    vkGetPhysicalDeviceProperties2(phys_, &p2);
+    if (!wsi_probe_applies(drv.driverID, surface_ != VK_NULL_HANDLE, mesa_wsi_debug_set()))
+        return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const VkResult probed = probe_direct_swapchain(phys_, family_, surface_);
+    const double probe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const bool refused = wsi_probe_refused(probed);
+    DIAG_ALWAYS(gpu_device, "type=wsi_path path=%s probe_code=%d probe_ms=%.1f driver=\"%s\"",
+                refused ? "copy" : "direct", int(probed), probe_ms, drv.driverInfo);
+    if (!refused)
+        return false;
+    std::fprintf(stderr,
+                 "vkx: the Vulkan driver (%s %s) refused a direct swapchain for the window (code %d); using its copy "
+                 "path (MESA_VK_WSI_DEBUG=buffer)\n",
+                 drv.driverName, drv.driverInfo, int(probed));
+    return true;
+}
+
 bool VkDeviceContext::create_instance_and_device() {
     // Auto is resolved from the display variables by apply_standalone_env; a host config without it gets a window.
     const WindowMode mode = config_.window_mode == WindowMode::Auto ? WindowMode::Visible : config_.window_mode;
@@ -110,8 +139,7 @@ bool VkDeviceContext::create_instance_and_device() {
         SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_TYPE_STRING, "game");
         // Publish a Freedesktop-standard reverse-DNS Wayland app_id / X11 class so compositors (e.g. Hyprland
         // VRR/tearing rules) can match the window cleanly without overriding user-provided SDL_APP_ID.
-        SDL_SetHintWithPriority(SDL_HINT_APP_ID, "king-crimson", SDL_HINT_DEFAULT); // King Crimson: the app id
-        SDL_SetHintWithPriority(SDL_HINT_APP_NAME, "King Crimson", SDL_HINT_DEFAULT);
+        SDL_SetHintWithPriority(SDL_HINT_APP_ID, "com.example.title", SDL_HINT_DEFAULT);
         // A named screen goes first in SDL's list, so the primary display, where the new window goes full screen.
         if (!config_.output_name.empty())
             SDL_SetHint(SDL_HINT_VIDEO_DISPLAY_PRIORITY, config_.output_name.c_str());
@@ -322,7 +350,7 @@ bool VkDeviceContext::create_instance_and_device() {
         }
     }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "King Crimson";
+    app.pApplicationName = "vkx-host";
     app.apiVersion = VK_API_VERSION_1_4;
     VkDebugUtilsMessengerCreateInfoEXT dci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
     dci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
@@ -366,6 +394,10 @@ bool VkDeviceContext::create_instance_and_device() {
     ici.ppEnabledLayerNames = layers.data();
     ici.enabledExtensionCount = uint32_t(inst_exts.size());
     ici.ppEnabledExtensionNames = inst_exts.data();
+    // A RADV build whose direct Wayland swapchain is refused: the instance is made again once, with Mesa's copy path
+    // (below, after the card is chosen).
+    bool wsi_copy_path_retried = false;
+create_instance:
     if (const VkResult result = vkCreateInstance(&ici, nullptr, &instance_); result != VK_SUCCESS) {
         DIAG(gpu_vk_error, "operation=vkCreateInstance code=%d", int(result));
         return false;
@@ -412,16 +444,14 @@ bool VkDeviceContext::create_instance_and_device() {
     for (VkPhysicalDevice pd : pds) {
         VkPhysicalDeviceProperties p{};
         vkGetPhysicalDeviceProperties(pd, &p);
-        if (!pick.empty() ? !std::strstr(p.deviceName, pick.c_str())
-                          : p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        if (!device_wanted(p, pick))
             continue;
         uint32_t nf = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &nf, nullptr);
         std::vector<VkQueueFamilyProperties> qf(nf);
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &nf, qf.data());
         for (uint32_t i = 0; i < nf; ++i) {
-            const VkQueueFlags want = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-            if ((qf[i].queueFlags & want) != want)
+            if (!universal_family(qf[i]))
                 continue;
             if (surface_) {
                 VkBool32 sup = VK_FALSE;
@@ -431,43 +461,15 @@ bool VkDeviceContext::create_instance_and_device() {
             }
             phys_ = pd;
             phys_props_ = p;
-            family_ = i;
-            timestamp_valid_bits_ = qf[i].timestampValidBits;
-            // Async compute lanes run on a compute-only queue family when the device offers one (one universal queue
-            // plus compute-family queues), falling back to extra queues of the universal family and clamped to what
-            // the families offer. When no compute-only family exists and the universal family has >= 2 queues (e.g.
-            // llvmpipe), reserve 1 queue for the dedicated `present_vk_queue_` owned by `gfx_present`.
-            family_queue_count_ = qf[i].queueCount;
-            compute_family_ = UINT32_MAX;
-            for (uint32_t j = 0; j < nf; ++j) {
-                if ((qf[j].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != VK_QUEUE_COMPUTE_BIT ||
-                    !qf[j].timestampValidBits || qf[j].timestampValidBits != qf[i].timestampValidBits)
-                    continue;
-                compute_family_ = j;
-                break;
-            }
-            const uint32_t max_universal_queues = (compute_family_ == UINT32_MAX && qf[i].queueCount >= 2u)
-                                                      ? std::min<uint32_t>(qf[i].queueCount - 1u, kMaxQueues)
-                                                      : std::min<uint32_t>(qf[i].queueCount, kMaxQueues);
-            const uint32_t max_queues = (compute_family_ != UINT32_MAX)
-                                            ? (1u + std::min(kMaxQueues - 1u, qf[compute_family_].queueCount))
-                                            : max_universal_queues;
-            vk_queue_count_ =
-                std::clamp<uint32_t>(requested_vk_queue_count(config_.device, config_.nvperf), 1u, max_queues);
-            if (vk_queue_count_ == 1)
-                compute_family_ = UINT32_MAX;
-            transfer_family_ = UINT32_MAX;
-            if (config_.device.transfer_queue_family) {
-                for (uint32_t j = 0; j < nf; ++j) {
-                    const VkQueueFlags mask = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
-                    if ((qf[j].queueFlags & mask) != VK_QUEUE_TRANSFER_BIT)
-                        continue;
-                    if (!qf[j].timestampValidBits || qf[j].timestampValidBits != qf[i].timestampValidBits)
-                        continue;
-                    transfer_family_ = j;
-                    break;
-                }
-            }
+            // The families and queue count (queue_plan.h; the hardware report plans the same way).
+            const QueuePlan plan = plan_queues(qf.data(), nf, i, requested_vk_queue_count(config_.device, config_.nvperf),
+                                               config_.device.transfer_queue_family, kMaxQueues);
+            family_ = plan.family;
+            timestamp_valid_bits_ = plan.timestamp_bits;
+            family_queue_count_ = plan.family_queue_count;
+            compute_family_ = plan.compute_family;
+            vk_queue_count_ = plan.queue_count;
+            transfer_family_ = plan.transfer_family;
             gpu_name_ = p.deviceName;
             memory::heavy_lock_set_device(p.vendorID); // the compile lock's estimates are per driver
             if (p.limits.timestampPeriod > 0)
@@ -480,6 +482,25 @@ bool VkDeviceContext::create_instance_and_device() {
     if (!phys_) {
         DIAG(gpu_init_failed, "type=no_compatible_queue");
         return false;
+    }
+    if (!wsi_copy_path_retried && wsi_needs_copy_path()) {
+        // Everything made from this instance so far goes; the card is chosen again by the same rules.
+        wsi_copy_path_retried = true;
+        use_mesa_wsi_copy_path();
+        auto rm = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"));
+        for (VkDebugUtilsMessengerEXT* m : {&addr_messenger_, &messenger_}) {
+            if (*m && rm)
+                rm(instance_, *m, nullptr);
+            *m = VK_NULL_HANDLE;
+        }
+        if (surface_)
+            vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+        vkDestroyInstance(instance_, nullptr);
+        instance_ = VK_NULL_HANDLE;
+        phys_ = VK_NULL_HANDLE;
+        goto create_instance;
     }
     // DLSS (SR, FG, RR, NR) runs on NVIDIA's cards only: on any other card the settings go off here, before NGX's
     // device extensions are asked for and before init_ngx_dlss.
@@ -540,9 +561,20 @@ bool VkDeviceContext::create_instance_and_device() {
     ul.unifiedImageLayouts = VK_TRUE;
     // The bindless store (descriptor_heap.h): VK_EXT_descriptor_heap, and null descriptors for index 0.
     // RADV has it from Mesa 26.1; vkx asks for Mesa 26.2 (the memory calls it makes were checked there).
+    // A driver without an extension vkx needs: the DIAG line, then one sentence a player can act on (driver_advice.h).
+    const auto driver_missing = [&](const char* ext) {
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+        vkGetPhysicalDeviceProperties2(phys_, &p2);
+        std::string driver = drv.driverName;
+        if (drv.driverInfo[0])
+            driver += std::string(driver.empty() ? "" : " ") + drv.driverInfo;
+        std::fprintf(stderr, "%s\n", missing_extension_advice(ext, phys_props_.vendorID, driver).c_str());
+    };
     if (!has_device_extension(phys_, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME)) {
         DIAG(gpu_init_failed, "type=missing_extension ext=VK_EXT_descriptor_heap gpu=%s hint=%s", gpu_name_.c_str(),
              phys_props_.vendorID == 0x1002 ? "Mesa_26.2_or_newer" : "update_the_graphics_driver");
+        driver_missing(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
         return false;
     }
     dev_exts.push_back(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
@@ -569,6 +601,7 @@ bool VkDeviceContext::create_instance_and_device() {
                     return std::strcmp(e.extensionName, required) == 0;
                 })) {
                 DIAG(gpu_init_failed, "type=missing_extension ext=%s gpu=%s", required, gpu_name_.c_str());
+                driver_missing(required);
                 return false;
             }
         }
@@ -621,7 +654,8 @@ bool VkDeviceContext::create_instance_and_device() {
         VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
                                                has_rb2_ext ? &rb2p : nullptr};
         VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, &p13};
-        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
+        VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &p12};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p11};
         vkGetPhysicalDeviceProperties2(phys_, &p2);
         if (phys_props_.vendorID == 0x1002) {
             DIAG_ALWAYS(gpu_device, "type=radeon_limits gpu=\"%s\" pci=0x%04x driver=\"%s\" subgroup_min=%u "
@@ -630,6 +664,8 @@ bool VkDeviceContext::create_instance_and_device() {
                         p13.maxSubgroupSize, p13.requiredSubgroupSizeStages, phys_props_.limits.maxComputeSharedMemorySize);
         }
         caps_.quad_divergent_implicit_lod = p12.quadDivergentImplicitLod == VK_TRUE;
+        caps_.subgroup_32_stages = gfx::subgroup_32_stages(p11.subgroupSize, p13.minSubgroupSize, p13.maxSubgroupSize,
+                                                           p13.requiredSubgroupSizeStages);
         caps_.float16_szinp = p12.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE;
         native_buffer_caps_.robust_storage_buffer_alignment =
             has_rb2_ext ? uint32_t(rb2p.robustStorageBufferAccessSizeAlignment) : 0u;
@@ -1116,6 +1152,7 @@ bool VkDeviceContext::create_instance_and_device() {
         vkGetPhysicalDeviceProperties2(phys_, &p2);
     }
     const bool is_nv_proprietary = (drv_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY);
+    caps_.drops_flat_on_per_vertex = !is_nv_proprietary;
     const uint32_t nv_major = is_nv_proprietary ? ((phys_props_.driverVersion >> 22) & 0x3FFu) : 0u;
     const bool nv_wsi_ok = !is_nv_proprietary || nv_major >= 595u;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -1301,8 +1338,14 @@ bool VkDeviceContext::create_instance_and_device() {
     // Presentation timing (vk_present_timing.h) and swapchain maintenance (vk_swapchain_maint.h), after enabled_ is
     // taken: enabled_ keys the pipeline store, and neither changes any pipeline. Gate on NV >= 595 per vkd3d-proton.
     present_->timing_ok = surface_ && nv_wsi_ok && PresentTiming::supported(phys_, surface_);
-    if (present_->timing_ok)
+    if (present_->timing_ok) {
         present_->timing.enable(dev_exts, f2.pNext);
+        present_->timing.set_nearest_refresh(PresentTiming::snaps_to_nearest_refresh(drv_props.driverID));
+    }
+    if (surface_)
+        DIAG_ALWAYS(gpu_device, "type=present_timing enabled=%d nearest_refresh=%d driver_id=%d",
+                    int(present_->timing_ok), int(present_->timing_ok && present_->timing.nearest_refresh()),
+                    int(drv_props.driverID));
     const bool swapchain_maint_ok =
         surface_ && nv_wsi_ok &&
         present_->swapchain_maint.enable_device(phys_, present_->surface_maint_ext, dev_exts, f2.pNext);
@@ -1495,11 +1538,35 @@ bool VkDeviceContext::create_instance_and_device() {
         dev_exts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
         present_->hdr_metadata_ext = true;
     }
+    // Low-latency pacing without Reflex (vk_config.h AntiLagPacer). Mesa 26.3's VK_AMD_anti_lag times only the queues
+    // that present, and vkx presents from another queue than q0, which carries the title's work, so it never sees q0's
+    // backlog: on RADV vkx paces q0 itself (q0_pacer.h) unless the driver's is asked for.
+    const bool fg_on = config_.motion_fg || config_.dlss_fg_mode != DlssFgMode::Off;
+    const bool is_radv = drv_props.driverID == VK_DRIVER_ID_MESA_RADV;
+    Q0Pacer::Kind lag_kind = Q0Pacer::Kind::None;
+    const char* lag_why = "off";
+    if (!surface_) {
+        lag_why = "headless";
+    } else if (config_.anti_lag) {
+        const bool amd = phys_props_.vendorID == 0x1002;
+        const AntiLagPacer want = config_.anti_lag_pacer != AntiLagPacer::Auto ? config_.anti_lag_pacer
+                                  : amd && !is_radv                         ? AntiLagPacer::Driver
+                                                                            : AntiLagPacer::Vkx;
+        // Auto never picks vkx's pacer off AMD; asked for by name it runs on any card without Reflex.
+        if (want == AntiLagPacer::Vkx && (amd || config_.anti_lag_pacer == AntiLagPacer::Vkx)) {
+            lag_kind = Q0Pacer::Kind::Vkx;
+            lag_why = config_.anti_lag_pacer == AntiLagPacer::Vkx ? "asked" : "radv_times_present_queue_only";
+        } else if (want == AntiLagPacer::Driver && amd) {
+            lag_kind = Q0Pacer::Kind::Driver;
+            lag_why = config_.anti_lag_pacer == AntiLagPacer::Driver ? "asked" : "not_radv";
+        } else {
+            lag_why = "not_amd";
+        }
+    }
     // RADV counts swapchain presents, including generated ones. Keep its pacer
     // separate from the software clock used for motion interpolation.
     VkPhysicalDeviceAntiLagFeaturesAMD anti{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
-    if (surface_ && phys_props_.vendorID == 0x1002 && !config_.motion_fg && config_.anti_lag && config_.dlss_fg_mode == DlssFgMode::Off &&
-        has_device_extension(phys_, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+    if (lag_kind == Q0Pacer::Kind::Driver && !fg_on && has_device_extension(phys_, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &anti};
         vkGetPhysicalDeviceFeatures2(phys_, &available);
         if (anti.antiLag) {
@@ -1924,10 +1991,20 @@ bool VkDeviceContext::create_instance_and_device() {
     // Reflex is NVIDIA's (VK_NV_low_latency2): asked of another card it only warns that it is missing.
     if (anti.antiLag)
         anti_lag_.attach(device_, reinterpret_cast<PFN_vkAntiLagUpdateAMD>(vkGetDeviceProcAddr(device_, "vkAntiLagUpdateAMD")));
-    if (phys_props_.vendorID == 0x1002 && surface_)
-        DIAG_ALWAYS(gpu_device, "type=amd_anti_lag requested=%d enabled=%d", int(config_.anti_lag), int(anti_lag_.active()));
     low_latency_.init(device_, phys_props_.vendorID == 0x10de ? config_.display.low_latency : LowLatencyMode::Off,
                       low_latency_ext);
+    if (lag_kind == Q0Pacer::Kind::Driver && !anti_lag_.active()) {
+        lag_kind = Q0Pacer::Kind::None;
+        lag_why = fg_on ? "frame_generation" : "not_offered";
+    }
+    if (lag_kind == Q0Pacer::Kind::Vkx && low_latency_.active()) {
+        lag_kind = Q0Pacer::Kind::None; // Reflex paces this card
+        lag_why = "reflex";
+    }
+    q0_pacer_.configure(lag_kind, phys_props_.vendorID == 0x1002 && surface_);
+    if (phys_props_.vendorID == 0x1002 && surface_)
+        DIAG_ALWAYS(gpu_device, "type=amd_anti_lag requested=%d enabled=%d pacer=%s why=%s", int(config_.anti_lag),
+                    int(anti_lag_.active() || lag_kind == Q0Pacer::Kind::Vkx), Q0Pacer::name(lag_kind), lag_why);
     procs_.set_hdr_metadata =
         present_->hdr_metadata_ext
             ? reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(device_, "vkSetHdrMetadataEXT"))

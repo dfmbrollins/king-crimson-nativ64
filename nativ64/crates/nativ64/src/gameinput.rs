@@ -21,7 +21,10 @@
 //!   A 0x4, B 0x8, X 0x10, Y 0x20, dpad up/down/left/right 0x40/0x80/0x100/0x200. Bad entries are
 //!   logged and skipped.
 //! - `NATIV64_INPUT_SOCKET`, an optional local Unix stream supplied by a test driver. Each byte
-//!   sets (0x80 + bit index) or releases (bit index) one button. Disconnect releases all buttons.
+//!   sets (0x80 + bit index) or releases (bit index) one button. A byte 0x40..0x43 followed by a
+//!   signed byte holds a stick axis (left x, left y, right x, right y; -127..127 is -1..1, y up
+//!   positive) until the next value for that axis. Disconnect releases all buttons and centres the
+//!   sticks.
 //! - [`set_keyboard_buttons`], for a window backend that turns key events into buttons (the
 //!   Wayland one does; its key map is in `docs/library.md`). Shoulders are 0x400 / 0x800,
 //!   stick clicks 0x1000 / 0x2000.
@@ -65,6 +68,9 @@
 //! read, so nothing piles up for later, and once let go a reading is as without the hold (a
 //! button held across the end counts as pressed then, as in larp).
 //!
+//! While a Lua script grabs the input ([`grab`]), every reading is a pad at rest in the same
+//! way, and the script reads the host pad, the keys and the mouse.
+//!
 //! Readings are stamped at the poll that observes a combined state change. Short unmasked
 //! pad presses between polls coalesce into one tap per button; Next can traverse both its
 //! press and release at the same timestamp. The last 4096 readings are retained. Reading callbacks are stored and never fire; other
@@ -78,6 +84,7 @@
 //! it does nothing, as before.
 
 pub mod bindings;
+pub mod grab;
 mod host;
 #[cfg(test)]
 pub(crate) use host::stop_requested;
@@ -88,10 +95,17 @@ mod linux;
 mod sdl;
 pub mod mnk;
 pub mod menumouse;
+pub mod haptics;
 pub mod pad;
+mod pad_audio;
 pub mod pad_effects;
+mod padmenu;
+pub use padmenu::set_pad_menu;
+mod pad_speaker;
 pub mod playstation;
 mod rumble;
+mod touchpad;
+mod vehicle_notch;
 
 use crate::com::{add_ref, ComObject, Guid, IUnknownVtbl, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
 use crate::xgameruntime::{table, Table};
@@ -190,8 +204,14 @@ pub fn set_input_held(held: fn() -> bool) -> bool {
     INPUT_HELD.set(held).is_ok()
 }
 
+/// Whether the title reads a pad at rest now: a hold of the host ([`set_input_held`]) or a
+/// script's grab ([`grab`]).
+pub fn title_input_held() -> bool {
+    input_held()
+}
+
 fn input_held() -> bool {
-    INPUT_HELD.get().is_some_and(|f| f())
+    INPUT_HELD.get().is_some_and(|f| f()) || grab::grabbed()
 }
 
 /// The keyboard buttons a reading carries: `held`, less those held at some reading while the
@@ -226,8 +246,10 @@ pub fn set_keyboard_axes(axes: KeyAxes) {
 }
 
 /// The keys (evdev codes) and the mouse buttons (while captured) held: for [`mnk`], which
-/// reads them at every reading. Kept only while it is on.
+/// reads them at every reading. Kept only while it is on. A script's grab ([`grab`]) gets them
+/// too.
 pub fn set_keys_held(keys: &[u32], mouse: &[u32]) {
+    grab::keys(keys, mouse);
     if mnk::enabled() {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         held.0 = keys.to_vec();
@@ -241,6 +263,7 @@ static HELD: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
 /// backend holds the pointer captured. `MouseStick` has the conversion. With [`mnk`] on, the
 /// motion is the camera's instead.
 pub fn add_mouse_motion(dx: f64, dy: f64) {
+    grab::motion(dx, dy);
     mouse_event(|kbm| {
         if mnk::enabled() {
             kbm.motion.add_motion(dx, dy);
@@ -256,6 +279,7 @@ pub fn add_mouse_motion(dx: f64, dy: f64) {
 /// bindings file's `wheel_invert` turns them around. Dropped while the host has the mouse or
 /// holds the input.
 pub fn add_wheel(steps: i32) {
+    grab::wheel(steps);
     if steps != 0 {
         mouse_event(|kbm| {
             let steps = if kbm.look.wheel_invert { -steps } else { steps };
@@ -707,17 +731,28 @@ fn now_micros() -> u64 {
 struct Driver {
     stream: std::os::unix::net::UnixStream,
     held: u32,
+    /// Left x, left y, right x, right y, each -1..1.
+    axes: [f32; 4],
+    /// A stick command byte whose value has not arrived yet.
+    pending: Option<u8>,
 }
+
+/// The first byte of a driver's stick command: 0x40 + axis (left x, left y, right x, right y).
+const DRIVER_STICK: u8 = 0x40;
 
 impl Driver {
     fn read(&mut self) -> u32 {
         use std::io::{ErrorKind, Read};
         let mut bytes = [0; 32];
         match self.stream.read(&mut bytes) {
-            Ok(0) => self.held = 0,
+            Ok(0) => self.release(),
             Ok(n) => {
                 for &b in &bytes[..n] {
-                    if b & 0x7f < 32 {
+                    if let Some(axis) = self.pending.take() {
+                        self.axes[axis as usize] = (b as i8).max(-127) as f32 / 127.0;
+                    } else if (DRIVER_STICK..DRIVER_STICK + 4).contains(&b) {
+                        self.pending = Some(b - DRIVER_STICK);
+                    } else if b & 0x7f < 32 {
                         let bit = 1u32 << (b & 31);
                         if b & 128 != 0 {
                             self.held |= bit;
@@ -728,9 +763,25 @@ impl Driver {
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
-            Err(_) => self.held = 0,
+            Err(_) => self.release(),
         }
         self.held
+    }
+
+    fn release(&mut self) {
+        self.held = 0;
+        self.axes = [0.0; 4];
+        self.pending = None;
+    }
+
+    /// Adds the held stick values to `pad`, clamped to the axis range.
+    fn add_sticks(&self, pad: &mut PadState) {
+        for (axis, value) in [&mut pad.left_x, &mut pad.left_y, &mut pad.right_x, &mut pad.right_y]
+            .into_iter()
+            .zip(self.axes)
+        {
+            *axis = (*axis + value).clamp(-1.0, 1.0);
+        }
     }
 }
 
@@ -938,6 +989,9 @@ impl State {
         // Every source above is read either way; while held the title sees a pad at rest.
         kbm.buttons |= buttons;
         scripted_sticks(&mut kbm, elapsed.as_secs_f64());
+        if let Some(d) = &self.driver {
+            d.lock().unwrap_or_else(|e| e.into_inner()).add_sticks(&mut kbm);
+        }
         history.update(timestamp, Overlay { pad: kbm, held })
     }
 
@@ -1127,6 +1181,46 @@ struct PadState {
     right_y: f32,
 }
 const _: () = assert!(size_of::<PadState>() == 28);
+
+/// A gamepad's state as a mod host sees it: GameInput's buttons and axes, the layout of
+/// `GetGamepadState` (and of PengVIn's `pengvin_pad_t`).
+#[repr(C)]
+#[derive(Debug, PartialEq, Clone, Copy, Default)]
+pub struct ModPad {
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+}
+
+/// What mods do with the pad before the title reads it ([`set_pad_filter`]).
+pub type PadFilter = fn(&mut ModPad);
+
+static PAD_FILTER: OnceLock<PadFilter> = OnceLock::new();
+
+/// Lets a mod host see each state of the pad before the title does, and change what the title
+/// gets (release buttons, centre sticks). Called on the pad reader's thread, after the settings
+/// menu's gate. False (and the first one stays) if one is set already.
+pub fn set_pad_filter(filter: PadFilter) -> bool {
+    PAD_FILTER.set(filter).is_ok()
+}
+
+fn pad_filter() -> Option<PadFilter> {
+    PAD_FILTER.get().copied()
+}
+
+/// `pad` after the mods' `filter`, if any.
+fn through_mods(filter: Option<PadFilter>, pad: PadState) -> PadState {
+    let Some(f) = filter else { return pad };
+    let PadState { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y } = pad;
+    let mut m = ModPad { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y };
+    f(&mut m);
+    let ModPad { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y } = m;
+    PadState { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y }
+}
 
 const READING_SLOTS: usize = 25;
 type ReadingObject = ComObject<Table<READING_SLOTS>, Entry>;
@@ -1540,7 +1634,7 @@ win32! {
         if let Some(path) = std::env::var_os("NATIV64_INPUT_SOCKET") {
             match std::os::unix::net::UnixStream::connect(path).and_then(|stream| {
                 stream.set_nonblocking(true)?;
-                Ok(Driver {stream, held: 0})
+                Ok(Driver { stream, held: 0, axes: [0.0; 4], pending: None })
             }) {
                 Ok(d) => state.driver = Some(Mutex::new(d)),
                 Err(e) => eprintln!("nativ64: input driver unavailable: {e}"),
@@ -1590,7 +1684,7 @@ mod tests {
         use std::io::Write;
         let (stream, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
-        let mut d = Driver { stream, held: 0 };
+        let mut d = Driver { stream, held: 0, axes: [0.0; 4], pending: None };
         assert_eq!(d.read(), 0);
         writer.write_all(&[130, 131]).unwrap();
         assert_eq!(d.read(), A | B);
@@ -1601,6 +1695,30 @@ mod tests {
         // until its exec, and the peer only sees end of file once every copy is closed
         writer.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(d.read(), 0);
+    }
+
+    #[test]
+    fn driver_sticks_hold_split_commands_and_centre_on_disconnect() {
+        use std::io::Write;
+        let (stream, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut d = Driver { stream, held: 0, axes: [0.0; 4], pending: None };
+        // right x at +0.5 (64/127), a press of A, then right y at -1 split across two reads
+        writer.write_all(&[DRIVER_STICK + 2, 64, 130, DRIVER_STICK + 3]).unwrap();
+        assert_eq!(d.read(), A);
+        writer.write_all(&[0x80]).unwrap(); // -128 is held as -1
+        d.read();
+        let mut pad = PadState { right_x: 0.8, ..Default::default() };
+        d.add_sticks(&mut pad);
+        assert_eq!((pad.left_x, pad.left_y), (0.0, 0.0));
+        assert_eq!(pad.right_x, 1.0); // 0.8 + 0.504, clamped
+        assert_eq!(pad.right_y, -1.0);
+        writer.write_all(&[DRIVER_STICK + 2, 0]).unwrap();
+        d.read();
+        assert_eq!(d.axes[2], 0.0);
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(d.read(), 0);
+        assert_eq!(d.axes, [0.0; 4]);
     }
 
     fn create() -> (*mut Object, &'static Vtbl) {

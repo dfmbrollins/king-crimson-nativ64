@@ -1,8 +1,8 @@
 # Audio: `AcpHal.dll`, `xapu.dll`, `chad.dll` and the endpoint
 
 Code: `crates/nativ64/src/acphal.rs`, `shape_xma.rs`, `xapu.rs`, `opus.rs`, `mmdevapi.rs`,
-`audio_out.rs`, `pulse.rs`, `chad.rs`; in the larp build, the XMA decoder adapter in
-`crates/nativ64-larp/src/xma.rs` and the DSP's convolution in `crates/nativ64-larp/src/dsp.rs`
+`audio_out.rs`, `pulse.rs`, `chad.rs`; in the runner, the XMA decoder adapter in
+`crates/nativ64-title/src/xma.rs` and the DSP's convolution in `crates/nativ64-title/src/dsp.rs`
 and `dsp/convolve.rs`. The three DLLs are console DLLs, not API sets.
 
 ## Role
@@ -19,13 +19,13 @@ What plays now:
   render stream's event.
 - **Opus.** The host's libopus decodes xapu `Process` commands into the title's buffers.
 - **XMA.** A build that installs a codec decodes enabled SHAPE XMA contexts into their output
-  rings. Today that is `nativ64-run` built with the loader's `larp` feature, which uses
-  the XMA decoder in `larp-formats`. A plain nativ64 build leaves XMA rings alone, so XMA voices stay
-  silent there.
+  rings. Today that is `nativ64-run`, which installs the XMA decoder in `nativ64-title`
+  (`src/formats/xma.rs`, from larp). A plain nativ64 build leaves XMA rings alone, so XMA voices
+  stay silent there.
 - **DSP streams.** The title sends some sound through the console's DSP (`chad.dll`) and mixes
   what comes back: reverb, and speakers in the world such as TVs, radios and phone calls.
   nativ64 answers the calls as the console does. A build that installs a processor computes
-  the streams. Today that is the `larp` build, which computes mono convolutions of
+  the streams. Today that is `nativ64-run` (`nativ64-title`), which computes mono convolutions of
   1024-frame blocks with VIctory's GPL code. Every other stream, and every stream in a plain
   nativ64 build, gets blocks of zeros, so the title hears silence from it. See "`chad.dll`"
   below. Nobody has heard this in a run yet.
@@ -38,10 +38,11 @@ played). `NATIV64_DSP=0` makes the DSP calls the stubs they were before 2026-11-
 `VICTORY_DSP_CONVOLVE=0` keeps the calls and leaves the convolution out (silence).
 `VICTORY_DSP_GAIN=<number>` scales the convolution (default 2).
 
-Switches added on 2026-11-30 for the console's behaviour, all off by default, each described below:
-`NATIV64_APU_MAP_ONE_ARG=1` (`ApuMapVirtualAddress` as the console's, without which this
-title's XMA voices decode nothing), `NATIV64_ACP_MESSAGES=1` (HAL messages as the console's),
-`NATIV64_XAPU_WORKER=1` (Opus decoded off the title's thread), `NATIV64_XMA_CROSS=1` (a frame
+Switches added on 2026-11-30 for the console's behaviour, each described below. Two are on by
+default since 2026-12-17 (`0` turns them off): `NATIV64_APU_MAP_ONE_ARG` (`ApuMapVirtualAddress`
+as the console's, without which this title's XMA voices decode nothing) and `NATIV64_XAPU_WORKER`
+(Opus decoded off the title's thread). The rest are off by default: `NATIV64_ACP_MESSAGES=1`
+(HAL messages as the console's), `NATIV64_XMA_CROSS=1` (a frame
 cut by the end of an input read on into the other), `NATIV64_XMA_UPDATES=1` (XMA update
 commands 14, 19, 20, 27), `NATIV64_THREAD_PRIORITY=1` or `rt` (priorities applied within the
 process's limits) and `NATIV64_AUDIO_LATE_POLICY=1` (grace from the device's buffer, late
@@ -140,7 +141,7 @@ shared. "VI" and "XCL" below name them.
   form its XMA contexts got 0 (or an error code) as their addresses and never decoded a frame
   ("xma voices N frames 0" in every run), and the address was written over the first four
   bytes of the buffer when the leftover registers looked like an address and size.
-  `NATIV64_APU_MAP_ONE_ARG=1` selects the console's form. The first eight calls are logged
+  `NATIV64_APU_MAP_ONE_ARG` (on by default; `0` keeps the older form) selects the console's form. The first eight calls are logged
   with their three argument registers either way.
 - `ApuFree`: void in VI, HRESULT in XCL. Chosen HRESULT (a void caller ignores it).
 - `ApuIsVirtualAddressValid(va, x)`: XCL always true, VI checks the heap and treats x as alignment.
@@ -181,7 +182,7 @@ shared. "VI" and "XCL" below name them.
   unaligned. Without libopus (`libopus.so.0` absent) a process writes silence as before, and
   one line is logged. That all happens inside `XApuEnqueueCommand`, on the title's thread and
   under the connection's lock, with an allocation per packet; on the console the enqueue only
-  queues. `NATIV64_XAPU_WORKER=1` does that: the enqueue copies the command (the title may
+  queues. `NATIV64_XAPU_WORKER` (on by default, `0` turns it off) does that: the enqueue copies the command (the title may
   reuse its struct at once) and a worker thread of the connection ("nativ64 xapu") carries
   the commands out in order and posts the results, so they come out in command order and
   sample for sample the same. A result is then missing for a moment after the enqueue
@@ -304,8 +305,8 @@ shared. "VI" and "XCL" below name them.
   The LFE object is dropped in the downmix. Nothing reconnects after the server is lost.
   `IAudioClient` serves only `GetMixFormat`; its other slots trap.
 - The HAL's audio-frame messages come from the host's monotonic clock, not the device's.
-- DSP: only mono convolutions of 1024-frame blocks are computed, and only in the `larp`
-  build. Stereo convolutions, 512-frame blocks and the other stream kinds give zeros. The
+- DSP: only mono convolutions of 1024-frame blocks are computed, and only in
+  `nativ64-run`. Stereo convolutions, 512-frame blocks and the other stream kinds give zeros. The
   level of the computed sound is a guess (see "`chad.dll`").
 
 ## Tests
@@ -340,7 +341,7 @@ shared. "VI" and "XCL" below name them.
   and levels, that the sine is continuous sample to sample (no gap, no lost period), 100
   events per second, bounded latency (17-37 ms seen, no growth), and no underrun, late or
   dropped period.
-- The larp convolution tests in `crates/nativ64-larp/src/dsp.rs` and `src/dsp/convolve.rs`
+- The convolution tests in `crates/nativ64-title/src/dsp.rs` and `src/dsp/convolve.rs`
   use synthetic responses.
 
 ## Open questions (the next played run's log answers them)
@@ -396,7 +397,7 @@ No code of it is in nativ64.
 - `XDspDeactivate(stream)`, `XDspDisconnect(dsp)`.
 - A convolution's response comes in the coprocessor's own layout: blocks of 2048 floats, each
   the spectrum of a 2048-sample window of the response, then a block that starts with the
-  word `0xFFFFACE1`. `crates/nativ64-larp/src/dsp/convolve.rs` describes it. nativ64 does
+  word `0xFFFFACE1`. `crates/nativ64-title/src/dsp/convolve.rs` describes it. nativ64 does
   not read it.
 - VIctory saw only mono convolutions of 1024-frame blocks from this title, in a session with
   TVs, a phone call and reverb.
@@ -419,7 +420,7 @@ No code of it is in nativ64.
   ends. A stream runs its commands one at a time, in ticket order.
 - The hook. `chad::set_processors` installs an object. At each activation `chad.rs` asks it
   for a processor for the stream's shape and response (`chad::Processors`,
-  `chad::Processor`), and it answers with a processor or a reason. `nativ64-larp` installs
+  `chad::Processor`), and it answers with a processor or a reason. `nativ64-title` installs
   VIctory's convolution this way (`dsp::install`, next to the XMA decoder). The convolution
   takes mono streams of 1024-frame blocks whose response is whole blocks of 2048 floats.
 - Without a processor the stream still opens and every command completes, with zeros in the
