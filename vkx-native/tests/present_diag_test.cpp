@@ -126,42 +126,41 @@ int main() {
     lag.input(32); lag.render(32); (void)lag.claim(); // dropped before scanout
     lag.input(33); lag.render(33); lag.present(lag.claim()); lag.shutdown();
     check(marks == std::vector<uint64_t>{2, 4, 3, 5, 6, 8, 9, 0}, "Anti-Lag pairs input with real frames only");
-    // 2x through 6x, including late arrivals and a discontinuity. No wall clock in this test.
+    // Frame spacing at 2x through 6x. No wall clock in these tests.
     for (uint32_t count = 2; count <= 6; ++count) {
-        GeneratedFrameClock clock;
         constexpr uint64_t step = 36'000'000, start = 100'000'000;
-        check(!clock.delay_ns(4, 1, count, 10, start), "warmup immediate");
-        check(!clock.delay_ns(5, 1, count, 10 + step, start + step), "lead immediate");
-        for (uint32_t k = 1; k < count; ++k) {
-            const auto idx = (k + 1) % count;
-            check(clock.delay_ns(5, idx, count, 0, start + step + 1000) == step * k / count - 1000,
-                  "spaced deadlines");
-        }
-        check(!clock.delay_ns(5, 0, count, 0, start + 2 * step), "never wait when late");
-        check(!clock.delay_ns(6, 0, count, 0, start + step), "no first copy");
-        check(!clock.delay_ns(6, 1, count, 500'000'000, 500'000'000) &&
-              !clock.delay_ns(6, 0, count, 0, 500'000'000), "ignore loading stalls");
-        check(!clock.delay_ns(7, 0, 0, 0, 0), "non-FG clears the clock");
-    }
-    // A slow burst at 60 Hz must not feed its own delay back into the clock.
-    // At 2x a 52.576 ms gap used to make the real picture sleep 26.288 ms.
-    for (uint32_t count = 2; count <= 6; ++count) {
         GeneratedFrameClock clock;
-        constexpr uint64_t period = 16'666'667, gap = 52'576'000, t = 100'000'000;
-        check(!clock.delay_ns(1, 1, count, t, t, period), "first generated frame never sleeps");
-        check(!clock.delay_ns(2, 1, count, t + gap, t + gap, period), "slow producer lead is immediate");
-        for (uint32_t slot = 1; slot < count; ++slot) {
-            const uint32_t index = (slot + 1) % count;
-            check(clock.delay_ns(2, index, count, 0, t + gap, period) == period * slot / count,
-                  "software spacing bounded by the real-frame period");
-        }
-        check(!clock.delay_ns(3, 1, count, t + 2 * gap, t + 2 * gap + period, period) &&
-              !clock.delay_ns(3, 0, count, 0, t + 2 * gap + period, period),
-              "GPU and acquisition delays consume the spacing budget");
-        const uint64_t fast = t + 2 * gap + 10'000'000;
-        check(!clock.delay_ns(4, 1, count, fast, fast, period) &&
-              clock.delay_ns(4, 0, count, 0, fast, period) == 10'000'000ull * (count - 1) / count,
-              "a shorter actual interval is not stretched to the cap");
+        clock.lead(4, count, start);
+        check(!clock.delay_ns(4, 0, count, start), "the first burst is not spaced");
+        clock.lead(5, count, start + step);
+        check(!clock.delay_ns(5, 1, count, start + step), "the first generated frame never waits");
+        for (uint32_t k = 1; k < count; ++k)
+            check(clock.delay_ns(5, (k + 1) % count, count, start + step + 1000) == step * k / count - 1000,
+                  "even shares of the interval, less what has passed");
+        check(!clock.delay_ns(5, 0, count, start + 2 * step), "never wait when late");
+        check(!clock.delay_ns(6, 0, count, start + step), "another burst's frame does not wait");
+        check(!clock.delay_ns(5, 0, count == 6 ? 2 : count + 1, start + step), "nor one of another mode");
+        clock.lead(6, count, start + step + 500'000'000);
+        check(!clock.delay_ns(6, 0, count, start + step + 500'000'000), "a loading stall is not a cadence");
+        clock.lead(7, 0, start + 700'000'000);
+        check(!clock.interval_ns() && !clock.delay_ns(7, 0, 0, start + 700'000'000), "a frame without a burst clears it");
+    }
+    // One slow frame: the next keep the usual spacing, and the interval follows a lasting change within three bursts.
+    {
+        GeneratedFrameClock clock;
+        uint64_t at = 100'000'000, frame = 1;
+        auto burst = [&](uint64_t ms) { at += ms * 1'000'000; clock.lead(frame++, 2, at); return clock.delay_ns(frame - 1, 0, 2, at) / 1'000'000; };
+        burst(0);
+        for (int i = 0; i < 6; ++i) check(burst(24) == 12, "24 ms bursts: 12 ms each");
+        check(burst(60) == 12, "a 60 ms frame does not hold back its real one for 30");
+        check(burst(24) == 12 && burst(24) == 12, "nor the ones after it");
+        burst(16), burst(16);
+        check(burst(16) == 8, "a faster game is followed by the third burst");
+        // Below a 60 fps cap the share is the game's own interval, not the cap's.
+        for (int i = 0; i < 3; ++i) burst(24);
+        check(burst(24) == 12, "a game below its cap");
+        frame += 1;
+        check(burst(24) == 0, "a missed burst starts over");
     }
     NvPerfRangeNames names;
     NvPerfRangeMeta meta;

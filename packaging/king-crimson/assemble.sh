@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # King Crimson: makes the release from the official Nativ64 for Linux package of the version this tree is based on
-# (its programs and libraries, unchanged but for VISE's menu plugin), this tree's launcher and the King Crimson shader pack.
+# (its programs and libraries, unchanged but for the game program and VISE's menu plugin), this tree's launcher and the King Crimson shader pack.
 #
-#   packaging/king-crimson/assemble.sh NATIV64_TARBALL SHADER_PACK RADIO_DATA VISE_MENU OUT_DIR
+#   packaging/king-crimson/assemble.sh NATIV64_TARBALL SHADER_PACK RADIO_DATA BUILD_STAGE OUT_DIR
 #
 # NATIV64_TARBALL is nativ64-linux-<version>-x86_64.tar.zst with its .sha256 beside it. The result is
 # OUT_DIR/king-crimson-<version>-x86_64.tar.zst and its .sha256; with FOLDER_ONLY=1, only the unpacked folder.
-# VISE_MENU is the libvise-menu.so that nativ64/tools/mods/build-mods.sh builds here (vise/0012-*.patch).
+# BUILD_STAGE is this tree's build/stage, made by ./build.sh: nativ64-run and libvise-menu.so are taken from it.
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
-UP=$(realpath -e -- "${1:?usage: assemble.sh NATIV64_TARBALL SHADER_PACK RADIO_DATA VISE_MENU OUT_DIR}")
+UP=$(realpath -e -- "${1:?usage: assemble.sh NATIV64_TARBALL SHADER_PACK RADIO_DATA BUILD_STAGE OUT_DIR}")
 PACK=$(realpath -e -- "${2:?the shader pack folder}")
 DATA=$(realpath -e -- "${3:?the folder holding custom-index.lsix and dj-index.lsix of GTA6 Custom Radio 1.9.3}")
-MENU=$(realpath -e -- "${4:?the libvise-menu.so built from this tree}")
+STAGE=$(realpath -e -- "${4:?the build/stage folder of this tree}")
+BIN=nativ64/target/larp/release
+MENU=$STAGE/$BIN/mods/vise/plugins/libvise-menu.so
+RUN=$STAGE/$BIN/nativ64-run
 OUT=$(realpath -m -- "${5:?the output folder}")
 RADIO=$ROOT/mods/custom-radio
 die() { printf 'assemble.sh: %s\n' "$*" >&2; exit 1; }
@@ -23,6 +26,7 @@ name="king-crimson-$version-x86_64"
 (cd "$(dirname -- "$UP")" && sha256sum --quiet -c "$(basename -- "$UP").sha256") || die "the Nativ64 package's checksum does not match"
 [[ -f $PACK/cb681e696149cec6.spv ]] || die "$PACK is not the King Crimson shader pack"
 [[ -f $RADIO/out/libcustom-radio.so ]] || die "build mods/custom-radio first (its build.sh)"
+grep -qa "what=software_fg_pacing burst=%u index=%u interval_us" "$RUN" || die "$RUN is not built from this tree (no frame spacing in it)"
 # Built with patch 0012: the gate it adds is a function the unpatched plugin does not have.
 grep -qa "note_dev_state_requested" "$MENU" || die "$MENU is not built with vise/0012 (no gate in it)"
 [[ ! -e $OUT/$name && ! -e $OUT/$name.tar.zst ]] || die "$OUT/$name exists: remove it first"
@@ -39,7 +43,8 @@ mv "$dir/GUIDE.md" "$dir/NATIV64-README.md" # Nativ64's whole README; the packag
 install -m 755 "$ROOT/packaging/king-crimson/King Crimson" "$dir/King Crimson"
 cp -r --reflink=auto "$PACK" "$dir/lib/vkx-shaders"
 # VISE's menu plugin with patch 0012, and a stamp of its own: launchers copy a mod again when its stamp changes.
-mods=$dir/nativ64/target/larp/release/mods
+install -m 755 "$RUN" "$dir/$BIN/nativ64-run"
+mods=$dir/$BIN/mods
 stamp=$(sed -n 's/^VISE_BUILD=\([^ ]*\).*/\1/p' "$ROOT/nativ64/tools/mods/build-mods.sh")
 [[ -f $mods/vise/plugins/libvise-menu.so && -n $stamp ]] || die "the package has no VISE menu plugin to replace"
 install -m 755 "$MENU" "$mods/vise/plugins/libvise-menu.so"
@@ -63,6 +68,7 @@ install -m 644 "$RADIO/HOW TO USE.md" "$RADIO/CREDITS.md" "$DATA/custom-index.ls
     echo "king-crimson $version"
     echo "source: https://github.com/dfmbrollins/king-crimson-nativ64 ($(git -C "$ROOT" rev-parse HEAD))"
     echo "programs and libraries: from the official nativ64-linux-$base package (sha256 $(sha256sum "$UP" | cut -d' ' -f1)), unchanged except:"
+    echo "  nativ64-run: built from this source (sha256 $(sha256sum "$RUN" | cut -d' ' -f1))"
     echo "  mods/vise/plugins/libvise-menu.so: rebuilt with nativ64/tools/mods/vise/0012-*.patch (sha256 $(sha256sum "$MENU" | cut -d' ' -f1))"
 } >>"$dir/BUILD-INFO"
 # Nothing of the packager's machine or settings.

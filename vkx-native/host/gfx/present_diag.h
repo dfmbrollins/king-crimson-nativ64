@@ -6,6 +6,8 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -30,40 +32,54 @@ enum class PresentSkip : uint8_t {
 };
 const char* present_skip_name(PresentSkip why) noexcept;
 
-// One display worker owns this clock. Measure cadence at the producer, before any
-// pacing delay. With a real-frame cap, GPU or acquire stalls spend the same
-// budget. Never start a new interval when an already-late copy reaches display.
+// Spaces the frames of a frame generation burst, on the display worker. A burst is a real frame and the frames generated
+// between it and the one before, generated ones first. The clock runs on when the first generated frame could be seen:
+// handed to the display and finished by the card. Timed from when the CPU queued it, the card was a frame behind and the
+// spacing had passed before there was a picture; bounded by the frame cap, it was too short for any game below its cap.
 class GeneratedFrameClock {
   public:
-    uint64_t delay_ns(uint64_t frame, uint32_t index, uint32_t count, uint64_t produced, uint64_t now,
-                      uint64_t period = 0) {
-        if (count < 2 || count > 6 || index >= count) {
+    // The burst's first generated frame can be seen since `shown`.
+    void lead(uint64_t frame, uint32_t count, uint64_t shown) {
+        if (count < 2 || count > 6) {
             *this = {};
-            return 0;
+            return;
         }
-        if (index == 1) {
-            const uint64_t elapsed = produced - previous_;
-            const bool consecutive = previous_ && frame == frame_ + 1 && count == count_;
-            // No history on startup, after a missed burst, a mode change or a long loading stall.
-            interval_ = consecutive && elapsed >= 4'000'000 && elapsed <= 66'666'667 ? elapsed : 0;
-            previous_ = produced;
-            if (period && interval_ > period) interval_ = period;
-            start_ = period && produced && produced <= now ? produced : now;
-            frame_ = frame;
-            count_ = count;
-            return 0;
-        }
-        if (frame != frame_ || count != count_ || !interval_ || now < start_)
+        const uint64_t elapsed = shown > shown_ ? shown - shown_ : 0;
+        // No history at a start, after a missed burst, a mode change or a loading stall.
+        if (shown_ && frame == frame_ + 1 && count == count_ && elapsed >= kMinNs && elapsed <= kMaxNs)
+            history_[filled_++ % kHistory] = elapsed;
+        else
+            filled_ = 0;
+        shown_ = shown;
+        frame_ = frame;
+        count_ = count;
+    }
+    // How long a later frame of that burst waits from `now`: its share of the interval after the first. 0 when late.
+    uint64_t delay_ns(uint64_t frame, uint32_t index, uint32_t count, uint64_t now) const {
+        if (index == 1 || index >= count || frame != frame_ || count != count_ || !filled_ || now < shown_)
             return 0;
         // Generated indices are 1..N-1. Index zero is the real frame, last in the burst.
-        const uint64_t target = interval_ * (index ? index - 1 : count - 1) / count;
-        const uint64_t elapsed = now - start_;
+        const uint64_t target = interval_ns() * (index ? index - 1 : count - 1) / count;
+        const uint64_t elapsed = now - shown_;
         return target > elapsed ? target - elapsed : 0;
+    }
+    // The usual time between bursts: the median of the last few, so that one slow frame does not hold back the next.
+    uint64_t interval_ns() const {
+        const uint32_t n = filled_ < kHistory ? filled_ : kHistory;
+        if (!n)
+            return 0;
+        std::array<uint64_t, kHistory> v = history_;
+        std::sort(v.begin(), v.begin() + n);
+        return v[(n - 1) / 2];
     }
 
   private:
-    uint64_t previous_ = 0, start_ = 0, interval_ = 0, frame_ = 0;
-    uint32_t count_ = 0;
+    static constexpr uint32_t kHistory = 5;
+    static constexpr uint64_t kMinNs = 4'000'000;   // 250 real frames a second
+    static constexpr uint64_t kMaxNs = 100'000'000; // 10 a second: slower is a pause, not a cadence
+    std::array<uint64_t, kHistory> history_{};
+    uint64_t shown_ = 0, frame_ = 0;
+    uint32_t filled_ = 0, count_ = 0;
 };
 
 class PresentSkipLog {

@@ -1355,6 +1355,7 @@ class VkDeviceContext {
     void destroy_present_ring();
     void produce_present_on_submit_worker(const std::shared_ptr<PresentPayload>& payload);
     void display_present_on_worker(DisplayItem& item);
+    bool frame_generation_stopping(const DisplayItem& item) const;
     void wait_submit_seq(uint64_t target_seq);
     void wait_image_active_writers(Image* img);
     static constexpr uint8_t kPendUav = 1u << 0;

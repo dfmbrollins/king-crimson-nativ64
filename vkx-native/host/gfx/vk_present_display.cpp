@@ -15,6 +15,7 @@
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_internal.h"
 #include "gfx/vk_submit_internal.h"
+#include "os/clock.h"
 #include "os/thread.h"
 #include "threads/guest_thread.h"
 
@@ -210,6 +211,15 @@ void VkDeviceContext::present_worker_loop() {
             display_present_on_worker(item);
         }
     }
+}
+
+// The newest queued frame has no generated ones: a menu or a loading screen follows. It is not held up by the spacing.
+bool VkDeviceContext::frame_generation_stopping(const DisplayItem& item) const {
+    std::lock_guard<std::mutex> lock(present_->queue_mutex);
+    if (present_->queue.empty())
+        return false;
+    const DisplayItem& newest = present_->queue.back();
+    return newest.frame > item.frame && !newest.is_generated && newest.fg_burst_size < 2u;
 }
 
 void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
@@ -741,28 +751,23 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         }
     }
 
-    // The WSI semaphore already orders the copy before scanout. At a known
-    // cadence, pace from production, without a second CPU wait for that copy.
-    // Uncapped bursts retain the first-ready-copy anchor.
-    if (config_.display.fg_pacing) {
-        if (pi.swapchainCount && item.fg_burst_size > 1 && !present_metering_ext_) {
-            uint64_t period = 0;
-            if (item.fg_gen_index == 1) {
-                if (auto* pacing = active_pacing()) period = pacing->interval_ns();
-                if (!period) wait_present_timeline(copy_serial);
+    // The later frames of a burst wait here for their turn after its first (GeneratedFrameClock).
+    const bool fg_spaced = config_.display.fg_pacing && pi.swapchainCount && item.fg_burst_size > 1 &&
+                           !present_metering_ext_;
+    if (config_.display.fg_pacing && !fg_spaced)
+        present_->fg_clock = {};
+    if (fg_spaced && item.fg_gen_index != 1 && !frame_generation_stopping(item)) {
+        const uint64_t now = now_monotonic_ns();
+        const uint64_t delay = present_->fg_clock.delay_ns(item.frame, item.fg_gen_index, item.fg_burst_size, now);
+        if (delay && !present_->stop_worker.load(std::memory_order_acquire)) {
+            if (!present_->fg_pacing_logged) {
+                DIAG_ALWAYS(gpu_present_info, "what=software_fg_pacing burst=%u index=%u interval_us=%llu delay_us=%llu",
+                            item.fg_burst_size, item.fg_gen_index,
+                            static_cast<unsigned long long>(present_->fg_clock.interval_ns() / 1000),
+                            static_cast<unsigned long long>(delay / 1000));
+                present_->fg_pacing_logged = true;
             }
-            const uint64_t delay = present_->fg_clock.delay_ns(item.frame, item.fg_gen_index, item.fg_burst_size,
-                                                               item.fg_produced_ns, now_monotonic_ns(), period);
-            if (delay && !present_->stop_worker.load(std::memory_order_acquire)) {
-                if (!present_->fg_pacing_logged) {
-                    DIAG_ALWAYS(gpu_present_info, "what=software_fg_pacing burst=%u index=%u delay_us=%llu",
-                                item.fg_burst_size, item.fg_gen_index, static_cast<unsigned long long>(delay / 1000));
-                    present_->fg_pacing_logged = true;
-                }
-                std::this_thread::sleep_for(std::chrono::nanoseconds(delay));
-            }
-        } else {
-            present_->fg_clock = {};
+            os::sleep_until_ns(now + delay);
         }
     }
     VkResult pr = VK_SUCCESS;
@@ -837,6 +842,17 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
     }
 
     const uint64_t submit_present_ns = ps_lap();
+
+    // The clock starts when the burst's first frame can be seen. Handed over above, it shows once the card has finished
+    // it. Bounded: a frame the card does not finish in time leaves the burst unspaced.
+    if (fg_spaced && item.fg_gen_index == 1) {
+        TL_ZONE_B(host, "the card finishing a generated frame (frame spacing)", present);
+        if (item.write_q0_serial > 0 && !device_lost_.load(std::memory_order_acquire) &&
+            wait_queue_serial_timeout(0, item.write_q0_serial, 200'000'000ull, nullptr))
+            present_->fg_clock.lead(item.frame, item.fg_burst_size, now_monotonic_ns());
+        else
+            present_->fg_clock = {};
+    }
 
     if (item.is_generated) {
         if (effective_pr == VK_ERROR_OUT_OF_DATE_KHR) {

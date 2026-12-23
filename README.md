@@ -22,9 +22,13 @@ decrypting them.
 - **Fewer hitches with mods on.** VISE's menu plugin checked the player's outfit twice a second with its menu closed,
   and each check made a frame late. The fix is VISE 0.9.1's own, brought to the 0.9.0 that Nativ64 1.8.6 includes. Custom
   Radio no longer freezes the game for a moment when the world loads.
+- **Evenly spaced generated frames.** With frame generation, the generated and the real frame reached the screen almost
+  together, so 80 frames a second looked like 40. They are now timed from when the card finishes them. In a scripted
+  flight, uneven gaps went from 2,111 to 88 a minute at the same frame rate. It adds about half a frame of input delay;
+  **Space generated frames** under Settings > Graphics turns it off.
 
-The game program and its libraries are the ones from the official Nativ64 1.8.6 package, unchanged except for that menu
-plugin. The renderer work of
+The game program and its libraries are the ones from the official Nativ64 1.8.6 package, except for that menu plugin and
+the game program (`nativ64-run`), which is built from this source for the frame spacing. The renderer work of
 King Crimson 1.0.x is not carried over as separate code: Nativ64 1.8.6 has its own split geometry and ray tracing pool
 options, and King Crimson turns both on.
 
@@ -67,6 +71,7 @@ A first start on a GeForce RTX 50-series card uses these. They were tuned on a G
 | Upscaler | DLSS, Quality (1280x720 internal) |
 | Ray reconstruction | On |
 | DLSS frame generation | 2x |
+| Space generated frames | On |
 | Reflex | On + Boost |
 | Frame-rate cap | 60 |
 

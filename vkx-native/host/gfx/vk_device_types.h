@@ -324,7 +324,6 @@ struct DisplayItem {
     VkColorSpaceKHR ring_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     uint64_t write_q0_serial = 0, frame = 0, ll_present_id = 0, anti_lag_id = 0;
     uint32_t color_space = 0, fg_gen_index = 0, fg_burst_size = 0;
-    uint64_t fg_produced_ns = 0; // producer timestamp of the first generated frame
     bool is_generated = false, fg_have_frame = false, fg_reset_or_skipped = false, stamp_metrics = false;
     bool sync_readback = false, check_health = false, dump_numbered = false, dump_latest = false;
     uint64_t staging_offset = 0, staging_bytes = 0, float_health_bytes = 0;

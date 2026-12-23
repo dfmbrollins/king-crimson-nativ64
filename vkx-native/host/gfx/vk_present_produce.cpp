@@ -1075,8 +1075,6 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                     gitem.color_space = req.color_space;
                     gitem.is_generated = true;
                     gitem.fg_gen_index = g;
-                    if (g == 1 && config_.display.fg_pacing)
-                        gitem.fg_produced_ns = now_monotonic_ns();
                     gitem.fg_burst_size = 1u + dlss_fg_multi_frame_count_;
                     gitem.sync_readback = gen_sync_rb;
                     gitem.staging_offset = gen_staging_off;
