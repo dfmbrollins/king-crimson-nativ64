@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Installs Custom Radio for King Crimson: turns Mods on, adds the plugin and makes the folder for your stations.
+Run it again after an update; your stations, songs and settings are never touched."""
+
+import os
+import shutil
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent  # the King Crimson folder
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "nativ64" / "launcher"))
+os.environ.setdefault("KING_CRIMSON_HOME", str(ROOT))
+
+try:
+    from nativ64_launcher import mods, paths
+except ImportError:
+    sys.exit("Keep the Custom Radio folder inside the King Crimson folder, then run this again.")
+
+DATA = ("custom-index.lsix", "dj-index.lsix")
+SONGS = (".mp3", ".flac", ".ogg", ".wav")
+
+
+def main() -> None:
+    missing = [n for n in ("libcustom-radio.so", *DATA) if not (HERE / n).is_file()]
+    if missing:
+        sys.exit(f"Missing from {HERE}: {', '.join(missing)}. Unpack King Crimson again.")
+    p = paths.load()
+    home = mods.mods_home(p.data)
+    settings = mods.read(p.config)
+    if settings.source == mods.NONE:  # Villain Wear alone: the radio needs VISE, the mod loader
+        settings = mods.write(p.config, {"vise_source": mods.BUNDLED})
+    vise = settings.folder_in(home)
+    if settings.source == mods.BUNDLED:
+        shipped = mods.shipped(p.runner_binary).get("vise")
+        if shipped is None:
+            sys.exit("King Crimson's mod loader is missing. Unpack King Crimson again.")
+        mods.install(shipped, vise)
+    mods.add(vise, HERE / "libcustom-radio.so")
+    if not settings.on:
+        mods.write(p.config, {"vise_on": True})
+
+    radio = p.data / "nativ64-custom-radio"  # where the plugin looks
+    stations = radio / "stations"
+    stations.mkdir(parents=True, exist_ok=True)
+    for name in DATA:
+        shutil.copyfile(HERE / name, radio / name)
+    music = radio / "music"
+    has_songs = music.is_dir() and any(f.suffix.lower() in SONGS for f in music.rglob("*"))
+    if not has_songs and not any(d.is_dir() for d in stations.iterdir()):
+        (stations / "My Station").mkdir()
+    print("Custom Radio is installed.\n")
+    print("Put your songs in a folder here, one folder for each station:")
+    print(f"  {stations}\n")
+    print("Then start the game from King Crimson and open the radio wheel in a car.")
+
+
+try:
+    main()
+except (mods.ModsError, OSError) as e:
+    sys.exit(f"Could not install: {e}")
