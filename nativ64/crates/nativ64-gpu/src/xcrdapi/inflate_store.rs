@@ -37,8 +37,8 @@
 //! **One writer per store.** The writer holds an exclusive lock on `<store>/.lock`. A second run
 //! on the same store reads it and writes nothing. At its start the writer removes unfinished
 //! segments and segments whose package file changed, went away or that do not check out. When it
-//! has been idle for [`COMPACT_IDLE`], it merges a package file's segments into one once there are
-//! [`COMPACT_AT`] of them.
+//! has been idle for [`COMPACT_IDLE`], it merges a package file's small segments into one once there are
+//! [`COMPACT_AT`] of them, slowly ([`MERGE_RATE`]).
 //!
 //! **Format.** One segment per package file and write, `<identity hash>-<time>-<pid>-<n>.seg`:
 //! * a header: magic `N64INFS1`, version, header length, the package file's identity (device,
@@ -97,10 +97,18 @@ pub const SEGMENT_LIMIT: u64 = 1 << 30;
 pub const FLUSH_AFTER: Duration = Duration::from_secs(60);
 /// Writing stops before the store's file system has less than this free.
 pub const FREE_RESERVE: u64 = 10 << 30;
-/// A package file's segments are merged once there are this many.
+/// A package file's small segments ([`MERGE_EACH`]) are merged once there are this many.
 pub const COMPACT_AT: usize = 8;
 /// Merging waits until the writer has had nothing to write for this long.
 pub const COMPACT_IDLE: Duration = Duration::from_secs(30);
+/// A merge takes segments up to this size only, and up to [`MERGE_TOTAL`] in all. The game is playing then: rewriting a
+/// package file's whole store, 16 GB of it, took the page cache and the disk away from the game's own reads for 20 s and
+/// froze it for one. Segments past this size are few by themselves.
+pub const MERGE_EACH: u64 = 64 << 20;
+pub const MERGE_TOTAL: u64 = 256 << 20;
+/// A merge copies at most this many bytes a second, and syncs them every [`MERGE_STEP`].
+pub const MERGE_RATE: u64 = 32 << 20;
+pub const MERGE_STEP: u64 = 4 << 20;
 /// At a clean exit, the writer gets this long to finish its segments.
 pub const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// The most segment files the lookups keep open at once, without [`OPEN_ENV`]. A full store has
@@ -355,6 +363,12 @@ impl SegmentWriter {
         Ok(())
     }
 
+    /// Brings what was written so far to the disk, so that the end does not have to all at once.
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.out.flush()?;
+        self.out.get_ref().sync_data()
+    }
+
     /// The bytes written so far.
     fn data_bytes(&self) -> u64 {
         self.pos
@@ -530,6 +544,10 @@ pub struct WriterConfig {
     pub free: Box<dyn Fn(&Path) -> Option<u64> + Send + Sync>,
     pub compact_at: usize,
     pub compact_idle: Duration,
+    /// [`MERGE_EACH`], [`MERGE_TOTAL`] and [`MERGE_RATE`].
+    pub merge_each: u64,
+    pub merge_total: u64,
+    pub merge_rate: u64,
     /// A merge, which holds both copies for a while, stays under the cap too.
     pub cap_merges: bool,
 }
@@ -545,6 +563,9 @@ impl WriterConfig {
             free: Box::new(free_space),
             compact_at: COMPACT_AT,
             compact_idle: COMPACT_IDLE,
+            merge_each: MERGE_EACH,
+            merge_total: MERGE_TOTAL,
+            merge_rate: MERGE_RATE,
             cap_merges: false,
         }
     }
@@ -1188,20 +1209,28 @@ impl Store {
     ) {
         let mut g = lock(&self.loaded);
         let mut next = Loaded::default();
-        if let Some(cur) = g.get(&id).filter(|_| !replace.is_empty()) {
-            // The replaced segments are removed next: close them now.
-            let gone: HashSet<u64> = cur
-                .files
-                .iter()
-                .filter(|f| replace.contains(&f.path))
-                .map(|f| f.uid)
-                .collect();
-            lock(&self.open).retain(|(u, _)| !gone.contains(u));
-        }
+        let cur = self.loaded_in(&mut g, id);
         if replace.is_empty() {
-            let cur = self.loaded_in(&mut g, id);
             next.files = cur.files.clone();
             next.map = cur.map.clone();
+        } else {
+            // What the merge left out serves on. The replaced segments are removed next: close them now.
+            let mut kept: HashMap<u32, u32> = HashMap::new();
+            let mut gone: HashSet<u64> = HashSet::new();
+            for (n, f) in cur.files.iter().enumerate() {
+                if replace.contains(&f.path) {
+                    gone.insert(f.uid);
+                } else {
+                    kept.insert(n as u32, next.files.len() as u32);
+                    next.files.push(f.clone());
+                }
+            }
+            next.map = cur
+                .map
+                .iter()
+                .filter_map(|(read, (n, e))| kept.get(n).map(|&n| (*read, (n, *e))))
+                .collect();
+            lock(&self.open).retain(|(u, _)| !gone.contains(u));
         }
         {
             let mut names = lock(&self.names);
@@ -1275,8 +1304,8 @@ impl Store {
         );
     }
 
-    /// Merges the segments of one package file that has [`WriterConfig::compact_at`] or more.
-    /// Returns true when it merged. Stops early, keeping the old segments, when the run ends.
+    /// Merges the small segments of one package file that has [`WriterConfig::compact_at`] or more of them. Returns true
+    /// when it merged. Stops early, keeping the old segments, when the run ends or reads to store pile up.
     fn compact_one(&self, w: &Writer, tried: &mut HashSet<u64>) -> bool {
         let candidate = lock(&self.names)
             .iter()
@@ -1286,8 +1315,22 @@ impl Store {
             return false;
         };
         tried.insert(hash);
+        let mut small: Vec<(u64, PathBuf)> = paths
+            .into_iter()
+            .filter_map(|p| std::fs::metadata(&p).ok().map(|m| (m.len(), p)))
+            .filter(|(len, _)| *len <= w.cfg.merge_each)
+            .collect();
+        small.sort();
+        let mut total = 0;
+        small.retain(|(len, _)| {
+            total += len;
+            total <= w.cfg.merge_total
+        });
+        if small.len() < w.cfg.compact_at {
+            return false;
+        }
         let mut by_id: HashMap<FileId, Vec<(PathBuf, Segment)>> = HashMap::new();
-        for p in paths {
+        for (_, p) in small {
             if let Ok(s) = read_segment(&p) {
                 by_id.entry(s.id).or_default().push((p, s));
             }
@@ -1311,11 +1354,31 @@ impl Store {
             return false;
         };
         let mut seen = HashSet::new();
+        let started = Instant::now();
+        let mut synced = 0;
         for (_, s) in &segs {
             for e in &s.entries {
-                if lock(&w.q).closing {
-                    out.abandon();
-                    return false;
+                // At the merge's pace; the run's end and new reads are looked at meanwhile.
+                loop {
+                    let due = Duration::from_secs_f64(out.data_bytes() as f64 / w.cfg.merge_rate.max(1) as f64);
+                    let q = lock(&w.q);
+                    if q.closing || q.bytes > w.cfg.queue_limit / 4 {
+                        drop(q);
+                        out.abandon();
+                        return false;
+                    }
+                    let left = due.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        break;
+                    }
+                    drop(w.work.wait_timeout(q, left.min(Duration::from_millis(50))));
+                }
+                if out.data_bytes() - synced >= MERGE_STEP {
+                    if out.sync().is_err() {
+                        out.abandon();
+                        return false;
+                    }
+                    synced = out.data_bytes();
                 }
                 let mut buf = vec![0u8; e.len as usize];
                 if s.file.read_exact_at(&mut buf, e.pos).is_err()
@@ -2346,6 +2409,67 @@ mod tests {
                 .unwrap()
                 .len()
         );
+    }
+
+    /// A merge leaves big segments alone, whatever their number, keeps to its total and its pace, and what it leaves
+    /// and what it writes both serve on.
+    #[test]
+    fn a_merge_takes_small_segments_only_and_takes_its_time() {
+        let game = TempDir::new("small-merge-game");
+        let store = TempDir::new("small-merge-store");
+        let path = game.0.join("a.ttpf");
+        std::fs::write(&path, vec![7u8; 1 << 20]).unwrap();
+        let f = File::open(&path).unwrap();
+        // Ten reads of 1 KB and four of 200 KB, a segment each.
+        let read = |n: u64| {
+            let len = if n < 10 { 1000 } else { 200_000 };
+            let k = super::super::inflate_cache::key_of(f.as_raw_fd(), n, 10, len).unwrap();
+            (k, Arc::<[u8]>::from(vec![n as u8; len as usize]))
+        };
+        let s = writing(&store.0, WriterConfig { segment_limit: 1, ..cfg() });
+        for n in 0..14 {
+            let (k, d) = read(n);
+            s.offer(f.as_raw_fd(), &k, &d);
+        }
+        assert!(s.flush(Duration::from_secs(10)));
+        drop(s);
+        let big = |dir: &Path| {
+            let mut v: Vec<_> = files(dir, ".seg")
+                .into_iter()
+                .filter(|p| std::fs::metadata(p).unwrap().len() > 100_000)
+                .map(|p| (std::fs::metadata(&p).unwrap().modified().unwrap(), p))
+                .collect();
+            v.sort();
+            v
+        };
+        let before = big(&store.0);
+        assert_eq!((files(&store.0, ".seg").len(), before.len()), (14, 4));
+        let small = WriterConfig {
+            compact_at: 4,
+            compact_idle: Duration::ZERO,
+            merge_each: 100_000,
+            merge_rate: 20_000, // the ten small ones: over half a second
+            ..cfg()
+        };
+        let from = Instant::now();
+        let s = writing(&store.0, small);
+        wait_until("the merge", || files(&store.0, ".seg").len() == 5);
+        assert!(from.elapsed() >= Duration::from_millis(400), "{:?}: not at its pace", from.elapsed());
+        assert!(big(&store.0) == before, "the big segments are the same files");
+        for n in 0..14 {
+            let (k, d) = read(n);
+            assert!(s.get(&k).as_deref() == Some(&*d), "read {n}");
+        }
+        assert!(s.flush(Duration::from_secs(10)));
+        drop(s);
+        // Too little allowed in all for enough of them: nothing is merged, and the run ends at once.
+        let s = writing(
+            &store.0,
+            WriterConfig { compact_at: 2, compact_idle: Duration::ZERO, merge_each: 1 << 20, merge_total: 1000, ..cfg() },
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(files(&store.0, ".seg").len(), 5);
+        assert!(s.flush(Duration::from_secs(10)));
     }
 
     #[test]

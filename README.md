@@ -25,6 +25,8 @@ decrypting them.
 - **Fewer hitches while the world loads.** Textures reach the graphics card in groups instead of one at a time, and
   textures the game has unpacked are kept on disk (up to 30 GB, with **Cached textures** on). In a scripted flight at
   250 km/h, hitches went from about 13 to 3 a minute.
+- **No more freezes while the cached textures are tidied up.** The cache merged its files during play, up to 16 GB at a
+  time. It now merges small files only, slowly, and gives way to the game.
 - **No more stretches of slow motion with Reflex.** When NVIDIA's driver kept back the signal to start a frame, the game
   waited 100 ms for it, frame after frame. It now goes on as soon as the graphics card has nothing left to do.
 - **Evenly spaced generated frames.** With frame generation, the generated and the real frame reached the screen almost
@@ -33,7 +35,7 @@ decrypting them.
   **Space generated frames** under Settings > Graphics turns it off.
 
 The game program and its libraries are the ones from the official Nativ64 1.8.6 package, except for that menu plugin and
-the game program (`nativ64-run`), which is built from this source for the last three. The renderer work of
+the game program (`nativ64-run`), which is built from this source for the last four. The renderer work of
 King Crimson 1.0.x is not carried over as separate code: Nativ64 1.8.6 has its own split geometry and ray tracing pool
 options, and King Crimson turns both on.
 
